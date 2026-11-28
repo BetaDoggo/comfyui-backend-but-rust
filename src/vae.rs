@@ -1,4 +1,4 @@
-//! Wan 2.1 VAE (qwen_image_vae) for single images, NHWC bf16.
+//! Wan 2.1 VAE (qwen_image_vae) for single images, NHWC bf16. Ming-Image's is the same with an alpha channel.
 //!
 //! With one latent frame and no temporal cache, every CausalConv3d sees two zero frames of
 //! padding before the current one, so it equals a 2D conv with the kernel's last temporal slice,
@@ -17,6 +17,8 @@ pub const LATENT_MEAN: [f32; 16] = [-0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 
     -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921];
 pub const LATENT_STD: [f32; 16] = [2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743, 3.2687, 2.1526,
     2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160];
+/// ComfyUI's `MingImage` latent format: the sampler's latent is `raw * 8.0064`.
+pub const MING_SCALE: f32 = 8.0064;
 const OUT_PAD: usize = 8;
 pub(crate) const RGB_PAD: usize = 8;
 
@@ -36,6 +38,41 @@ pub struct Vae {
     encoder: Vec<Op>,
     zdim: usize,
     c0: usize,
+    /// Channels of its images: 3, or 4 with alpha.
+    pub channels: usize,
+    mean: [f32; 16],
+    std: [f32; 16],
+}
+
+/// Compare the VAE at `model` with a dump of `tools/ming_ref.py --vae-only`, for the CLI's `--ming-vae-check`.
+pub fn check(model: &Path, reference: &Path) -> Result<()> {
+    use crate::pixal3d::report;
+    crate::cuda::init(0)?;
+    crate::ffi::ok(unsafe { crate::ffi::gpu_blas_init(64 << 20) }, "cublasLt init")?;
+    let r = SafeTensors::open(reference)?;
+    let st = Stream::new()?;
+    let vae = Vae::load(model, &st)?;
+    let shape = r.info("vae_pixels")?.shape.clone();
+    let (h, w) = (shape[1], shape[2]);
+    let z = vae.encode(&r.f32_vec("vae_pixels", false)?, h, w, &st)?;
+    let raw: Vec<f32> = z.chunks_exact(z.len() / vae.zdim).enumerate().flat_map(|(c, p)| {
+        let (mean, std) = (vae.mean[c], vae.std[c]);
+        p.iter().map(move |v| v * std + mean)
+    }).collect();
+    let theirs = r.f32_vec("vae_latent", false)?;
+    report("encode", &raw, &theirs);
+    // decode ComfyUI's latent, so that the decoders alone differ
+    let scaled: Vec<f32> = theirs.chunks_exact(theirs.len() / vae.zdim).enumerate().flat_map(|(c, p)| {
+        let (mean, std) = (vae.mean[c], vae.std[c]);
+        p.iter().map(move |v| (v - mean) / std)
+    }).collect();
+    let d = DevBuf::alloc(scaled.len() * 4)?;
+    d.upload(0, &f32_bytes(&scaled), &st)?;
+    let px = vae.decode(&d, h / 8, w / 8, &st)?;
+    let ours: Vec<f32> = px.iter().map(|v| *v as f32 / 255.0).collect();
+    let back: Vec<f32> = r.f32_vec("vae_back", false)?.iter().map(|v| (v * 255.0).clamp(0.0, 255.0).floor() / 255.0).collect();
+    report("decode (8 bit)", &ours, &back);
+    Ok(())
 }
 
 /// Conv weight [Cout, Cin, (T,) R, R] -> KRSC bf16 (last temporal slice), Cout zero-padded to `cout_pad`.
@@ -63,7 +100,7 @@ pub(crate) fn conv_krsc(st: &SafeTensors, name: &str, cout_pad: usize) -> Result
     Ok((out.iter().flat_map(|b| b.to_le_bytes()).collect(), cop, ci, r))
 }
 
-/// Like [`conv_krsc`] for a 3 channel input padded to 8, which `gpu_conv2d` needs.
+/// Like [`conv_krsc`] for a 3 or 4 channel input padded to 8, which `gpu_conv2d` needs.
 pub(crate) fn conv_krsc_rgb(st: &SafeTensors, name: &str) -> Result<Vec<u8>> {
     let (w, cout, ci, r) = conv_krsc(st, name, 0)?;
     let mut out = vec![0u8; cout * r * r * RGB_PAD * 2];
@@ -198,6 +235,15 @@ impl Vae {
         };
         let zdim = st.info("decoder.conv1.weight")?.shape[1];
         let c0 = st.info("decoder.conv1.weight")?.shape[0];
+        let channels = st.info("decoder.head.2.weight")?.shape[0];
+        let (mean, std) = match channels {
+            3 => (LATENT_MEAN, LATENT_STD),
+            4 => ([0.0; 16], [1.0 / MING_SCALE; 16]),
+            n => bail!("{}: a VAE of {n} channel images", path.display()),
+        };
+        if zdim != mean.len() {
+            bail!("{}: {zdim} latent channels, expected {}", path.display(), mean.len());
+        }
         conv(&mut lay, "conv2", "conv2", 0)?;
         conv(&mut lay, "conv1", "decoder.conv1", 0)?;
         let mut blocks: Vec<String> = (0..3).map(|i| format!("decoder.middle.{i}")).collect();
@@ -217,14 +263,14 @@ impl Vae {
         }
         lay.bf16(&st, "head.g", &["decoder.head.0.gamma".to_string()])?;
         conv(&mut lay, "head", "decoder.head.2", OUT_PAD)?;
-        lay.bytes("mean", f32_bytes(&LATENT_MEAN));
-        lay.bytes("std", f32_bytes(&LATENT_STD));
+        lay.bytes("mean", f32_bytes(&mean));
+        lay.bytes("std", f32_bytes(&std));
         let mut host = vec![0u8; lay.size];
         lay.pack(&st, &mut host)?;
         let buf = DevBuf::alloc(lay.size)?;
         buf.upload(0, &host, s0)?;
         s0.sync()?;
-        Ok(Vae { buf, lay, ops, encoder, zdim, c0 })
+        Ok(Vae { buf, lay, ops, encoder, zdim, c0, channels, mean, std })
     }
 
     fn w(&self, key: &str) -> PM {
@@ -275,16 +321,16 @@ impl Vae {
         }
     }
 
-    /// RGB f32 [h, w, 3] (0 to 1, both sides multiples of 8) -> model latent f32 [16, h/8, w/8]:
+    /// Pixels f32 [h, w, channels] (0 to 1, both sides multiples of 8) -> model latent f32 [16, h/8, w/8]:
     /// the encoder's mean, after ComfyUI's `process_latent_in`.
-    pub fn encode(&self, rgb: &[f32], h: usize, w: usize, st: &Stream) -> Result<Vec<f32>> {
+    pub fn encode(&self, pixels: &[f32], h: usize, w: usize, st: &Stream) -> Result<Vec<f32>> {
         if self.encoder.is_empty() {
             bail!("this VAE file has no encoder");
         }
         let alloc = |c: usize, hh: usize, ww: usize| DevBuf::alloc_async(hh * ww * c * 2, st);
         let mut px = vec![bf16::ZERO; h * w * RGB_PAD];
-        for (o, v) in px.chunks_exact_mut(RGB_PAD).zip(rgb.chunks_exact(3)) {
-            for c in 0..3 {
+        for (o, v) in px.chunks_exact_mut(RGB_PAD).zip(pixels.chunks_exact(self.channels)) {
+            for c in 0..self.channels {
                 o[c] = bf16::from_f32(v[c] * 2.0 - 1.0);
             }
         }
@@ -328,13 +374,13 @@ impl Vae {
         let mut out = Vec::with_capacity(self.zdim * hh * ww);
         for ch in 0..self.zdim {
             for p in 0..hh * ww {
-                out.push((value(p * z2 + ch) - LATENT_MEAN[ch]) / LATENT_STD[ch]);
+                out.push((value(p * z2 + ch) - self.mean[ch]) / self.std[ch]);
             }
         }
         Ok(out)
     }
 
-    /// latent f32 [16, h, w] -> RGB8 [8h, 8w, 3]
+    /// latent f32 [16, h, w] -> RGB8 or RGBA8 [8h, 8w, channels]
     pub fn decode(&self, latent: &DevBuf, h: usize, w: usize, st: &Stream) -> Result<Vec<u8>> {
         let z = self.zdim;
         let alloc = |c: usize, hh: usize, ww: usize| DevBuf::alloc_async(hh * ww * c * 2, st);
@@ -378,10 +424,14 @@ impl Vae {
         k!(gpu_l2norm_silu(x.ptr(), t.ptr(), self.w("head.g"), p as i64, c as i32, 1, s(st)))?;
         let o = alloc(OUT_PAD, hh, ww)?;
         self.conv("head", t.ptr(), o.ptr(), hh, ww, c, OUT_PAD, 3, st)?;
-        let rgb = DevBuf::alloc_async(p * 3, st)?;
-        k!(gpu_to_rgb8(o.ptr(), OUT_PAD as i32, rgb.ptr(), p as i64, s(st)))?;
-        let mut out = vec![0u8; p * 3];
-        rgb.download(0, &mut out, st)?;
+        let px = DevBuf::alloc_async(p * self.channels, st)?;
+        if self.channels == 4 {
+            k!(gpu_to_rgba8(o.ptr(), OUT_PAD as i32, px.ptr(), p as i64, s(st)))?;
+        } else {
+            k!(gpu_to_rgb8(o.ptr(), OUT_PAD as i32, px.ptr(), p as i64, s(st)))?;
+        }
+        let mut out = vec![0u8; p * self.channels];
+        px.download(0, &mut out, st)?;
         Ok(out)
     }
 

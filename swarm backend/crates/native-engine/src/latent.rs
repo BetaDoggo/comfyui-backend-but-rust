@@ -22,6 +22,7 @@ fn scale(format: LatentFormat) -> EngineResult<Option<(&'static [f32], &'static 
     match format {
         LatentFormat::Image16Ch => Ok(Some((&diffusion::vae::LATENT_MEAN, &diffusion::vae::LATENT_STD))),
         LatentFormat::QwenImage21 => Ok(Some((&diffusion::vae21::LATENT_MEAN, &diffusion::vae21::LATENT_STD))),
+        LatentFormat::MingImage => Ok(Some((&[0.0; 16], &[1.0 / diffusion::vae::MING_SCALE; 16]))),
         LatentFormat::Flux2 => Ok(None),
         f => Err(unsupported(format!("latent operations on {f:?} latents"))),
     }

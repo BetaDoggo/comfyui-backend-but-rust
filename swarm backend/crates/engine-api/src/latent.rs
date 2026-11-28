@@ -18,6 +18,9 @@ pub enum LatentFormat {
     /// Qwen Image 2.1 RGBA VAE: `[B, 64, H/16, W/16]`. SwarmUI never creates this directly; see
     /// [`Latent::conform_empty`].
     QwenImage21,
+    /// Ming-Image's RGBA VAE: `[B, 16, H/8, W/8]`. SwarmUI sends `EmptySD3LatentImage`'s zeros, which have
+    /// [`Self::Image16Ch`]'s shape and become this as they are sampled.
+    MingImage,
     /// MiniMax H3 video half of the joint latent: `[B, 24, T, H/16, W/16]`,
     /// `T = 2` for <= 5 frames else `((frames - 5) / 17) * 5 + 2`.
     MiniMaxH3Video,

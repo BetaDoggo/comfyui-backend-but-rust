@@ -36,6 +36,9 @@ const MODEL_FILES: &[&str] = &[
     "diffusion_models/qwen_image_2.1_fp8.safetensors",
     "text_encoders/qwen3.5_9b_int8_convrot.safetensors",
     "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+    "diffusion_models/ming_image_0.2_design_int8_convrot.safetensors",
+    "text_encoders/ming_image_0.1_ling_mini_2.0_int8_convrot.safetensors",
+    "VAE/MingImage/ming_image_vae_bf16.safetensors",
     "VAE/Flux/flux2-vae.safetensors",
     "VAE/QwenImage/qwen_image_2.1_vae_bf16.safetensors",
     "Lora/anima/flat_color_style.safetensors",
@@ -371,6 +374,18 @@ async fn moss_image_text_to_image() {
     assert_eq!(r.outputs.len(), 1);
     assert_eq!(png_dims(&r.outputs[0].bytes), (1024, 1024));
     assert_eq!(png_alpha_range(&r.outputs[0].bytes), None, "Flux 2 VAE is RGB");
+}
+
+/// Written from SwarmUI's workflow code: `EmptySD3LatentImage`, the `qwen_image` CLIP type with the 0.1 encoder's name, a
+/// stock node for the negative, and an RGBA VAE.
+#[tokio::test(flavor = "multi_thread")]
+async fn ming_image_text_to_image() {
+    let s = TestServer::start(0).await;
+    let r = run_like_swarm(&s, fixture("ming_t2i.json"), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    assert_eq!(r.outputs.len(), 1);
+    assert_eq!(png_dims(&r.outputs[0].bytes), (1024, 1024));
+    assert!(png_alpha_range(&r.outputs[0].bytes).is_some(), "RGBA PNG");
 }
 
 /// SwarmUI's SenseNova graph with a Prompt Image: the checkpoint's own CLIP and pixel_space VAE, HiDreamO1ReferenceImages

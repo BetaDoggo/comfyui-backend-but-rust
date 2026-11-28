@@ -1,6 +1,6 @@
 //! MOSS Image: its diffusion model, its Qwen3.5 text encoder, the Flux 2 VAE and the prompts encoded through them.
 
-use super::{regions, Side, crop, nothing_for, remember, run_batches, scale_rows, touch, upload, PLAIN};
+use super::{regions, Side, crop, distinct, nothing_for, remember, run_batches, scale_rows, touch, upload, PLAIN};
 use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, Stats, Step, TokenKey, CONTEXTS};
 use crate::cuda::{self, DevBuf, Stream};
 use crate::{ffi, flux2vae, lora, moss, offload, qwen35, st, tokenizer};
@@ -176,11 +176,6 @@ impl Moss {
         }
         Ok(())
     }
-}
-
-/// How many different values `items` holds.
-fn distinct<T: PartialEq>(items: &[T]) -> usize {
-    (0..items.len()).filter(|&i| !items[..i].contains(&items[i])).count()
 }
 
 impl super::Family {
@@ -371,17 +366,5 @@ impl Generator {
         let latent = vae.encode(&cropped, ch, cw, st)?;
         eprintln!("VAE encode {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         Ok(Reference { latent, height: ch / 16, width: cw / 16 })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::distinct;
-
-    #[test]
-    fn distinct_counts_each_value_once() {
-        // an <alternate> prompt's entries repeat their keys
-        assert_eq!(distinct(&["a", "b", "a", "b", "c"]), 3);
-        assert_eq!(distinct::<u8>(&[]), 0);
     }
 }

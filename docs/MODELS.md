@@ -9,6 +9,7 @@ PCIe 5.0 and 64 GB of RAM. The files each family reads are listed in the [README
 | Anima | Images | `er_sde`, `simple` | int8 ConvRot only |
 | MOSS Image | Images | `euler`, `simple` | int8 ConvRot or bf16, with fused q/k/v |
 | Qwen Image 2.1 | Images with alpha, and edits | `euler`, `simple` | int8 ConvRot only |
+| Ming-Image 0.2 Design | Images with alpha | `euler`, `simple`, 12 steps, CFG 1 | int8 ConvRot only |
 | SD 1.x and SDXL | Images | `euler`, `simple`, 20 steps, CFG 7 on the CLI | fp16 base checkpoints with their CLIP and VAE |
 | MiniMax H3 | Video with audio | `res_multistep`, `simple` | `w6a8` only |
 | HyperFlow H3 Flash | Video with audio, with reference pictures on `ref2va` | `euler` or `res_multistep`, `hyperflow`, 6 steps | int8 ConvRot, ComfyUI's single file of either task |
@@ -51,7 +52,7 @@ shows, and never drops the setting. **Not tested** means the code accepts it but
 | VAE tiling, Seamless Tileable | Refused | Refused | Refused | Refused | Refused | Only the 256 / 64 tile | - |
 | Background removal | - | - | - | - | - | - | Yes (BiRefNet) |
 
-HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Idol, SeedVR2, RelayVSR, RTX Video Super Resolution and Nemotron-Labs-Image aren't in this matrix; their own sections below say what they
+HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Idol, SeedVR2, RelayVSR, RTX Video Super Resolution and Nemotron-Labs-Image aren't in this matrix; their own sections below say what they
 take. ControlNet, regions, IP-Adapter, style models, GLIGEN, LoRA hooks and embeddings are refused on every family. Anima
 takes both `(word:1.2)` and `<weight>`; Qwen Image 2.1's encoder reads `(word:1.2)` as plain text. SD 1.x and SDXL take
 `(word:1.2)` in a plain prompt and `<weight>` through SwarmUI's text node, which reads parentheses literally, as
@@ -390,6 +391,63 @@ edit keeps its transparency.
 Not tested: SwarmUI itself (the two graphs SwarmUI makes for alpha text to image and a two-picture edit ran through
 `comfy-server` over HTTP, 8 s and 11 s from a cold start), more than two reference images, and the fp8 and bf16 files,
 which are refused.
+
+## Ming-Image
+
+Runs Comfy-Org's int8 ConvRot files of [Ming-Image 0.2 Design](https://huggingface.co/inclusionAI/Ming-Image-0.2-Design),
+a text to image model for posters and other designs: a Z-Image style DiT, the Ling-mini 2.0 text encoder and an RGBA VAE,
+so a prompt that asks for a transparent background gets one. The model card samples 12 steps at CFG 1 and 2048x2048.
+
+```bash
+target/release/diffusion.exe --ming -p "a travel poster of a stone lighthouse, no people, the title reads NORTH COAST" -o poster.png
+```
+
+**Text encoder.** Ling is a 20-layer language model whose layers, but the first, choose 8 of 256 experts for every token.
+256 learned query tokens after the prompt go through it and a 28-layer connector to become the first part of the
+conditioning; the prompt's own hidden states, from three depths, are the second. The 17 GB of int8 weights stream from
+RAM: a new prompt takes 0.74 s once they are warm, and 3.2 to 4.2 s for the first prompt of a process with the file in
+the page cache. A first read from disk took 31 s.
+
+**Attention.** The checkpoint marks which main blocks take int8 attention, all but 16 to 18, and ComfyUI follows it. So
+does this engine, the one exception to int8 attention everywhere: those three blocks use flash. `--override-attention`
+(CLI and `comfy-server`) uses int8 on every block instead, and `--attention flash` flash on every block. On a poster
+prompt at 1024x1024, int8 on every block drew ghosted text and bands where ComfyUI drew a poster with transparent margins:
+
+| Against ComfyUI, 12 steps | First model evaluation | RGB | Alpha | ms/evaluation |
+|---|---|---|---|---|
+| As the checkpoint marks | 4.0e-2 relative | 34.6 dB | 33.9 dB | 327 to 338 |
+| `--override-attention` | 2.6e-1 relative | 11.2 dB | 3.7 dB | 319 to 337 |
+
+Measured here (RTX 5070, 12 GB), all blocks in VRAM:
+
+| | ComfyUI | This engine |
+|---|---|---|
+| 1024x1024, 12 steps, sampling | 4.86 s (0.41 s/step, second run on) | 3.92 to 3.98 s (0.33 s/step) |
+| 2048x2048, 12 steps, sampling | 27.0 s (one run, its load included) | 20.4 s in `comfy-server`, 22.2 s on the CLI |
+| VAE decode, 1024x1024 and 2048x2048 | 0.41 s and 1.66 s | 0.13 to 0.22 s and 0.53 s |
+
+**Against ComfyUI** (same seed and noise, its own code on the same files):
+
+| | Difference |
+|---|---|
+| Tokens | equal, through SwarmTextEncodeAdvanced |
+| Text encoder: every layer, and both parts of its output | below 5e-6 relative |
+| VAE encode of random pixels; decode of the same latent | 9.7e-3 and 3.2e-3 relative |
+| DiT: patch embedder, context refiner, last block, output of the first evaluation | 0, 4.6e-3, 2.3e-2, 2.3e-2 relative |
+| A lighthouse photograph at 1024x1024, 12 steps | 29.2 dB |
+| The same at 2048x2048 | 27.5 dB |
+
+**Versions.** Ming-Image 0.1 and 0.2 have different text encoders in files of the same layout, and only the file names tell
+the models apart. A 0.2 diffusion model named so, given the 0.1 encoder, takes the 0.2 one beside it, or is refused when it
+isn't there; SwarmUI asks for the 0.1 encoder whatever the model. The 0.1 models weren't tested.
+
+Through `comfy-server` over HTTP: text to image at 1024x1024 and 2048x2048, two images at CFG 2 with a negative prompt, an
+image encoded and sampled on from step 8, and a transparent background. It works in SwarmUI itself, per the maintainer.
+Not tested here: samplers other than `euler`, inpainting, refiners, previews, variation seeds, multipliers and per-step
+prompts.
+
+Refused: Prompt Images and reference latents (the vision tower isn't ported), LoRAs, prompt weights, `<break>`, and
+checkpoints and encoders that aren't int8 ConvRot.
 
 ## SenseNova U1.6
 

@@ -26,10 +26,11 @@ struct Args {
     width: usize,
     #[arg(long, default_value_t = 1024)]
     height: usize,
-    /// Steps (default 8; 20 on SD 1.x and SDXL; the distilled grid's own on MiniMax-H3-Image)
+    /// Steps (default 8; 12 on Ming-Image; 20 on SD 1.x and SDXL; the distilled grid's own on MiniMax-H3-Image)
     #[arg(long)]
     steps: Option<usize>,
-    /// Sampling shift (default the family's: 1.15 on Krea 2, 3 on Anima, 5 on MOSS Image, 0.69 on Qwen Image 2.1).
+    /// Sampling shift (default the family's: 1.15 on Krea 2, 3 on Anima, 5 on MOSS Image, 0.69 on Qwen Image 2.1, 3.16 on
+    /// Ming-Image).
     /// Refused where the model fixes its own, as on MiniMax H3
     #[arg(long)]
     shift: Option<f64>,
@@ -83,9 +84,13 @@ struct Args {
     attn_variant: i32,
     /// Attention for the DiT blocks: "int8" (SageAttention-style INT8 attention from comfy-kitchen,
     /// fastest) or "flash" (bf16 FlashAttention-2, matches ComfyUI's default numerics most closely).
-    /// Default int8 for every model
+    /// Default int8 for every model; on Ming-Image, for the blocks its checkpoint marks for it
     #[arg(long)]
     attention: Option<String>,
+    /// Int8 attention on every block of a checkpoint that marks which blocks take it (Ming-Image): the blocks it leaves
+    /// out use flash otherwise
+    #[arg(long, conflicts_with = "attention")]
+    override_attention: bool,
     /// Use the noise stored in a ComfyUI reference dump (tools/ref_dump.py) instead of the seed
     #[arg(long)]
     ref_noise: Option<PathBuf>,
@@ -184,6 +189,10 @@ struct Args {
     /// Run MOSS Image instead of Krea 2 (--dit, --te and --vae then default to the MOSS files, --shift to 5)
     #[arg(long, group = "mode")]
     moss: bool,
+    /// Run Ming-Image 0.2 Design instead of Krea 2 (--dit, --te and --vae then default to its files, --steps to 12 and
+    /// --shift to 3.16). Saves RGBA
+    #[arg(long, group = "mode")]
+    ming: bool,
     /// Run an SD 1.x checkpoint (--dit defaults to SD 1.5; its text encoder and VAE come from the same file unless
     /// --vae is given). --steps defaults to 20 and --cfg to 7
     #[arg(long, group = "mode")]
@@ -376,6 +385,9 @@ struct Args {
     /// Qwen Image 2.1: compare the VAE with a dump of tools/qwen21_ref.py --vae-only instead of generating
     #[arg(long, group = "mode")]
     qwen21_vae_check: Option<PathBuf>,
+    /// Ming-Image: compare the VAE with a dump of tools/ming_ref.py --vae-only instead of generating
+    #[arg(long, group = "mode")]
+    ming_vae_check: Option<PathBuf>,
     /// MOSS Image: compare the Flux 2 VAE's encoder with a dump of tools/flux2_vae_ref.py instead of generating
     #[arg(long, group = "mode")]
     flux2_vae_check: Option<PathBuf>,
@@ -455,6 +467,8 @@ impl Args {
             &families::MOSS
         } else if self.qwen21 {
             &families::QWEN21
+        } else if self.ming {
+            &families::MING
         } else if self.sd {
             &families::SD1
         } else if self.sdxl {
@@ -843,6 +857,48 @@ fn run_qwen21(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     Ok(())
 }
 
+fn run_ming(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+    let fam = &families::MING;
+    let (dit, te, vae) = (args.model(&args.dit, fam.dit), args.te_of(fam), args.vae_of(fam));
+    let ms = args.model_sampling(fam)?;
+    let mut gen = pipeline::Generator::new(&load)?;
+    gen.ensure_ming(&dit)?;
+    gen.ensure_ming_te(&te)?;
+    gen.ensure_ming_vae(&vae)?;
+    apply_loras(&mut gen, args)?;
+    let (lw, lh) = (args.width / 8, args.height / 8);
+    let n = diffusion::ming::CH * lh * lw;
+    let prompts = args.prompts()?;
+    for (p, prompt) in prompts.iter().enumerate() {
+        for group in args.batches() {
+            let r = pipeline::MingRequest {
+                positive: vec![pipeline::Cond::plain(Prompt::text(prompt.trim()))],
+                negative: vec![pipeline::Cond::plain(Prompt::text(args.negative.trim()))],
+                width: args.width,
+                height: args.height,
+                sampling: args.batch_sampling(fam.sampler, ms, group, (lw, lh))?,
+                noise: args.noise(group, n)?,
+            };
+            let mut dump = pipeline::Dump::new();
+            let t0 = Instant::now();
+            let (latents, _) = gen.sample_ming(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
+            for (j, latent) in latents.chunks_exact(n).enumerate() {
+                let i = p * args.count + group.0 + j;
+                let t1 = Instant::now();
+                let rgba = gen.decode_ming(latent, args.width, args.height)?;
+                eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
+                let path = out_path(&args.out, i, prompts.len() * args.count);
+                write_rgba_png(&path, &rgba, args.width, args.height)?;
+                eprintln!("[{i}] saved {} (seed {})", path.display(), args.seed + (group.0 + j) as u64);
+            }
+            eprintln!("{} image(s) done in {:.2}s", group.1, t0.elapsed().as_secs_f64());
+            if let Some(d) = &args.dump {
+                write_safetensors(d, &dump)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// MiniMax-H3-Image: one image from H3's transformer without its audio, on the sigma grid its heads were distilled on.
 fn run_h3_image(args: &Args, load: pipeline::LoadOptions, dit: PathBuf, te: PathBuf) -> Result<()> {
@@ -1432,6 +1488,9 @@ fn main() -> Result<()> {
     if let Some(reference) = &args.qwen21_vae_check {
         return diffusion::vae21::check(&args.vae_of(&families::QWEN21), reference);
     }
+    if let Some(reference) = &args.ming_vae_check {
+        return diffusion::vae::check(&args.vae_of(&families::MING), reference);
+    }
     if let Some(reference) = &args.seedvr_check {
         return diffusion::seedvr::check(&args.model(&args.dit, families::SEEDVR2_DIT), &args.model(&args.vae, families::SEEDVR2_VAE), reference);
     }
@@ -1461,6 +1520,7 @@ fn main() -> Result<()> {
         attn_variant: args.attn_variant,
         int8_attn,
         int8_weights: !args.no_quant,
+        override_attention: args.override_attention,
         lossy: args.lossy,
         comfy_memory: (!args.legacy_offload).then(|| args.reserve_vram.unwrap_or(diffusion::comfy_memory::DEFAULT_HEADROOM_MB)),
     };
@@ -1478,6 +1538,9 @@ fn main() -> Result<()> {
     }
     if args.qwen21 {
         return run_qwen21(&args, load);
+    }
+    if args.ming {
+        return run_ming(&args, load);
     }
     if args.sd || args.sdxl {
         return run_sd(&args, load);

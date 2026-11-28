@@ -118,7 +118,8 @@ and [Testing](docs/TESTING.md#which-comfyui-each-script-uses) says which ComfyUI
 * JSON websocket frames must begin with the exact bytes `{"type":`.
 * On Windows, pages read through a mapping stay in the working set. Don't evict tensors that are re-read every step,
   because each page then costs a soft fault.
-* Attention defaults to `int8` for every model, H3 included. Flash is only an explicit choice.
+* Attention defaults to `int8` for every model, H3 included. Flash is only an explicit choice. The one exception is
+  Ming-Image, which follows its checkpoint's per-block marks unless `--override-attention` is given.
 
 ## Testing against SwarmUI
 

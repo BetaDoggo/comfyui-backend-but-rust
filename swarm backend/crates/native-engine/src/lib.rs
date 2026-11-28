@@ -20,7 +20,7 @@ use diffusion::h3;
 use diffusion::h3vae;
 use diffusion::h3window;
 use diffusion::pipeline::{
-    AnimaRequest, Cancelled, Cond, Generator, H3Conds, H3Request, Inpaint, KreaEntry, KreaRequest, LoadOptions, MossRequest, Prompt, Qwen21Request, Reference, Region, Sampling, SdRequest,
+    AnimaRequest, Cancelled, Cond, Generator, H3Conds, H3Request, Inpaint, KreaEntry, KreaRequest, LoadOptions, MingRequest, MossRequest, Prompt, Qwen21Request, Reference, Region, Sampling, SdRequest,
     SenseNovaRequest, SeedVrRequest, SizeCond, SnapRefRequest, Step, StyleRequest,
 };
 use diffusion::nvvfx;
@@ -51,6 +51,9 @@ const MOSS_ENCODER: &str = "moss_image";
 /// Image 1 shares.
 const QWEN21_ENCODER: &str = "qwen_image_2.1";
 const MINIMAX_ENCODER: &str = "minimax";
+/// [`TextEncoderHandle::encoder_type`] of Ming-Image's Ling encoder; SwarmUI's own type is `qwen_image`, which Qwen Image
+/// shares.
+const MING_ENCODER: &str = "ming_image";
 /// [`TextEncoderHandle::encoder_type`] of a SenseNova checkpoint's text tower, which only `CheckpointLoaderSimple` hands
 /// out.
 const SENSENOVA_ENCODER: &str = "sensenova";
@@ -68,6 +71,8 @@ enum Family {
     /// MiniMax-H3-Image: H3's transformer without audio, on its own sigma grid
     H3Image,
     Qwen21,
+    /// Ming-Image: RGBA text to image
+    Ming,
     /// SeedVR2 3B, the restoration model SwarmUI's SeedVR stage runs
     SeedVr2,
     /// RelayVSR's keyframe model (Wan 2.2 TI2V 5B), the video upscaler of the RelayVSR extension's stage
@@ -120,6 +125,8 @@ pub struct NativeOptions {
     pub live_previews: bool,
     /// Quantize bf16 MOSS Image blocks to int8 ConvRot as they load (the default); false runs them in bf16.
     pub int8_weights: bool,
+    /// Int8 attention on every block of a checkpoint that marks which blocks take it (`--override-attention`).
+    pub override_attention: bool,
     /// Faster paths whose images aren't byte-identical to the default ones (`--lossy`, see `LoadOptions::lossy`).
     pub lossy: bool,
     /// Sol³ sparse attention on every MiniMax H3 generation (`--sol3`).
@@ -152,7 +159,7 @@ impl Sol3Options {
 
 impl Default for NativeOptions {
     fn default() -> Self {
-        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, lossy: false, sol3: None }
+        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, lossy: false, sol3: None }
     }
 }
 
@@ -336,6 +343,12 @@ fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         }
         return Ok(Family::Moss);
     }
+    if diffusion::ming::is_ming(|k| h.get(k).and_then(|t| t["shape"][0].as_u64()).map(|n| n as usize)) {
+        if h.get("layers.0.attention.qkv.weight_scale").is_none() || h["layers.0.attention.qkv.weight"]["dtype"] != "I8" {
+            return Err(unsupported(format!("{}: this backend only runs int8 ConvRot Ming-Image checkpoints", file.name)));
+        }
+        return Ok(Family::Ming);
+    }
     if diffusion::pipeline::is_sd(|k| h.get(k).is_some()) {
         sd_is_xl(file, &h)?;
         return Ok(Family::Sd);
@@ -354,7 +367,7 @@ fn check_dit(file: &ModelFile) -> EngineResult<Family> {
     }
     // The keys SwarmUI's `isKrea2` tests.
     if ["txtfusion.projector.weight", "blocks.0.attn.gate.weight", "blocks.0.mod.lin"].iter().any(|k| h.get(k).is_none()) {
-        return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, SenseNova U1.6, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image models", file.name)));
+        return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image, SenseNova U1.6, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image models", file.name)));
     }
     if h.get("blocks.0.attn.gate.weight_scale").is_none() {
         return Err(unsupported(format!("{}: this backend only runs W8A8 (ConvRot int8) Krea 2 checkpoints", file.name)));
@@ -401,6 +414,36 @@ fn is_sd_vae(file: &ModelFile) -> bool {
 fn is_qwen3vl_8b(file: &ModelFile) -> bool {
     read_header(&file.path).is_ok_and(|h| {
         h["model.layers.0.input_layernorm.weight"]["shape"][0] == 4096 && h.get("model.visual.deepstack_merger_list.0.linear_fc1.weight").is_some()
+    })
+}
+
+/// Ming-Image's text encoder, whose `CLIPLoader` type is `qwen_image` too.
+fn is_ming_te(file: &ModelFile) -> bool {
+    read_header(&file.path).is_ok_and(|h| diffusion::mingte::is_ming_te(|k| h.get(k).is_some()))
+}
+
+/// The text encoder `dit` takes: `te`, or its neighbour of the diffusion model's version. The 0.1 and 0.2 encoders' parts
+/// after the language model differ, only their names tell them apart, and SwarmUI asks for 0.1's whatever the model.
+fn ming_text_encoder(dit: &str, te: &Path) -> EngineResult<std::path::PathBuf> {
+    let version = |name: &str| ["0.1", "0.2"].into_iter().find(|v| name.contains(v));
+    let name = te.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    match (version(dit), version(name)) {
+        (Some(d), Some(t)) if d != t => {
+            let own = te.with_file_name(name.replacen(t, d, 1));
+            if !own.is_file() {
+                return Err(unsupported(format!("{dit} with {name}: Ming-Image {d} needs its own text encoder, {}, beside it", own.file_name().unwrap().to_string_lossy())));
+            }
+            tracing::info!("ming-image: {} in place of {name}, for {dit}", own.display());
+            Ok(own)
+        }
+        _ => Ok(te.to_path_buf()),
+    }
+}
+
+/// Ming-Image's VAE: Wan 2.1's with alpha.
+fn is_ming_vae(file: &ModelFile) -> bool {
+    read_header(&file.path).is_ok_and(|h| {
+        h.get("decoder.upsamples.0.residual.2.weight").is_some() && h["decoder.head.2.weight"]["shape"].as_array().is_some_and(|s| s.len() == 5 && s[0] == 4)
     })
 }
 
@@ -475,6 +518,9 @@ fn prompt_chunks(leaves: &[PromptLeaf], family: Family) -> Result<Chunks, String
     if chunks.len() != 1 && matches!(family, Family::H3 | Family::H3Image) {
         return Err("<break> on MiniMax H3 (ComfyUI's model fails on the joined chunks: their token tags cover only the first)".into());
     }
+    if chunks.len() != 1 && family == Family::Ming {
+        return Err("<break> on Ming-Image".into());
+    }
     chunks.iter().map(|leaves| chunk_segments(leaves, family)).collect()
 }
 
@@ -487,6 +533,8 @@ fn chunk_segments(leaves: &[PromptLeaf], family: Family) -> Result<Vec<(String, 
             // SenseNova's tokenizer gives every token weight 1, and its prompts are keys and values ComfyUI never weights
             PromptLeafKind::Text(_) if family == Family::SenseNova && leaf.weight != 1.0 => return Err("prompt weights on SenseNova".into()),
             PromptLeafKind::Text(t) if family == Family::SenseNova => text.push_str(t),
+            // the weights would scale hidden states that reach the model by two routes
+            PromptLeafKind::Text(_) if family == Family::Ming && leaf.weight != 1.0 => return Err("prompt weights on Ming-Image".into()),
             // one segment per leaf, tokenized apart and weighted by the pipeline, as SwarmTextEncodeAdvanced does for a tokenizer without weights
             PromptLeafKind::Text(t) if matches!(family, Family::Krea2 | Family::Qwen21) => segments.push((t.clone(), leaf.weight as f32)),
             PromptLeafKind::Text(t) if family.one_piece() => text.push_str(t),
@@ -992,6 +1040,7 @@ fn model_settings(model: &ModelHandle, family: Family) -> EngineResult<ModelSett
         Family::Krea2 => default_sampling(&diffusion::families::KREA2),
         Family::Qwen21 => default_sampling(&diffusion::families::QWEN21),
         Family::Anima => default_sampling(&diffusion::families::ANIMA),
+        Family::Ming => default_sampling(&diffusion::families::MING),
         Family::Moss => default_sampling(&diffusion::families::MOSS),
         Family::H3 => default_sampling(&diffusion::families::H3),
         // ComfyUI's SeedVR2 sampling_settings
@@ -1304,6 +1353,7 @@ impl NativeEngine {
             attn_variant: 0,
             int8_attn: true,
             int8_weights: o.int8_weights,
+            override_attention: o.override_attention,
             lossy: o.lossy,
             comfy_memory: o.comfy_memory,
         };
@@ -1555,6 +1605,7 @@ impl NativeEngine {
             Family::H3 => (self.gen().ensure_h3(&file.path), "minimax-h3"),
             Family::H3Image => (self.gen().ensure_h3(&file.path), "minimax-h3-image"),
             Family::Qwen21 => (self.gen().ensure_qwen21(&file.path), "qwen-image-2.1"),
+            Family::Ming => (self.gen().ensure_ming(&file.path), "ming-image"),
             Family::SenseNova => (self.gen().ensure_sensenova(&file.path), "sensenova-u1.5"),
             Family::SeedVr2 => (self.gen().ensure_seedvr(&file.path), "seedvr2"),
             Family::RelayVsr => (self.gen().ensure_relayvsr(&file.path), "relayvsr"),
@@ -1676,7 +1727,7 @@ impl NativeEngine {
             return Err(EngineError::InvalidInput(format!("ref_megapixels {} (0.25 to 2)", p.ref_megapixels)));
         }
         let vae = p.vae.source.as_ref().ok_or_else(|| unsupported("SnapRef with the pixel-space VAE"))?;
-        if is_qwen21_vae(vae) || is_flux2_vae(vae) || is_h3_vae(vae) {
+        if is_qwen21_vae(vae) || is_ming_vae(vae) || is_flux2_vae(vae) || is_h3_vae(vae) {
             return Err(unsupported("SnapRef with a VAE other than Anima's"));
         }
         let mut pictures: Vec<(Vec<f32>, usize, usize)> =
@@ -1714,7 +1765,7 @@ impl NativeEngine {
         }
         check_text_encoder_loras(prompt, cc)?;
         let vae = p.vae.source.as_ref().ok_or_else(|| unsupported("Broke Anima Style Reference with the pixel-space VAE"))?;
-        if is_qwen21_vae(vae) || is_flux2_vae(vae) || is_h3_vae(vae) {
+        if is_qwen21_vae(vae) || is_ming_vae(vae) || is_flux2_vae(vae) || is_h3_vae(vae) {
             return Err(unsupported("Broke Anima Style Reference with a VAE other than the Qwen Image VAE"));
         }
         if !StyleRequest::NODE_MEGAPIXELS_RANGE.contains(&p.reference_megapixels) {
@@ -1753,6 +1804,85 @@ impl NativeEngine {
         };
         let scale = diffusion::vae21::SCALE as u32;
         Ok(Latent::single(tensor, PixelInfo::image(lw as u32 * scale, lh as u32 * scale, pixels.count)))
+    }
+
+    /// Ming-Image's RGBA VAE on `pixels`, opaque where they have no alpha, as ComfyUI's VAE pads them.
+    fn encode_ming(&self, file: &ModelFile, pixels: &ImageBatch) -> EngineResult<Latent> {
+        let c = pixels.channels as usize;
+        if c < 3 {
+            return Err(unsupported("VAE encoding of a greyscale image"));
+        }
+        let (w, h) = (pixels.width as usize, pixels.height as usize);
+        let mut gen = self.gen();
+        gen.ensure_ming_vae(&file.path).map_err(internal)?;
+        let (mut data, mut size) = (Vec::new(), (0, 0));
+        for i in 0..pixels.count {
+            let rgba: Vec<f32> = pixels.frame_f32(i).chunks_exact(c).flat_map(|px| [px[0], px[1], px[2], if c == 4 { px[3] } else { 1.0 }]).collect();
+            let r = gen.encode_ming(&rgba, w, h).map_err(internal)?;
+            data.extend_from_slice(&r.latent);
+            size = (r.height, r.width);
+        }
+        let (lh, lw) = size;
+        let tensor = LatentTensor {
+            format: LatentFormat::MingImage,
+            shape: vec![pixels.count as usize, diffusion::ming::CH, lh, lw],
+            data: Opaque::new(HostLatent::new(data)),
+        };
+        Ok(Latent::single(tensor, PixelInfo::image(lw as u32 * 8, lh as u32 * 8, pixels.count)))
+    }
+
+    /// Ming-Image's RGBA VAE: the latent `[batch, 16, lh, lw]` to `[batch, 8lh, 8lw, 4]`.
+    fn decode_ming(&self, file: &ModelFile, batch: usize, (lh, lw): (usize, usize), latent: &[f32], progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        let (width, height) = (lw * 8, lh * 8);
+        let mut gen = self.gen();
+        gen.ensure_ming_vae(&file.path).map_err(internal)?;
+        let mut rgba = Vec::with_capacity(batch * height * width * 4);
+        for (i, image) in latent.chunks_exact(diffusion::ming::CH * lh * lw).enumerate() {
+            if progress.interrupted() {
+                return Err(EngineError::Interrupted);
+            }
+            rgba.extend_from_slice(&gen.decode_ming(image, width, height).map_err(internal)?);
+            progress.progress(i as u32 + 1, batch as u32);
+        }
+        Ok(ImageBatch::from_u8(batch as u32, height as u32, width as u32, 4, rgba))
+    }
+
+    fn sample_ming(&self, req: &SampleRequest, shape: (usize, usize, usize), settings: &ModelSettings, plan: &Plan, progress: &mut dyn ProgressSink)
+        -> EngineResult<Vec<f32>> {
+        let (batch, lh, lw) = shape;
+        let mode = self.preview_mode(req);
+        let file = req.model.source.as_ref().ok_or_else(|| unsupported("a model without a source file"))?;
+        let positive = conds(&req.positive, Family::Ming, (lh, lw))?;
+        let cond = positive[0].0;
+        let sampling = sampling(req, settings, plan, batch)?;
+        let negative = if sampling.uses_negative() { conds(&req.negative, Family::Ming, (lh, lw))? } else { Vec::new() };
+        for (c, _, _) in positive.iter().chain(&negative) {
+            if c.text_encoder != cond.text_encoder {
+                return Err(unsupported("prompts from different text encoders"));
+            }
+            check_text_encoder_loras(cond, c)?;
+        }
+        let text_encoder = ming_text_encoder(&file.name, &cond.text_encoder)?;
+        let entries = |side: Vec<(&DeferredCond, &CondMeta, Cond)>| side.into_iter().map(|(_, _, c)| c).collect::<Vec<_>>();
+        let mut gen = self.gen();
+        gen.ensure_ming(&file.path).map_err(internal)?;
+        gen.ensure_ming_te(&text_encoder).map_err(internal)?;
+        gen.set_int8_attention(settings.int8_attention);
+        gen.set_loras(&settings.loras).map_err(internal)?;
+        gen.set_text_encoder_loras(&cond.loras).map_err(internal)?;
+        let r = MingRequest {
+            positive: entries(positive),
+            negative: entries(negative),
+            width: lw * 8,
+            height: lh * 8,
+            sampling,
+            noise: plan.noise(req, batch, (diffusion::ming::CH, lh, lw)),
+        };
+        let (latent, stats) = gen
+            .sample_ming(&r, |step| report(mode, progress, batch, step, |x0| (preview::ming(x0, lh, lw), lh, lw)), None)
+            .map_err(internal)?;
+        tracing::info!("ming-image: {batch} image(s): text {:.0} ms, sampling {:.0} ms", stats.text_ms, stats.sample_ms);
+        Ok(latent)
     }
 
     /// MOSS Image's Flux 2 VAE on `pixels`. Alpha is dropped, as ComfyUI's VAEEncode does.
@@ -2382,7 +2512,9 @@ impl Engine for NativeEngine {
                 self.gen().ensure_te(&file.path).map_err(internal)?;
                 QWEN21_ENCODER
             }
-            "qwen_image" => return Err(unsupported("Qwen Image 1's text encoder (this backend runs Qwen Image 2.1)")),
+            // mapped when it encodes, since which of its versions does depends on the diffusion model
+            "qwen_image" if is_ming_te(file) => MING_ENCODER,
+            "qwen_image" => return Err(unsupported("Qwen Image 1's text encoder (this backend runs Qwen Image 2.1 and Ming-Image)")),
             "stable_diffusion" if is_qwen3_600m(file) => {
                 self.gen().ensure_qwen3(&file.path).map_err(internal)?;
                 ANIMA_ENCODER
@@ -2395,7 +2527,7 @@ impl Engine for NativeEngine {
                 self.gen().ensure_h3_te(&file.path).map_err(internal)?;
                 MINIMAX_ENCODER
             }
-            t => return Err(unsupported(format!("text encoder type {t} (this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1 and MiniMax H3)"))),
+            t => return Err(unsupported(format!("text encoder type {t} (this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image and MiniMax H3)"))),
         };
         Ok(TextEncoderHandle { sources: req.files.clone(), encoder_type: encoder_type.into(), device: req.device.clone(), engine: Opaque::none(), patches: vec![] })
     }
@@ -2415,6 +2547,8 @@ impl Engine for NativeEngine {
         let mut gen = self.gen();
         if is_qwen21_vae(&req.file) {
             gen.ensure_vae21(&req.file.path)
+        } else if is_ming_vae(&req.file) {
+            gen.ensure_ming_vae(&req.file.path)
         } else if is_sd_vae(&req.file) {
             gen.ensure_sd_vae(&req.file.path)
         } else if is_flux2_vae(&req.file) {
@@ -2428,13 +2562,14 @@ impl Engine for NativeEngine {
 
     fn encode_text(&self, req: &TextEncodeRequest) -> EngineResult<Conditioning> {
         let [file] = req.text_encoder.sources.as_slice() else {
-            return Err(unsupported("this text encoder (Krea 2 needs one Qwen3-VL 4B file, Anima one Qwen3 file, MOSS Image one Qwen3.5 file, Qwen Image 2.1 one Qwen3-VL 8B file, MiniMax H3 one Qwen3-VL 32B file, SD 1.x and SDXL their checkpoint's CLIP)"));
+            return Err(unsupported("this text encoder (Krea 2 needs one Qwen3-VL 4B file, Anima one Qwen3 file, MOSS Image one Qwen3.5 file, Qwen Image 2.1 one Qwen3-VL 8B file, Ming-Image one Ling file, MiniMax H3 one Qwen3-VL 32B file, SD 1.x and SDXL their checkpoint's CLIP)"));
         };
         let family = match req.text_encoder.encoder_type.as_str() {
             ANIMA_ENCODER => Family::Anima,
             MOSS_ENCODER => Family::Moss,
             MINIMAX_ENCODER => Family::H3,
             QWEN21_ENCODER => Family::Qwen21,
+            MING_ENCODER => Family::Ming,
             KREA_ENCODER => Family::Krea2,
             SD1_ENCODER | SDXL_ENCODER => Family::Sd,
             SENSENOVA_ENCODER => Family::SenseNova,
@@ -2555,9 +2690,20 @@ impl Engine for NativeEngine {
         // SwarmUI sends Qwen Image 2.1 a half-size 4-channel placeholder, as ComfyUI widens it
         let widened = if family == Family::Qwen21 { req.latent.conform_empty(LatentFormat::QwenImage21, family.latent().0, family.latent().1 as u32) } else { None };
         let latent = widened.as_ref().unwrap_or(&req.latent);
+        // zeros are an empty latent of any 16-channel model; values at another model's scale aren't
+        let ming = match &latent.samples {
+            LatentSamples::Single(t) if family == Family::Ming && t.format == LatentFormat::Image16Ch && t.data.is_none() => {
+                Some(latent.with_samples(LatentSamples::Single(LatentTensor { format: LatentFormat::MingImage, ..t.clone() })))
+            }
+            _ => None,
+        };
+        let latent = ming.as_ref().unwrap_or(latent);
         let LatentSamples::Single(tensor) = &latent.samples else {
             return Err(unsupported("audio/video latents"));
         };
+        if (tensor.format == LatentFormat::MingImage) != (family == Family::Ming) {
+            return Err(unsupported(if family == Family::Ming { "another model's latent on Ming-Image" } else { "a Ming-Image latent on another model" }));
+        }
         let &[batch, channels, lh, lw] = tensor.shape.as_slice() else {
             return Err(unsupported(format!("latent shape {:?}", tensor.shape)));
         };
@@ -2583,6 +2729,7 @@ impl Engine for NativeEngine {
             Family::Anima => self.sample_anima(req, shape, &settings, &plan, progress)?,
             Family::Moss => self.sample_moss(req, shape, &settings, &plan, progress)?,
             Family::Qwen21 => self.sample_qwen21(req, shape, &settings, &plan, progress)?,
+            Family::Ming => self.sample_ming(req, shape, &settings, &plan, progress)?,
             Family::Sd => self.sample_sd(req, shape, &settings, &plan, progress)?,
             Family::SenseNova => self.sample_sensenova(req, shape, &settings, &plan, progress)?,
             Family::H3 | Family::H3Image | Family::SeedVr2 | Family::RelayVsr => unreachable!("H3, SeedVR2 and RelayVSR sample above"),
@@ -2649,6 +2796,13 @@ impl Engine for NativeEngine {
             return Ok(ImageBatch::from_u8(batch as u32, lh as u32, lw as u32, 3, rgb));
         }
         let file = req.vae.source.as_ref().ok_or_else(|| unsupported("the pixel-space VAE"))?;
+        let ming = is_ming_vae(file);
+        if ming != (t.format == LatentFormat::MingImage) {
+            return Err(unsupported(if ming { "Ming-Image's VAE on another model's latent" } else { "a Ming-Image latent through another VAE" }));
+        }
+        if ming {
+            return self.decode_ming(file, batch, (lh, lw), &latent.data, progress);
+        }
         if is_qwen21_vae(file) {
             return self.decode_qwen21(file, batch, channels, (lh, lw), &latent.data, progress);
         }
@@ -2689,6 +2843,9 @@ impl Engine for NativeEngine {
         }
         if is_qwen21_vae(file) {
             return self.encode_qwen21(file, &req.pixels);
+        }
+        if is_ming_vae(file) {
+            return self.encode_ming(file, &req.pixels);
         }
         if is_flux2_vae(file) {
             return self.encode_flux2(file, &req.pixels);
@@ -2819,6 +2976,13 @@ impl Engine for NativeEngine {
             match req.text_encoder.encoder_type.as_str() {
                 ANIMA_ENCODER => gen.ensure_qwen3(&f.path),
                 MOSS_ENCODER => gen.ensure_qwen35(&f.path),
+                MING_ENCODER => {
+                    let te = match &req.model.source {
+                        Some(dit) => ming_text_encoder(&dit.name, &f.path)?,
+                        None => f.path.clone(),
+                    };
+                    gen.ensure_ming_te(&te)
+                }
                 MINIMAX_ENCODER => gen.ensure_h3_te(&f.path),
                 SD1_ENCODER | SDXL_ENCODER => gen.ensure_sd(&f.path),
                 SENSENOVA_ENCODER => gen.ensure_sensenova_te(&f.path),
@@ -2834,6 +2998,8 @@ impl Engine for NativeEngine {
                 gen.ensure_seedvr_vae(&f.path)
             } else if is_qwen21_vae(f) {
                 gen.ensure_vae21(&f.path)
+            } else if is_ming_vae(f) {
+                gen.ensure_ming_vae(&f.path)
             } else if is_sd_vae(f) {
                 gen.ensure_sd_vae(&f.path)
             } else if is_flux2_vae(f) {
@@ -3200,6 +3366,28 @@ mod tests {
             let chunks = whole_chunks(&ParsedPrompt::parse("a<break>b"), family).unwrap();
             assert_eq!(chunks, [[("a".to_string(), 1.0)], [("b".to_string(), 1.0)]]);
         }
+    }
+
+    #[test]
+    fn ming_prompts_refuse_weights_and_breaks() {
+        let chunks = whole_chunks(&ParsedPrompt::parse("a lake (sky:1.2)"), Family::Ming).unwrap();
+        assert_eq!(chunks, [[("a lake (sky:1.2)".to_string(), 1.0)]]);
+        assert!(whole_chunks(&ParsedPrompt::parse("<weight[1.3]:pine>"), Family::Ming).is_err());
+        assert!(whole_chunks(&ParsedPrompt::parse("hills<break>fog"), Family::Ming).is_err());
+    }
+
+    #[test]
+    fn ming_text_encoder_follows_the_diffusion_model() {
+        let dir = std::env::temp_dir().join(format!("ming_te_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (v1, v2) = (dir.join("ming_image_0.1_ling_mini_2.0.safetensors"), dir.join("ming_image_0.2_ling_mini_2.0.safetensors"));
+        assert_eq!(ming_text_encoder("ming_image_0.2_design.safetensors", &v2).unwrap(), v2);
+        assert_eq!(ming_text_encoder("renamed.safetensors", &v1).unwrap(), v1);
+        // the 0.2 encoder isn't there yet
+        assert!(matches!(ming_text_encoder("ming_image_0.2_design.safetensors", &v1), Err(EngineError::Unsupported(_))));
+        std::fs::write(&v2, b"").unwrap();
+        assert_eq!(ming_text_encoder("ming_image_0.2_design.safetensors", &v1).unwrap(), v2);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

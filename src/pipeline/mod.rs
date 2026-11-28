@@ -11,6 +11,7 @@
 mod anima;
 mod h3;
 mod krea;
+mod ming;
 mod moss;
 mod nemotron;
 mod qwen21;
@@ -22,6 +23,7 @@ mod sensenova;
 pub use anima::{AnimaRequest, SnapRefRequest, StyleRequest};
 pub use h3::{adapt_canvas, h3_clip_frames, h3_presentation, h3_tokens, image_pictures, ref2va_pictures, ref2va_size, ref2va_video, resize as h3_resize, size_short_edge, H3Conds, H3Picture, H3Request, H3Video, VideoFrames};
 pub use krea::{KreaEntry, KreaRequest};
+pub use ming::MingRequest;
 pub use moss::{moss_tokens, MossRequest};
 pub use nemotron::NemotronRequest;
 pub use qwen21::Qwen21Request;
@@ -62,6 +64,8 @@ pub struct LoadOptions {
     /// Quantize bf16 MOSS Image blocks to int8 ConvRot as they load, for speed (the default on the CLI and server);
     /// otherwise they run in bf16.
     pub int8_weights: bool,
+    /// Int8 attention on every block of a checkpoint that marks which blocks take it (Ming-Image), not only on those.
+    pub override_attention: bool,
     /// Faster paths whose images aren't byte-identical to the default ones (`--lossy`): Anima's int8 cross-attention
     /// skips the prompt's zero padding, and MOSS Image's int8 blocks take a fast SiTU activation.
     pub lossy: bool,
@@ -455,6 +459,11 @@ const CONTEXTS: usize = 4;
 /// The most prompt images SwarmUI sends.
 const VISION_CACHE: usize = 10;
 
+/// How many different values `items` holds.
+fn distinct<T: PartialEq>(items: &[T]) -> usize {
+    (0..items.len()).filter(|&i| !items[..i].contains(&items[i])).count()
+}
+
 /// Move the entry matching `hit` to the end of an LRU list (most recent last); false when there is none.
 fn touch<T>(cache: &mut Vec<T>, hit: impl Fn(&T) -> bool) -> bool {
     match cache.iter().position(hit) {
@@ -521,6 +530,7 @@ struct Env {
     attn_variant: i32,
     int8_attn: bool,
     int8_weights: bool,
+    override_attn: bool,
     lossy: bool,
     /// Re-plan DiT block residency from live free VRAM (--legacy-offload, unless --resident-blocks is forced).
     dynamic: bool,
@@ -700,6 +710,7 @@ enum Kind {
     Anima,
     Moss,
     Qwen21,
+    Ming,
     H3,
     Sd,
     SenseNova,
@@ -736,6 +747,7 @@ enum Family {
     Anima(anima::Anima),
     Moss(moss::Moss),
     Qwen21(qwen21::Qwen21),
+    Ming(ming::Ming),
     H3(h3::H3),
     Sd(sd::Sd),
     SenseNova(sensenova::SenseNova),
@@ -749,6 +761,7 @@ impl Family {
             Kind::Anima => Family::Anima(Default::default()),
             Kind::Moss => Family::Moss(Default::default()),
             Kind::Qwen21 => Family::Qwen21(Default::default()),
+            Kind::Ming => Family::Ming(Default::default()),
             Kind::H3 => Family::H3(Default::default()),
             Kind::Sd => Family::Sd(Default::default()),
             Kind::SenseNova => Family::SenseNova(Default::default()),
@@ -763,6 +776,7 @@ impl Family {
             Family::Anima(_) => Kind::Anima,
             Family::Moss(_) => Kind::Moss,
             Family::Qwen21(_) => Kind::Qwen21,
+            Family::Ming(_) => Kind::Ming,
             Family::H3(_) => Kind::H3,
             Family::Sd(_) => Kind::Sd,
             Family::SenseNova(_) => Kind::SenseNova,
@@ -777,6 +791,7 @@ impl Family {
             Family::Anima(f) => f,
             Family::Moss(f) => f,
             Family::Qwen21(f) => f,
+            Family::Ming(f) => f,
             Family::H3(f) => f,
             Family::Sd(f) => f,
             Family::SenseNova(f) => f,
@@ -824,6 +839,7 @@ impl Generator {
             attn_variant: o.attn_variant,
             int8_attn: o.int8_attn,
             int8_weights: o.int8_weights,
+            override_attn: o.override_attention,
             lossy: o.lossy,
             dynamic: o.resident_blocks.is_none() && o.comfy_memory.is_none(),
             comfy: o.comfy_memory.is_some(),
@@ -1032,6 +1048,13 @@ mod tests {
         let (mut sum, mut count) = (vec![0f32; 3], vec![1e-37f32; 3]);
         accumulate(&mut sum, &mut count, [0.1f32, -3.5, 7.25].into_iter(), None);
         assert_eq!(sum.iter().zip(&count).map(|(s, c)| s / c).collect::<Vec<_>>(), [0.1, -3.5, 7.25]);
+    }
+
+    #[test]
+    fn distinct_counts_each_value_once() {
+        // an <alternate> prompt's entries repeat their keys
+        assert_eq!(distinct(&["a", "b", "a", "b", "c"]), 3);
+        assert_eq!(distinct::<u8>(&[]), 0);
     }
 
     #[test]

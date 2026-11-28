@@ -61,7 +61,7 @@ There is no Rust binding to a tensor library. CUDA, NVML and the kernels are cal
 | [CUTLASS](https://github.com/NVIDIA/cutlass) | Build-time checkout, BSD-3-Clause | Int8 GEMMs with fused dequantization, VAE 2D convolutions, and the SD UNet's fp16 convolutions |
 | [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen) | Copied into `csrc/vendor/`, Apache-2.0 | The int8 GEMM kernel, INT8 attention, and H3's Sol-Attn block-sparse attention |
 | [sol3_attn](https://github.com/FofGofx/sol3) | Ported from Triton to CUDA in `csrc/sol3_attn.cu`, Apache-2.0 | H3's Sol³ sparse attention |
-| [SageAttention](https://github.com/thu-ml/SageAttention) | Reaches us through comfy-kitchen, Apache-2.0 | Origin of the INT8 attention, the default for the diffusion models |
+| [SageAttention](https://github.com/thu-ml/SageAttention) | Reaches us through comfy-kitchen, Apache-2.0 | Origin of the INT8 attention, the default for the diffusion models (Ming-Image's on the blocks its checkpoint marks) |
 | [FlashAttention-2](https://github.com/Dao-AILab/flash-attention) | Build-time checkout, BSD-3-Clause | bf16 attention, selected with `--attention flash` |
 | NVML, DXCore | NVML linked, DXCore loaded at run time | How much VRAM is really free under Windows |
 | NVIDIA Video Effects SDK | The user's `nvngx_vsr.dll` and its runtime, from the `nvidia-vfx` wheel, loaded at run time from an `upscale_models` folder; NVIDIA's license, never linked or shipped | RTX Video Super Resolution, through the SDK's C API in `src/nvvfx.rs` |
@@ -90,6 +90,7 @@ the baked weights match ComfyUI's bit for bit. Sampling then runs the normal int
 | Anima | `src/anima.rs`, int8 ConvRot | Qwen3 0.6B, `src/qwen3.rs` | Qwen-Image (Wan 2.1), `src/vae.rs` |
 | MOSS Image | `src/moss.rs`, int8 ConvRot | Qwen3.5 9B, `src/qwen35.rs` | Flux 2, `src/flux2vae.rs` |
 | Qwen Image 2.1 | `src/qwen21.rs`, int8 ConvRot | Qwen3-VL 8B, `src/te.rs` and `src/vision.rs` | RGBA Wan 2.2 layout, `src/vae21.rs` |
+| Ming-Image | `src/ming.rs`, int8 ConvRot | Ling-mini 2.0, a mixture of experts, and a Qwen2 connector, `src/mingte.rs` | RGBA Wan 2.1 layout, `src/vae.rs` |
 | SenseNova U1.6 | `src/sensenova.rs`, the generation tower, W8A8 int8 | the text tower in the same file, int8 ConvRot dequantized to f32, `src/sensenova.rs`; its keys and values are the generation tower's context | none: it samples pixels |
 | MiniMax H3 | `src/h3.rs`, w6a8 | Qwen3-VL 32B, `src/h3te.rs` | Video and audio, `src/h3vae.rs` |
 | Pixal3D | `src/trellis.rs`, int8 ConvRot | DINOv3 ViT-L and NAF, `src/dino3.rs` | Sparse convolution shape and texture decoders, `src/trellis_vae.rs` |
@@ -372,6 +373,7 @@ csrc/attn.cu        FlashAttention-2 forward wrapper (only the needed variants i
 csrc/attn_int8.cu   INT8 attention wrapper, the default
 csrc/h3.cu          MiniMax H3 kernels
 csrc/qwen21.cu      Qwen Image 2.1: VAE shortcuts, prefix attention for text and reference tokens
+csrc/ming.cu        Ming-Image: the text encoder's grouped router and int8 experts, the DiT's patches and sandwich norms
 csrc/sensenova.cu   SenseNova U1.6: q/k norm and rope, patch embedding (GELU, 2D rope, space to depth), pixel shuffle, the denoised pixels
 csrc/seedvr.cu      SeedVR2: patch embedding input, window attention reordering, VAE pixel shuffle and temporal taps
 csrc/relayvsr.cu    RelayVSR: tensor-core sliding-window attention over several planes, int8 key cache, LQ projection, Flash output

@@ -168,17 +168,17 @@ pub fn image_prompt(prompt: &str, count: usize) -> String {
 }
 
 /// ComfyUI's SDTokenizer takes `\(` and `\)` as escaped parentheses, even with weights disabled.
-fn unescape(text: &str) -> String {
+pub(crate) fn unescape(text: &str) -> String {
     text.replace("\\)", ")").replace("\\(", "(")
 }
 
 /// ComfyUI's SDTokenizer reads a word starting `embedding:` at the start or after whitespace as an embedding, and drops
 /// it when there is none.
-fn check_embedding(text: &str) -> Result<()> {
+pub(crate) fn check_embedding(text: &str) -> Result<()> {
     let mut prev: Option<char> = None;
     for (i, c) in text.char_indices() {
         if prev.is_none_or(char::is_whitespace) && text[i..].starts_with("embedding:") {
-            return Err(crate::lora::Unsupported("embedding: in a Krea 2 prompt (ComfyUI reads it as an embedding)".into()).into());
+            return Err(crate::lora::Unsupported("embedding: in a prompt (ComfyUI reads it as an embedding)".into()).into());
         }
         prev = Some(c);
     }

@@ -73,6 +73,11 @@ pub struct Config {
     #[arg(long, default_value_t = false)]
     pub lossy: bool,
 
+    /// native engine: int8 attention on every block of a checkpoint that marks which blocks take it (Ming-Image). By
+    /// default the blocks it leaves out use flash attention, as in ComfyUI
+    #[arg(long)]
+    pub override_attention: bool,
+
     /// native engine: Sol³ sparse attention on every MiniMax H3 generation, as MagoNodes' Sol³ Sparse Attention node.
     /// A workflow with its own sparse attention node is refused while this is on.
     #[arg(long, default_value_t = false)]
@@ -130,6 +135,7 @@ impl Config {
             live_previews: false,
             no_quant: false,
             lossy: false,
+            override_attention: false,
             sol3: false,
             sol3_dense_steps: None,
             sol3_dense_blocks: None,

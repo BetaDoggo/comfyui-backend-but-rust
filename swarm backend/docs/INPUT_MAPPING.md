@@ -567,3 +567,26 @@ like any upscale model; the runtime libraries beside it aren't. Two routes reach
 
 Both run `Engine::nvidia_vsr`, frame by frame. Images with alpha, downscales, and a deblur to another size are refused.
 The mock engine resizes bilinearly.
+
+---
+
+## 17. Ming-Image (with alpha)
+
+Read from SwarmUI's workflow code, not captured from a live SwarmUI.
+
+**Detected as:** compat class `ming-image` (VAE family `mingimage`), standard res 2048², **`SupportsAlpha = true`**,
+`LorasTargetTextEnc = false`.
+
+| Role | Node | File SwarmUI asks for | Notes |
+|---|---|---|---|
+| Diffusion model | `UNETLoader` | user's model (`Comfy-Org/Ming-Image`) | |
+| Text encoder | `CLIPLoader` | `ming_image_0.1_ling_mini_2.0_int8_convrot.safetensors`, always | `type = "qwen_image"`. The 0.2 models need the 0.2 file: the comfy-rust backend extension changes the name, and the engine takes the 0.2 file beside the 0.1 one |
+| VAE | `VAELoader` | `MingImage/ming_image_vae_bf16.safetensors` | 16-ch latent, /8, decodes **RGBA** |
+
+**Graph** (`tests/fixtures/ming_t2i.json`): `EmptySD3LatentImage`, a `SwarmTextEncodeAdvanced` without `guidance` or
+`llama_template` for the prompt, and a stock or Swarm text node for the negative. Scheduler `simple` by default, and
+`ModelSamplingAuraFlow` only with Sigma Shift. Prompt Images reach the positive's `images` and, VAE-encoded, a
+`ReferenceLatent`; the native engine refuses both.
+
+**Engine-side work:** the empty latent is `Image16Ch`'s zeros, which become `LatentFormat::MingImage` as they are sampled:
+the scale isn't the Wan 2.1 latent's, so other models' latents and VAEs are refused with it.

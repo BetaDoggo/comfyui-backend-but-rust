@@ -25,6 +25,7 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
                 live_previews: cfg.live_previews,
                 int8_weights: !cfg.no_quant,
                 lossy: cfg.lossy,
+                override_attention: cfg.override_attention,
                 sol3: cfg.sol3.then(|| native_engine::Sol3Options {
                     dense_steps: cfg.sol3_dense_steps.unwrap_or(1),
                     dense_first_blocks: cfg.sol3_dense_blocks.unwrap_or(1),

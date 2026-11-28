@@ -31,7 +31,42 @@ public class ComfyRustBackendExtension : Extension
             bool has(string key) => h.ContainsKey(key) || h.ContainsKey($"diffusion_model.{key}") || h.ContainsKey($"model.diffusion_model.{key}");
             return has("video_patch_proj.weight") && has("audio_patch_proj.weight") && has("endpoint_time_embedder.proj_in.weight");
         }});
+        RegisterMingTextEncoder();
         Program.ModelPathsChangedEvent += OnModelPathsChanged;
+    }
+
+    const string Ming01Encoder = "ming_image_0.1_ling_mini_2.0_int8_convrot.safetensors", Ming02Encoder = "ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors";
+
+    /// <summary>SwarmUI gives every Ming-Image model the 0.1 text encoder, but each version has its own: their parts after
+    /// the language model differ. For a 0.2 model, its encoder takes the 0.1 one's place, and the 0.1 one isn't downloaded.</summary>
+    static void RegisterMingTextEncoder()
+    {
+        static bool isMing02(WorkflowGenerator g) => g.IsMingImage() && g.FinalLoadedModel.Name.Contains("0.2");
+        // before the loader asks for the 0.1 encoder
+        WorkflowGenerator.AddModelGenStep(g =>
+        {
+            if (!g.IsMingImage())
+            {
+                return;
+            }
+            if (isMing02(g))
+            {
+                WorkflowGenerator.ClipModelsValid.TryAdd(Ming01Encoder, Ming01Encoder);
+            }
+            else if (!Program.T2IModelSets["Clip"].Models.ContainsKey(Ming01Encoder))
+            {
+                WorkflowGenerator.ClipModelsValid.TryRemove(Ming01Encoder, out _);
+            }
+        }, -100);
+        // after it, before LoRAs and other users of the encoder
+        WorkflowGenerator.AddModelGenStep(g =>
+        {
+            if (!isMing02(g) || g.LoadingClip is null || g.Workflow[$"{g.LoadingClip[0]}"]?["inputs"] is not JObject inputs || $"{inputs["clip_name"]}" != Ming01Encoder)
+            {
+                return;
+            }
+            inputs["clip_name"] = new WorkflowGenerator.ModelLoadHelpers(g).RequireClipModel(Ming02Encoder, $"https://huggingface.co/Comfy-Org/Ming-Image/resolve/main/text_encoders/{Ming02Encoder}", "ea4403f8b20a46585273e277ea3ce505e0b96469e0b6ff3e9884654691fd9310", null);
+        }, -99);
     }
 
     public void OnModelPathsChanged()

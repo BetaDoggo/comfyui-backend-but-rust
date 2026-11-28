@@ -89,6 +89,20 @@ pub const QWEN21: Defaults = Defaults {
     cfg: 1.0,
 };
 
+/// Ming-Image 0.2 Design: ComfyUI's shift, the reference code's at 1024x1024. The 0.1 and 0.2 text encoders differ in the
+/// parts after the language model, so each diffusion model needs its own.
+pub const MING: Defaults = Defaults {
+    name: "Ming-Image",
+    dit: "diffusion_models/ming_image_0.2_design_int8_convrot.safetensors",
+    te: Some("clip/ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors"),
+    vae: Some("VAE/MingImage/ming_image_vae_bf16.safetensors"),
+    sampling: Some(ModelSampling::Flow { shift: 3.16 }),
+    takes_shift: true,
+    sampler: "euler",
+    steps: Some(12),
+    cfg: 1.0,
+};
+
 /// SD 1.x: CLIP and VAE come in the checkpoint.
 pub const SD1: Defaults = Defaults {
     name: "SD 1.x",
@@ -158,7 +172,7 @@ pub const IDOL_DECODER: &str = "VAE/idol_decoder_fp16.safetensors";
 mod tests {
     use super::*;
 
-    const ALL: [Defaults; 8] = [KREA2, ANIMA, MOSS, QWEN21, SD1, SDXL, H3, H3_IMAGE];
+    const ALL: [Defaults; 9] = [KREA2, ANIMA, MOSS, QWEN21, MING, SD1, SDXL, H3, H3_IMAGE];
 
     #[test]
     fn shift_replaces_only_a_shift() {

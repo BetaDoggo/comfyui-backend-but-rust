@@ -59,7 +59,8 @@ On Windows, [`start-backend.bat`](start-backend.bat) does this for the folder in
 in SwarmUI. Extra arguments go to the server, so `--models-root` can add a second folder.
 
 Extra flags: `--reserve-vram MB` (left for the desktop and other apps), `--max-side 2048`, `--live-previews` (off by default), `--no-quant` (runs bf16 MOSS Image checkpoints in bf16 instead of quantizing them to int8 as they load, and keeps SD 1.x and SDXL's transformer linears in fp16), `--lossy` (faster Anima cross-attention and MOSS Image activation,
-with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--sol3` (Sol³ sparse attention on
+with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--override-attention` (int8 attention on every block of
+Ming-Image, not only those its checkpoint marks; see [Ming-Image](../docs/MODELS.md#ming-image)), `--sol3` (Sol³ sparse attention on
 every MiniMax H3 generation, with `--sol3-dense-steps 1`, `--sol3-dense-blocks 1` and `--sol3-min-tokens 4096`; a workflow
 with Use Sparse Attention is refused while it is on, and its exact tokens use int8 unless Model Attention Backend is
 `flash`; see [Sol³](../docs/MODELS.md#sol³))
@@ -130,6 +131,9 @@ Self-Starting type can't be used, because it always runs ComfyUI's Python and pi
 ExtraArgs takes server flags such as `--ffmpeg <path>` or `--sol3`, Enable Previews is off by default, No Quant keeps bf16 checkpoints in bf16, and Lossy passes `--lossy`. SwarmUI picks the port.
 Running the server by hand with `start-backend.bat` still works, through ComfyUI API By URL.
 
+The extension also gives Ming-Image 0.2 models their own text encoder. SwarmUI asks for the 0.1 one for every Ming-Image
+model, and would download it (19.5 GB). It picks by the model's name, which must contain `0.2`.
+
 ## Connect SwarmUI
 
 Server → Backends → **ComfyUI API By URL** → Address `http://127.0.0.1:8188`.
@@ -159,7 +163,7 @@ optional feature operations (audio, latent ops, segmentation, upscaling, CLIP Vi
 Two things to handle in `sample` / `vae_decode` (details in the mapping doc):
 
 * Qwen Image 2.1 arrives with a half-size 4-channel placeholder latent. Call `Latent::conform_empty`.
-* Alpha-capable VAEs (Qwen Image 2.1) return 4-channel `ImageBatch`es. The server saves them as RGBA PNGs.
+* Alpha-capable VAEs (Qwen Image 2.1, Ming-Image) return 4-channel `ImageBatch`es. The server saves them as RGBA PNGs.
 * SenseNova U1.6 samples pixels: `EmptyHiDreamO1LatentImage` gives a `LatentFormat::Pixel` latent, and `VAEDecode` with the
   checkpoint's `pixel_space` VAE maps it to the picture.
 

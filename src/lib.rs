@@ -20,6 +20,8 @@ pub mod h3window;
 pub mod latent_ops;
 pub mod lora;
 mod lora_adapters;
+pub mod ming;
+pub mod mingte;
 pub mod moss;
 pub mod nemotron;
 pub mod nvvfx;

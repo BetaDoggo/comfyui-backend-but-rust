@@ -117,6 +117,13 @@ loaded one ([`src/pipeline/seedvr.rs`](../src/pipeline/seedvr.rs)), and the memo
 RelayVSR's keyframe model and Flash decoder are held beside it the same way
 ([`src/pipeline/relayvsr.rs`](../src/pipeline/relayvsr.rs)).
 
+The server's native engine turns SwarmUI's requests into the generator's.
+[`detect.rs`](../swarm%20backend/crates/native-engine/src/detect.rs) tells what a file is from its header, shared files read
+the prompts, the model's patches and the sampling, and each family has a file in
+[`families/`](../swarm%20backend/crates/native-engine/src/families/mod.rs) that refuses what its pipeline can't honour. RTX
+Video Super Resolution, 3D, Nemotron-Labs-Image and background removal are in
+[`tools/`](../swarm%20backend/crates/native-engine/src/tools/mod.rs).
+
 ## Why it is faster than ComfyUI
 
 The gains come from running the same kernels with less around them, not from better kernels:

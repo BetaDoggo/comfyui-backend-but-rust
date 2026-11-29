@@ -1,0 +1,6 @@
+//! What the engine runs beside the image and video models' sampling.
+
+pub(crate) mod background;
+pub(crate) mod nemotron;
+pub(crate) mod to_3d;
+pub(crate) mod vsr;

@@ -1,0 +1,367 @@
+//! Family detection on header-only safetensors files: a header names and shapes a checkpoint's tensors, and detection
+//! reads nothing else, so no model is needed.
+
+use super::*;
+use serde_json::json;
+
+/// A folder of header-only files, gone when the test ends.
+struct Files(PathBuf);
+
+impl Files {
+    fn new(test: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("native_engine_{test}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Files(dir)
+    }
+
+    fn file(&self, name: &str, tensors: &[(&str, &str, &[usize])]) -> ModelFile {
+        self.with_metadata(name, tensors, None)
+    }
+
+    /// A file of `tensors`, each a key, dtype and shape.
+    fn with_metadata(&self, name: &str, tensors: &[(&str, &str, &[usize])], metadata: Option<serde_json::Value>) -> ModelFile {
+        let mut h = serde_json::Map::new();
+        if let Some(m) = metadata {
+            h.insert("__metadata__".into(), m);
+        }
+        for (key, dtype, shape) in tensors {
+            h.insert(key.to_string(), json!({ "dtype": dtype, "shape": shape, "data_offsets": [0, 0] }));
+        }
+        let h = serde_json::to_vec(&h).unwrap();
+        let mut bytes = (h.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&h);
+        let path = self.0.join(format!("{name}.safetensors"));
+        std::fs::write(&path, bytes).unwrap();
+        model_file(name, path)
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn model_file(name: &str, path: PathBuf) -> ModelFile {
+    ModelFile { folder: ModelFolder::DiffusionModels, name: name.into(), path }
+}
+
+type Tensors = Vec<(&'static str, &'static str, &'static [usize])>;
+
+/// The tensors that tell each family's supported releases apart.
+fn families() -> Vec<(Family, &'static str, Tensors)> {
+    vec![
+        (Family::Krea2, "krea2", vec![
+            ("txtfusion.projector.weight", "BF16", &[1]),
+            ("blocks.0.attn.gate.weight", "I8", &[1]),
+            ("blocks.0.attn.gate.weight_scale", "F32", &[1]),
+            ("blocks.0.mod.lin", "BF16", &[1]),
+        ]),
+        (Family::Anima, "anima", vec![
+            ("llm_adapter.blocks.0.cross_attn.q_proj.weight", "BF16", &[1]),
+            ("blocks.0.mlp.layer1.weight_scale", "F32", &[1]),
+        ]),
+        (Family::Anima, "anima-net", vec![
+            ("net.llm_adapter.blocks.0.cross_attn.q_proj.weight", "BF16", &[1]),
+            ("net.blocks.0.mlp.layer1.weight_scale", "F32", &[1]),
+        ]),
+        (Family::Moss, "moss-int8", vec![
+            ("shared_block_modulation.weight", "BF16", &[1]),
+            ("layers.0.proj.ffn_up_gate.weight", "I8", &[1]),
+            ("layers.0.proj.qkv.weight", "I8", &[1]),
+            ("layers.0.proj.qkv.weight_scale", "F32", &[1]),
+        ]),
+        (Family::Moss, "moss-bf16", vec![
+            ("shared_block_modulation.weight", "BF16", &[1]),
+            ("layers.0.proj.ffn_up_gate.weight", "BF16", &[1]),
+            ("layers.0.proj.qkv.weight", "BF16", &[1]),
+        ]),
+        (Family::H3, "h3", vec![
+            ("video_patch_proj.weight", "BF16", &[1]),
+            ("audio_patch_proj.weight", "BF16", &[1]),
+            ("condition_proj.weight", "BF16", &[1]),
+            ("blocks.0.attn.qkv_proj.weight_s_rel", "I8", &[1]),
+        ]),
+        (Family::H3Image, "h3-image", vec![
+            ("video_patch_proj.weight", "BF16", &[1]),
+            ("condition_proj.weight", "BF16", &[1]),
+            ("blocks.0.attn.qkv_proj.weight", "I8", &[1]),
+            ("blocks.0.attn.qkv_proj.weight_scale", "F32", &[1]),
+        ]),
+        (Family::Qwen21, "qwen21", vec![
+            ("txt_in.text_norm.weight", "BF16", &[1]),
+            ("modulation.1.weight", "BF16", &[1]),
+            ("transformer_blocks.0.attn.norm_q.weight", "BF16", &[1]),
+            ("img_in.weight", "BF16", &[1]),
+            ("proj_out.weight", "BF16", &[1]),
+            ("transformer_blocks.0.img_mlp.gate_up.weight", "I8", &[1]),
+            ("transformer_blocks.0.img_mlp.gate_up.weight_scale", "F32", &[1]),
+        ]),
+        (Family::Ming, "ming", vec![
+            ("cap_embedder.1.weight", "BF16", &[diffusion::ming::F, 1]),
+            ("noise_refiner.0.attention.k_norm.weight", "BF16", &[1]),
+            ("layers.0.attention.qkv.weight", "I8", &[1]),
+            ("layers.0.attention.qkv.weight_scale", "F32", &[1]),
+        ]),
+        (Family::SeedVr2, "seedvr2", vec![
+            ("blocks.31.mlp.all.proj_in_gate.weight", "I8", &[1]),
+            ("positive_conditioning", "BF16", &[1]),
+            ("blocks.0.attn.proj_qkv.vid.weight", "I8", &[1]),
+            ("blocks.0.attn.proj_qkv.vid.weight_scale", "F32", &[1]),
+        ]),
+        (Family::RelayVsr, "relayvsr", vec![
+            ("lq_proj_in.conv1.weight", "F32", &[1]),
+            ("patch_embedding.weight", "F32", &[1]),
+            ("blocks.0.self_attn.q.weight", "I8", &[1]),
+            ("blocks.0.self_attn.q.weight_scale", "F32", &[1]),
+        ]),
+        (Family::Sd, "sd1", vec![
+            ("model.diffusion_model.input_blocks.0.0.weight", "F16", &[320, 4, 3, 3]),
+            ("model.diffusion_model.time_embed.0.weight", "F16", &[1]),
+            ("model.diffusion_model.input_blocks.1.1.transformer_blocks.0.attn2.to_k.weight", "F16", &[320, 768]),
+        ]),
+        (Family::Sd, "sdxl", vec![
+            ("model.diffusion_model.input_blocks.0.0.weight", "F16", &[320, 4, 3, 3]),
+            ("model.diffusion_model.time_embed.0.weight", "F16", &[1]),
+            ("model.diffusion_model.input_blocks.4.1.transformer_blocks.0.attn2.to_k.weight", "F16", &[640, 2048]),
+            ("model.diffusion_model.label_emb.0.0.weight", "F16", &[1280, 2816]),
+        ]),
+        (Family::SenseNova, "sensenova", vec![
+            ("fm_modules.vision_model_mot_gen.embeddings.patch_embedding.weight", "BF16", &[1]),
+            ("fm_modules.fm_head.conv1.weight", "BF16", &[1]),
+            ("language_model.model.layers.0.self_attn.q_proj_mot_gen.weight", "I8", &[1]),
+            ("language_model.model.layers.0.self_attn.q_proj_mot_gen.weight_scale", "F32", &[1]),
+            ("language_model.model.embed_tokens.weight", "BF16", &[1]),
+            ("language_model.model.norm.weight", "BF16", &[1]),
+        ]),
+    ]
+}
+
+/// `tensors` with their keys under ComfyUI's checkpoint prefix.
+fn prefixed(files: &Files, name: &str, tensors: &Tensors) -> ModelFile {
+    let keys: Vec<String> = tensors.iter().map(|(k, ..)| format!("model.diffusion_model.{k}")).collect();
+    let tensors: Vec<(&str, &str, &[usize])> = keys.iter().zip(tensors).map(|(k, (_, d, s))| (k.as_str(), *d, *s)).collect();
+    files.file(name, &tensors)
+}
+
+/// The message `file` is refused with.
+fn refusal(file: &ModelFile) -> String {
+    match check_dit(file) {
+        Err(EngineError::Unsupported(m)) => m,
+        other => panic!("{}: {other:?}", file.name),
+    }
+}
+
+#[test]
+fn every_family_is_told_by_its_keys() {
+    let files = Files::new("families");
+    for (family, name, tensors) in families() {
+        assert_eq!(check_dit(&files.file(name, &tensors)).unwrap(), family, "{name}");
+    }
+}
+
+#[test]
+fn a_prefixed_checkpoint_is_the_same_family() {
+    let files = Files::new("prefixed");
+    for (family, name, tensors) in families() {
+        if matches!(name, "anima" | "qwen21" | "relayvsr") {
+            assert_eq!(check_dit(&prefixed(&files, name, &tensors)).unwrap(), family, "{name}");
+        }
+    }
+}
+
+#[test]
+fn weights_in_another_format_are_refused() {
+    let files = Files::new("formats");
+    for (family, name, tensors) in families() {
+        let wanted = match family {
+            Family::Krea2 => "W8A8 (ConvRot int8) Krea 2",
+            Family::Anima => "int8 ConvRot Anima",
+            Family::Moss => "int8 ConvRot or bf16 MOSS Image",
+            Family::H3 => "w6a8 MiniMax H3",
+            Family::H3Image => "int8 ConvRot MiniMax-H3-Image",
+            Family::Qwen21 => "int8 ConvRot Qwen Image 2.1",
+            Family::Ming => "int8 ConvRot Ming-Image",
+            Family::SeedVr2 => "int8 ConvRot SeedVR2 3B",
+            Family::RelayVsr => "int8 ConvRot RelayVSR",
+            Family::Sd => "I8 SD weights",
+            Family::SenseNova => "int8 ConvRot SenseNova U1.6",
+        };
+        // without its scales; SD's fp16 and MOSS Image's bf16 files have none
+        let other: Tensors = match (family, name) {
+            (Family::Sd, _) => tensors.iter().map(|(k, _, s)| (*k, "I8", *s)).collect(),
+            (_, "moss-bf16") => tensors.iter().map(|(k, _, s)| (*k, "F32", *s)).collect(),
+            _ => tensors.iter().filter(|(k, ..)| !k.ends_with("weight_scale") && !k.ends_with("weight_s_rel")).copied().collect(),
+        };
+        let m = refusal(&files.file(name, &other));
+        assert!(m.contains(wanted), "{name}: {m}");
+    }
+}
+
+#[test]
+fn a_scaled_release_of_another_dtype_is_refused() {
+    let files = Files::new("dtypes");
+    for (family, name, tensors) in families() {
+        if matches!(family, Family::H3Image | Family::Ming | Family::SeedVr2 | Family::RelayVsr | Family::SenseNova) {
+            let other: Tensors = tensors.iter().map(|(k, d, s)| (*k, if *d == "I8" { "F8_E4M3" } else { *d }, *s)).collect();
+            let m = refusal(&files.file(name, &other));
+            assert!(m.contains("int8 ConvRot"), "{name}: {m}");
+        }
+    }
+}
+
+#[test]
+fn unsupported_models_are_refused() {
+    let files = Files::new("refused");
+    let m = refusal(&files.file("seedvr2-7b", &[("blocks.35.mlp.vid.proj_out.weight", "I8", &[1])]));
+    assert!(m.contains("SeedVR2 7B"), "{m}");
+    let m = refusal(&files.file("other", &[("double_blocks.0.img_attn.qkv.weight", "BF16", &[1])]));
+    assert!(m.contains("only runs Krea 2, Anima"), "{m}");
+    for (family, name, mut tensors) in families() {
+        if family == Family::Ming {
+            // a model of the same layout with a pad token
+            tensors.push(("cap_pad_token", "BF16", &[1]));
+            let m = refusal(&files.file(name, &tensors));
+            assert!(m.contains("only runs Krea 2, Anima"), "{m}");
+        }
+        if family == Family::SenseNova {
+            let m = refusal(&prefixed(&files, name, &tensors));
+            assert!(m.contains("as published"), "{m}");
+        }
+    }
+    let path = files.0.join("broken.safetensors");
+    std::fs::write(&path, b"short").unwrap();
+    let m = refusal(&model_file("broken", path));
+    assert!(m.contains("not a readable safetensors file"), "{m}");
+}
+
+#[test]
+fn hyperflow_is_told_by_its_metadata() {
+    let files = Files::new("hyperflow");
+    let meta = |weights: &str| Some(json!({ "hyperflow": json!({ "blocks": 2, "weights": weights }).to_string() }));
+    assert_eq!(check_dit(&files.with_metadata("int8", &[], meta("int8_convrot"))).unwrap(), Family::H3);
+    let m = refusal(&files.with_metadata("other", &[], meta("bf16")));
+    assert!(m.contains("int8 ConvRot HyperFlow H3 Flash"), "{m}");
+    // its diffusers release has a config.json beside its shards
+    std::fs::write(files.0.join("config.json"), br#"{"_class_name": "HyperFlowH3FlashTransformer3DModel"}"#).unwrap();
+    let m = refusal(&files.file("shard", &[]));
+    assert!(m.contains("diffusers folders"), "{m}");
+}
+
+#[test]
+fn sd_checkpoints_are_sd1_or_sdxl() {
+    let files = Files::new("sd");
+    for (family, name, tensors) in families() {
+        if family == Family::Sd {
+            assert_eq!(sd_file_is_xl(&files.file(name, &tensors)).unwrap(), name == "sdxl");
+        }
+    }
+    let unet = |channels: &'static [usize], context: &'static [usize]| -> Tensors {
+        vec![
+            ("input_blocks.0.0.weight", "F16", channels),
+            ("time_embed.0.weight", "F16", &[1]),
+            ("input_blocks.1.1.transformer_blocks.0.attn2.to_k.weight", "F16", context),
+        ]
+    };
+    let m = refusal(&files.file("inpainting", &unet(&[320, 9, 3, 3], &[320, 768])));
+    assert!(m.contains("9 input channels"), "{m}");
+    let m = refusal(&files.file("sd2", &unet(&[320, 4, 3, 3], &[320, 1024])));
+    assert!(m.contains("not SD 2.x"), "{m}");
+}
+
+#[test]
+fn moss_int8_is_told_from_bf16() {
+    let files = Files::new("moss");
+    for (family, name, tensors) in families() {
+        if family == Family::Moss {
+            assert_eq!(is_int8_moss(&files.file(name, &tensors)).unwrap(), name == "moss-int8");
+        }
+    }
+}
+
+#[test]
+fn a_changed_file_is_read_again() {
+    let files = Files::new("changed");
+    for (family, name, tensors) in families() {
+        assert_eq!(check_dit(&files.file("model", &tensors)).unwrap(), family, "{name}");
+    }
+}
+
+#[test]
+fn each_vae_is_told_from_every_other() {
+    type Check = fn(&ModelFile) -> bool;
+    let checks: [(&str, Check); 7] = [
+        ("relayvsr", is_relayvsr_vae),
+        ("seedvr2", is_seedvr2_vae),
+        ("h3", is_h3_vae),
+        ("qwen21", is_qwen21_vae),
+        ("ming", is_ming_vae),
+        ("sd", is_sd_vae),
+        ("flux2", is_flux2_vae),
+    ];
+    // the check that takes each file; the Wan VAEs are none of these, and 2.1's is the one Krea 2 and Anima decode with
+    let vaes: Vec<(Option<&str>, &str, Tensors)> = vec![
+        (Some("relayvsr"), "relayvsr", vec![("lr_encoder.layers.0.weight", "F32", &[1]), ("condition_encoder.projection.weight", "F32", &[1])]),
+        (Some("seedvr2"), "seedvr2", vec![("decoder.up_blocks.2.upsamplers.0.upscale_conv.weight", "F16", &[1])]),
+        (Some("h3"), "h3-video", vec![("decoder.transformer_blocks.0.scale1", "F16", &[1]), ("encoder.conv_in.weight", "F16", &[1])]),
+        (Some("h3"), "h3-audio", vec![("pre_block.attn.zero_k_bias", "F32", &[1])]),
+        (Some("qwen21"), "qwen21", vec![
+            ("decoder.upsamples.0.upsamples.0.residual.2.weight", "BF16", &[1]),
+            ("decoder.head.2.weight", "BF16", &[16, 256, 1, 3, 3]),
+        ]),
+        (Some("ming"), "ming", vec![("decoder.upsamples.0.residual.2.weight", "BF16", &[1]), ("decoder.head.2.weight", "BF16", &[4, 96, 3, 3, 3])]),
+        (Some("sd"), "sd", vec![("decoder.conv_in.weight", "F16", &[512, 4, 3, 3]), ("decoder.conv_out.weight", "F16", &[3, 128, 3, 3])]),
+        (Some("sd"), "sd-checkpoint", vec![
+            ("first_stage_model.decoder.conv_in.weight", "F16", &[512, 4, 3, 3]),
+            ("first_stage_model.decoder.conv_out.weight", "F16", &[3, 128, 3, 3]),
+        ]),
+        (Some("flux2"), "flux2", vec![
+            ("bn.running_mean", "F32", &[128]),
+            ("decoder.conv_in.weight", "F32", &[512, 32, 3, 3]),
+            ("decoder.conv_out.weight", "F32", &[3, 128, 3, 3]),
+        ]),
+        (None, "wan21", vec![("decoder.upsamples.0.residual.2.weight", "BF16", &[1]), ("decoder.head.2.weight", "BF16", &[3, 96, 3, 3, 3])]),
+        (None, "wan22", vec![
+            ("decoder.upsamples.0.upsamples.0.residual.2.weight", "BF16", &[1]),
+            ("decoder.head.2.weight", "BF16", &[12, 256, 3, 3, 3]),
+        ]),
+    ];
+    let files = Files::new("vaes");
+    for (kind, name, tensors) in &vaes {
+        let file = files.file(name, tensors);
+        let found: Vec<&str> = checks.iter().filter(|(_, is)| is(&file)).map(|(k, _)| *k).collect();
+        assert_eq!(found, kind.iter().copied().collect::<Vec<_>>(), "{name}");
+        assert_eq!(has_h3_encoder(&file), *name == "h3-video", "{name}");
+    }
+    for (_, name, tensors) in families() {
+        let file = files.file(&format!("dit-{name}"), &tensors);
+        assert!(!checks.iter().any(|(_, is)| is(&file)), "{name}");
+    }
+    let missing = model_file("missing", files.0.join("missing.safetensors"));
+    assert!(!checks.iter().any(|(_, is)| is(&missing)));
+}
+
+#[test]
+fn text_encoders_that_share_a_type_are_told_apart() {
+    let files = Files::new("encoders");
+    let found = |f: ModelFile| (is_qwen3vl_8b(&f), is_qwen3_600m(&f), is_ming_te(&f));
+    let qwen3vl_8b = files.file("qwen3vl-8b", &[
+        ("model.layers.0.input_layernorm.weight", "BF16", &[4096]),
+        ("model.visual.deepstack_merger_list.0.linear_fc1.weight", "BF16", &[1]),
+    ]);
+    assert_eq!(found(qwen3vl_8b), (true, false, false));
+    assert_eq!(found(files.file("qwen3-600m", &[("model.layers.0.input_layernorm.weight", "BF16", &[1024])])), (false, true, false));
+    assert_eq!(found(files.file("ming", &[("thinker.layers.1.mlp.image_gate.proj.weight", "BF16", &[1])])), (false, false, true));
+    // neither's: another width, and a text model as wide as the 8B
+    assert_eq!(found(files.file("width", &[("model.layers.0.input_layernorm.weight", "BF16", &[3584])])), (false, false, false));
+    assert_eq!(found(files.file("no-vision", &[("model.layers.0.input_layernorm.weight", "BF16", &[4096])])), (false, false, false));
+}
+
+#[test]
+fn nemotron_files_are_told_by_their_metadata() {
+    let files = Files::new("nemotron");
+    let format = |f: &str| Some(json!({ "nemotron_image": f }));
+    assert!(nemotron_file(&files.with_metadata("converted", &[], format(diffusion::nemotron::FORMAT)).path));
+    assert!(!nemotron_file(&files.with_metadata("other", &[], format("other")).path));
+    assert!(!nemotron_file(&files.file("plain", &[]).path));
+}

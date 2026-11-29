@@ -148,8 +148,8 @@ running them fails validation. See [COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
 ## Plugging in the real engine
 
-[`crates/native-engine`](crates/native-engine/src/lib.rs) is a worked example. Implement
-[`swarm_engine_api::Engine`](crates/engine-api/src/engine.rs). Its
+[`crates/native-engine`](crates/native-engine/src/lib.rs) is a worked example: `lib.rs` implements the trait, and calls
+each family's file in `families/`. Implement [`swarm_engine_api::Engine`](crates/engine-api/src/engine.rs). Its
 optional feature operations (audio, latent ops, segmentation, upscaling, CLIP Vision, custom sampling, the generic
 `custom_node` hook, warmup, free-memory) default to "unsupported" or a no-op. Then add it to `make_engine` in
 [`main.rs`](crates/comfy-server/src/main.rs). Engines receive:

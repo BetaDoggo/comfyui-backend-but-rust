@@ -136,8 +136,16 @@ Whichever route the nodes take, this part is always engine work:
   `run_*` function for the family read it, so nothing there repeats a shift or a file name.
 * **The native engine.** Add the model under `src/`, and its family to the generator as a file in
   [`src/pipeline/`](../../src/pipeline/mod.rs): its state struct with every cache it keeps, an `impl FamilyState`, and a
-  `Kind` and `Family` variant. Then detect the family from the checkpoint's keys in
-  [`native-engine`](../crates/native-engine/src/lib.rs). Refuse whatever the pipeline can't honour.
+  `Kind` and `Family` variant. Then add it to [`native-engine`](../crates/native-engine/src/lib.rs):
+  * [`detect.rs`](../crates/native-engine/src/detect.rs): the `Family` variant, its latent, and `check_dit`, which tells it
+    from the checkpoint's keys. A VAE of its own needs a check there too, and so does a text encoder that shares its type
+    string. Add header-only files for each to [`detect/tests.rs`](../crates/native-engine/src/detect/tests.rs).
+  * [`families/`](../crates/native-engine/src/families/mod.rs): a file with its `sample_*` function, and its VAE's
+    encode and decode. Refuse whatever the pipeline can't honour.
+  * [`prompts.rs`](../crates/native-engine/src/prompts.rs): how its tokenizer takes weights and `<break>`.
+  * `lib.rs`: the compiler asks for it in `load_model` and `sample`, and `settings.rs` in `model_settings`. Nothing asks
+    for its text encoder (`load_text_encoder`, `encode_text`, `warmup`), its VAE (`load_vae`, `warmup`, `vae_decode`,
+    `vae_encode`) or its `empty_latent`. A VAE that none of those checks takes is loaded as Wan 2.1's.
 
 ## Step 5: tests and docs
 

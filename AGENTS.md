@@ -43,6 +43,7 @@ models folder instead of downloading checkpoints.
 | `swarm backend/pixal3d-extension` | Pixal3D tab: SwarmUI extension, meant to become its own repository |
 | `swarm backend/relayvsr-extension` | RelayVSR stage: SwarmUI extension that adds video upscaling |
 | `swarm backend/nemotron-extension` | Nemotron-Labs-Image: SwarmUI extension that replaces the workflow for that model |
+| `swarm backend/longvideo-extension` | Long Video tab: SwarmUI extension that makes a video in sections with MiniMax H3 |
 | `swarm backend/docs/` | Server documentation: input mapping, compatibility, adding models |
 | `swarm backend/tools/` | Node catalog and COMPATIBILITY.md generators |
 | `ref/`, `refout/`, `prof/`, `data/`, `swarm backend/reference/`, `swarm backend/scratch/`, `swarm backend/data/` | Local and gitignored; may not exist |
@@ -155,6 +156,7 @@ dotnet src/bin/live_release/SwarmUI.dll --data_dir <tmp> --settings_file <tmp>/S
 | [Pixal3D extension](swarm%20backend/pixal3d-extension/README.md) | The Pixal3D tab | The tab or its node changes |
 | [RelayVSR extension](swarm%20backend/relayvsr-extension/README.md) | The RelayVSR stage | The stage or its nodes change |
 | [Nemotron extension](swarm%20backend/nemotron-extension/README.md) | Nemotron-Labs-Image in SwarmUI | The extension or its nodes change |
+| [Long Video extension](swarm%20backend/longvideo-extension/README.md) | The Long Video tab | The tab or its API calls change |
 | [assets/README.md](assets/README.md) | Tokenizer provenance and licenses | A tokenizer is added |
 
 * In STATUS, **Working** needs real output, tested end to end. Server plus mock is **Plumbing**.

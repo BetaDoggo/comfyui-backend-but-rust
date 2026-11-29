@@ -159,6 +159,9 @@ struct RunResult {
     outputs: Vec<Output>,
     previews: usize,
     message_types: Vec<String>,
+    /// Every stage the engine reported, and the class of every node that ran.
+    stages: Vec<String>,
+    node_classes: Vec<String>,
     cached_nodes: Vec<String>,
     history: Value,
 }
@@ -208,6 +211,11 @@ async fn run_like_swarm(server: &TestServer, workflow: Value, mut on_progress: i
                             break;
                         }
                         current_node = v["data"]["node"].as_str().unwrap().to_string();
+                        r.node_classes.push(v["data"]["class_type"].as_str().unwrap().to_string());
+                    }
+                    "comfy_rust_stage" => {
+                        assert_eq!((&v["data"]["prompt_id"], &v["data"]["node"]), (&json!(prompt_id), &json!(current_node)));
+                        r.stages.push(v["data"]["stage"].as_str().unwrap().to_string());
                     }
                     "execution_cached" => r.cached_nodes = v["data"]["nodes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect(),
                     "progress" => {
@@ -322,14 +330,16 @@ async fn anima_batch_with_lora() {
     }
 }
 
-async fn check_h3_video(fixture_name: &str) {
+async fn check_h3_video(workflow: Value) {
     let s = TestServer::start(0).await;
-    let r = run_like_swarm(&s, fixture(fixture_name), |_| {}).await;
+    let r = run_like_swarm(&s, workflow, |_| {}).await;
     if !ffmpeg_available() {
         assert_eq!(r.status(), "error", "without ffmpeg, mp4 output should fail cleanly");
         return;
     }
     assert_eq!(r.status(), "success", "{:#}", r.history);
+    assert_eq!(r.stages, ["load_model", "load_text_encoder", "encode_prompt", "sample"], "what the Long Video extension shows");
+    assert!(r.node_classes.iter().any(|c| c == "VAEDecodeTiled"), "{:?}", r.node_classes);
     assert_eq!(r.outputs.len(), 1);
     let o = &r.outputs[0];
     assert_eq!(o.format, 5, "mp4");
@@ -347,12 +357,23 @@ async fn check_h3_video(fixture_name: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn minimax_h3_text_to_video_with_audio() {
-    check_h3_video("minimax_h3_t2v.json").await;
+    check_h3_video(fixture("minimax_h3_t2v.json")).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn minimax_h3_image_to_video_with_references() {
-    check_h3_video("minimax_h3_i2v_refs.json").await;
+    check_h3_video(fixture("minimax_h3_i2v_refs.json")).await;
+}
+
+/// The Long Video extension's overlap: a reference video with its soundtrack.
+#[tokio::test(flavor = "multi_thread")]
+async fn minimax_h3_reference_video_with_its_soundtrack() {
+    let mut w = fixture("minimax_h3_i2v_refs.json");
+    let inputs = w["112"]["inputs"].as_object_mut().unwrap();
+    inputs.remove("ref_audios.ref_audio_0");
+    inputs.insert("ref_videos.ref_video_0".into(), json!(["110", 0]));
+    inputs.insert("ref_video_audios.ref_video_audio_0".into(), json!(["111", 0]));
+    check_h3_video(w).await;
 }
 
 /// SwarmUI's MiniMax H3 Image class: a one-frame latent, Prompt Images through

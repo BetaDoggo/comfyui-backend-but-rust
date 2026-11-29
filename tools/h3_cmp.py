@@ -20,8 +20,10 @@ if "context" in o:
         print(f"context lengths differ: ours {tuple(o['context'].shape)}, ref {tuple(r['context'].shape)}")
     else:
         print(f"context rel {rel(o['context'], r['context']):.3e}")
-if "ref0" in o and "ref0" in r:  # the first reference latent
-    print(f"ref0 latent rel {rel(o['ref0'].flatten(), r['ref0'].flatten()):.3e}, ref shape {tuple(r['ref0'].shape)}")
+for i in range(16):  # the reference latents, in the order they pack
+    k = f"ref{i}"
+    if k in o and k in r:
+        print(f"{k} latent rel {rel(o[k].flatten(), r[k].flatten()):.3e}, ref shape {tuple(r[k].shape)}")
 pack = torch.cat([r["samples0"].flatten(), r["samples1"].flatten()])
 if "denoised0" in o and "step0_out" in r:
     d, ref = o["denoised0"].flatten(), r["step0_out"].flatten()

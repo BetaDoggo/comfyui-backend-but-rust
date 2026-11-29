@@ -253,6 +253,7 @@ SwarmKSampler ─▶ LTXVSeparateAVLatent ─┬─[0]▶ VAEDecodeTiled(video V
 | Audio Silent Prefix / Suffix Duration | `LTXVSeparateAVLatent[1]` → `SwarmAudioSilentMaskPrefixSuffix(audio VAE)` → `LTXVConcatAVLatent` | `Engine::audio_silence(AudioSilenceRequest)`: splice encoded silence into the first/last seconds of the audio latent and return it with a time-axis noise mask that is 0 there (ends up as `audio_noise_mask`) |
 | Video Boomerang, Trim Video Start/End Frames | `SwarmTrimFrames` → `SwarmVideoBoomerang` after decode | server-side only (frames reversed / dropped) |
 | `<extend:N>` (Video Extend Model, Frame Overlap, …) | `SwarmCountFrames` / `SwarmImageWidth` / `SwarmImageHeight` / `SwarmIntAdd` feeding INT inputs, `ImageFromBatch` + `ImageScale` for the overlap frames, a second keyframed H3 run, `ImageBatch` + `AudioConcat` to join | the second run is a normal image-to-video request; joining frames and audio is server-side (`AudioData::concat` duplicates mono to stereo and resamples to the higher rate) |
+| Long Video tab ([its extension](../longvideo-extension/README.md)) | The text-to-video graph with the end of the previous clip as a prompt video, section 1's picture and, for section 2, a picture made or given there as prompt images, with "Start from the last frame" a `SwarmMiniMaxH3AddKeyframes(first_frame)` on the positive prompt just before the sampler, and with "Pass the sound from the previous section" a `SwarmLoadAudioB64` as `ref_video_audios.ref_video_audio_0` | as the rows above: references and a keyframe, possibly both |
 | Video End Image (from another model's image) | `BatchImagesNode(start, end)` → `SwarmTextEncodeAdvanced.images`, plus `last_frame` keyframe | server batches the images (resized to the first), the engine sees them as text-encoder images and a last-frame keyframe |
 | VAE tiling | `VAEDecodeTiled{256, 64, temporal_size 9999, 8}` | `VaeDecodeRequest.tiling` (9999 = don't tile temporally) |
 | 2-frame request | extra `ImageFromBatch(0,1)` after decode | handled server-side |
@@ -362,6 +363,9 @@ SwarmUI never reads files for these models. It gets outputs inline over the webs
 
 1. JSON `{"type":"progress","data":{"value":N,"max":M,…}}`. **JSON frames must begin with the exact bytes
    `{"type":`**, because that is how SwarmUI tells JSON from binary.
+   MiniMax H3's VAE decode reports its chunks this way too. `{"type":"comfy_rust_stage","data":{"stage","value","max",…}}`
+   says what a node is doing before its steps (from `ProgressSink::stage`), and `executing` carries the node's `class_type`.
+   ComfyUI has neither; SwarmUI ignores both, and the Long Video extension shows them.
 2. Previews: binary `[u32 BE event=1][u32 BE format=1 (jpeg)][jpeg bytes]` (from `ProgressSink::preview`).
 3. Final output: a `progress` with `max = 12345` (image/audio) or `12346` (video), then
    `[u32 event=1][u32 format][bytes]`. Format codes: 1 jpg, 2 png, 3 webp, 4 gif, 5 mp4, 6 webm, 7 mov,

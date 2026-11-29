@@ -358,6 +358,9 @@ impl NodeInputs {
 pub trait EventSink: Send {
     /// `{"type": "progress", "data": {"value", "max", "prompt_id", "node"}}`.
     fn progress(&mut self, node: &str, value: u32, max: u32);
+    /// `{"type": "comfy_rust_stage", "data": {"stage", "value", "max", "prompt_id", "node"}}`. ComfyUI has no such message,
+    /// and SwarmUI skips types it doesn't know.
+    fn stage(&mut self, node: &str, name: &str, value: u32, max: u32);
     /// A binary websocket frame: 4-byte big-endian event id, then `payload`.
     fn binary(&mut self, event: u32, payload: Vec<u8>);
     fn interrupted(&self) -> bool;
@@ -408,6 +411,11 @@ impl ProgressSink for ExecContext<'_> {
     fn progress(&mut self, value: u32, max: u32) {
         let node = self.node_id.clone();
         self.events.progress(&node, value, max);
+    }
+
+    fn stage(&mut self, name: &str, value: u32, max: u32) {
+        let node = self.node_id.clone();
+        self.events.stage(&node, name, value, max);
     }
 
     fn preview(&mut self, image: PreviewImage) {

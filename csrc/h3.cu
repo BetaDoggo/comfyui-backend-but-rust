@@ -369,18 +369,19 @@ GPU_API int gpu_add_gated_rows_bf16(void* x, const void* y, const void* gates, c
 // ---------------------------------------------------------------------------------------------
 // 1-D ops of the audio decoder, f32, [B, C, T] with a row per (batch, channel)
 // ---------------------------------------------------------------------------------------------
-// out = conv1d(x, w [Co, Ci, K]) + bias, with `pad` on both sides (zeros) and a dilation
-__global__ void conv1d_kernel(const float* x, const float* w, const float* bias, float* out, int B, int Ci, int Co, int T, int K, int dil, int pad) {
+// out = conv1d(x, w [Co, Ci, K]) + bias, with `pad` on both sides (zeros), a stride and a dilation; T samples to To
+__global__ void conv1d_kernel(const float* x, const float* w, const float* bias, float* out, int B, int Ci, int Co, int T, int To, int K, int stride, int dil,
+                              int pad) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (int64_t)B * Co * T) return;
-    const int t = (int)(i % T);
-    const int64_t bc = i / T;
+    if (i >= (int64_t)B * Co * To) return;
+    const int t = (int)(i % To);
+    const int64_t bc = i / To;
     const int c = (int)(bc % Co), b = (int)(bc / Co);
     const float* xb = x + (int64_t)b * Ci * T;
     const float* wc = w + (int64_t)c * Ci * K;
     float acc = 0.f;
     for (int k = 0; k < K; ++k) {
-        const int s = t - pad + k * dil;
+        const int s = t * stride - pad + k * dil;
         if (s < 0 || s >= T) continue;
         const float* wk = wc + k;
         for (int ci = 0; ci < Ci; ++ci) acc += wk[(int64_t)ci * K] * xb[(int64_t)ci * T + s];
@@ -389,8 +390,8 @@ __global__ void conv1d_kernel(const float* x, const float* w, const float* bias,
 }
 // conv1d_kernel in tiles of 32 output channels by 64 samples, staged through shared memory, for the wide layers. Each
 // output sums in the same order, taps outer and input channels inner, so the results are the same bits.
-__global__ void __launch_bounds__(256) conv1d_tiled_kernel(const float* x, const float* w, const float* bias, float* out, int Ci, int Co, int T, int K, int dil,
-                                                           int pad) {
+__global__ void __launch_bounds__(256) conv1d_tiled_kernel(const float* x, const float* w, const float* bias, float* out, int Ci, int Co, int T, int To, int K,
+                                                           int stride, int dil, int pad) {
     constexpr int CT = 32, TT = 64, CC = 16;
     __shared__ float xs[CC][TT];
     __shared__ float wsm[CT][CC + 1];
@@ -404,13 +405,13 @@ __global__ void __launch_bounds__(256) conv1d_tiled_kernel(const float* x, const
         bool in[2];
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const int s = t0 + tx + 32 * j + shift;
+            const int s = (t0 + tx + 32 * j) * stride + shift;
             in[j] = s >= 0 && s < T;
         }
         for (int ci0 = 0; ci0 < Ci; ci0 += CC) {
             __syncthreads();
             for (int i = tid; i < CC * TT; i += 256) {
-                const int ci = i / TT, tt = i % TT, s = t0 + tt + shift;
+                const int ci = i / TT, tt = i % TT, s = (t0 + tt) * stride + shift;
                 xs[ci][tt] = (ci0 + ci < Ci && s >= 0 && s < T) ? xb[(int64_t)(ci0 + ci) * T + s] : 0.f;
             }
             for (int i = tid; i < CT * CC; i += 256) {
@@ -436,19 +437,36 @@ __global__ void __launch_bounds__(256) conv1d_tiled_kernel(const float* x, const
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int t = t0 + tx + 32 * j;
-            if (t < T) out[((int64_t)b * Co + c) * T + t] = acc[i][j] + (bias ? bias[c] : 0.f);
+            if (t < To) out[((int64_t)b * Co + c) * To + t] = acc[i][j] + (bias ? bias[c] : 0.f);
         }
     }
 }
-GPU_API int gpu_conv1d(const void* x, const void* w, const void* bias, void* out, int B, int Ci, int Co, int T, int K, int dil, int pad, void* stream) {
+// To = (T + 2 * pad - dil * (K - 1) - 1) / stride + 1 samples
+GPU_API int gpu_conv1d(const void* x, const void* w, const void* bias, void* out, int B, int Ci, int Co, int T, int K, int stride, int dil, int pad, void* stream) {
+    const int To = (T + 2 * pad - dil * (K - 1) - 1) / stride + 1;
     if (Co % 32 == 0) {
-        const dim3 grid((unsigned)((T + 63) / 64), (unsigned)(Co / 32), (unsigned)B);
-        conv1d_tiled_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>((const float*)x, (const float*)w, (const float*)bias, (float*)out, Ci, Co, T, K, dil, pad);
+        const dim3 grid((unsigned)((To + 63) / 64), (unsigned)(Co / 32), (unsigned)B);
+        conv1d_tiled_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>((const float*)x, (const float*)w, (const float*)bias, (float*)out, Ci, Co, T, To, K, stride, dil, pad);
         KCHECK();
         return 0;
     }
-    const int64_t n = (int64_t)B * Co * T;
-    conv1d_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((const float*)x, (const float*)w, (const float*)bias, (float*)out, B, Ci, Co, T, K, dil, pad);
+    const int64_t n = (int64_t)B * Co * To;
+    conv1d_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((const float*)x, (const float*)w, (const float*)bias, (float*)out, B, Ci, Co, T, To, K, stride, dil,
+                                                                                 pad);
+    KCHECK();
+    return 0;
+}
+
+// x + sin^2(alpha x) / alpha in place, x [B, C, T]: a plain Snake1d, whose alpha isn't in log scale
+__global__ void snake_kernel(float* x, const float* alpha, int64_t n, int C, int T) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = alpha[(i / T) % C], v = x[i], sn = sinf(a * v);
+    x[i] = sn * sn * (1.f / (a + 1e-9f)) + v;
+}
+GPU_API int gpu_snake(void* x, const void* alpha, int B, int C, int T, void* stream) {
+    const int64_t n = (int64_t)B * C * T;
+    snake_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((float*)x, (const float*)alpha, n, C, T);
     KCHECK();
     return 0;
 }

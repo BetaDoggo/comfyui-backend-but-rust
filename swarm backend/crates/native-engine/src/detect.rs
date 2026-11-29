@@ -261,6 +261,11 @@ pub(crate) fn has_h3_encoder(file: &ModelFile) -> bool {
     is_h3_vae(file) && read_header(&file.path).is_ok_and(|h| h.get("encoder.conv_in.weight").is_some())
 }
 
+/// True for H3's audio VAE with its encoder.
+pub(crate) fn has_h3_audio_encoder(file: &ModelFile) -> bool {
+    read_header(&file.path).is_ok_and(|h| h.get("pre_block.attn.zero_k_bias").is_some() && h.get("encoder.block.0.weight").is_some())
+}
+
 /// Whether `path` is a converted Nemotron-Labs-Image file, from its header alone.
 pub(crate) fn nemotron_file(path: &std::path::Path) -> bool {
     diffusion::st::SafeTensors::open(path).is_ok_and(|s| s.metadata.get("nemotron_image").is_some_and(|f| f == diffusion::nemotron::FORMAT))

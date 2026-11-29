@@ -38,6 +38,10 @@ pub trait ProgressSink: Send {
     /// Step progress for the current node (`value` of `max`). SwarmUI shows this as the
     /// per-image progress bar.
     fn progress(&mut self, value: u32, max: u32);
+    /// What the current node is about to do, besides the steps [`Self::progress`] counts: one of `load_model`,
+    /// `load_text_encoder`, `apply_loras`, `encode_prompt`, `encode_pictures`, `encode_video`, `encode_audio`, `place_model`, `sample` or
+    /// `decode_video`. `value` of `max` is how much of the stage is done; 0 of 0 where it isn't counted. For display only.
+    fn stage(&mut self, _name: &str, _value: u32, _max: u32) {}
     /// A live preview image for the current node.
     fn preview(&mut self, image: PreviewImage);
     /// True once the user has asked to cancel. Long loops should poll this and return

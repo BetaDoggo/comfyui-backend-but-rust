@@ -5,7 +5,7 @@
 //! frame each, and reference videos.
 
 use crate::cuda::{DevBuf, Stream};
-use crate::ffi::{k, null, off, s, DT_BF16, DT_F16, PM, PRO_LAYERNORM, PRO_PLAIN, PRO_RMS, PRO_SWIGLU};
+use crate::ffi::{k, null, off, s, DT_BF16, DT_F16, DT_F32, PM, PRO_LAYERNORM, PRO_PLAIN, PRO_RMS, PRO_SWIGLU};
 use crate::offload::{plan, Layout, Plan, WeightSet};
 use crate::st::{f32_bytes, SafeTensors};
 use anyhow::Result;
@@ -541,7 +541,8 @@ impl VideoDecoder {
     }
 
     /// Latents [24, t, h, w] -> RGB f32 [frames, 3, h, w] in 0..1, with `frames` from the clip's length.
-    pub fn decode(&mut self, latent: &[f32], t: usize, h: usize, w: usize, frames: usize, st: &Stream) -> Result<Clip> {
+    /// `progress` is told how many of the clip's chunks are decoded, of how many.
+    pub fn decode(&mut self, latent: &[f32], t: usize, h: usize, w: usize, frames: usize, st: &Stream, progress: &mut dyn FnMut(usize, usize)) -> Result<Clip> {
         let mut z = Clip { c: C, t, h, w, data: latent.to_vec() };
         for c in 0..C {
             let a = z.at(c, 0, 0, 0);
@@ -638,6 +639,7 @@ impl VideoDecoder {
                     write(o, &mut pos);
                 }
             }
+            progress(i + 1, chunks);
         }
         Ok(out)
     }
@@ -964,7 +966,8 @@ impl Encoder {
     /// `t` frames of RGB f32 [t][h][w][3] in 0..1 (t on the 17k + 5 grid, sides multiples of 16) -> the sampler's latent
     /// [24, t', h / 16, w / 16]: `encode_temporal`, which encodes each 17 frames on their own, the last ones padded with
     /// copies of the last frame, and drops the clip's last three latents.
-    pub fn encode_video(&self, rgb: &[f32], t: usize, h: usize, w: usize, st: &Stream) -> Result<Vec<f32>> {
+    /// `progress` is told how many of the clip's chunks are encoded, of how many.
+    pub fn encode_video(&self, rgb: &[f32], t: usize, h: usize, w: usize, st: &Stream, progress: &mut dyn FnMut(usize, usize)) -> Result<Vec<f32>> {
         anyhow::ensure!(h.is_multiple_of(RATIO) && w.is_multiple_of(RATIO) && rgb.len() == t * h * w * 3 && t > 1, "an H3 VAE input of {t} frames of {w}x{h}");
         anyhow::ensure!(!self.sample, "a clip through MiniMax-H3-Image's VAE, which encodes single pictures");
         let frame = h * w * 3;
@@ -975,6 +978,7 @@ impl Encoder {
                 clip.extend_from_slice(&rgb[(t - 1) * frame..t * frame]);
             }
             parts.push(self.moments(&clip, ENC_CLIP, h, w, st)?);
+            progress(parts.len(), t.div_ceil(ENC_CLIP));
         }
         let total = parts.iter().map(|p| p.t).sum::<usize>();
         anyhow::ensure!(total > ENC_TOKEN_DROP, "{t} frames make {total} latents");
@@ -1047,7 +1051,7 @@ pub fn decode_audio(dec: &AudioDecoder, latent: &[f32], t: usize, st: &Stream) -
     let conv = |x: PM, w_: &str, b_: Option<&str>, ci: usize, co: usize, t: usize, kk: usize, dil: usize| -> Result<DevBuf> {
         let o = DevBuf::alloc_async(2 * co * t * 4, st)?;
         let bias: crate::ffi::P = b_.map_or(null(), |n| g(n) as crate::ffi::P);
-        k!(gpu_conv1d(x, g(w_), bias, o.ptr(), 2, ci as i32, co as i32, t as i32, kk as i32, dil as i32, ((kk - 1) * dil / 2) as i32, s(st)))?;
+        k!(gpu_conv1d(x, g(w_), bias, o.ptr(), 2, ci as i32, co as i32, t as i32, kk as i32, 1, dil as i32, ((kk - 1) * dil / 2) as i32, s(st)))?;
         mark("conv")?;
         Ok(o)
     };
@@ -1101,6 +1105,211 @@ pub fn decode_audio(dec: &AudioDecoder, latent: &[f32], t: usize, st: &Stream) -
     o.download(0, &mut raw, st)?;
     prof.borrow_mut().report("audio", st)?;
     Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]).clamp(-1.0, 1.0)).collect())
+}
+
+/// Waveforms are at 32 kHz, this many samples to a latent.
+pub const AUDIO_HOP: usize = 800;
+/// The audio encoder's strides, [`AUDIO_HOP`] in all.
+const DOWNS: [usize; 5] = [2, 4, 4, 5, 5];
+/// Its width at the end, the attention's too, and that attention's heads.
+const AUDIO_WIDTH: usize = 2048;
+const AUDIO_HEADS: usize = 8;
+
+fn layer_norm(x: &mut [f32], w: &[f32], b: &[f32]) {
+    for row in x.chunks_exact_mut(w.len()) {
+        let n = row.len() as f32;
+        let mean = row.iter().sum::<f32>() / n;
+        let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+        let inv = 1.0 / (var + 1e-5).sqrt();
+        for ((v, w), b) in row.iter_mut().zip(w).zip(b) {
+            *v = (*v - mean) * inv * w + b;
+        }
+    }
+}
+
+/// Rows of `x` through a linear layer, `w` with a row per output.
+fn linear(x: &[f32], w: &[f32], b: &[f32]) -> Vec<f32> {
+    let ci = w.len() / b.len();
+    x.chunks_exact(ci).flat_map(|r| w.chunks_exact(ci).zip(b).map(|(w, b)| r.iter().zip(w).map(|(x, w)| x * w).sum::<f32>() + b)).collect()
+}
+
+/// Stereo samples `[2, len]` at 32 kHz -> the sampler's audio latents `[32, 2, t]` and their `t`, with the encoder of the
+/// audio VAE at `path`: `MiniMaxH3AudioVAE.encode`, each channel by itself through a DAC encoder and causal attention,
+/// for the posterior's mean. `t` is the length over [`AUDIO_HOP`], rounded up over zeros.
+pub fn encode_audio(path: &std::path::Path, wave: &[f32], st: &Stream) -> Result<(Vec<f32>, usize)> {
+    let samples = wave.len() / 2;
+    let t = samples.div_ceil(AUDIO_HOP);
+    anyhow::ensure!(t > 0, "reference audio without samples");
+    let f = SafeTensors::open(path)?;
+    let mut gl = Layout::new();
+    for name in f.tensors.keys() {
+        if name.starts_with("encoder.") || name == "pre_block.attn.qkv.weight" || name.starts_with("pre_block.proj.") {
+            gl.raw(&f, name, std::slice::from_ref(name))?;
+        }
+    }
+    anyhow::ensure!(f.tensors.contains_key("encoder.block.0.weight"), "{} has no H3 audio encoder", path.display());
+    let mut host = crate::cuda::PinnedBuf::alloc(gl.size)?;
+    gl.pack(&f, host.as_mut_slice())?;
+    let w = DevBuf::alloc_async(gl.size, st)?;
+    // SAFETY: both hold `gl.size` bytes, and `host` outlives the sync
+    unsafe { crate::cuda::memcpy_h2d(w.ptr(), host.ptr(), gl.size, st) }?;
+    st.sync()?;
+    drop(host);
+    let g = |n: &str| w.at(gl.off(n));
+    let v = |n: &str| f.f32_vec(n, false);
+    let upload = |v: &[f32]| -> Result<DevBuf> {
+        let o = DevBuf::alloc_async(v.len() * 4, st)?;
+        o.upload(0, &f32_bytes(v), st)?;
+        Ok(o)
+    };
+    let read = |b: &DevBuf, n: usize| -> Result<Vec<f32>> {
+        let mut raw = vec![0u8; n * 4];
+        b.download(0, &mut raw, st)?;
+        Ok(raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    };
+
+    let mut len = t * AUDIO_HOP;
+    let mut padded = vec![0f32; 2 * len];
+    for c in 0..2 {
+        padded[c * len..][..samples].copy_from_slice(&wave[c * samples..][..samples]);
+    }
+    // channels in and out, samples in, then (kernel, stride, dilation, padding); returns the samples out too
+    let conv = |x: &DevBuf, p: &str, (ci, co): (usize, usize), t: usize, (kk, stride, dil, pad): (usize, usize, usize, usize)| -> Result<(DevBuf, usize)> {
+        let to = (t + 2 * pad - dil * (kk - 1) - 1) / stride + 1;
+        let o = DevBuf::alloc_async(2 * co * to * 4, st)?;
+        k!(gpu_conv1d(x.ptr(), g(&format!("{p}.weight")), g(&format!("{p}.bias")), o.ptr(), 2, ci as i32, co as i32, t as i32, kk as i32, stride as i32, dil as i32, pad as i32, s(st)))?;
+        Ok((o, to))
+    };
+    let snake = |x: &DevBuf, p: &str, c: usize, t: usize| -> Result<()> {
+        k!(gpu_snake(x.ptr(), g(&format!("{p}.alpha")), 2, c as i32, t as i32, s(st)))
+    };
+    let mut ch = 64;
+    let mut x = conv(&upload(&padded)?, "encoder.block.0", (1, ch), len, (7, 1, 1, 3))?.0;
+    for (i, stride) in DOWNS.into_iter().enumerate() {
+        let b = format!("encoder.block.{}.block", i + 1);
+        let n = 2 * ch * len;
+        for (j, dil) in [1, 3, 9].into_iter().enumerate() {
+            let r = format!("{b}.{j}.block");
+            let y = DevBuf::alloc_async(n * 4, st)?;
+            crate::cuda::memcpy_d2d(y.ptr(), x.ptr(), n * 4, st)?;
+            snake(&y, &format!("{r}.0"), ch, len)?;
+            let (y, _) = conv(&y, &format!("{r}.1"), (ch, ch), len, (7, 1, dil, 3 * dil))?;
+            snake(&y, &format!("{r}.2"), ch, len)?;
+            let (y, _) = conv(&y, &format!("{r}.3"), (ch, ch), len, (1, 1, 1, 0))?;
+            let (p, co) = ([y.ptr() as crate::ffi::P, x.ptr() as crate::ffi::P], [1.0f32, 1.0]);
+            k!(gpu_lincomb(x.ptr(), n as i64, 2, p.as_ptr(), co.as_ptr(), s(st)))?;
+        }
+        snake(&x, &format!("{b}.3"), ch, len)?;
+        (x, len) = conv(&x, &format!("{b}.4"), (ch, 2 * ch), len, (2 * stride, stride, 1, stride.div_ceil(2)))?;
+        ch *= 2;
+    }
+    let d = AUDIO_WIDTH;
+    anyhow::ensure!((ch, len) == (d, t), "the audio encoder made {ch} x {len} of {t} latents");
+    snake(&x, "encoder.block.6", d, t)?;
+    (x, _) = conv(&x, "encoder.block.7", (d, d), t, (3, 1, 1, 1))?;
+    let at = read(&x, 2 * d * t)?;
+    drop(x);
+    // [2, d, t] to rows [2 t, d]
+    let mut rows = vec![0f32; 2 * t * d];
+    for b in 0..2 {
+        for c in 0..d {
+            for i in 0..t {
+                rows[(b * t + i) * d + c] = at[(b * d + c) * t + i];
+            }
+        }
+    }
+    let di = d as i64;
+    let gemm = |x: &DevBuf, w: PM, n: usize, bias: PM| -> Result<DevBuf> {
+        let o = DevBuf::alloc_async(2 * t * n * 4, st)?;
+        k!(gpu_gemm(x.ptr(), di, w, di, o.ptr(), n as i64, bias, (2 * t) as i64, n as i64, di, 1, DT_F32, DT_F32, 1.0, 0.0, s(st)))?;
+        Ok(o)
+    };
+    let mut normed = rows.clone();
+    layer_norm(&mut normed, &v("pre_block.norm1.weight")?, &v("pre_block.norm1.bias")?);
+    let bias = upload(&[v("pre_block.attn.q_bias")?, v("pre_block.attn.zero_k_bias")?, v("pre_block.attn.v_bias")?].concat())?;
+    let qkv = gemm(&upload(&normed)?, g("pre_block.attn.qkv.weight"), 3 * d, bias.ptr())?;
+    let out = DevBuf::alloc_async(2 * t * d * 4, st)?;
+    let (hd, heads) = (d / AUDIO_HEADS, AUDIO_HEADS as i32);
+    for b in 0..2 {
+        let q = off(qkv.ptr(), b * t * 3 * d * 4);
+        k!(gpu_attn_small(DT_F32, q, 3 * di, off(q, d * 4), off(q, 2 * d * 4), 3 * di, heads, heads, hd as i32, t as i32, t as i32, off(out.ptr(), b * t * d * 4), di,
+            1.0 / (hd as f32).sqrt(), 1, s(st)))?;
+    }
+    let attn = read(&out, 2 * t * d)?;
+    // the mean over heads, then runs of it pooled down to the latent's channels
+    const C: usize = 32;
+    let run = hd / C;
+    let mut pooled = Vec::with_capacity(2 * t * C);
+    for row in attn.chunks_exact(d) {
+        pooled.extend((0..C).map(|c| (0..AUDIO_HEADS).map(|h| row[h * hd + c * run..][..run].iter().sum::<f32>()).sum::<f32>() / (AUDIO_HEADS * run) as f32));
+    }
+    let attn = linear(&pooled, &v("pre_block.attn.proj.weight")?, &v("pre_block.attn.proj.bias")?);
+    let mut normed = rows;
+    layer_norm(&mut normed, &v("pre_block.norm3.weight")?, &v("pre_block.norm3.bias")?);
+    let mut z = read(&gemm(&upload(&normed)?, g("pre_block.proj.weight"), C, g("pre_block.proj.bias"))?, 2 * t * C)?;
+    z.iter_mut().zip(&attn).for_each(|(z, a)| *z += a);
+    // the GEGLU MLP, with a norm of its own after the block's
+    let mut y = z.clone();
+    layer_norm(&mut y, &v("pre_block.norm2.weight")?, &v("pre_block.norm2.bias")?);
+    layer_norm(&mut y, &v("pre_block.mlp.norm.weight")?, &v("pre_block.mlp.norm.bias")?);
+    let gate = linear(&y, &v("pre_block.mlp.w0.weight")?, &v("pre_block.mlp.w0.bias")?);
+    let value = linear(&y, &v("pre_block.mlp.w1.weight")?, &v("pre_block.mlp.w1.bias")?);
+    let gelu = |x: f32| 0.5 * x * (1.0 + (std::f32::consts::FRAC_2_PI.sqrt() * (x + 0.044715 * x * x * x)).tanh());
+    let mid: Vec<f32> = gate.iter().zip(&value).map(|(g, v)| gelu(*g) * v).collect();
+    let mlp = linear(&mid, &v("pre_block.mlp.w2.weight")?, &v("pre_block.mlp.w2.bias")?);
+    z.iter_mut().zip(&mlp).for_each(|(z, a)| *z += a);
+    let z = linear(&z, &v("mean_proj.weight")?, &v("mean_proj.bias")?);
+    let (mean, std) = (v("latents_mean")?, v("latents_std")?);
+    let mut latent = vec![0f32; 2 * C * t];
+    for b in 0..2 {
+        for i in 0..t {
+            for c in 0..C {
+                latent[(c * 2 + b) * t + i] = (z[(b * t + i) * C + c] - mean[c]) / std[c];
+            }
+        }
+    }
+    Ok((latent, t))
+}
+
+/// `comfy.audio.resample`: band-limited sinc interpolation with a Hann window, of one channel from `from` to `to` Hz.
+pub fn resample(wave: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || from == 0 || wave.is_empty() {
+        return wave.to_vec();
+    }
+    let gcd = |mut a: u32, mut b: u32| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let d = gcd(from, to);
+    let (orig, new) = ((from / d) as usize, (to / d) as usize);
+    let base = orig.min(new) as f64 * 0.99;
+    const WIDTH: f64 = 6.0;
+    let width = (WIDTH * orig as f64 / base).ceil() as usize;
+    let taps = 2 * width + orig;
+    let pi = std::f64::consts::PI;
+    let kernel: Vec<f32> = (0..new)
+        .flat_map(|j| {
+            (0..taps).map(move |i| {
+                let t = (-(j as f64) / new as f64 + (i as f64 - width as f64) / orig as f64) * base;
+                let t = t.clamp(-WIDTH, WIDTH);
+                let window = (t * pi / WIDTH / 2.0).cos().powi(2);
+                let x = t * pi;
+                let sinc = if x == 0.0 { 1.0 } else { x.sin() / x };
+                (sinc * window * base / orig as f64) as f32
+            })
+        })
+        .collect();
+    let target = ((new as f64 * wave.len() as f64 / orig as f64) as f32).ceil() as usize;
+    (0..target)
+        .map(|n| {
+            let (block, j) = (n / new, n % new);
+            let start = (block * orig) as i64 - width as i64;
+            let row = &kernel[j * taps..][..taps];
+            row.iter().enumerate().map(|(i, k)| usize::try_from(start + i as i64).ok().and_then(|p| wave.get(p)).map_or(0.0, |v| v * k)).sum()
+        })
+        .collect()
 }
 
 #[cfg(test)]

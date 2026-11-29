@@ -81,6 +81,11 @@ impl EventSink for PromptEvents<'_> {
         self.hub.send_json("progress", json!({ "value": value, "max": max, "prompt_id": self.prompt_id, "node": node }), self.sid.as_deref());
     }
 
+    fn stage(&mut self, node: &str, name: &str, value: u32, max: u32) {
+        let data = json!({ "stage": name, "value": value, "max": max, "prompt_id": self.prompt_id, "node": node });
+        self.hub.send_json("comfy_rust_stage", data, self.sid.as_deref());
+    }
+
     fn binary(&mut self, event: u32, payload: Vec<u8>) {
         self.hub.send_binary(event, &payload, self.sid.as_deref());
     }
@@ -283,7 +288,8 @@ impl Executor {
                 send(&mut messages, "execution_interrupted", data, true);
                 return finish("error", false, messages, outputs_ui, meta);
             }
-            self.hub.send_json("executing", json!({ "node": id, "display_node": id, "prompt_id": pid }), sid.as_deref());
+            // the class isn't ComfyUI's: clients that show what is happening would otherwise need the graph
+            self.hub.send_json("executing", json!({ "node": id, "display_node": id, "prompt_id": pid, "class_type": node.class_type }), sid.as_deref());
             meta.insert(id.clone(), json!({ "node_id": id, "display_node": id, "parent_node": null, "real_node_id": id }));
 
             let runs = Self::runs(node, schema, &results);

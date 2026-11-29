@@ -499,8 +499,8 @@ impl Engine for NativeEngine {
             return Ok(frames.clone());
         }
         match &req.latent.samples {
-            LatentSamples::AudioVideo { video, .. } => return self.decode_h3(req, video),
-            LatentSamples::Single(t) if t.format == LatentFormat::MiniMaxH3Video => return self.decode_h3(req, t),
+            LatentSamples::AudioVideo { video, .. } => return self.decode_h3(req, video, progress),
+            LatentSamples::Single(t) if t.format == LatentFormat::MiniMaxH3Video => return self.decode_h3(req, t, progress),
             _ => {}
         }
         if req.vae.source.as_ref().is_some_and(is_relayvsr_vae) {

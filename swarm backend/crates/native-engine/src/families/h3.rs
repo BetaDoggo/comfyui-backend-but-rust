@@ -1,19 +1,20 @@
 //! MiniMax H3 and MiniMax-H3-Image: video, audio and pictures.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
 
 use diffusion::h3;
 use diffusion::h3vae;
 use diffusion::h3window;
-use diffusion::pipeline::{Cond, H3Conds, H3Request};
+use diffusion::pipeline::{Cond, H3Audio, H3Conds, H3Request, H3Stage};
 use diffusion::preview;
 use diffusion::samplers::{self, ModelSampling};
 use diffusion::vision::PromptImage;
 use swarm_engine_api::*;
 
 use crate::conds::{conds, DeferredCond};
-use crate::detect::{has_h3_encoder, is_h3_vae, Family};
+use crate::detect::{has_h3_audio_encoder, has_h3_encoder, is_h3_vae, Family};
 use crate::pixels::{first_rgb, rgb_frames};
 use crate::sampling::{report, sampling, schedule, Plan};
 use crate::settings::ModelSettings;
@@ -26,7 +27,13 @@ pub(crate) fn h3_image_sampling(path: &Path) -> EngineResult<ModelSampling> {
     Ok(ModelSampling::Grid(samplers::SigmaGrid::new(&grid).map_err(internal)?))
 }
 
-/// The reference pictures and keyframes of a MiniMax H3 prompt for a target of shape `sh`.
+/// Reference audio as the audio VAE takes it.
+fn h3_audio(a: &AudioData) -> EngineResult<Arc<H3Audio>> {
+    let channels: Vec<&[f32]> = a.channels.iter().map(|c| c.as_slice()).collect();
+    H3Audio::new(&channels, a.sample_rate).map(Arc::new).map_err(|e| EngineError::InvalidInput(format!("{e:#}")))
+}
+
+/// The references and keyframes of a MiniMax H3 prompt for a target of shape `sh`.
 fn h3_conds(cond: &DeferredCond, meta: &CondMeta, family: Family, sh: &h3::Shape) -> EngineResult<H3Conds> {
     let mut out = H3Conds::default();
     if !cond.images.is_empty() {
@@ -41,8 +48,8 @@ fn h3_conds(cond: &DeferredCond, meta: &CondMeta, family: Family, sh: &h3::Shape
         out.pictures = cond.images.iter().map(|img| diffusion::pipeline::H3Picture { vision: img.clone(), latent: None }).collect();
     }
     if let Some(r) = &cond.minimax {
-        if !r.audios.is_empty() || r.videos.iter().any(|(_, track)| track.is_some()) {
-            return Err(unsupported("reference audio and reference video soundtracks on MiniMax H3 (pictures and silent videos only)"));
+        if family != Family::H3 && !r.audios.is_empty() {
+            return Err(unsupported("reference audio on MiniMax-H3-Image"));
         }
         if r.ref_image_size != "match" && r.ref_image_size != "max" {
             return Err(unsupported(format!("MiniMax H3 ref_image_size {:?}", r.ref_image_size)));
@@ -68,9 +75,23 @@ fn h3_conds(cond: &DeferredCond, meta: &CondMeta, family: Family, sh: &h3::Shape
         };
         // the videos are cut to the clip's length, as SwarmUI's node gives it
         let clip = diffusion::pipeline::h3_clip_frames(r.length.max(1) as usize);
-        for (frames, _) in r.videos.iter().filter(|(b, _)| b.count > 0) {
-            let v = diffusion::pipeline::ref2va_video(&rgb_frames(frames), clip, vae.is_some()).map_err(|e| unsupported(format!("{e:#}")))?;
+        for (frames, sound) in r.videos.iter().filter(|(b, _)| b.count > 0) {
+            let mut v = diffusion::pipeline::ref2va_video(&rgb_frames(frames), clip, vae.is_some()).map_err(|e| unsupported(format!("{e:#}")))?;
+            v.soundtrack = sound.as_ref().map(h3_audio).transpose()?;
             out.videos.push(v);
+        }
+        out.audios = r.audios.iter().map(h3_audio).collect::<EngineResult<_>>()?;
+        if !out.audios.is_empty() || out.videos.iter().any(|v| v.soundtrack.is_some()) {
+            out.audio_vae = match &r.audio_vae {
+                Some(v) => {
+                    let file = v.source.as_ref().ok_or_else(|| unsupported("the pixel-space VAE for MiniMax H3 reference audio"))?;
+                    if !has_h3_audio_encoder(file) {
+                        return Err(unsupported(format!("{} for MiniMax H3 reference audio (it takes an H3 audio VAE)", file.name)));
+                    }
+                    Some(file.path.clone())
+                }
+                None => None,
+            };
         }
         out.vae = vae;
     }
@@ -131,9 +152,8 @@ fn h3_combinations(windows: Option<&h3window::ContextWindows>, sparse: bool, sh:
     if windowed.is_some_and(|w| w.split_conds) && (positive.len() > 1 || negative.len() > 1) {
         return Err(unsupported("split_conds_to_windows with several conditioning entries (<alternate>, <fromto>, timestep ranges) on MiniMax H3"));
     }
-    let conditioned = pictures.iter().any(|c| !c.keyframes.is_empty() || c.pictures.iter().any(|p| p.latent.is_some()));
-    if conditioned && (windowed.is_some() || sparse) {
-        return Err(unsupported("MiniMax H3 keyframes and reference pictures with context windows or sparse attention"));
+    if pictures.iter().any(H3Conds::packs) && (windowed.is_some() || sparse) {
+        return Err(unsupported("MiniMax H3 keyframes and references with context windows or sparse attention"));
     }
     Ok(())
 }
@@ -150,6 +170,19 @@ fn clip_images(clip: &h3vae::Clip, frames: usize) -> ImageBatch {
         }
     }
     ImageBatch::from_u8(frames as u32, h as u32, w as u32, 3, rgb)
+}
+
+/// A stage of [`diffusion::pipeline::Generator::sample_h3`], as [`ProgressSink::stage`] names it.
+fn stage_name(stage: H3Stage) -> &'static str {
+    match stage {
+        H3Stage::EncodePrompt => "encode_prompt",
+        H3Stage::EncodePictures => "encode_pictures",
+        H3Stage::EncodeVideo => "encode_video",
+        H3Stage::EncodeAudio => "encode_audio",
+        H3Stage::Place => "place_model",
+        H3Stage::Sample => "sample",
+        H3Stage::DecodePixels => "decode_video",
+    }
 }
 
 impl NativeEngine {
@@ -190,9 +223,12 @@ impl NativeEngine {
         h3_combinations(settings.windows.as_ref(), refuses_conds, &shape, &positive, &conds, &negative)?;
         let ModelSampling::Flow { shift } = settings.model_sampling else { unreachable!("H3 is a flow model") };
         let mut gen = self.gen();
+        progress.stage("load_model", 0, 0);
         gen.ensure_h3(&file.path).map_err(internal)?;
+        progress.stage("load_text_encoder", 0, 0);
         gen.ensure_h3_te(&cond.text_encoder).map_err(internal)?;
         gen.set_int8_attention(settings.int8_attention);
+        progress.stage("apply_loras", 0, 0);
         gen.set_loras(&settings.loras).map_err(internal)?;
         let mut noise = noise::h3_noise(req.noise_seed, req.variation, (24, t, lh, lw), shape.audio_len());
         if let Some(w) = &settings.windows {
@@ -211,8 +247,10 @@ impl NativeEngine {
             conds,
             seed: req.noise_seed,
         };
+        let sink = RefCell::new(progress);
+        let mut stage = |stage, value, max| sink.borrow_mut().stage(stage_name(stage), value as u32, max as u32);
         let (mut latent, stats) = gen
-            .sample_h3(&r, |step| report(mode, progress, 1, step, |x0| (preview::h3(x0, t, lh, lw), lh, lw)), None)
+            .sample_h3(&r, |step| report(mode, &mut **sink.borrow_mut(), 1, step, |x0| (preview::h3(x0, t, lh, lw), lh, lw)), &mut stage, None)
             .map_err(internal)?;
         tracing::info!("h3: text {:.0} ms, sampling {:.0} ms", stats.text_ms, stats.sample_ms);
         // the pixel head's frames ride with the video latent, for its decode
@@ -256,14 +294,19 @@ impl NativeEngine {
         // regional masks resize to the [1, 24, 1, h, w] latent and cover every channel, as the core's mix takes them
         let (cond, positive, conds, negative) = h3_entries(req, Family::H3Image, &shape, (lh, lw), sampling.uses_negative())?;
         let mut gen = self.gen();
+        progress.stage("load_model", 0, 0);
         gen.ensure_h3(&file.path).map_err(internal)?;
+        progress.stage("load_text_encoder", 0, 0);
         gen.ensure_h3_te(&cond.text_encoder).map_err(internal)?;
         gen.set_int8_attention(settings.int8_attention);
+        progress.stage("apply_loras", 0, 0);
         gen.set_loras(&settings.loras).map_err(internal)?;
         let noise = plan.noise(req, 1, (24, lh, lw));
         let r = H3Request { positive, negative, shape, sampling, shifts: (h3::SHIFT_VIDEO, h3::SHIFT_AUDIO), noise, sparse: None, windows: None, conds, seed: req.noise_seed };
+        let sink = RefCell::new(progress);
+        let mut stage = |stage, value, max| sink.borrow_mut().stage(stage_name(stage), value as u32, max as u32);
         let (out, stats) = gen
-            .sample_h3(&r, |step| report(mode, progress, 1, step, |x0| (preview::h3(x0, 1, lh, lw), lh, lw)), None)
+            .sample_h3(&r, |step| report(mode, &mut **sink.borrow_mut(), 1, step, |x0| (preview::h3(x0, 1, lh, lw), lh, lw)), &mut stage, None)
             .map_err(internal)?;
         tracing::info!("h3 image: text {:.0} ms, sampling {:.0} ms", stats.text_ms, stats.sample_ms);
         let video = LatentTensor { format: tensor.format, shape: tensor.shape.clone(), data: Opaque::new(HostLatent::new(out)) };
@@ -294,7 +337,7 @@ impl NativeEngine {
         Ok(Latent::single(tensor, PixelInfo::image(w as u32, h as u32, 1)))
     }
 
-    pub(crate) fn decode_h3(&self, req: &VaeDecodeRequest, t: &LatentTensor) -> EngineResult<ImageBatch> {
+    pub(crate) fn decode_h3(&self, req: &VaeDecodeRequest, t: &LatentTensor, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
         if req.tiling.as_ref().is_some_and(|v| v.tile_size != 256 || v.overlap != 64) {
             return Err(unsupported("VAE tile sizes other than 256 / 64 on MiniMax H3"));
         }
@@ -309,7 +352,8 @@ impl NativeEngine {
         // one latent is a still (single image mode); otherwise the clip's length on the 17k + 5 grid
         let frames = if lt == 1 { 1 } else { (lt.max(2) - 2) / 5 * 17 + 5 };
         let shape = h3::Shape { t: lt, h: lh, w: lw, audio_t: 0 };
-        let clip = self.gen().decode_h3(&file.path, &latent.data, shape, frames).map_err(internal)?;
+        let mut chunks = |i: usize, n: usize| progress.progress(i as u32, n as u32);
+        let clip = self.gen().decode_h3(&file.path, &latent.data, shape, frames, &mut chunks).map_err(internal)?;
         Ok(clip_images(&clip, frames))
     }
 
@@ -372,5 +416,23 @@ mod tests {
         assert!(h3_combinations(Some(&w), false, &shape, &one, &keyframe, &one).is_err());
         assert!(h3_combinations(None, true, &shape, &one, &keyframe, &one).is_err());
         assert!(h3_combinations(None, false, &shape, &one, &keyframe, &one).is_ok());
+        let sound = Arc::new(H3Audio { wave: vec![0.0; 1600] });
+        let audio = vec![H3Conds { audios: vec![sound], audio_vae: Some("audio".into()), ..H3Conds::default() }];
+        assert!(h3_combinations(Some(&w), false, &shape, &one, &audio, &one).is_err());
+        assert!(h3_combinations(None, true, &shape, &one, &audio, &one).is_err());
+        assert!(h3_combinations(None, false, &shape, &one, &audio, &one).is_ok());
+    }
+
+    #[test]
+    fn reference_audio_is_stereo_at_32_khz() {
+        let mono = AudioData { sample_rate: 32000, channels: vec![Arc::new(vec![0.5, -0.5])] };
+        assert_eq!(h3_audio(&mono).unwrap().wave, [0.5, -0.5, 0.5, -0.5]);
+        // a third channel is dropped, and the length follows the rate
+        let channels = (0..3).map(|c| Arc::new(vec![c as f32 * 0.1; 480])).collect();
+        let wave = &h3_audio(&AudioData { sample_rate: 48000, channels }).unwrap().wave;
+        assert_eq!(wave.len(), 640);
+        assert!(wave[..320].iter().all(|v| *v == 0.0) && (wave[480] - 0.1).abs() < 1e-3, "{}", wave[480]);
+        assert!(h3_audio(&AudioData { sample_rate: 48000, channels: Vec::new() }).is_err());
+        assert!(h3_audio(&AudioData { sample_rate: 48000, channels: vec![Arc::new(Vec::new())] }).is_err());
     }
 }

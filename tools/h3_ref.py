@@ -11,7 +11,9 @@ from before FreeNoise.
 
 --ref-image PNG or --ref-video CLIP conditions the prompt on a reference through MiniMaxH3ReferenceToVideo, which
 SwarmUI's SwarmMiniMaxH3CollectReferences copies, and dumps its latent as ref0. Name it <Picture 1> or <Video 1> in the
-prompt. A video needs ffmpeg and ffprobe on PATH.
+prompt. A video needs ffmpeg and ffprobe on PATH. --ref-audio FILE adds reference audio, <Audio 1> in the prompt, with the
+video's or alone, and --ref-video-sound the video's own soundtrack, which takes <Audio 1> and leaves <Audio 2>. Their
+latents are dumped in the order they pack: a soundtrack's before its video's.
 """
 import argparse
 import os
@@ -41,6 +43,8 @@ ap.add_argument("--trace", action="store_true", help="keep tensors from inside t
 ap.add_argument("--context-windows", help="LENGTH,OVERLAP in frames")
 ap.add_argument("--ref-image", help="a reference picture (PNG), <Picture 1> in the prompt, through MiniMaxH3ReferenceToVideo")
 ap.add_argument("--ref-video", help="a reference video, <Video 1> in the prompt, through MiniMaxH3ReferenceToVideo (ffmpeg and ffprobe on PATH)")
+ap.add_argument("--ref-video-sound", action="store_true", help="pass --ref-video's soundtrack with it")
+ap.add_argument("--ref-audio", help="reference audio, <Audio 1> in the prompt, through MiniMaxH3ReferenceToVideo")
 args, _ = ap.parse_known_args()
 sys.argv = [sys.argv[0]]
 
@@ -100,23 +104,38 @@ if args.ref_image:
                                              ref_images={"ref_image_1": image}).args[0]
     dump["ref0"] = cond[0][1]["minimax_refs"][0]["latent"].detach().cpu().float()
     del ref_vae
-elif args.ref_video:
+elif args.ref_video or args.ref_audio:
     # MiniMaxH3ReferenceToVideo, which SwarmMiniMaxH3CollectReferences copies: the clip's frames at 24 fps
     import subprocess
+    from comfy_extras.nodes_audio import load as load_audio
+
+    def sound(path):
+        wave, rate = load_audio(path)
+        return {"waveform": wave.unsqueeze(0), "sample_rate": rate}
+
     import numpy as np
     from comfy_extras.nodes_minimax_h3 import MiniMaxH3ReferenceToVideo
-    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", args.ref_video],
-                           capture_output=True, text=True, check=True).stdout.strip().split(",")
-    vw, vh = int(probe[0]), int(probe[1])
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", args.ref_video, "-r", "24", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
-    video = torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).reshape(-1, vh, vw, 3).astype(np.float32) / 255.0)
+    refs = {}
+    if args.ref_video:
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", args.ref_video],
+                               capture_output=True, text=True, check=True).stdout.strip().split(",")
+        vw, vh = int(probe[0]), int(probe[1])
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", args.ref_video, "-r", "24", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+        video = torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).reshape(-1, vh, vw, 3).astype(np.float32) / 255.0)
+        refs["ref_videos"] = {"ref_video_1": video}
+        if args.ref_video_sound:
+            refs["ref_video_audios"] = {"ref_video_audio_1": sound(args.ref_video)}
+    if args.ref_audio:
+        refs["ref_audios"] = {"ref_audio_1": sound(args.ref_audio)}
     ref_vae = comfy.sd.VAE(sd=comfy.utils.load_torch_file(VAE))
-    cond = MiniMaxH3ReferenceToVideo.execute(clip, args.prompt, args.size[0], args.size[1], args.length, "match", vae=ref_vae,
-                                             ref_videos={"ref_video_1": video}).args[0]
-    blocks = cond[0][1]["minimax_refs"]
-    dump["ref0"] = blocks[0]["latent"].detach().cpu().float()
-    print("reference video", tuple(video.shape), "latent", tuple(blocks[0]["latent"].shape), flush=True)
-    del ref_vae
+    ref_avae = comfy.sd.VAE(sd=comfy.utils.load_torch_file(AUDIO_VAE))
+    cond = MiniMaxH3ReferenceToVideo.execute(clip, args.prompt, args.size[0], args.size[1], args.length, "match", vae=ref_vae, audio_vae=ref_avae,
+                                             **refs).args[0]
+    packed = [z for b in cond[0][1]["minimax_refs"] for z in (b.get("audio_latent"), b.get("latent")) if z is not None]
+    for i, z in enumerate(packed):
+        dump[f"ref{i}"] = z.detach().cpu().float()
+        print(f"ref{i} latent", tuple(z.shape), flush=True)
+    del ref_vae, ref_avae
 else:
     cond = clip.encode_from_tokens_scheduled(clip.tokenize(args.prompt))
 neg = clip.encode_from_tokens_scheduled(clip.tokenize(args.negative))

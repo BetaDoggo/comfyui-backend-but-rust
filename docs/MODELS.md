@@ -612,7 +612,7 @@ The audio hasn't been listened to or judged by ear. `tools/h3_ref.py` and `tools
 
 The LoRA's diffusers file, `minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors`, matches no key here or in ComfyUI. Use the `_comfyui` file.
 
-SwarmUI's Sigma Shift, CFG, every sampler and LoRAs work. These are refused with an error: Rescale CFG, Renorm CFG, CFG Zero Star and TCFG, `<break>`, reference audio and reference videos' soundtracks, and VAE tile sizes other than 256 / 64.
+SwarmUI's Sigma Shift, CFG, every sampler and LoRAs work. These are refused with an error: Rescale CFG, Renorm CFG, CFG Zero Star and TCFG, `<break>`, and VAE tile sizes other than 256 / 64.
 
 Single image mode (1 frame) samples one latent frame and decodes it as ComfyUI does: a chunk of five copies through the
 video decoder, keeping the first real frame. A 768x512 still at 20 steps and CFG 5 took about 1 s per step once warm, through
@@ -647,7 +647,18 @@ Pictures still showed in the clips, through the merged tokens and the reference 
   to a 768 short edge capped at 768x1344 (never up), cut to the clip's length and down to the 17k + 5 grid. The text
   encoder sees `<Video k>: `, then for every two frames at 2 fps a `<T.T seconds>` label and one vision block whose
   temporal patch holds both frames. The video VAE encodes all the frames into reference rows after the pictures', on
-  the video's own grid, spanning its frames' time. A video's soundtrack is refused.
+  the video's own grid, spanning its frames' time.
+* **Audio** (`SwarmMiniMaxH3CollectReferences`' `ref_audios`, from SwarmUI's prompt audios, and `ref_video_audios`, a
+  video's soundtrack, which SwarmUI itself doesn't send) is resampled to 32 kHz with ComfyUI's windowed sinc and encoded by
+  the audio VAE: a DAC encoder for each stereo channel, then one causal attention layer, in f32. The text encoder sees only
+  `<Audio j>: `, a soundtrack's just before its `<Video k>: ` and the others after every video. A soundtrack's rows pack
+  before its video's, at the same time and on the video's grid. Other audio follows the videos, each taking its own
+  length of time. Both run at time 1 with no noise, as `_cond_audio_rows` does. A video's soundtrack works in SwarmUI per the
+  maintainer, through the Long Video tab. Audio on its own hasn't been run, and the model's output with either hasn't been
+  compared with ComfyUI's. What has been: the encoder's latent against
+  ComfyUI's `MiniMaxH3AudioVAE` on 1.4 s of synthetic stereo sound, 3e-6 apart (relative); the resampler, 5e-6; the tokens,
+  identical; and every reference audio row's position, identical to `PackedLayout`'s. 15 s of sound encodes in 1.0 s, and
+  1.4 s in 0.3 s, with the weights' file already read.
 * **Keyframes** (`SwarmMiniMaxH3AddKeyframes`: Image To Video's first frame, Video End Frame) are encoded by the video
   VAE and packed on the target's grid at their frame's time.
 * Both kinds of rows run at time `max(t, 0.999)` and are mixed with 0.1% of noise from the sampler's seed, as ComfyUI's
@@ -661,9 +672,8 @@ Pictures still showed in the clips, through the merged tokens and the reference 
 On the CLI, `--image` adds a reference picture, `--ref-video` a reference video (read by `ffmpeg` at 24 fps), and
 `--first-frame` and `--last-frame` add keyframes (stretched to the clip). With the pi-H3 4-step adapter, the prompt
 `The same scene as <Video 1>, continuing, no people` and a generated clip of a wooden sailboat in a turquoise bay, the
-output keeps the boat, the bay and the shore. Refused with an error: reference audio and video soundtracks (they need
-the audio encoder),
-references or keyframes with context windows or sparse attention, pictures on the negative prompt,
+output keeps the boat, the bay and the shore. `--ref-audio` adds reference audio (anything `ffmpeg` reads), and
+`--ref-video-sound` passes each `--ref-video`'s soundtrack with it. Refused with an error: references or keyframes with context windows or sparse attention, pictures on the negative prompt,
 and SwarmUI Prompt Images together with references.
 
 Not done: the audio encoder.
@@ -821,7 +831,7 @@ misses them.
 per evaluation warm, and 5.4 s for the first, which reads the blocks. The clip kept the fox and the scene, and the fox
 stood and walked. Reading the files cold, the vision tower took 29 s to pack and the text encoder 32 s. The maintainer
 reports it works through SwarmUI. Not compared with ComfyUI's HyperFlow node, nothing larger tried, audio not listened to.
-Reference videos take H3's path but weren't tried on HyperFlow; reference audio is refused, as on H3. Keyframes on HyperFlow are no longer refused, but weren't tried.
+Reference videos and audio take H3's path but weren't tried on HyperFlow. Keyframes on HyperFlow are no longer refused, but weren't tried.
 
 `fl2va`'s single file has the same tensor names and format as `ref2va`'s, and differs only in its dropped blocks and
 per-block ranks, but it hasn't been run. Its diffusers folder used to run here, before the single files: at 512x512,
@@ -883,6 +893,13 @@ Patched weights match ComfyUI's to bf16 rounding. The first evaluation is 9.8% f
 H3's, and block by block the gap grows steadily with no single block standing out, so it reads as rounding through 50
 blocks rather than a mapping error. The server's frames are about 28 dB from the CLI's with the same picture, and two
 server runs are bit-identical; what differs between the two paths wasn't tracked down.
+
+Clips made from a keyframe come out darker than it. The 4-step adapter at 512x384, 22 frames, with a generated frame as its
+first frame: the clip's first frame was 5 (red), 7 (green) and 7 (blue) levels of 255 below it, and a chain of four such clips
+lost 14, 22 and 21. At 768x512, with a reference video too, it was 5 to 6, 7 to 9 and 5 to 10. The base model without the
+adapter (12 `euler` steps, CFG 1, the video VAE) was 1, 2 and 3 below the same keyframe, and the VAE alone, encoding 22 frames
+and decoding them, loses 1. So most of it comes with the adapter or its pixel head; whether ComfyUI-piFlow does the same hasn't
+been compared. The Long Video extension corrects it.
 
 Timings on this machine at 512x384, 22 frames, warm: the CLI makes clip after clip with `-n` and `--prompt-file`, and
 these are the clips after the first, against the earlier build run the same way:

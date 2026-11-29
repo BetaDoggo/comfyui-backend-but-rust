@@ -1,0 +1,40 @@
+<div class="longvideo-root" id="longvideo_root">
+    <div class="longvideo-toolbar">
+        <input type="text" id="longvideo_name" class="longvideo-name" maxlength="60" spellcheck="false" title="The project's name, and its folder in your outputs" aria-label="Project name" />
+        <button class="basic-button" id="longvideo_new" title="Start an empty project">New</button>
+        <button class="basic-button" id="longvideo_save" title="Download the project as a JSON file">Save project</button>
+        <button class="basic-button" id="longvideo_load" title="Open a saved project">Load project</button>
+        <input type="file" id="longvideo_load_file" accept=".json,application/json" style="display:none" />
+        <button class="basic-button" id="longvideo_run_all" title="Run every section in order, each as a new take, and join them">Run all</button>
+        <button class="basic-button" id="longvideo_run_remaining" title="Run the sections that haven't been run or are out of date, in order, and join them all">Run remaining</button>
+        <span class="longvideo-status" id="longvideo_status" role="status"></span>
+        <button class="basic-button longvideo-cog" id="longvideo_settings" title="Models and LoRAs" aria-label="Settings">&#9881;</button>
+    </div>
+    <div class="longvideo-body">
+        <div class="longvideo-timeline" id="longvideo_timeline"></div>
+        <div class="longvideo-outputs">
+            <div class="longvideo-outputs-title">Outputs</div>
+            <button class="basic-button" id="longvideo_join" title="Join the chosen takes of every section into a video">Join now</button>
+            <div class="longvideo-outputs-list" id="longvideo_outputs"></div>
+        </div>
+    </div>
+    <input type="file" id="longvideo_upload_file" accept="image/*,video/*" multiple style="display:none" />
+    <div class="longvideo-overlay" id="longvideo_settings_overlay" hidden>
+        <div class="longvideo-dialog" id="longvideo_settings_panel" role="dialog" aria-label="Project settings" tabindex="-1">
+            <div class="longvideo-dialog-title">Project settings</div>
+            <div id="longvideo_settings_body"></div>
+            <div class="longvideo-dialog-buttons">
+                <button class="basic-button" id="longvideo_settings_refresh">Refresh lists</button>
+                <button class="basic-button" id="longvideo_settings_close">Done</button>
+            </div>
+        </div>
+    </div>
+    <dialog class="longvideo-dialog longvideo-viewer" id="longvideo_viewer">
+        <video id="longvideo_viewer_video" controls loop></video>
+        <div class="longvideo-dialog-buttons">
+            <span class="longvideo-hint" id="longvideo_viewer_info"></span>
+            <a class="basic-button" id="longvideo_viewer_download" download>Download</a>
+            <button class="basic-button" id="longvideo_viewer_close">Close</button>
+        </div>
+    </dialog>
+</div>

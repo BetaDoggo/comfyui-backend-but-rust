@@ -384,6 +384,11 @@ impl Engine for MockEngine {
         // Preview at a small size with the right aspect ratio.
         let scale = 128.0 / px.width.max(px.height).max(1) as f64;
         let (pw, ph) = (((px.width as f64 * scale) as u32).max(8), ((px.height as f64 * scale) as u32).max(8));
+        for name in ["load_model", "load_text_encoder", "encode_prompt"] {
+            progress.stage(name, 0, 0);
+            std::thread::sleep(self.step_delay);
+        }
+        progress.stage("sample", 0, total);
         for step in 0..total {
             if progress.interrupted() {
                 return Err(EngineError::Interrupted);

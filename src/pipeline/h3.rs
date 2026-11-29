@@ -36,6 +36,31 @@ pub struct H3Video {
     pub vision: Vec<[PromptImage; 2]>,
     pub sampled: usize,
     pub latent: Option<Arc<VideoFrames>>,
+    /// Its soundtrack, presented before it as `<Audio {}>: `.
+    pub soundtrack: Option<Arc<H3Audio>>,
+}
+
+/// Reference audio as the audio VAE takes it: stereo samples at 32 kHz, the left channel's then the right's.
+#[derive(PartialEq)]
+pub struct H3Audio {
+    pub wave: Vec<f32>,
+}
+
+impl H3Audio {
+    /// Channels at `rate` Hz as `_encode_ref_audio` prepares them: resampled, the first two kept and mono in both.
+    pub fn new(channels: &[&[f32]], rate: u32) -> Result<Self> {
+        let (Some(left), right) = (channels.first(), channels.get(1).or(channels.first())) else { bail!("reference audio without channels") };
+        if left.is_empty() || rate == 0 || channels.iter().any(|c| c.len() != left.len()) {
+            bail!("reference audio without samples");
+        }
+        let left = h3vae::resample(left, rate, 32000);
+        let right = right.filter(|_| channels.len() > 1).map_or_else(|| left.clone(), |r| h3vae::resample(r, rate, 32000));
+        Ok(H3Audio { wave: [left, right].concat() })
+    }
+
+    fn seconds(&self) -> f64 {
+        self.wave.len() as f64 / 64000.0
+    }
 }
 
 /// What a positive conditioning entry is conditioned on besides its text.
@@ -47,10 +72,31 @@ pub struct H3Conds {
     pub pictures: Vec<H3Picture>,
     /// Reference videos, presented after the pictures as `<Video {}>: `.
     pub videos: Vec<H3Video>,
-    /// The VAE whose encoder makes the pictures' latents.
+    /// Reference audio, presented after the videos as `<Audio {}>: `, numbered on from their soundtracks.
+    pub audios: Vec<Arc<H3Audio>>,
+    /// The VAE whose encoder makes the pictures' and videos' latents.
     pub vae: Option<PathBuf>,
+    /// The audio VAE, whose encoder makes the soundtracks' and audio's. Without it they are only presented.
+    pub audio_vae: Option<PathBuf>,
     /// Keyframes: the pixel frame each anchors, and its latent `[24, 1, h, w]` at the clip's size.
     pub keyframes: Vec<(usize, Vec<f32>)>,
+}
+
+impl H3Conds {
+    /// Whether it packs anything beside its text: keyframes, or references with latents.
+    pub fn packs(&self) -> bool {
+        !self.keyframes.is_empty()
+            || self.pictures.iter().any(|p| p.latent.is_some())
+            || self.videos.iter().any(|v| v.latent.is_some())
+            || (self.audio_vae.is_some() && !self.audios.is_empty())
+    }
+}
+
+/// What a condition's latent is: latent frames, height and width of a picture or video, or the latents of audio.
+#[derive(Clone, Copy)]
+enum Packed {
+    Video(usize, usize, usize),
+    Audio(usize),
 }
 
 /// Reference latents kept between runs.
@@ -151,7 +197,7 @@ pub fn ref2va_video(frames: &[PromptImage], clip_frames: usize, vae: bool) -> Re
     }
     let vision = picked.chunks_exact(2).map(|p| [p[0].clone(), p[1].clone()]).collect();
     let latent = vae.then(|| Arc::new(VideoFrames { width: cw, height: ch, frames: n, rgb: resized.iter().flat_map(|f| f.rgb.iter().copied()).collect() }));
-    Ok(H3Video { vision, sampled, latent })
+    Ok(H3Video { vision, sampled, latent, soundtrack: None })
 }
 
 /// `<T.T seconds>` of a vision block of a video's `frames` frames at 2 fps: the mean of its two frames' times, the last
@@ -212,6 +258,8 @@ pub(super) struct H3 {
     ref_latents: Vec<((PathBuf, PromptImage), Arc<Vec<f32>>)>,
     /// Latest reference video latents by VAE and frames, most recent last.
     video_latents: Vec<((PathBuf, Arc<VideoFrames>), Arc<Vec<f32>>)>,
+    /// Latest reference audio latents by VAE and samples, most recent last.
+    audio_latents: Vec<((PathBuf, Arc<H3Audio>), Arc<Vec<f32>>)>,
     /// Latest encoded prompts with their length and per-token tags (1 text, 0 vision), most recent last.
     contexts: Vec<(H3Key, usize, DevBuf, Vec<u8>)>,
     /// The pixel head of the adapter's file, loaded by the first run that decodes with it.
@@ -325,21 +373,31 @@ pub fn h3_tokens(t: &tokenizer::Tokenizer, segments: &[(String, f32)]) -> Result
 }
 
 /// The ids and per-token factors of `pictures` pictures, each `label` with its number then its vision block, then of
-/// videos of `videos` frames at 2 fps, each `<Video k>: ` then each pair's time and vision block, before `segments`:
-/// `MiniMaxH3Tokenizer`'s presentation, which has no template.
-pub fn h3_presentation(t: &tokenizer::Tokenizer, label: &str, pictures: usize, videos: &[usize], segments: &[(String, f32)]) -> Result<(Vec<u32>, Vec<f32>)> {
+/// videos of `videos` frames at 2 fps, each `<Video k>: ` then each pair's time and vision block, after an `<Audio j>: `
+/// if it has a soundtrack, then of `audios` more `<Audio j>: `, before `segments`: `MiniMaxH3Tokenizer`'s presentation,
+/// which has no template.
+pub fn h3_presentation(t: &tokenizer::Tokenizer, label: &str, pictures: usize, videos: &[(usize, bool)], audios: usize, segments: &[(String, f32)])
+    -> Result<(Vec<u32>, Vec<f32>)> {
     let mut ids = Vec::new();
     let vision = [h3te::VISION_START, h3te::IMAGE_PAD, h3te::VISION_END];
     for i in 1..=pictures {
         ids.extend(t.encode(&label.replace("{}", &i.to_string()))?);
         ids.extend(vision);
     }
-    for (k, &frames) in videos.iter().enumerate() {
+    let mut sounds = 0;
+    for (k, &(frames, soundtrack)) in videos.iter().enumerate() {
+        if soundtrack {
+            sounds += 1;
+            ids.extend(t.encode(&format!("<Audio {sounds}>: "))?);
+        }
         ids.extend(t.encode(&format!("<Video {}>: ", k + 1))?);
         for b in 0..frames.div_ceil(2) {
             ids.extend(t.encode(&block_seconds(b, frames))?);
             ids.extend(vision);
         }
+    }
+    for j in 1..=audios {
+        ids.extend(t.encode(&format!("<Audio {}>: ", sounds + j))?);
     }
     let mut factors = vec![1.0; ids.len()];
     if ids.is_empty() {
@@ -382,14 +440,14 @@ impl H3 {
         Ok(out)
     }
 
-    /// The cache key of `prompt` with `pictures`, then the frame pairs of `videos`, before it.
-    fn key(&self, prompt: &Prompt, label: &str, pictures: &[PromptImage], videos: &[H3Video]) -> Result<H3Key> {
+    /// The cache key of `prompt` with the pictures, then the frame pairs of the videos, then the audio of `c` before it.
+    fn key(&self, prompt: &Prompt, c: &H3Conds) -> Result<H3Key> {
         let tok = self.tokenizer.as_ref().context("no H3 tokenizer")?;
-        let sampled: Vec<usize> = videos.iter().map(|v| v.sampled).collect();
-        let (ids, mut factors) = h3_presentation(tok, label, pictures.len(), &sampled, prompt.segments()?)?;
+        let sampled: Vec<(usize, bool)> = c.videos.iter().map(|v| (v.sampled, v.soundtrack.is_some())).collect();
+        let (ids, mut factors) = h3_presentation(tok, &c.label, c.pictures.len(), &sampled, c.audios.len(), prompt.segments()?)?;
         factors.iter_mut().for_each(|f| *f *= prompt.scale);
-        let mut blocks: Vec<Vec<PromptImage>> = pictures.iter().map(|p| vec![p.clone()]).collect();
-        blocks.extend(videos.iter().flat_map(|v| v.vision.iter().map(|p| p.to_vec())));
+        let mut blocks: Vec<Vec<PromptImage>> = c.pictures.iter().map(|p| vec![p.vision.clone()]).collect();
+        blocks.extend(c.videos.iter().flat_map(|v| v.vision.iter().map(|p| p.to_vec())));
         Ok((vec![(ids, factors)], blocks))
     }
 
@@ -443,10 +501,10 @@ impl H3 {
     }
 
     /// The sampler's latents of `pictures` through the encoder of `vae`, through the cache.
-    fn ref_latents(&mut self, vae: &Path, pictures: &[&PromptImage], st: &Stream) -> Result<Vec<Arc<Vec<f32>>>> {
+    fn ref_latents(&mut self, vae: &Path, pictures: &[&PromptImage], st: &Stream, stage: &mut dyn FnMut(H3Stage, usize, usize)) -> Result<Vec<Arc<Vec<f32>>>> {
         let mut out = Vec::with_capacity(pictures.len());
         let mut enc = None;
-        for &img in pictures {
+        for (i, &img) in pictures.iter().enumerate() {
             if touch(&mut self.ref_latents, |((p, k), _)| p == vae && k == img) {
                 out.push(self.ref_latents.last().unwrap().1.clone());
                 continue;
@@ -460,6 +518,7 @@ impl H3 {
                 }
                 enc = Some(h3vae::Encoder::load(vae, st)?);
             }
+            stage(H3Stage::EncodePictures, i, pictures.len());
             let t0 = Instant::now();
             let z = Arc::new(enc.as_ref().unwrap().encode(&img.rgb, img.height, img.width, st)?);
             eprintln!("reference picture {}x{} encoded in {:.0} ms", img.width, img.height, t0.elapsed().as_secs_f64() * 1e3);
@@ -470,10 +529,11 @@ impl H3 {
     }
 
     /// The sampler's latent of reference video `frames` through the encoder of `vae`, through the cache.
-    fn video_latent(&mut self, vae: &Path, frames: &Arc<VideoFrames>, st: &Stream) -> Result<Arc<Vec<f32>>> {
+    fn video_latent(&mut self, vae: &Path, frames: &Arc<VideoFrames>, st: &Stream, stage: &mut dyn FnMut(H3Stage, usize, usize)) -> Result<Arc<Vec<f32>>> {
         if touch(&mut self.video_latents, |((p, k), _)| p == vae && k == frames) {
             return Ok(self.video_latents.last().unwrap().1.clone());
         }
+        stage(H3Stage::EncodeVideo, 0, 0);
         // the diffusion model's blocks make room; it places them again when it samples
         if let Some(m) = &mut self.model {
             st.sync()?;
@@ -482,9 +542,28 @@ impl H3 {
         }
         let enc = h3vae::Encoder::load(vae, st)?;
         let t0 = Instant::now();
-        let z = Arc::new(enc.encode_video(&frames.rgb, frames.frames, frames.height, frames.width, st)?);
+        let z = Arc::new(enc.encode_video(&frames.rgb, frames.frames, frames.height, frames.width, st, &mut |i, n| stage(H3Stage::EncodeVideo, i, n))?);
         eprintln!("reference video of {} frames at {}x{} encoded in {:.0} ms", frames.frames, frames.width, frames.height, t0.elapsed().as_secs_f64() * 1e3);
         remember(&mut self.video_latents, ((vae.to_path_buf(), frames.clone()), z.clone()), REF_LATENTS);
+        Ok(z)
+    }
+
+    /// The sampler's latent `[32, 2, t]` of reference audio through the encoder of `vae`, through the cache.
+    fn audio_latent(&mut self, vae: &Path, audio: &Arc<H3Audio>, st: &Stream, stage: &mut dyn FnMut(H3Stage, usize, usize)) -> Result<Arc<Vec<f32>>> {
+        if touch(&mut self.audio_latents, |((p, k), _)| p == vae && k == audio) {
+            return Ok(self.audio_latents.last().unwrap().1.clone());
+        }
+        stage(H3Stage::EncodeAudio, 0, 0);
+        // the diffusion model's blocks make room; it places them again when it samples
+        if let Some(m) = &mut self.model {
+            st.sync()?;
+            m.dit.park()?;
+            cuda::trim_pool()?;
+        }
+        let t0 = Instant::now();
+        let z = Arc::new(h3vae::encode_audio(vae, &audio.wave, st)?.0);
+        eprintln!("reference audio of {:.2}s encoded in {:.0} ms", audio.seconds(), t0.elapsed().as_secs_f64() * 1e3);
+        remember(&mut self.audio_latents, ((vae.to_path_buf(), audio.clone()), z.clone()), REF_LATENTS);
         Ok(z)
     }
 }
@@ -496,6 +575,24 @@ impl super::Family {
             _ => None,
         }
     }
+}
+
+/// What [`Generator::sample_h3`] does, in order, where nothing is cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum H3Stage {
+    /// The prompts, with the pictures and videos they show the text encoder.
+    EncodePrompt,
+    /// The reference pictures, through the VAE.
+    EncodePictures,
+    /// The reference videos, through the VAE.
+    EncodeVideo,
+    /// The reference audio, through the audio VAE.
+    EncodeAudio,
+    /// The diffusion model's blocks go to VRAM.
+    Place,
+    Sample,
+    /// A DWD adapter's pixel head decodes the frames.
+    DecodePixels,
 }
 
 impl Generator {
@@ -559,7 +656,7 @@ impl Generator {
         self.enter(Kind::H3)?;
         let st = &self.env.st;
         let f = self.family.h3().context("MiniMax H3 not entered")?;
-        Ok(f.ref_latents(vae, &[img], st)?.remove(0).as_ref().clone())
+        Ok(f.ref_latents(vae, &[img], st, &mut |_, _, _| {})?.remove(0).as_ref().clone())
     }
 
     /// Decode the audio of a clip, [32, 2, t] latents to stereo samples.
@@ -574,8 +671,8 @@ impl Generator {
     }
 
     /// Decode the video of a clip. Without the diffusion model in VRAM, the decoder's layers stay
-    /// resident rather than crossing the bus once per tile.
-    pub fn decode_h3(&mut self, path: &Path, latent: &[f32], sh: h3::Shape, frames: usize) -> Result<h3vae::Clip> {
+    /// resident rather than crossing the bus once per tile. `progress` is told how many chunks are decoded, of how many.
+    pub fn decode_h3(&mut self, path: &Path, latent: &[f32], sh: h3::Shape, frames: usize, progress: &mut dyn FnMut(usize, usize)) -> Result<h3vae::Clip> {
         let t0 = Instant::now();
         self.park_h3()?;
         let parked = t0.elapsed().as_secs_f64();
@@ -589,7 +686,7 @@ impl Generator {
         let v = &mut f.vae.as_mut().unwrap().1;
         v.place(budget)?;
         let loaded = t0.elapsed().as_secs_f64();
-        let out = v.decode(&latent[..sh.video_len()], sh.t, sh.h, sh.w, frames, &env.st)?;
+        let out = v.decode(&latent[..sh.video_len()], sh.t, sh.h, sh.w, frames, &env.st, progress)?;
         env.st.sync()?;
         v.park()?;
         if std::env::var_os("PROFILE").is_some() {
@@ -604,8 +701,9 @@ impl Generator {
         self.family.h3().and_then(|f| f.dwd_pixels.take())
     }
 
-    /// Sample a clip; returns the pack of latents, video then audio.
-    pub fn sample_h3(&mut self, r: &H3Request, mut progress: impl FnMut(Step) -> bool, mut dump: Option<&mut Dump>) -> Result<(Vec<f32>, Stats)> {
+    /// Sample a clip; returns the pack of latents, video then audio. `stage` is told what it is about to do besides steps,
+    /// with how much of it is done, of how much (0 of 0 where that isn't counted).
+    pub fn sample_h3(&mut self, r: &H3Request, mut progress: impl FnMut(Step) -> bool, stage: &mut dyn FnMut(H3Stage, usize, usize), mut dump: Option<&mut Dump>) -> Result<(Vec<f32>, Stats)> {
         let t0 = Instant::now();
         let mut stats = Stats::default();
         let env = &self.env;
@@ -633,12 +731,11 @@ impl Generator {
             let what = format!("CFG {} or the {} sampler with a DWD adapter (it runs at CFG 1, without the negative prompt)", r.sampling.cfg, r.sampling.sampler);
             return Err(lora::Unsupported(what).into());
         }
-        let conditioned = |c: &H3Conds| !c.keyframes.is_empty() || c.pictures.iter().any(|p| p.latent.is_some()) || c.videos.iter().any(|v| v.latent.is_some());
-        if r.conds.iter().any(conditioned) && (windowed || r.sparse.as_ref().is_some_and(|sp| !sp.takes_conditions())) {
-            bail!("keyframes and reference pictures or videos with context windows or sparse attention");
+        if r.conds.iter().any(H3Conds::packs) && (windowed || r.sparse.as_ref().is_some_and(|sp| !sp.takes_conditions())) {
+            bail!("keyframes and references with context windows or sparse attention");
         }
-        if dit.is_image() && r.conds.iter().any(|c| !c.videos.is_empty()) {
-            bail!("reference videos on MiniMax-H3-Image");
+        if dit.is_image() && r.conds.iter().any(|c| !c.videos.is_empty() || !c.audios.is_empty()) {
+            bail!("reference videos and audio on MiniMax-H3-Image");
         }
         let several = r.positive.len() > 1 || r.sampling.uses_negative() && r.negative.len() > 1;
         if windowed && several && r.windows.as_ref().is_some_and(|w| w.split_conds) {
@@ -648,51 +745,68 @@ impl Generator {
         let none = H3Conds::default();
         let mut positive = Vec::with_capacity(r.positive.len());
         for (p, c) in r.positive.iter().zip(&r.conds) {
-            let vision: Vec<PromptImage> = c.pictures.iter().map(|p| p.vision.clone()).collect();
-            positive.push((f.key(&p.prompt, &c.label, &vision, &c.videos)?, c));
+            positive.push((f.key(&p.prompt, c)?, c));
         }
         let mut negative = Vec::new();
         if r.sampling.uses_negative() {
             for n in &r.negative {
-                negative.push((f.key(&n.prompt, "", &[], &[])?, &none));
+                negative.push((f.key(&n.prompt, &none)?, &none));
             }
         }
         let (units, map) = units(positive, negative);
         let Some(&main) = map[0].first() else { bail!("a positive prompt without conditioning entries") };
         let needed: Vec<&H3Key> = units.iter().map(|(k, _)| k).collect();
         for (u, (key, _)) in units.iter().enumerate() {
+            if !f.contexts.iter().any(|(k, ..)| k == key) {
+                stage(H3Stage::EncodePrompt, u, units.len());
+            }
             f.context(key, &needed, env.threads, st, if u == main { dump.as_deref_mut() } else { None })?;
         }
         // per unit: keyframes, then the references, as they pack, and their embedded rows
         let mut packs: Vec<(h3::Extra, Option<DevBuf>)> = Vec::with_capacity(units.len());
         for (u, (_, c)) in units.iter().enumerate() {
             let mut extra = h3::Extra::default();
-            let mut latents: Vec<(Arc<Vec<f32>>, usize, usize, usize)> = Vec::new();
+            // each with its latent frames, height and width, or the audio latents of sound
+            let mut latents: Vec<(Arc<Vec<f32>>, Packed)> = Vec::new();
             for (index, z) in &c.keyframes {
                 if z.len() != 24 * r.shape.h * r.shape.w {
                     bail!("a keyframe latent of {} values for a {}x{} clip", z.len(), r.shape.w * 16, r.shape.h * 16);
                 }
                 extra.keyframes.push((*index, 1));
-                latents.push((Arc::new(z.clone()), 1, r.shape.h, r.shape.w));
+                latents.push((Arc::new(z.clone()), Packed::Video(1, r.shape.h, r.shape.w)));
             }
             let to_encode: Vec<&PromptImage> = c.pictures.iter().filter_map(|p| p.latent.as_ref()).collect();
             if !to_encode.is_empty() {
                 let vae = c.vae.as_ref().context("reference pictures to encode without a VAE")?;
-                for (z, img) in f.ref_latents(vae, &to_encode, st)?.into_iter().zip(&to_encode) {
+                for (z, img) in f.ref_latents(vae, &to_encode, st, stage)?.into_iter().zip(&to_encode) {
                     extra.refs.push((img.height / 16, img.width / 16));
-                    latents.push((z, 1, img.height / 16, img.width / 16));
+                    latents.push((z, Packed::Video(1, img.height / 16, img.width / 16)));
                 }
             }
-            for v in c.videos.iter().filter_map(|v| v.latent.as_ref()) {
+            for v in &c.videos {
+                let Some(frames) = &v.latent else { continue };
                 let vae = c.vae.as_ref().context("reference videos to encode without a VAE")?;
-                let z = f.video_latent(vae, v, st)?;
-                let (h, w) = (v.height / 16, v.width / 16);
+                let mut audio_t = 0;
+                if let (Some(a), Some(vae)) = (&v.soundtrack, &c.audio_vae) {
+                    let z = f.audio_latent(vae, a, st, stage)?;
+                    audio_t = z.len() / 64;
+                    latents.push((z, Packed::Audio(audio_t)));
+                }
+                let z = f.video_latent(vae, frames, st, stage)?;
+                let (h, w) = (frames.height / 16, frames.width / 16);
                 let t = z.len() / (24 * h * w);
-                extra.videos.push((t, h, w));
-                latents.push((z, t, h, w));
+                extra.videos.push(h3::RefVideo { t, h, w, audio_t });
+                latents.push((z, Packed::Video(t, h, w)));
+            }
+            if let Some(vae) = &c.audio_vae {
+                for a in &c.audios {
+                    let z = f.audio_latent(vae, a, st, stage)?;
+                    extra.audios.push(z.len() / 64);
+                    latents.push((z.clone(), Packed::Audio(z.len() / 64)));
+                }
             }
             if let (true, Some(d)) = (u == main, dump.as_deref_mut()) {
-                for (i, (z, ..)) in latents.iter().skip(c.keyframes.len()).enumerate() {
+                for (i, (z, _)) in latents.iter().skip(c.keyframes.len()).enumerate() {
                     d.insert(format!("ref{i}"), ("F32".into(), vec![z.len()], f32_bytes(z).to_vec()));
                 }
             }
@@ -700,7 +814,10 @@ impl Generator {
             let rows = if extra.is_empty() {
                 None
             } else {
-                let views: Vec<(&[f32], usize, usize, usize)> = latents.iter().map(|(z, t, h, w)| (z.as_slice(), *t, *h, *w)).collect();
+                let views: Vec<h3::CondLatent> = latents.iter().map(|(z, p)| match *p {
+                    Packed::Video(t, h, w) => h3::CondLatent::Video { z, t, h, w },
+                    Packed::Audio(t) => h3::CondLatent::Audio { z, t },
+                }).collect();
                 Some(m.dit.cond_rows(&views, r.seed, st)?)
             };
             packs.push((extra, rows));
@@ -720,6 +837,7 @@ impl Generator {
             d.insert("ctx".into(), ("BF16".into(), vec![bytes / 2], v));
         }
         let m = f.model.as_mut().unwrap();
+        stage(H3Stage::Place, 0, 0);
         // what is left after the activations goes to the blocks, re-planned for this shape
         st.sync()?;
         cuda::trim_pool()?;
@@ -833,6 +951,7 @@ impl Generator {
             }
             Ok(())
         };
+        stage(H3Stage::Sample, 0, r.sampling.sigmas.len().saturating_sub(1));
         // the negative's entries are only read under guidance
         let pos_regions = regions(&r.positive);
         let neg_regions = if r.sampling.uses_negative() { regions(&r.negative) } else { PLAIN.to_vec() };
@@ -843,6 +962,7 @@ impl Generator {
                 features.download(0, &mut v, st)?;
                 d.insert("dwd_features".into(), ("BF16".into(), vec![v.len() / 2], v));
             }
+            stage(H3Stage::DecodePixels, 0, 0);
             // the pixel head runs with the blocks out of VRAM, as a decoder does
             let t1 = Instant::now();
             st.sync()?;
@@ -891,6 +1011,20 @@ mod tests {
         assert_eq!(block_seconds(1, 4), "<1.2 seconds>");
         assert_eq!(block_seconds(1, 3), "<1.0 seconds>");
         assert_eq!(block_seconds(0, 1), "<0.0 seconds>");
+    }
+
+    #[test]
+    fn references_are_presented_like_the_tokenizer() {
+        // MiniMaxH3Tokenizer on a picture, a soundtrack, a video of two frames and audio, its vision entries as IMAGE_PAD
+        let want = [
+            21604, 3826, 220, 16, 26818, 220, 151652, 151655, 151653, 65406, 220, 16, 26818, 220, 27, 10724, 220, 16, 26818, 220, 27, 15, 13, 17, 6486, 29, 151652, 151655, 151653, 65406,
+            220, 17, 26818, 220, 9534, 366, 14755, 220, 17, 29, 448, 366, 10724, 220, 16, 29,
+        ];
+        let t = tokenizer::Tokenizer::new().unwrap();
+        let prompt = [("continue <Audio 2> with <Video 1>".to_string(), 1.0)];
+        let (ids, factors) = h3_presentation(&t, "<Picture {}>: ", 1, &[(2, true)], 1, &prompt).unwrap();
+        assert_eq!(ids, want);
+        assert_eq!(factors.len(), ids.len());
     }
 
     #[test]

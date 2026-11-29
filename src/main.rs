@@ -8,6 +8,7 @@ use diffusion::families::{self, Defaults};
 use diffusion::{pipeline, st};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 
@@ -304,6 +305,13 @@ struct Args {
     /// MiniMax H3: a reference video (anything ffmpeg reads, taken at 24 fps), `<Video k>` in the prompt (repeatable)
     #[arg(long)]
     ref_video: Vec<PathBuf>,
+    /// MiniMax H3: pass each --ref-video's soundtrack with it, `<Audio j>` in the prompt
+    #[arg(long, requires = "ref_video")]
+    ref_video_sound: bool,
+    /// MiniMax H3: reference audio (anything ffmpeg reads), `<Audio j>` in the prompt, numbered after any soundtracks
+    /// (repeatable)
+    #[arg(long)]
+    ref_audio: Vec<PathBuf>,
     /// Krea 2: how reference latents are used, "index" or "index_timestep_zero"
     #[arg(long, default_value = "index")]
     ref_method: String,
@@ -926,15 +934,14 @@ fn run_h3_image(args: &Args, load: pipeline::LoadOptions, dit: PathBuf, te: Path
     let sampling = pipeline::Sampling::new(args.sampler.as_deref().unwrap_or(families::H3_IMAGE.sampler), &args.scheduler, ms, steps, args.cfg(), args.seed, (args.width / 16, args.height / 16))?;
     // MiniMaxH3ImageConditioning's edit pictures, through the image VAE
     let images = args.image.iter().map(|p| read_png(p)).collect::<Result<Vec<_>>>()?;
-    if !args.ref_video.is_empty() {
-        bail!("--ref-video on MiniMax-H3-Image");
+    if !args.ref_video.is_empty() || !args.ref_audio.is_empty() {
+        bail!("--ref-video and --ref-audio on MiniMax-H3-Image");
     }
     let conds = pipeline::H3Conds {
         label: "Picture {}: ".into(),
         pictures: pipeline::image_pictures(&images, true),
-        videos: Vec::new(),
         vae: Some(args.vae_of(&families::H3_IMAGE)),
-        keyframes: Vec::new(),
+        ..pipeline::H3Conds::default()
     };
     let prompts = args.prompts()?;
     for (i, prompt) in prompts.iter().enumerate() {
@@ -952,11 +959,11 @@ fn run_h3_image(args: &Args, load: pipeline::LoadOptions, dit: PathBuf, te: Path
         };
         let mut dump = pipeline::Dump::new();
         let t0 = Instant::now();
-        let (latent, _) = gen.sample_h3(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
+        let (latent, _) = gen.sample_h3(&r, |_| true, &mut |_, _, _| {}, args.dump.as_ref().map(|_| &mut dump))?;
         eprintln!("sampled in {:.2}s", t0.elapsed().as_secs_f64());
         dump.insert("samples".into(), ("F32".into(), vec![latent.len()], st::f32_bytes(&latent).to_vec()));
         let t1 = Instant::now();
-        let img = gen.decode_h3(&args.vae_of(&families::H3_IMAGE), &latent, shape, 1)?;
+        let img = gen.decode_h3(&args.vae_of(&families::H3_IMAGE), &latent, shape, 1, &mut |_, _| {})?;
         eprintln!("decoded in {:.2}s", t1.elapsed().as_secs_f64());
         let (h, w) = (img.h, img.w);
         let mut rgb = vec![0u8; h * w * 3];
@@ -1113,13 +1120,20 @@ fn run_h3(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     }
     let mut videos = Vec::new();
     for p in &args.ref_video {
-        videos.push(pipeline::ref2va_video(&read_video(p)?, frames, true)?);
+        let mut v = pipeline::ref2va_video(&read_video(p)?, frames, true)?;
+        if args.ref_video_sound {
+            v.soundtrack = Some(Arc::new(read_audio(p)?));
+        }
+        videos.push(v);
     }
+    let audios = args.ref_audio.iter().map(|p| Ok(Arc::new(read_audio(p)?))).collect::<Result<Vec<_>>>()?;
     let conds = pipeline::H3Conds {
         label: "<Picture {}>: ".into(),
         pictures: pipeline::ref2va_pictures(&images, (args.width, args.height), false, true),
         videos,
+        audios,
         vae: Some(vae),
+        audio_vae: Some(args.model(&None, families::H3_AUDIO_VAE)),
         keyframes,
     };
     // clips one after another, each prompt with seed, seed + 1, ..., with the models loaded once
@@ -1156,7 +1170,7 @@ fn run_h3(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
             };
             let mut dump = pipeline::Dump::new();
             let t0 = Instant::now();
-            let (latent, _) = gen.sample_h3(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
+            let (latent, _) = gen.sample_h3(&r, |_| true, &mut |_, _, _| {}, args.dump.as_ref().map(|_| &mut dump))?;
             eprintln!("sampled in {:.2}s", t0.elapsed().as_secs_f64());
             dump.insert("samples".into(), ("F32".into(), vec![latent.len()], st::f32_bytes(&latent).to_vec()));
             if let Some(d) = &args.dump {
@@ -1170,7 +1184,7 @@ fn run_h3(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
                     c
                 }
                 None => {
-                    let c = gen.decode_h3(&args.vae_of(fam), &latent, shape, frames)?;
+                    let c = gen.decode_h3(&args.vae_of(fam), &latent, shape, frames, &mut |_, _| {})?;
                     eprintln!("video decoded in {:.2}s", t1.elapsed().as_secs_f64());
                     c
                 }
@@ -1226,6 +1240,31 @@ fn read_video(path: &Path) -> Result<Vec<diffusion::vision::PromptImage>> {
     let frames: Vec<_> = out.stdout.chunks_exact(w * h * 3).map(|f| diffusion::vision::PromptImage { width: w, height: h, rgb: f.iter().map(|&v| v as f32 / 255.0).collect() }).collect();
     eprintln!("{}: {} frames of {w}x{h}", path.display(), frames.len());
     Ok(frames)
+}
+
+/// The sound of a file through ffmpeg, as it decodes it, for `--ref-audio`.
+fn read_audio(path: &Path) -> Result<pipeline::H3Audio> {
+    let probe = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate,channels", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .context("running ffprobe")?;
+    let found = String::from_utf8_lossy(&probe.stdout);
+    let (rate, channels) = found.trim().split_once(',').with_context(|| format!("{}: no sound", path.display()))?;
+    let (rate, channels): (u32, usize) = (rate.trim().parse()?, channels.trim().parse()?);
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-f", "f32le", "-"])
+        .output()
+        .context("running ffmpeg")?;
+    if !out.status.success() {
+        bail!("ffmpeg failed on {}", path.display());
+    }
+    let all: Vec<f32> = out.stdout.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let split: Vec<Vec<f32>> = (0..channels).map(|c| all.iter().skip(c).step_by(channels).copied().collect()).collect();
+    eprintln!("{}: {} samples at {rate} Hz, {channels} channels", path.display(), all.len() / channels.max(1));
+    pipeline::H3Audio::new(&split.iter().map(Vec::as_slice).collect::<Vec<_>>(), rate).with_context(|| path.display().to_string())
 }
 
 /// Encode with ffmpeg, which reads the frames from a pipe and the audio from a WAV next to the output.

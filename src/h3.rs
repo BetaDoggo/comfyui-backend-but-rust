@@ -32,6 +32,8 @@ const FRAME_RESCALE: f64 = 5.0 / 3.0;
 /// `VISUAL_COND_TIMESTEP`: keyframe and reference rows run at this time or later, and are mixed with this much of
 /// themselves and the rest noise
 const COND_T: f32 = 0.999;
+/// `AUDIO_COND_TIMESTEP`: reference audio rows run at this time, with no noise
+const AUDIO_COND_T: f32 = 1.0;
 pub(crate) const FRAME_PER_TOKEN: [usize; 5] = [1, 4, 4, 4, 4];
 const MODULES: [(&str, &str); 4] = [("qkv", "attn.qkv_proj"), ("o", "attn.out_proj"), ("up", "mlp.fc1"), ("d", "mlp.fc2")];
 
@@ -116,16 +118,43 @@ fn frame_grid(h: usize, w: usize) -> Vec<[f64; 2]> {
     ys.iter().flat_map(|y| xs.iter().map(move |x| [*y, *x])).collect()
 }
 
-/// What a prompt packs beside its text and the targets: keyframes, then reference pictures, as `PackedLayout` lays them
-/// out in [text | keyframes | references | audio | video].
+/// What a prompt packs beside its text and the targets: keyframes, then references, as `PackedLayout` lays them out in
+/// [text | keyframes | references | audio | video].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Extra {
     /// each keyframe's pixel frame in the clip and its latent frames, at the target's size
     pub keyframes: Vec<(usize, usize)>,
     /// each reference picture's latent height and width
     pub refs: Vec<(usize, usize)>,
-    /// each reference video's latent frames, height and width, packed after the pictures
-    pub videos: Vec<(usize, usize, usize)>,
+    /// each reference video, packed after the pictures
+    pub videos: Vec<RefVideo>,
+    /// each reference audio's latents, packed after the videos
+    pub audios: Vec<usize>,
+}
+
+/// A reference video's latent frames, height and width, and the audio latents of its soundtrack (0 without one), which
+/// pack before it at the same time.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RefVideo {
+    pub t: usize,
+    pub h: usize,
+    pub w: usize,
+    pub audio_t: usize,
+}
+
+impl RefVideo {
+    /// `_ref_t_span`: the time it takes, its soundtrack's if that is longer.
+    fn span(&self) -> f64 {
+        video_span(self.t).max(self.audio_t as f64)
+    }
+}
+
+/// A keyframe's or reference's latent, for [`Dit::cond_rows`].
+pub enum CondLatent<'a> {
+    /// `[24, t, h, w]`
+    Video { z: &'a [f32], t: usize, h: usize, w: usize },
+    /// `[32, 2, t]`
+    Audio { z: &'a [f32], t: usize },
 }
 
 /// `_ref_t_span` of a reference video of `t` latent frames: the time its frames take.
@@ -139,12 +168,33 @@ impl Extra {
         let frame = sh.h.div_ceil(2) * sh.w.div_ceil(2);
         self.keyframes.iter().map(|k| k.1 * frame).sum::<usize>()
             + self.refs.iter().map(|(h, w)| h.div_ceil(2) * w.div_ceil(2)).sum::<usize>()
-            + self.videos.iter().map(|(t, h, w)| t * h.div_ceil(2) * w.div_ceil(2)).sum::<usize>()
+            + self.videos.iter().map(|v| 2 * v.audio_t + v.t * v.h.div_ceil(2) * v.w.div_ceil(2)).sum::<usize>()
+            + self.audios.iter().map(|t| 2 * t).sum::<usize>()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keyframes.is_empty() && self.refs.is_empty() && self.videos.is_empty()
+        self.keyframes.is_empty() && self.refs.is_empty() && self.videos.is_empty() && self.audios.is_empty()
     }
+
+    /// Its rows in runs of one kind, as they pack: how many, and whether they are audio.
+    fn runs(&self, sh: &Shape) -> Vec<(usize, bool)> {
+        let frame = sh.h.div_ceil(2) * sh.w.div_ceil(2);
+        let pictures = self.keyframes.iter().map(|k| k.1 * frame).chain(self.refs.iter().map(|(h, w)| h.div_ceil(2) * w.div_ceil(2))).map(|n| (n, false));
+        let videos = self.videos.iter().flat_map(|v| [(2 * v.audio_t, true), (v.t * v.h.div_ceil(2) * v.w.div_ceil(2), false)]);
+        let mut runs: Vec<(usize, bool)> = Vec::new();
+        for (n, audio) in pictures.chain(videos).chain(self.audios.iter().map(|t| (2 * t, true))).filter(|r| r.0 > 0) {
+            match runs.last_mut() {
+                Some(last) if last.1 == audio => last.0 += n,
+                _ => runs.push((n, audio)),
+            }
+        }
+        runs
+    }
+}
+
+/// `_audio_grid`: `t` latents from `cursor` for each stereo channel, at the outer columns of `frame`'s grid.
+fn audio_rows(cursor: f64, t: usize, frame: &[[f64; 2]]) -> impl Iterator<Item = [f64; 3]> {
+    [frame[0][1], frame[frame.len() - 1][1]].into_iter().flat_map(move |w| (0..t).map(move |i| [cursor + i as f64, 0.0, w]))
 }
 
 /// `_video_t_grid`: the time of each of `n` latent frames from `origin`.
@@ -161,9 +211,11 @@ pub fn positions(text: usize, sh: &Shape, extra: &Extra) -> Vec<[f64; 3]> {
     let frame = frame_grid(sh.h, sh.w);
     let mut p = Vec::with_capacity(text + extra.rows(sh) + 2 * sh.audio_t + sh.video_rows());
     p.extend((0..text).map(|i| [i as f64, 0.0, 0.0]));
-    // a reference picture takes one time step ahead of the targets, a video the time of its frames
-    let videos = (text + extra.refs.len()) as f64;
-    let cursor = videos + extra.videos.iter().map(|v| video_span(v.0)).sum::<f64>();
+    // a reference picture takes one time step ahead of the targets, a video the time of its frames or its soundtrack,
+    // audio one step per latent
+    let mut origin = (text + extra.refs.len()) as f64;
+    let spans = extra.videos.iter().map(|v| v.span()).chain(extra.audios.iter().map(|&t| t as f64));
+    let cursor = spans.fold(origin, |c, s| c + s);
     for &(index, t) in &extra.keyframes {
         for at in frame_times(t, cursor + FRAME_RESCALE * index as f64) {
             p.extend(frame.iter().map(|[y, x]| [at, *y, *x]));
@@ -172,19 +224,20 @@ pub fn positions(text: usize, sh: &Shape, extra: &Extra) -> Vec<[f64; 3]> {
     for (i, &(h, w)) in extra.refs.iter().enumerate() {
         p.extend(frame_grid(h, w).iter().map(|[y, x]| [(text + i) as f64, *y, *x]));
     }
-    // each on its own grid, its frames from where the one before ends
-    let mut origin = videos;
-    for &(t, h, w) in &extra.videos {
-        let grid = frame_grid(h, w);
-        for at in frame_times(t, origin) {
+    // each on its own grid, its frames from where the one before ends, its soundtrack before them
+    for v in &extra.videos {
+        let grid = frame_grid(v.h, v.w);
+        p.extend(audio_rows(origin, v.audio_t, &grid));
+        for at in frame_times(v.t, origin) {
             p.extend(grid.iter().map(|[y, x]| [at, *y, *x]));
         }
-        origin += video_span(t);
+        origin += v.span();
     }
-    // the audio rows sit at the frame's outer columns
-    for w in [frame[0][1], frame[frame.len() - 1][1]] {
-        p.extend((0..sh.audio_t).map(|i| [cursor + i as f64, 0.0, w]));
+    for &t in &extra.audios {
+        p.extend(audio_rows(origin, t, &frame));
+        origin += t as f64;
     }
+    p.extend(audio_rows(cursor, sh.audio_t, &frame));
     for at in frame_times(sh.t, cursor) {
         p.extend(frame.iter().map(|[y, x]| [at, *y, *x]));
     }
@@ -206,6 +259,19 @@ fn patchify(v: &[f32], t: usize, h: usize, w: usize) -> Vec<f32> {
                         }
                     }
                 }
+            }
+        }
+    }
+    rows
+}
+
+/// Rows of audio latents `[32, 2, t]`, each channel's in turn, times `scale`: `pack_audio`.
+fn pack_audio(z: &[f32], t: usize, scale: f32) -> Vec<f32> {
+    let mut rows = vec![0f32; 2 * t * ACH];
+    for ch in 0..2 {
+        for i in 0..t {
+            for c in 0..ACH {
+                rows[(ch * t + i) * ACH + c] = z[(c * 2 + ch) * t + i] * scale;
             }
         }
     }
@@ -1127,25 +1193,46 @@ impl Dit {
         Ok(out)
     }
 
-    /// The embedded rows of keyframe and reference latents `[24, t, h, w]`, in the order they pack, bf16 `[rows, F]`:
-    /// `_cond_video_rows`, which mixes each latent's rows with noise from the sampler's `seed`, the same for every one.
-    pub fn cond_rows(&self, latents: &[(&[f32], usize, usize, usize)], seed: u64, st: &Stream) -> Result<DevBuf> {
-        let mut rows = Vec::new();
-        for &(v, t, h, w) in latents {
-            anyhow::ensure!(h % 2 == 0 && w % 2 == 0 && v.len() == VCH * t * h * w, "a condition latent of {t}x{h}x{w}");
-            let r = patchify(v, t, h, w);
-            let noise = crate::sampling::torch_randn(seed, r.len());
-            let (a, b) = (COND_T, (1.0 - COND_T as f64) as f32);
-            rows.extend(r.iter().zip(&noise).map(|(x, n)| a * x + b * n));
+    /// The embedded rows of keyframe and reference latents, in the order they pack, bf16 `[rows, F]`:
+    /// `_cond_video_rows`, which mixes each latent's rows with noise from the sampler's `seed`, the same for every one,
+    /// and `_cond_audio_rows`, which takes them as they are.
+    pub fn cond_rows(&self, latents: &[CondLatent], seed: u64, st: &Stream) -> Result<DevBuf> {
+        // runs of one kind
+        let mut runs: Vec<(bool, Vec<f32>)> = Vec::new();
+        for z in latents {
+            let (audio, rows) = match *z {
+                CondLatent::Video { z, t, h, w } => {
+                    anyhow::ensure!(h % 2 == 0 && w % 2 == 0 && z.len() == VCH * t * h * w, "a condition latent of {t}x{h}x{w}");
+                    let mut r = patchify(z, t, h, w);
+                    let noise = crate::sampling::torch_randn(seed, r.len());
+                    let (a, b) = (COND_T, (1.0 - COND_T as f64) as f32);
+                    r.iter_mut().zip(&noise).for_each(|(x, n)| *x = a * *x + b * n);
+                    (false, r)
+                }
+                CondLatent::Audio { z, t } => {
+                    anyhow::ensure!(!self.is_image() && z.len() == 2 * ACH * t, "an audio condition latent of {} values for {t} latents", z.len());
+                    (true, pack_audio(z, t, 1.0))
+                }
+            };
+            match runs.last_mut() {
+                Some(last) if last.0 == audio => last.1.extend(rows),
+                _ => runs.push((audio, rows)),
+            }
         }
-        let n = rows.len() / PATCH;
-        let up = DevBuf::alloc_async(rows.len() * 4, st)?;
-        up.upload(0, &f32_bytes(&rows), st)?;
-        let f = DevBuf::alloc_async(n * F * 4, st)?;
-        k!(gpu_gemm(up.ptr(), PATCH as i64, self.g("vid_w"), PATCH as i64, f.ptr(), F as i64, self.g("vid_b"), n as i64, F as i64, PATCH as i64, 1, DT_F32, DT_F32, 1.0, 0.0,
-            s(st)))?;
+        let width = |audio: bool| if audio { ACH } else { PATCH };
+        let n: usize = runs.iter().map(|(a, r)| r.len() / width(*a)).sum();
         let out = DevBuf::alloc_async(n * F * 2, st)?;
-        k!(gpu_f32_to_bf16(f.ptr(), out.ptr(), (n * F) as i64, s(st)))?;
+        let mut at = 0;
+        for (audio, rows) in &runs {
+            let (k, w, b) = if *audio { (ACH, "aud_w", "aud_b") } else { (PATCH, "vid_w", "vid_b") };
+            let m = rows.len() / k;
+            let up = DevBuf::alloc_async(rows.len() * 4, st)?;
+            up.upload(0, &f32_bytes(rows), st)?;
+            let f = DevBuf::alloc_async(m * F * 4, st)?;
+            k!(gpu_gemm(up.ptr(), k as i64, self.g(w), k as i64, f.ptr(), F as i64, self.g(b), m as i64, F as i64, k as i64, 1, DT_F32, DT_F32, 1.0, 0.0, s(st)))?;
+            k!(gpu_f32_to_bf16(f.ptr(), off(out.ptr(), at * F * 2), (m * F) as i64, s(st)))?;
+            at += m;
+        }
         st.sync()?;
         Ok(out)
     }
@@ -1299,16 +1386,9 @@ impl Dit {
         let rows = patchify(vx, sh.t, sh.h, sh.w);
         let nc = pack.cond.map_or(0, |(_, e)| e.rows(sh));
         if nc > 0 && self.sparse.as_ref().is_some_and(|sp| !sp.takes_conditions()) {
-            bail!("keyframes and reference pictures with sparse attention");
+            bail!("keyframes and references with sparse attention");
         }
-        let mut arows = vec![0f32; ar * ACH];
-        for ch in 0..2 {
-            for t in 0..sh.audio_t {
-                for c in 0..ACH {
-                    arows[(ch * sh.audio_t + t) * ACH + c] = ax[((c * 2 + ch) * sh.audio_t) + t] * carry;
-                }
-            }
-        }
+        let arows = pack_audio(ax, sh.audio_t, carry);
 
         self.prof.host("unpack", t0);
         // the audio rows start at a0, the video's at al
@@ -1316,8 +1396,10 @@ impl Dit {
         let (al, l) = (a0 + ar, a0 + ar + vr);
         let fi = F as i64;
         let (t_v, t_a) = (1.0 - sigma_v, 1.0 - sigma_a);
-        // time rows: video, audio, and the conditions'
-        let curve: Vec<f32> = match &mut self.hyper {
+        // time rows: video, audio, the visual conditions' and, where there are any, the audio conditions'
+        let runs = pack.cond.map_or_else(Vec::new, |(_, e)| e.runs(sh));
+        let audio_cond = runs.iter().any(|r| r.1);
+        let mut curve: Vec<f32> = match &mut self.hyper {
             None => [self.curve(t_v), self.curve(t_a), self.curve(t_v.max(COND_T))].concat(),
             // text follows video; audio's endpoint is on its own schedule, as its time is
             // keyframe and reference rows have no endpoint of their own: HyperFlow's node looks their time up among the
@@ -1329,6 +1411,14 @@ impl Dit {
                 [h.adaln_input(t_v, r_v), h.adaln_input(t_a, 1.0 - audio_sigma(next, self.shifts)), h.adaln_input(t_c, r_c)].concat()
             }
         };
+        if audio_cond {
+            let t_c = t_a.max(AUDIO_COND_T);
+            let row = match &mut self.hyper {
+                None => self.curve(t_c).to_vec(),
+                Some(h) => h.adaln_input(t_c, t_c),
+            };
+            curve.extend(row);
+        }
         let td = self.tdim;
         let trows = curve.len() / td;
         let cd = DevBuf::alloc_async(curve.len() * 4, st)?;
@@ -1381,7 +1471,12 @@ impl Dit {
             segs.push((i, run, 0, tag as usize));
             i += run;
         }
-        segs.extend([(text, nc, 2, 0), (a0, ar, 1, 2), (al, vr, 0, 0)].into_iter().filter(|s| s.1 > 0));
+        let mut at = text;
+        for &(n, audio) in &runs {
+            segs.push(if audio { (at, n, 3, 2) } else { (at, n, 2, 0) });
+            at += n;
+        }
+        segs.extend([(a0, ar, 1, 2), (al, vr, 0, 0)].into_iter().filter(|s| s.1 > 0));
         // each row's first modulation vector in `modb`, for the residual GEMMs that run every segment at once
         let sel: Vec<i32> = segs.iter().flat_map(|seg| std::iter::repeat_n(((seg.2 * 3 + seg.3) * 6) as i32, seg.1)).collect();
         anyhow::ensure!(sel.len() == l, "segments of {} rows for {l} tokens", sel.len());
@@ -1691,7 +1786,7 @@ mod tests {
     fn conditions_pack_between_text_and_targets() {
         // PackedLayout(3, 2, 4, 4, 0, keyframes=[frame 4, one latent], refs=[an image of 2 x 6 latents])
         let sh = Shape { t: 2, h: 4, w: 4, audio_t: 0 };
-        let extra = Extra { keyframes: vec![(4, 1)], refs: vec![(2, 6)], videos: Vec::new() };
+        let extra = Extra { keyframes: vec![(4, 1)], refs: vec![(2, 6)], ..Extra::default() };
         let p = positions(3, &sh, &extra);
         assert_eq!(extra.rows(&sh), 4 + 3);
         assert_eq!(p.len(), 3 + 7 + 8);
@@ -1711,7 +1806,7 @@ mod tests {
     fn reference_videos_take_their_frames_time() {
         // PackedLayout(3, 2, 4, 4, 0, refs=[an image of 2 x 2 latents, a video of 2 latent frames of 2 x 2])
         let sh = Shape { t: 2, h: 4, w: 4, audio_t: 0 };
-        let extra = Extra { keyframes: Vec::new(), refs: vec![(2, 2)], videos: vec![(2, 2, 2)] };
+        let extra = Extra { refs: vec![(2, 2)], videos: vec![RefVideo { t: 2, h: 2, w: 2, audio_t: 0 }], ..Extra::default() };
         let p = positions(3, &sh, &extra);
         assert_eq!(extra.rows(&sh), 1 + 2);
         assert_eq!(p.len(), 3 + 3 + 8);
@@ -1721,5 +1816,32 @@ mod tests {
         assert!((p[5][0] - (4.0 + 5.0 / 3.0)).abs() < 1e-12);
         // the targets after its 1 + 4 + ... frames: 5/3 + 20/3
         assert!((p[6][0] - (4.0 + 25.0 / 3.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn reference_audio_follows_the_packed_layout() {
+        // PackedLayout(3, 2, 4, 4, 2, refs=[an image of 2 x 2 latents, a video of 2 latent frames of 2 x 4 with 10 audio
+        // latents, audio of 3 latents])
+        let sh = Shape { t: 2, h: 4, w: 4, audio_t: 2 };
+        let video = RefVideo { t: 2, h: 2, w: 4, audio_t: 10 };
+        let extra = Extra { refs: vec![(2, 2)], videos: vec![video], audios: vec![3], ..Extra::default() };
+        assert_eq!(extra.rows(&sh), 1 + 20 + 2 * 2 + 6);
+        assert_eq!(extra.runs(&sh), [(1, false), (20, true), (4, false), (6, true)]);
+        let p = positions(3, &sh, &extra);
+        assert_eq!(p.len(), 3 + 31 + 4 + 8);
+        // the soundtrack from the picture's end, at the outer columns of the video's own grid
+        let w = 4.0 / 8f64.sqrt();
+        let (low, high) = ((1.0 - w) / 2.0 * 32.0, (1.0 - w) / 2.0 * 32.0 + w / 2.0 * 32.0);
+        assert!(p[4][0] == 4.0 && p[4][1] == 0.0 && (p[4][2] - low).abs() < 1e-9, "{:?}", p[4]);
+        assert!(p[14][0] == 4.0 && (p[14][2] - high).abs() < 1e-9 && p[23][0] == 13.0, "{:?}", p[14]);
+        // its frames from the same time
+        assert_eq!(p[24][0], 4.0);
+        // the audio after the soundtrack, which is longer than the frames' 25/3, at the target's outer columns
+        assert_eq!((p[28], p[31], p[33]), ([14.0, 0.0, 0.0], [14.0, 0.0, 16.0], [16.0, 0.0, 16.0]));
+        // the targets after its 3 latents
+        assert_eq!((p[34], p[36], p[38][0]), ([17.0, 0.0, 0.0], [17.0, 0.0, 16.0], 17.0));
+        // a soundtrack shorter than the frames leaves the frames' time
+        let extra = Extra { videos: vec![RefVideo { audio_t: 2, ..video }], ..Extra::default() };
+        assert!((positions(3, &sh, &extra)[3 + 4 + 4][0] - (3.0 + 25.0 / 3.0)).abs() < 1e-12);
     }
 }

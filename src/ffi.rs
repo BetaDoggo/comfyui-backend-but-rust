@@ -158,7 +158,8 @@ extern "C" {
     pub fn gpu_nvfp4_gemm(a: P, lda: i64, m: i32, k: i32, q: *const P, sc: *const P, pre: *const P, scale2: *const f32, n: *const i32, count: i32, out: PM, ldd: i64,
         beta: f32, ws: PM, ws_bytes: i64, s: PM) -> i32;
     pub fn gpu_rope_bf16(x: PM, stride: i64, hs: i64, w: P, eps: f32, rope: P, l: i32, h: i32, d: i32, pairs: i32, s: PM) -> i32;
-    pub fn gpu_conv1d(x: P, w: P, bias: P, out: PM, b: i32, ci: i32, co: i32, t: i32, k: i32, dil: i32, pad: i32, s: PM) -> i32;
+    pub fn gpu_conv1d(x: P, w: P, bias: P, out: PM, b: i32, ci: i32, co: i32, t: i32, k: i32, stride: i32, dil: i32, pad: i32, s: PM) -> i32;
+    pub fn gpu_snake(x: PM, alpha: P, b: i32, c: i32, t: i32, s: PM) -> i32;
     pub fn gpu_conv_t1d(x: P, w: P, bias: P, out: PM, b: i32, ci: i32, co: i32, t: i32, k: i32, u: i32, pad: i32, s: PM) -> i32;
     pub fn gpu_aa_snake(x: PM, alpha: P, beta: P, up: P, down: P, tmp: PM, b: i32, c: i32, t: i32, s: PM) -> i32;
     pub fn gpu_group_norm(x: P, out: PM, w: P, b: P, stats: PM, p: i64, c: i32, groups: i32, eps: f32, silu: i32, s: PM) -> i32;

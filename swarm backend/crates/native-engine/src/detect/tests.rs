@@ -229,10 +229,13 @@ fn unsupported_models_are_refused() {
             assert!(m.contains("as published"), "{m}");
         }
     }
-    let path = files.0.join("broken.safetensors");
-    std::fs::write(&path, b"short").unwrap();
-    let m = refusal(&model_file("broken", path));
-    assert!(m.contains("not a readable safetensors file"), "{m}");
+    // the first 8 bytes of any other file are a header length far past its end
+    for bytes in ["short", "not a safetensors file"] {
+        let path = files.0.join("broken.safetensors");
+        std::fs::write(&path, bytes).unwrap();
+        let m = refusal(&model_file("broken", path));
+        assert!(m.contains("not a readable safetensors file"), "{m}");
+    }
 }
 
 #[test]

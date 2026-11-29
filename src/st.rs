@@ -108,19 +108,31 @@ impl Drop for SafeTensors {
     }
 }
 
+/// The length of a safetensors file's header, from the file's first 8 bytes and its size. A file that can't hold it, or a
+/// header past safetensors' own limit, is an error, so nothing allocates or reads by a damaged length.
+pub fn header_len(first: [u8; 8], file_len: u64) -> Result<usize> {
+    const MAX: u64 = 100_000_000;
+    let n = u64::from_le_bytes(first);
+    if n > MAX || n > file_len.saturating_sub(8) {
+        bail!("a header of {n} bytes in a file of {file_len}: damaged, or not a safetensors file");
+    }
+    Ok(n as usize)
+}
+
 impl SafeTensors {
     /// One safetensors file.
     pub fn open(path: &Path) -> Result<Self> {
         let mut st = SafeTensors { mmaps: Vec::new(), tensors: HashMap::new(), metadata: HashMap::new(), pinned: Default::default() };
-        st.add_file(path)?;
+        st.add_file(path).with_context(|| format!("reading {}", path.display()))?;
         Ok(st)
     }
 
     fn add_file(&mut self, path: &Path) -> Result<()> {
-        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let file = File::open(path)?;
         let mmap = unsafe { memmap2::Mmap::map(&file)? };
         let fi = self.mmaps.len();
-        let n = u64::from_le_bytes(mmap[..8].try_into().unwrap()) as usize;
+        let first = mmap.first_chunk::<8>().context("too short for a safetensors file")?;
+        let n = header_len(*first, mmap.len() as u64)?;
         let header: serde_json::Value = serde_json::from_slice(&mmap[8..8 + n])?;
         let base = 8 + n;
         for (k, v) in header.as_object().ok_or_else(|| anyhow!("bad header"))? {
@@ -143,9 +155,15 @@ impl SafeTensors {
                 "I64" => Dt::I64,
                 d => bail!("unsupported dtype {d} for {k}"),
             };
-            let shape = v["shape"].as_array().unwrap().iter().map(|x| x.as_u64().unwrap() as usize).collect();
-            let off = v["data_offsets"].as_array().unwrap();
-            let (a, b) = (off[0].as_u64().unwrap() as usize, off[1].as_u64().unwrap() as usize);
+            let list = |key: &str| -> Option<Vec<usize>> { v[key].as_array()?.iter().map(|x| Some(x.as_u64()? as usize)).collect() };
+            let shape = list("shape").with_context(|| format!("no shape for {k}"))?;
+            let Some(&[a, b]) = list("data_offsets").as_deref() else { bail!("no data offsets for {k}") };
+            if a > b {
+                bail!("data offsets {a} to {b} for {k}");
+            }
+            if b > mmap.len() - base {
+                bail!("{k} ends {} bytes past the end of the file, which is cut short (an unfinished download?)", b - (mmap.len() - base));
+            }
             self.tensors.insert(k.clone(), TensorInfo { dtype, shape, file: fi, start: base + a, len: b - a });
         }
         self.mmaps.push(mmap);
@@ -328,6 +346,49 @@ pub fn f16_bytes(v: &[f32]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// The error of opening a file of these bytes.
+    fn refusal(test: &str, bytes: &[u8]) -> String {
+        let path = std::env::temp_dir().join(format!("st_{test}_{}.safetensors", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let e = SafeTensors::open(&path).err().map(|e| format!("{e:#}"));
+        std::fs::remove_file(&path).unwrap();
+        e.unwrap_or_else(|| panic!("{test} opened"))
+    }
+
+    /// A file with one tensor `x` of this header entry, and `data` bytes after the header.
+    fn file(entry: &str, data: usize) -> Vec<u8> {
+        let h = format!(r#"{{"x": {entry}}}"#);
+        [(h.len() as u64).to_le_bytes().as_slice(), h.as_bytes(), &vec![0; data]].concat()
+    }
+
+    #[test]
+    fn damaged_files_are_errors() {
+        assert!(refusal("text", b"not a safetensors file").contains("damaged"));
+        assert!(refusal("short", b"abc").contains("too short"));
+        let mut huge = vec![0u8; 64];
+        huge[..8].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(refusal("huge", &huge).contains("damaged"));
+        let whole = file(r#"{"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}"#, 16);
+        assert!(refusal("header", &whole[..20]).contains("damaged"));
+        let m = refusal("cut", &whole[..whole.len() - 6]);
+        assert!(m.contains("x ends 6 bytes past the end") && m.contains("st_cut"), "{m}");
+        assert!(refusal("no_shape", &file(r#"{"dtype": "F32", "data_offsets": [0, 0]}"#, 0)).contains("no shape"));
+        assert!(refusal("no_offsets", &file(r#"{"dtype": "F32", "shape": [], "data_offsets": [0]}"#, 0)).contains("no data offsets"));
+        assert!(refusal("backwards", &file(r#"{"dtype": "F32", "shape": [], "data_offsets": [8, 4]}"#, 16)).contains("8 to 4"));
+    }
+
+    #[test]
+    fn a_whole_file_opens() {
+        let path = std::env::temp_dir().join(format!("st_whole_{}.safetensors", std::process::id()));
+        std::fs::write(&path, file(r#"{"dtype": "F32", "shape": [2, 2], "data_offsets": [0, 16]}"#, 16)).unwrap();
+        let st = SafeTensors::open(&path).unwrap();
+        assert_eq!((st.info("x").unwrap().shape.as_slice(), st.bytes("x").unwrap().len()), ([2, 2].as_slice(), 16));
+        drop(st);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn a_reader_thread_gets_very_low_io_priority() {
         std::thread::spawn(|| {

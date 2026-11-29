@@ -88,7 +88,7 @@ pub(crate) fn read_header(path: &Path) -> anyhow::Result<Arc<serde_json::Value>>
     }
     let mut n = [0u8; 8];
     f.read_exact(&mut n)?;
-    let mut h = vec![0u8; u64::from_le_bytes(n) as usize];
+    let mut h = vec![0u8; diffusion::st::header_len(n, meta.len())?];
     f.read_exact(&mut h)?;
     let h = Arc::new(serde_json::from_slice(&h)?);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());

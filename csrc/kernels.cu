@@ -34,6 +34,7 @@ struct QuantParams {
     int rotate;
     float* out_f;        // if set: write the (rotated) fp32 row here instead of quantizing
     const float* norm_b; // LN_AFFINE bias
+    const int* idx;      // PLAIN, quantizing: the row of x each output row reads; null = in order
 };
 
 // One normalized element after the prologue's norm, for the LayerNorm variants.
@@ -82,7 +83,7 @@ __global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p) {
     const int ngroups = K >> 8;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarps = blockDim.x >> 5;
     const int64_t m = blockIdx.x;
-    const T* x = (const T*)p.x + m * p.x_stride;
+    const T* x = (const T*)p.x + (PRO == PRO_PLAIN && p.idx ? (int64_t)p.idx[m] : m) * p.x_stride;
     float v[G][8];
 
     // prologue -> v
@@ -295,6 +296,13 @@ GPU_API int gpu_quant_rows(int dtype, int prologue, const void* x, int64_t x_str
     if (dtype == DT_F32) { QDISPATCH(float) }
 #undef QDISPATCH
     return -4;
+}
+
+// gpu_quant_rows with PRO_PLAIN of the bf16 rows x[idx[m]].
+GPU_API int gpu_quant_rows_indexed(const void* x, int64_t x_stride, const int* idx, int8_t* q, float* scales, int M, int K, void* stream) {
+    if ((K % 256) != 0) return -1;
+    QuantParams p{x, x_stride, nullptr, 0, 0, nullptr, 0.f, nullptr, nullptr, q, scales, K, 1, nullptr, nullptr, idx};
+    return launch_quant<bf16, PRO_PLAIN>(p, M, (cudaStream_t)stream);
 }
 
 // gpu_quant_rows with a LayerNorm bias, for PRO_LN_AFFINE.

@@ -12,12 +12,11 @@
 //! attention for the global rows, as ComfyUI does.
 
 use crate::cuda::{DevBuf, Event, PinnedBuf, Stream};
-use crate::ffi::{k, null, off, s, DT_BF16, PM, PRO_LN_AFFINE, PRO_PLAIN, PRO_RMS, PRO_SWIGLU};
+use crate::ffi::{k, null, off, s, DT_BF16, PM, PRO_LN_AFFINE, PRO_RMS, PRO_SWIGLU};
 use crate::h3vae::Clip;
 use crate::offload::{plan, Layout, Plan, WeightSet};
 use crate::st::{f32_bytes, SafeTensors};
 use anyhow::{bail, ensure, Result};
-use half::slice::HalfFloatSliceExt;
 use half::{bf16, f16};
 use std::sync::Arc;
 
@@ -40,7 +39,7 @@ const BLOCK: usize = 5;
 const TIME_SHIFT: usize = 2;
 /// Rope pairs per head: 8 frequencies on each of (t, y, x).
 const PAIRS: usize = 24;
-/// Windows gathered for one attention call.
+/// Windows of one attention call.
 const MAX_WINDOWS: usize = 32;
 /// Rows each norm, quantization and GEMM runs at once, for the size of their buffers.
 const CHUNK_ROWS: usize = 16384;
@@ -83,9 +82,9 @@ pub fn activation_bytes((t, th, tw): (usize, usize, usize)) -> usize {
     let block = BLOCK * hw + S;
     let chunk = n.clamp(1, CHUNK_ROWS);
     let window = (BLOCK + 1) * WINDOW * WINDOW + 2 * S;
-    // q, k and v, the residual stream and the attention output; a chunk's MLP; a block's pixels; one batch of gathered
-    // windows
-    n * (QKV + 2 * D) * 2 + chunk * (FF + 4 + 4 * FF) + block * 3 * PATCH_T * PATCH * PATCH * 2 + MAX_WINDOWS * window * (QKV + D) * 2 + (256 << 20)
+    // q, k and v, the residual stream and the attention output; a chunk's MLP; a block's pixels; one batch of windows'
+    // int8 q, k and v
+    n * (QKV + 2 * D) * 2 + chunk * (FF + 4 + 4 * FF) + block * 3 * PATCH_T * PATCH * PATCH * 2 + MAX_WINDOWS * window * QKV + (256 << 20)
 }
 
 /// `[lo, hi)` of the windows along one axis of `n`, shifted by `shift`, clipped to `[0, n)`.
@@ -101,7 +100,6 @@ struct Batch {
     lq: usize,
     lk: usize,
     n: usize,
-    q: DevBuf,
     k: DevBuf,
 }
 
@@ -114,7 +112,14 @@ struct Geometry {
     /// rope tables of the plain and the shifted layers, a row of `PAIRS` (cos, sin) per row
     rope: [DevBuf; 2],
     windows: [Vec<Batch>; 2],
+    /// where the attention output of each row is, for the plain and the shifted layers: window after window, then the
+    /// blocks' global rows
+    out_rows: [DevBuf; 2],
 }
+
+/// One kind of layer's rope row of each row (in [`geometry`]'s table), window batches (their (query, key) rows per window,
+/// every window's query rows and key rows) and, for each row, where its attention output is.
+type Kind = (Vec<i32>, Vec<((usize, usize), Vec<i32>, Vec<i32>)>, Vec<i32>);
 
 fn geometry((t, h, w): (usize, usize, usize), st: &Stream) -> Result<Geometry> {
     let hw = h * w;
@@ -125,42 +130,42 @@ fn geometry((t, h, w): (usize, usize, usize), st: &Stream) -> Result<Geometry> {
     let row = |f: usize, y: usize, x: usize| starts[f / BLOCK] + (f % BLOCK) * hw + y * w + x;
     let globals = |b: usize| (starts[b + 1] - S..starts[b + 1]).map(|r| r as i32);
     let inv: Vec<f32> = (0..8).map(|i| 1.0 / 100f32.powf(i as f32 * 0.125)).collect();
-    let mut rope = Vec::new();
-    let mut windows = Vec::new();
-    for (sp, stt) in [(0, 0), (WINDOW / 2, TIME_SHIFT)] {
-        // window-local ids in [-1, 1], in the activations' bf16; the global rows keep 0, no rotation
-        let id = |i: usize, o: usize, m: usize| bf16::from_f32((((i + o) % m) as f32 + 0.5) / m as f32 * 2.0 - 1.0).to_f32();
-        // an axis's 8 (cos, sin) pairs depend on its window-local position alone: `m` of them per axis
-        let axis = |o: usize, m: usize| -> Vec<[f32; 16]> {
-            (0..m)
-                .map(|i| {
-                    let v = id(i, o, m);
-                    let mut p = [0f32; 16];
-                    for (j, fr) in inv.iter().enumerate() {
-                        let ang = 2.0 * std::f32::consts::PI * v * fr;
-                        p[j * 2] = bf16::from_f32(ang.cos()).to_f32();
-                        p[j * 2 + 1] = bf16::from_f32(ang.sin()).to_f32();
-                    }
-                    p
-                })
-                .collect()
-        };
-        let (at, ay, ax) = (axis(stt, BLOCK), axis(sp, WINDOW), axis(sp, WINDOW));
-        let mut table = vec![0f32; n * PAIRS * 2];
-        for r in table.chunks_exact_mut(2) {
-            r[0] = 1.0;
+    // window-local ids in [-1, 1], in the activations' bf16; the global rows keep 0, no rotation. A row's rope is its
+    // window-local (t, y, x) alone, so the table has a row for each of those and the global rows' at the end, and the GPU
+    // lays the rows out.
+    let axis = |m: usize| -> Vec<[f32; 16]> {
+        (0..m)
+            .map(|i| {
+                let v = bf16::from_f32((i as f32 + 0.5) / m as f32 * 2.0 - 1.0).to_f32();
+                let mut p = [0f32; 16];
+                for (j, fr) in inv.iter().enumerate() {
+                    let ang = 2.0 * std::f32::consts::PI * v * fr;
+                    p[j * 2] = bf16::from_f32(ang.cos()).to_f32();
+                    p[j * 2 + 1] = bf16::from_f32(ang.sin()).to_f32();
+                }
+                p
+            })
+            .collect()
+    };
+    let (at, axy) = (axis(BLOCK), axis(WINDOW));
+    let mut table: Vec<f32> = Vec::with_capacity((BLOCK * WINDOW * WINDOW + 1) * PAIRS * 2);
+    for tt in &at {
+        for ty in &axy {
+            for tx in &axy {
+                table.extend(tt.iter().chain(ty).chain(tx));
+            }
         }
+    }
+    table.extend([1f32, 0.0].repeat(PAIRS));
+    let kind = |(sp, stt): (usize, usize)| -> Kind {
+        let mut ropes = vec![(BLOCK * WINDOW * WINDOW) as i32; n];
         for f in 0..t {
             for y in 0..h {
                 for x in 0..w {
-                    let dst = &mut table[row(f, y, x) * PAIRS * 2..][..PAIRS * 2];
-                    dst[..16].copy_from_slice(&at[f % BLOCK]);
-                    dst[16..32].copy_from_slice(&ay[y % WINDOW]);
-                    dst[32..].copy_from_slice(&ax[x % WINDOW]);
+                    ropes[row(f, y, x)] = (((f + stt) % BLOCK * WINDOW + (y + sp) % WINDOW) * WINDOW + (x + sp) % WINDOW) as i32;
                 }
             }
         }
-        rope.push(table);
         // every window, keyed by its query and key counts
         let mut groups: Vec<((usize, usize), Vec<i32>, Vec<i32>)> = Vec::new();
         for (t0, t1) in spans(t, stt, BLOCK) {
@@ -184,28 +189,32 @@ fn geometry((t, h, w): (usize, usize, usize), st: &Stream) -> Result<Geometry> {
                 }
             }
         }
-        windows.push(groups);
-    }
+        let mut out_rows = vec![0i32; n];
+        for (j, &r) in groups.iter().flat_map(|g| &g.1).enumerate() {
+            out_rows[r as usize] = j as i32;
+        }
+        for (j, r) in (0..nb).flat_map(&globals).enumerate() {
+            out_rows[r as usize] = (n - nb * S + j) as i32;
+        }
+        (ropes, groups, out_rows)
+    };
+    let (plain, shifted) = (kind((0, 0)), kind((WINDOW / 2, TIME_SHIFT)));
     // the uploads wait for the stream, so they come after all the host work, which runs behind the GPU's
-    let rope = rope
-        .iter()
-        .map(|table| -> Result<DevBuf> {
-            let d = DevBuf::alloc_async(table.len() * 4, st)?;
-            d.upload(0, &f32_bytes(table), st)?;
-            Ok(d)
-        })
-        .collect::<Result<Vec<_>>>()?;
     let up = |v: &[i32]| -> Result<DevBuf> {
         let d = DevBuf::alloc_async(v.len() * 4, st)?;
         d.upload(0, &v.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>(), st)?;
         Ok(d)
     };
-    let windows = windows
-        .into_iter()
-        .map(|groups| groups.into_iter().map(|((lq, lk), q, k)| Ok(Batch { lq, lk, n: q.len() / lq, q: up(&q)?, k: up(&k)? })).collect::<Result<Vec<_>>>())
-        .collect::<Result<Vec<_>>>()?;
-    let [r0, r1]: [DevBuf; 2] = rope.try_into().map_err(|_| anyhow::anyhow!("two rope tables"))?;
-    let [w0, w1]: [Vec<Batch>; 2] = windows.try_into().map_err(|_| anyhow::anyhow!("two window sets"))?;
+    let table_d = DevBuf::alloc_async(table.len() * 4, st)?;
+    table_d.upload(0, &f32_bytes(&table), st)?;
+    let upload = |(ropes, groups, out_rows): Kind| -> Result<(DevBuf, Vec<Batch>, DevBuf)> {
+        let rope = DevBuf::alloc_async(n * PAIRS * 2 * 4, st)?;
+        let ropes = up(&ropes)?;
+        k!(gpu_gather_rows(table_d.ptr(), (PAIRS * 2 * 4) as i64, ropes.ptr(), n as i32, rope.ptr(), s(st)))?;
+        let windows = groups.into_iter().map(|((lq, lk), q, k)| Ok(Batch { lq, lk, n: q.len() / lq, k: up(&k)? })).collect::<Result<Vec<_>>>()?;
+        Ok((rope, windows, up(&out_rows)?))
+    };
+    let ((r0, w0, o0), (r1, w1, o1)) = (upload(plain)?, upload(shifted)?);
     let mut global_runs: Vec<(usize, usize, usize)> = Vec::new();
     for &(a, b) in &rows {
         match global_runs.last_mut() {
@@ -213,7 +222,35 @@ fn geometry((t, h, w): (usize, usize, usize), st: &Stream) -> Result<Geometry> {
             _ => global_runs.push((a, b - a, 1)),
         }
     }
-    Ok(Geometry { rows, global_runs, rope: [r0, r1], windows: [w0, w1] })
+    Ok(Geometry { rows, global_runs, rope: [r0, r1], windows: [w0, w1], out_rows: [o0, o1] })
+}
+
+/// fp16 to f32. With F16C the results bypass the cache: the frames are written once and not read back here, so caching
+/// them would only read each line from memory first.
+fn to_f32(src: &[f16], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    if std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("f16c") {
+        // SAFETY: the CPU has both features
+        unsafe { to_f32_streamed(src, dst) }
+    } else {
+        src.iter().zip(dst).for_each(|(s, d)| *d = s.to_f32());
+    }
+}
+
+#[target_feature(enable = "avx,f16c")]
+unsafe fn to_f32_streamed(src: &[f16], dst: &mut [f32]) {
+    use std::arch::x86_64::{_mm256_cvtph_ps, _mm256_stream_ps, _mm_loadu_si128, _mm_sfence};
+    let skip = dst.as_ptr().align_offset(32).min(dst.len());
+    let (a, b) = dst.split_at_mut(skip);
+    let (sa, sb) = src.split_at(skip);
+    sa.iter().zip(a).for_each(|(s, d)| *d = s.to_f32());
+    let (mut s8, mut d8) = (sb.chunks_exact(8), b.chunks_exact_mut(8));
+    for (s, d) in (&mut s8).zip(&mut d8) {
+        // SAFETY: `s` and `d` are 8 values, and `d` starts on a 32-byte boundary
+        unsafe { _mm256_stream_ps(d.as_mut_ptr(), _mm256_cvtph_ps(_mm_loadu_si128(s.as_ptr().cast()))) };
+    }
+    s8.remainder().iter().zip(d8.into_remainder()).for_each(|(s, d)| *d = s.to_f32());
+    _mm_sfence();
 }
 
 pub struct Refiner {
@@ -350,14 +387,10 @@ impl Refiner {
         let a8 = DevBuf::alloc_async(chunk * FF, st)?;
         let asc = DevBuf::alloc_async(chunk * 4, st)?;
         let hid = DevBuf::alloc_async(chunk * 2 * FF * 2, st)?;
-        let (mut gather, mut wout, mut wsz) = (0usize, 0usize, 0usize);
+        let mut wsz = 0usize;
         for b in geo.windows.iter().flatten() {
-            gather = gather.max(b.n * b.lk);
-            wout = wout.max(b.n * b.lq);
             wsz = wsz.max(unsafe { crate::ffi::gpu_int8_attn_workspace_d(b.n as i32, HEADS as i32, HEADS as i32, b.lq as i32, b.lk as i32, DH as i32) } as usize);
         }
-        let gbuf = DevBuf::alloc_async(gather * QKV * 2, st)?;
-        let obuf = DevBuf::alloc_async(wout * D * 2, st)?;
         let ws = DevBuf::alloc_async(wsz, st)?;
         let lse = DevBuf::alloc_async(geo.rows.len() * HEADS * S * 4, st)?;
         let (xp, q) = (x.ptr(), qkv.ptr());
@@ -374,31 +407,36 @@ impl Refiner {
                 k!(gpu_quant_rows(DT_BF16, PRO_RMS, off(xp, r0 * D * 2), di, null(), 0, 0, wp("n1"), EPS, null(), null(), a8.ptr(), asc.ptr(), m, D as i32, 1, s(st)))?;
                 let qb = off(q, r0 * QKV * 2);
                 k!(gpu_int8_gemm(a8.ptr(), wp("w_qkv"), asc.ptr(), wp("s_qkv"), wp("b_qkv"), qb, m as i64, QKV as i64, di, DT_BF16, s(st)))?;
-                let table = off(rope, r0 * PAIRS * 2 * 4);
-                k!(gpu_rope_bf16(qb, rs, hs, null(), EPS, table, m, HEADS as i32, DH as i32, PAIRS as i32, s(st)))?;
-                k!(gpu_rope_bf16(off(qb, DH * 2), rs, hs, null(), EPS, table, m, HEADS as i32, DH as i32, PAIRS as i32, s(st)))?;
+                // q and k are both normed and rotated, but the windows' q is in the quantizer, below
+                let (kb, table) = (off(qb, DH * 2), off(rope, r0 * PAIRS * 2 * 4));
+                k!(gpu_rope_bf16(kb, rs, hs, null(), EPS, table, m, HEADS as i32, DH as i32, PAIRS as i32, s(st)))?;
+            }
+            for &(_, r1) in &geo.rows {
+                let g = r1 - S;
+                k!(gpu_rope_bf16(off(q, g * QKV * 2), rs, hs, null(), EPS, off(rope, g * PAIRS * 2 * 4), S as i32, HEADS as i32, DH as i32, PAIRS as i32, s(st)))?;
             }
             self.prof.mark("qkv", st)?;
-            // the windows, gathered by their shape: own rows then the blocks' global rows as keys
+            // the windows by their shape, read through their rows: own rows then the blocks' global rows as keys. Their
+            // outputs lie window after window, and the output projection's quantizer reads them back in row order.
+            let mut at = 0;
             for bt in &geo.windows[li % 2] {
-                k!(gpu_gather_rows(q, (QKV * 2) as i64, bt.k.ptr() as _, (bt.n * bt.lk) as i32, gbuf.ptr(), s(st)))?;
-                let (g, kbs, obs) = (gbuf.ptr(), (bt.lk * QKV) as i64, (bt.lq * D) as i64);
-                k!(gpu_int8_attn_d(g, off(g, DH * 2), off(g, 2 * DH * 2), obuf.ptr(), ws.ptr(), bt.n as i32, bt.lq as i32, bt.lk as i32, HEADS as i32, HEADS as i32, DH as i32,
-                    kbs, rs, hs, kbs, rs, hs, kbs, rs, hs, obs, di, DH as i64, sc, s(st)))?;
-                k!(gpu_scatter_rows(obuf.ptr(), (D * 2) as i64, bt.q.ptr() as _, (bt.n * bt.lq) as i32, attn.ptr(), s(st)))?;
+                k!(gpu_int8_attn64_indexed(q, off(q, DH * 2), off(q, 2 * DH * 2), off(attn.ptr(), at * D * 2), ws.ptr(), bt.n as i32, bt.lq as i32, bt.lk as i32, HEADS as i32,
+                    rs, hs, bt.k.ptr(), rope, PAIRS as i32, EPS, sc, s(st)))?;
+                at += bt.n * bt.lq;
             }
             // the global rows attend to their whole block, exactly: one call per run of same-sized blocks, which lie
             // evenly spaced, so the calls fill the GPU rather than one block's 32 heads at a time
             for &(r0, lk, nblk) in &geo.global_runs {
                 let (gq, kb) = (off(q, (r0 + lk - S) * QKV * 2), off(q, r0 * QKV * 2));
-                let (qbs, obs) = ((lk * QKV) as i64, (lk * D) as i64);
-                k!(gpu_flash_attn_d(gq, off(kb, DH * 2), off(kb, 2 * DH * 2), off(attn.ptr(), (r0 + lk - S) * D * 2), lse.ptr(), nblk as i32, S as i32, lk as i32,
+                let (qbs, obs) = ((lk * QKV) as i64, (S * D) as i64);
+                k!(gpu_flash_attn_d(gq, off(kb, DH * 2), off(kb, 2 * DH * 2), off(attn.ptr(), at * D * 2), lse.ptr(), nblk as i32, S as i32, lk as i32,
                     HEADS as i32, HEADS as i32, DH as i32, qbs, rs, hs, qbs, rs, hs, qbs, rs, hs, obs, di, DH as i64, sc, 0, s(st)))?;
+                at += nblk * S;
             }
             self.prof.mark("attn", st)?;
             for &(r0, r1) in &chunks {
-                let (m, xs, at) = ((r1 - r0) as i32, off(xp, r0 * D * 2), off(attn.ptr(), r0 * D * 2));
-                k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, at, di, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), m, D as i32, 1, s(st)))?;
+                let (m, xs) = ((r1 - r0) as i32, off(xp, r0 * D * 2));
+                k!(gpu_quant_rows_indexed(attn.ptr(), di, geo.out_rows[li % 2].at(r0 * 4), a8.ptr(), asc.ptr(), m, D as i32, s(st)))?;
                 k!(gpu_int8_gemm_residual(a8.ptr(), wp("w_o"), asc.ptr(), wp("s_o"), wp("b_o"), wp("s1"), xs, xs, m as i64, di, di, DT_BF16, s(st)))?;
                 k!(gpu_quant_rows(DT_BF16, PRO_RMS, xs, di, null(), 0, 0, wp("n2"), EPS, null(), null(), a8.ptr(), asc.ptr(), m, D as i32, 1, s(st)))?;
                 k!(gpu_int8_gemm(a8.ptr(), wp("w_w1"), asc.ptr(), wp("s_w1"), wp("b_w1"), hid.ptr(), m as i64, (2 * FF) as i64, di, DT_BF16, s(st)))?;
@@ -408,7 +446,7 @@ impl Refiner {
             self.prof.mark("mlp", st)?;
             self.ws.release(li, st)?;
         }
-        drop((qkv, a8, asc, hid, gbuf, obuf, ws));
+        drop((qkv, a8, asc, hid, ws));
 
         // norm_out and the pixel projections, block by block
         debug_assert_eq!(frames, geo.rows.iter().map(|&(r0, r1)| FIRST_T + ((r1 - r0 - S) / hw - 1) * PATCH_T).sum::<usize>());
@@ -472,7 +510,7 @@ impl Refiner {
             let part = (b - a).div_ceil(threads);
             std::thread::scope(|sc| {
                 for (s, d) in src.chunks(part).zip(out[a..b].chunks_mut(part)) {
-                    sc.spawn(move || s.convert_to_f32_slice(d));
+                    sc.spawn(move || to_f32(s, d));
                 }
             });
         }

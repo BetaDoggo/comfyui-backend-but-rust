@@ -903,19 +903,24 @@ ComfyUI's sampling took 15.08 s. Earlier, through the server at 512x512, 5 frame
 SwarmUI itself. Not tried: the adapters without DWD, anything larger than 512x512 or longer than 22 frames. Audio not
 judged by ear.
 
-The head alone, timed warm with `examples/dwd_bench.rs` on synthetic features (no DiT loaded), before and after
-vectorized row gathers, one batched call for the global rows, and a pinned, multithreaded download of the frames:
+The head alone, timed warm with `examples/dwd_bench.rs` on synthetic features (no DiT loaded). The first step was
+vectorized row gathers, one batched call for the global rows, and a pinned, multithreaded download of the frames. The
+second, timed against the first in alternating runs, was window attention without gathers or scatters, its queries'
+norm and rope inside the quantizer, a rope kernel with wide loads, rope tables laid out on the GPU, and a download that
+writes the frames past the CPU's cache:
 
-| Clip | Before | After |
-|---|---|---|
-| 512x384, 22 frames | 58 ms | 48 ms |
-| 384x384, 260 frames | 480 ms | 397 ms |
-| 1280x704, 124 frames | 1.47 s | 1.18 s |
+| Clip | Originally | First step | Second step |
+|---|---|---|---|
+| 512x384, 22 frames | 58 ms | 48 to 52 ms | 44 to 47 ms |
+| 384x384, 260 frames | 480 ms | 406 to 413 ms | 355 to 361 ms |
+| 1280x704, 124 frames | 1.47 s | 1.21 s | 1.06 to 1.08 s |
 
-The frames are the same bytes before and after. At 1280x704, the int8 GEMMs take about 0.8 s and windowed attention
-about 0.12 s, near the card's rate; the row gathers run near its memory bandwidth, and the f16 to f32 conversion of the
-frames takes about 0.12 s. The maintainer confirmed this build, the CFG refusal and the early head check included, in
-SwarmUI itself; the speedups weren't timed there or through the CLI.
+The frames are the same bytes before and after both. After the second, so were whole clips through the CLI at 512x384,
+22 frames: three of the 2-step adapter's, one of the 4-step adapter's, and one of plain H3's through the video VAE, which
+shares the rope kernel. That kernel takes about 10 ms of a pi-H3 evaluation there, from 14. At 1280x704, the int8 GEMMs
+take about 0.6 s, near the card's rate, the bf16 feature expansion 43 ms, and the SwiGLU's quantizer about 70 ms, which
+its ConvRot rotation bounds: neither smaller chunks of rows nor smaller batches of windows made it faster. The maintainer
+confirmed both steps, and the CFG refusal and the early head check, in SwarmUI itself; the speedups weren't timed there.
 
 ## MiniMax-H3-Image
 

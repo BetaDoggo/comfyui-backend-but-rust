@@ -588,19 +588,21 @@ constexpr int CENTER_DETECT_THREADS = 128;
 constexpr int CENTER_SAMPLES = 9;
 constexpr int CENTER_MAX_CHANNELS = 256;
 
-template <typename T, int NM = 0>
+// INDEXED: key n of batch b is row idx[b * idx_stride + n] of k_in, and stride_b isn't read
+template <typename T, int NM = 0, bool INDEXED = false>
 __global__ __launch_bounds__(CENTER_DETECT_THREADS) void detect_k_anchor(
     const T *__restrict__ k_in, int *__restrict__ anchor_indices, const int Lk,
     const int C, const int H_kv, const int64_t stride_b,
     const int64_t stride_h, const int64_t stride_n,
-    const QkNormRope norm = QkNormRope{}) {
+    const QkNormRope norm = QkNormRope{}, const int *idx = nullptr,
+    const int idx_stride = 0) {
   const int h = blockIdx.x;
   const int b = blockIdx.y;
   const int tid = threadIdx.x;
   const int lane = tid & 31;
   const int warp = tid >> 5;
   const int64_t bh_offset =
-      (int64_t)b * stride_b + (int64_t)h * stride_h;
+      (INDEXED ? 0 : (int64_t)b * stride_b) + (int64_t)h * stride_h;
 
   __shared__ float samples[CENTER_SAMPLES * CENTER_MAX_CHANNELS];
   __shared__ float warp_original_energy[4];
@@ -614,7 +616,9 @@ __global__ __launch_bounds__(CENTER_DETECT_THREADS) void detect_k_anchor(
        index += CENTER_DETECT_THREADS) {
     const int sample = index / C;
     const int channel = index - sample * C;
-    const int row = sample * (Lk - 1) / (CENTER_SAMPLES - 1);
+    int row = sample * (Lk - 1) / (CENTER_SAMPLES - 1);
+    if constexpr (INDEXED)
+      row = __ldg(&idx[(int64_t)b * idx_stride + row]);
     samples[index] = static_cast<float>(
         __ldg(&k_in[bh_offset + (int64_t)row * stride_n + channel]));
   }
@@ -1340,4 +1344,221 @@ extern "C" void launch_int8_decode_quant_k(
     int B, int H, int capacity, int pages, int page_size, bool initialize, cudaStream_t stream) {
   quant_k_decode_pages<<<dim3(page_size / 64, initialize ? pages : 2, B * H), 128, 0, stream>>>(
       static_cast<const nv_bfloat16*>(k), out, scales, position, B, H, capacity, pages, page_size, initialize);
+}
+
+// ---------------------------------------------------------------------------
+// Q and K at head dim 64 in bf16, with their rows read through an index: row n
+// of batch b is in[idx[b * idx_stride + n] * stride_n]. A half-warp holds one
+// row (4 channels a lane), so each warp works on two, where process_q and
+// process_k leave half its lanes idle. The outputs are theirs, on the gathered
+// rows. Q can first go through gpu_rope_bf16's per-head RMSNorm (no weight) and
+// split-half RoPE on the first 2 * pairs channels; its rope rows are read
+// through the same index, and Q in memory is left as it is.
+// ---------------------------------------------------------------------------
+namespace {
+struct QNormRope64 {
+  const float *rope; // [rows][pairs][(cos, sin)]; null: Q is taken as it is
+  float eps;
+  int pairs; // a multiple of 4, at most 32
+};
+
+__forceinline__ __device__ float half_warp_fmax(float v) {
+  const unsigned mask = (threadIdx.x & 16) ? 0xffff0000u : 0x0000ffffu;
+#pragma unroll
+  for (int o = 8; o > 0; o >>= 1)
+    v = fmaxf(v, __shfl_xor_sync(mask, v, o, 16));
+  return v;
+}
+
+__forceinline__ __device__ void norm_rope64(float *v, const float eps,
+                                            const int pairs, const float4 r0,
+                                            const float4 r1) {
+  const int lane = threadIdx.x & 31, hl = lane & 15, hw = lane & 16;
+  // gpu_rope_bf16's order: channels j * 32 .. + 31 reduced as a warp (xor 16, 8,
+  // 4, 2, 1 over the channel), then the two halves added
+  float s[4];
+#pragma unroll
+  for (int c = 0; c < 4; ++c)
+    s[c] = v[c] * v[c];
+#pragma unroll
+  for (int o = 4; o > 0; o >>= 1)
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+      s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+  const float p = (s[0] + s[2]) + (s[1] + s[3]);
+  const float ss = p + __shfl_xor_sync(0xffffffffu, p, 8);
+  const float rstd = rsqrtf(ss / 64.f + eps);
+#pragma unroll
+  for (int c = 0; c < 4; ++c)
+    v[c] = round_bf16(v[c] * rstd);
+  const int q = pairs >> 2; // lanes of a half
+  const bool first = hl < q, second = hl >= q && hl < 2 * q;
+  const int partner = hw | (first ? hl + q : second ? hl - q : hl);
+  const float cs[4][2] = {{r0.x, r0.y}, {r0.z, r0.w}, {r1.x, r1.y}, {r1.z, r1.w}};
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    const float other = __shfl_sync(0xffffffffu, v[c], partner);
+    if (first)
+      v[c] = round_bf16(v[c] * cs[c][0] - other * cs[c][1]);
+    else if (second)
+      v[c] = round_bf16(v[c] * cs[c][0] + other * cs[c][1]);
+  }
+}
+
+template <int ROT, bool NORM>
+__global__ __launch_bounds__(128) void quant_q64_indexed(
+    const nv_bfloat16 *__restrict__ in, int8_t *__restrict__ q_out,
+    float *__restrict__ q_sb, const int *__restrict__ idx, const int idx_stride,
+    const int Lq, const int H, const int q_sc_per_h, const int64_t stride_h,
+    const int64_t stride_n, const QNormRope64 norm) {
+  const int oblk = blockIdx.x, h = blockIdx.y, b = blockIdx.z;
+  const int lane = threadIdx.x & 31, hl = lane & 15;
+  const int otld = (threadIdx.x >> 5) * 2 + (lane >> 4);
+  const int ch = hl << 2;
+  const int base = (oblk >> 2) * 128 + (oblk & 3) * 32 + otld;
+  int8_t *out = q_out + ((int64_t)b * H + h) * Lq * 64;
+  const int *rows = idx + (int64_t)b * idx_stride;
+  in += (int64_t)h * stride_h + ch;
+  float v[16];
+  float4 r0[4], r1[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int n = base + j * 8;
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+      v[j * 4 + c] = 0.f;
+    r0[j] = make_float4(1.f, 0.f, 1.f, 0.f);
+    r1[j] = r0[j];
+    if (n < Lq) {
+      const int row = __ldg(&rows[n]);
+      VectorLoader4<nv_bfloat16>::load(&in[(int64_t)row * stride_n], &v[j * 4]);
+      if constexpr (NORM) {
+        const int p = ch < norm.pairs ? ch : ch - norm.pairs;
+        if (p < norm.pairs) {
+          const float4 *t = reinterpret_cast<const float4 *>(norm.rope + ((int64_t)row * norm.pairs + p) * 2);
+          r0[j] = __ldg(t);
+          r1[j] = __ldg(t + 1);
+        }
+      }
+    }
+  }
+  float mx = 0.f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    if constexpr (NORM)
+      norm_rope64(&v[j * 4], norm.eps, norm.pairs, r0[j], r1[j]);
+    if constexpr (ROT == 64)
+      convrot64(&v[j * 4]);
+    else
+      convrot4(&v[j * 4]);
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+      mx = fmaxf(mx, fabsf(v[j * 4 + c]));
+  }
+  mx = half_warp_fmax(mx);
+  const float sc = mx / 127.f + 1e-7f;
+  const float inv_sc = 1.f / sc;
+  if (hl == 0)
+    q_sb[((int64_t)b * H + h) * q_sc_per_h + oblk * 8 + otld] = sc;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int n = base + j * 8;
+    if (n < Lq)
+      store4_i8(&out[(int64_t)n * 64 + ch], quant_int8_rcp(v[j * 4], inv_sc),
+                quant_int8_rcp(v[j * 4 + 1], inv_sc),
+                quant_int8_rcp(v[j * 4 + 2], inv_sc),
+                quant_int8_rcp(v[j * 4 + 3], inv_sc));
+  }
+}
+
+template <int ROT>
+__global__ __launch_bounds__(128) void quant_k64_indexed(
+    const nv_bfloat16 *__restrict__ in, int8_t *__restrict__ k_out,
+    float *__restrict__ k_sb, const int *__restrict__ anchor_indices,
+    const int *__restrict__ idx, const int idx_stride, const int Lk,
+    const int H, const int k_sc_per_h, const int64_t stride_h,
+    const int64_t stride_n) {
+  const int oblk = blockIdx.x, h = blockIdx.y, b = blockIdx.z;
+  const int lane = threadIdx.x & 31, hl = lane & 15, p = lane >> 4;
+  const int otld = threadIdx.x >> 5;
+  const int ch = hl << 2;
+  int8_t *out = k_out + ((int64_t)b * H + h) * Lk * 64;
+  const int *rows = idx + (int64_t)b * idx_stride;
+  in += (int64_t)h * stride_h + ch;
+  const int anchor = __ldg(&anchor_indices[b * H + h]);
+  float bias[4] = {0.f, 0.f, 0.f, 0.f};
+  if (anchor >= 0)
+    VectorLoader4<nv_bfloat16>::load(&in[(int64_t)__ldg(&rows[anchor]) * stride_n], bias);
+  float v[32];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int n = oblk * 64 + j * 8 + otld * 2 + p;
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+      v[j * 4 + c] = 0.f;
+    if (n < Lk) {
+      VectorLoader4<nv_bfloat16>::load(&in[(int64_t)__ldg(&rows[n]) * stride_n], &v[j * 4]);
+#pragma unroll
+      for (int c = 0; c < 4; ++c)
+        v[j * 4 + c] -= bias[c];
+    }
+  }
+  float mx = 0.f;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    if constexpr (ROT == 64)
+      convrot64(&v[j * 4]);
+    else
+      convrot4(&v[j * 4]);
+#pragma unroll
+    for (int c = 0; c < 4; ++c)
+      mx = fmaxf(mx, fabsf(v[j * 4 + c]));
+  }
+  mx = warp_reduce_fmax(mx);
+  const float sc = mx / 127.f + 1e-7f;
+  const float inv_sc = 1.f / sc;
+  if (lane == 0)
+    k_sb[((int64_t)b * H + h) * k_sc_per_h + oblk * 4 + otld] = sc;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int n = oblk * 64 + j * 8 + otld * 2 + p;
+    if (n < Lk)
+      store4_i8(&out[(int64_t)n * 64 + ch], quant_int8_rcp(v[j * 4], inv_sc),
+                quant_int8_rcp(v[j * 4 + 1], inv_sc),
+                quant_int8_rcp(v[j * 4 + 2], inv_sc),
+                quant_int8_rcp(v[j * 4 + 3], inv_sc));
+  }
+}
+} // namespace
+
+extern "C" void launch_quant_qk64_indexed(
+    const void *q, void *q_int8, void *q_scale, const void *k, void *k_int8,
+    void *k_scale, int B, int H, int Lq, int Lk, const int *idx, int64_t stride_h,
+    int64_t stride_n, void *anchor_indices, const float *rope, int pairs,
+    float eps, cudaStream_t stream) {
+  using T = nv_bfloat16;
+  const auto ok = [](const void *p) { return reinterpret_cast<uintptr_t>(p) % 8 == 0; };
+  if (!ok(q) || !ok(k) || stride_h % 4 || stride_n % 4 ||
+      (rope && (reinterpret_cast<uintptr_t>(rope) % 16 || pairs % 4 || pairs > 32)))
+    throw std::runtime_error("quant_qk64_indexed: unsupported alignment or pairs");
+  auto *anchors = static_cast<int *>(anchor_indices);
+  detect_k_anchor<T, 0, true><<<dim3(H, B), CENTER_DETECT_THREADS, 0, stream>>>(
+      (const T *)k, anchors, Lk, 64, H, 0, stride_h, stride_n, QkNormRope{}, idx, Lk);
+  const int q_oblk = (Lq + 127) / 128 * 4, k_oblk = (Lk + 63) / 64;
+  const QNormRope64 norm{rope, eps, pairs};
+  const auto go = [&](auto rot) {
+    constexpr int ROT = decltype(rot)::value;
+    const dim3 gq(q_oblk, H, B);
+    if (rope)
+      quant_q64_indexed<ROT, true><<<gq, 128, 0, stream>>>((const T *)q, (int8_t *)q_int8, (float *)q_scale, idx, Lk, Lq, H, q_oblk * 8, stride_h, stride_n, norm);
+    else
+      quant_q64_indexed<ROT, false><<<gq, 128, 0, stream>>>((const T *)q, (int8_t *)q_int8, (float *)q_scale, idx, Lk, Lq, H, q_oblk * 8, stride_h, stride_n, norm);
+    quant_k64_indexed<ROT><<<dim3(k_oblk, H, B), 128, 0, stream>>>((const T *)k, (int8_t *)k_int8, (float *)k_scale, anchors, idx, Lk, Lk, H, k_oblk * 4, stride_h, stride_n);
+  };
+  if (Lk <= 256)
+    go(std::integral_constant<int, 4>{});
+  else
+    go(std::integral_constant<int, 64>{});
+  if (cudaGetLastError() != cudaSuccess)
+    throw std::runtime_error("quant_qk64_indexed launch failed");
 }

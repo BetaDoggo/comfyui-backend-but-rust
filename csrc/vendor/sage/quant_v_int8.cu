@@ -58,12 +58,14 @@ __device__ __forceinline__ void load_tile(const T *ptr, float *out_vals) {
   }
 }
 
-template <typename T, int THREADS, bool paged = false>
+// INDEXED: row n of batch b is row idx[b * N + n] of v, and sb isn't read
+template <typename T, int THREADS, bool paged = false, bool INDEXED = false>
 __global__ void
 quant_v_int8_kernel(const T *__restrict__ v, int8_t *__restrict__ out,
                    float *__restrict__ scale_out, int N, int padded_N, int H,
                    int D, int64_t sb, int64_t sh, int64_t sn,
-                   int pages = 0, const int64_t* position = nullptr, bool initialize = false) {
+                   int pages = 0, const int64_t* position = nullptr, bool initialize = false,
+                   const int* idx = nullptr) {
   const int d_tiles = D / kDTile;
   const int d_tile = blockIdx.x % d_tiles;
   const int bh = blockIdx.x / d_tiles;
@@ -82,7 +84,15 @@ quant_v_int8_kernel(const T *__restrict__ v, int8_t *__restrict__ out,
     out += offset * padded_N;
     scale_out += offset;
   }
-  const T *base = v + b * sb + h * sh + d0;
+  const T *base = v + (INDEXED ? 0 : b * sb) + h * sh + d0;
+  if constexpr (INDEXED)
+    idx += (int64_t)b * N;
+  const auto at = [&](int n) -> const T * {
+    if constexpr (INDEXED)
+      return base + (int64_t)__ldg(&idx[n]) * sn;
+    else
+      return base + (int64_t)n * sn;
+  };
   constexpr int WARPS = THREADS / 32;
 
   // ── Pass 1: per-channel absmax (threads cooperate over N) ──────────
@@ -97,10 +107,10 @@ quant_v_int8_kernel(const T *__restrict__ v, int8_t *__restrict__ out,
   const int N_body = N - 3 * THREADS;
   for (; n < N_body; n += 4 * THREADS) {
     float t0[kDTile], t1[kDTile], t2[kDTile], t3[kDTile];
-    load_tile(base + (int64_t)n * sn, t0);
-    load_tile(base + (int64_t)(n + THREADS) * sn, t1);
-    load_tile(base + (int64_t)(n + 2 * THREADS) * sn, t2);
-    load_tile(base + (int64_t)(n + 3 * THREADS) * sn, t3);
+    load_tile(at(n), t0);
+    load_tile(at(n + THREADS), t1);
+    load_tile(at(n + 2 * THREADS), t2);
+    load_tile(at(n + 3 * THREADS), t3);
 #pragma unroll
     for (int di = 0; di < kDTile; ++di) {
       float a = fabsf(t0[di]);
@@ -112,7 +122,7 @@ quant_v_int8_kernel(const T *__restrict__ v, int8_t *__restrict__ out,
   }
   for (; n < N; n += THREADS) {
     float tmp[kDTile];
-    load_tile(base + (int64_t)n * sn, tmp);
+    load_tile(at(n), tmp);
 #pragma unroll
     for (int di = 0; di < kDTile; ++di)
       mx[di] = fmaxf(mx[di], fabsf(tmp[di]));
@@ -163,7 +173,7 @@ quant_v_int8_kernel(const T *__restrict__ v, int8_t *__restrict__ out,
     const int dst = (src & ~15) | inv_perm16(w);
 
     float tmp[kDTile];
-    load_tile(base + (int64_t)src * sn, tmp);
+    load_tile(at(src), tmp);
 #pragma unroll
     for (int di = 0; di < kDTile; ++di) {
       out[(out_row + di) * padded_N + dst] =
@@ -394,4 +404,36 @@ extern "C" void launch_int8_decode_quant_v(
       static_cast<const __nv_bfloat16*>(v), out, scales, page_size, page_size, H, 256,
       static_cast<int64_t>(H) * capacity * 256, static_cast<int64_t>(capacity) * 256, 256,
       pages, position, initialize);
+}
+
+// launch_quant_v_int8_kernel for bf16 over indexed rows: row n of batch b is
+// v[idx[b * N + n] * sn].
+extern "C" void launch_quant_v_int8_indexed(const void *v, void *out,
+                                            void *scale, int B, int H, int N,
+                                            int D, int padded_N, int64_t sh,
+                                            int64_t sn, const int *idx,
+                                            cudaStream_t stream) {
+  using T = __nv_bfloat16;
+  if (reinterpret_cast<uintptr_t>(v) % 16 != 0 || sh % 8 != 0 || sn % 8 != 0 ||
+      D <= 0 || D % kDTile != 0)
+    throw std::runtime_error("quant_v_int8_indexed: V and its strides must be "
+                             "16-byte aligned, and the head dim a multiple of 8");
+  const int blocks = B * H * (D / kDTile);
+  const auto go = [&](auto threads) {
+    constexpr int THREADS = decltype(threads)::value;
+    quant_v_int8_kernel<T, THREADS, false, true>
+        <<<blocks, THREADS, 0, stream>>>(
+            static_cast<const T *>(v), static_cast<int8_t *>(out),
+            static_cast<float *>(scale), N, padded_N, H, D, 0, sh, sn, 0,
+            nullptr, false, idx);
+  };
+  if (N <= 256)
+    go(std::integral_constant<int, 128>{});
+  else
+    go(std::integral_constant<int, 512>{});
+  cudaError_t error = cudaGetLastError();
+  if (error != cudaSuccess)
+    throw std::runtime_error(
+        std::string("quant_v_int8_indexed launch failed: ") +
+        cudaGetErrorString(error));
 }

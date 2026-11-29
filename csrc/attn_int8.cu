@@ -30,6 +30,12 @@ extern "C" void launch_quant_qk_per_thread_int8_no_anchor(const void* q, void* q
     int WARPK, int64_t q_stride_b, int64_t q_stride_h, int64_t q_stride_n, int64_t k_stride_b, int64_t k_stride_h,
     int64_t k_stride_n, int input_dtype_code, void* anchor_indices, cudaStream_t stream);
 
+extern "C" void launch_quant_qk64_indexed(const void* q, void* q_int8, void* q_scale, const void* k, void* k_int8, void* k_scale,
+    int B, int H, int Lq, int Lk, const int* idx, int64_t stride_h, int64_t stride_n, void* anchor_indices, const float* rope,
+    int pairs, float eps, cudaStream_t stream);
+extern "C" void launch_quant_v_int8_indexed(const void* v, void* out, void* scale, int B, int H, int N, int D, int padded_N,
+    int64_t sh, int64_t sn, const int* idx, cudaStream_t stream);
+
 // sage's V quantizer, or its two-pass coalesced form at head dim 128
 static void quant_v(const void* v, int8_t* vi, float* vs, void* vmax, int b, int hk, int lk, int D, int plk, int64_t v_bs,
                     int64_t v_hs, int64_t v_rs, int dt, cudaStream_t st) {
@@ -228,4 +234,38 @@ extern "C" int gpu_int8_attn(const void* q, const void* k, const void* v, void* 
                               int64_t k_hs, int64_t v_bs, int64_t v_rs, int64_t v_hs, int64_t o_bs, int64_t o_rs,
                               int64_t o_hs, float scale, void* stream) {
     return gpu_int8_attn_d(q, k, v, o, ws, b, lq, lk, h, hk, 128, q_bs, q_rs, q_hs, k_bs, k_rs, k_hs, v_bs, v_rs, v_hs, o_bs, o_rs, o_hs, scale, stream);
+}
+
+// gpu_int8_attn_d over b windows of rows picked by an index, without gathering them: row i of window w is row
+// idx[w * lk + i] of q, k and v, the queries its first lq. q, k, v: bf16 [rows, h, 64] with element strides; o: bf16
+// [b, lq, h, 64], window after window. With a rope table, q first goes through gpu_rope_bf16 without a weight, in the
+// quantizer. Head dim 64; ws as gpu_int8_attn_workspace_d gives it. The result is bit-identical to gpu_rope_bf16 on q, a
+// gather of the rows, and gpu_int8_attn_d.
+extern "C" int gpu_int8_attn64_indexed(const void* q, const void* k, const void* v, void* o, void* ws, int b, int lq, int lk, int h,
+                                       int64_t rs, int64_t hs, const int* idx, const float* rope, int pairs, float eps, float scale,
+                                       void* stream) {
+    const int D = 64;
+    try {
+        cudaStream_t st = (cudaStream_t)stream;
+        const int ck = cta_k_for(lk, D);
+        const int plk = (lk + ck - 1) / ck * ck;
+        char* p = (char*)ws;
+        auto take = [&](int64_t bytes) { char* r = p; p += (bytes + 255) / 256 * 256; return r; };
+        int8_t* qi = (int8_t*)take((int64_t)b * h * lq * D);
+        int8_t* ki = (int8_t*)take((int64_t)b * h * lk * D);
+        float* qs = (float*)take((int64_t)b * h * ((lq + 127) / 128) * q_scales(D) * 4);
+        float* ks = (float*)take((int64_t)b * h * ((lk + ck - 1) / ck) * 4 * 4);
+        int8_t* vi = (int8_t*)take((int64_t)b * h * D * plk);
+        float* vs = (float*)take((int64_t)b * h * D * 4);
+        void* anchors = take((int64_t)b * h * 4);
+        launch_quant_qk64_indexed(q, qi, qs, k, ki, ks, b, h, lq, lk, idx, hs, rs, anchors, rope, pairs, eps, st);
+        launch_quant_v_int8_indexed(v, vi, vs, b, h, lk, D, plk, hs, rs, idx, st);
+        const int64_t qh = (int64_t)lq * D, kh = (int64_t)lk * D, vh = (int64_t)D * plk;
+        launch_sage_attn_kernel(qi, ki, vi, o, qs, ks, vs, nullptr, 0, 0, 0, 0, 0, ck, b, lq, lk, h, h, D, h * qh, D, qh, h * kh, D,
+                                kh, h * vh, vh, plk, (int64_t)lq * h * D, h * D, D, scale, 2, st, nullptr, 0.f);
+    } catch (const std::exception& e) {
+        fprintf(stderr, "int8 attention: %s\n", e.what());
+        return -400;
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : -401;
 }

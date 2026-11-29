@@ -2,6 +2,7 @@
 #include "common.cuh"
 #include <cuda_fp8.h>
 #include <algorithm>
+#include <type_traits>
 
 __device__ __forceinline__ float e4m3(uint8_t v) { return __half2float(__nv_cvt_fp8_to_halfraw(v, __NV_E4M3)); }
 
@@ -240,51 +241,66 @@ GPU_API int gpu_nvfp4_gemm(const float* A, int64_t lda, int M, int K, const void
 // Per-head RMSNorm with a weight, then split-half RoPE on the first 2*pairs dims, bf16 in place.
 // x [L, H, d] with rows `stride` and heads `hs` elements apart; rope [L][pairs][(cos, sin)]; w may be null.
 // ---------------------------------------------------------------------------------------------
-// A warp per head, its d / 32 values strided by 32 over the lanes, as the old block of d threads held them: the sum
-// of squares reduces in the same order, so the results are the same bits. `ew` stages the head for the pair partners.
-__global__ void rope_bf16_kernel(bf16* x, int64_t stride, int64_t hs, const float* w, float eps, const float* rope, int L, int H, int d, int pairs) {
-    __shared__ float ew[8][128];
+// A warp per head: each lane loads and stores its D / 32 adjacent values at once, and `ew` stages the head for the pair
+// partners and for the sum of squares, which reduces values 32 apart lane by lane.
+template <int D>
+__global__ void rope_bf16_kernel(bf16* x, int64_t stride, int64_t hs, const float* w, float eps, const float* rope, int L, int H, int pairs) {
+    constexpr int EPL = D / 32;
+    typedef typename std::conditional<EPL == 2, unsigned, uint2>::type Vec;
+    __shared__ float ew[8][D];
     const int lane = threadIdx.x & 31, wi = threadIdx.x >> 5;
     const int64_t head = (int64_t)blockIdx.x * (blockDim.x >> 5) + wi;
     if (head >= (int64_t)L * H) return;
-    const int t = (int)(head / H), h = (int)(head % H), nw = d >> 5;
-    bf16* v = x + (int64_t)t * stride + (int64_t)h * hs;
+    const int t = (int)(head / H), h = (int)(head % H);
+    Vec* v = reinterpret_cast<Vec*>(x + (int64_t)t * stride + (int64_t)h * hs) + lane;
     float* e = ew[wi];
-    float part[4];
+    const Vec raw = *v;
+    const bf16* in = reinterpret_cast<const bf16*>(&raw);
+    const float2* table = reinterpret_cast<const float2*>(rope) + (int64_t)t * pairs;
+    float2 r[EPL];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        if (j < nw) {
-            const float a = __bfloat162float(v[j * 32 + lane]);
-            e[j * 32 + lane] = a;
-            part[j] = warp_sum(a * a);
-        }
+    for (int k = 0; k < EPL; ++k) {
+        const int i = lane * EPL + k;
+        if (i < 2 * pairs) r[k] = table[i < pairs ? i : i - pairs];
     }
-    // block_sum's second stage: the warps' sums in the first lanes, the rest zero
+#pragma unroll
+    for (int k = 0; k < EPL; ++k) e[lane * EPL + k] = __bfloat162float(in[k]);
+    __syncwarp();
+    float part[EPL];
+#pragma unroll
+    for (int j = 0; j < EPL; ++j) {
+        const float a = e[j * 32 + lane];
+        part[j] = warp_sum(a * a);
+    }
+    // the parts' sum, in the first lanes
     float tot = 0.f;
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
-        if (j < nw && lane == j) tot = part[j];
-    const float rstd = rsqrtf(warp_sum(tot) / (float)d + eps);
-    __syncwarp();
+    for (int j = 0; j < EPL; ++j)
+        if (lane == j) tot = part[j];
+    const float rstd = rsqrtf(warp_sum(tot) / (float)D + eps);
+    Vec ov;
+    bf16* o = reinterpret_cast<bf16*>(&ov);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        if (j >= nw) continue;
-        const int i = j * 32 + lane;
+    for (int k = 0; k < EPL; ++k) {
+        const int i = lane * EPL + k;
         if (i < 2 * pairs) {
-            const int p = i < pairs ? i : i - pairs;
-            const float* r = rope + ((int64_t)t * pairs + p) * 2;
+            const bool lo = i < pairs;
+            const int p = lo ? i : i - pairs;
             const float a = rnd<bf16>(e[p] * rstd * (w ? w[p] : 1.f)), b = rnd<bf16>(e[p + pairs] * rstd * (w ? w[p + pairs] : 1.f));
-            if (i < pairs) v[i] = __float2bfloat16_rn(a * r[0] - b * r[1]);
-            else v[i] = __float2bfloat16_rn(b * r[0] + a * r[1]);
+            o[k] = __float2bfloat16_rn(lo ? a * r[k].x - b * r[k].y : b * r[k].x + a * r[k].y);
         } else {
-            v[i] = __float2bfloat16_rn(e[i] * rstd * (w ? w[i] : 1.f));
+            o[k] = __float2bfloat16_rn(e[i] * rstd * (w ? w[i] : 1.f));
         }
     }
+    *v = ov;
 }
+// d 64 or 128; x and its strides aligned to 4 elements.
 GPU_API int gpu_rope_bf16(void* x, int64_t stride, int64_t hs, const float* w, float eps, const float* rope, int L, int H, int d, int pairs, void* stream) {
-    if (d % 32 || d > 128) return -1;
-    const int64_t heads = (int64_t)L * H;
-    rope_bf16_kernel<<<(unsigned)((heads + 7) / 8), 256, 0, (cudaStream_t)stream>>>((bf16*)x, stride, hs, w, eps, rope, L, H, d, pairs);
+    if ((d != 64 && d != 128) || (uintptr_t)x % 8 || stride % 4 || hs % 4) return -1;
+    const unsigned blocks = (unsigned)(((int64_t)L * H + 7) / 8);
+    cudaStream_t s = (cudaStream_t)stream;
+    if (d == 64) rope_bf16_kernel<64><<<blocks, 256, 0, s>>>((bf16*)x, stride, hs, w, eps, rope, L, H, pairs);
+    else rope_bf16_kernel<128><<<blocks, 256, 0, s>>>((bf16*)x, stride, hs, w, eps, rope, L, H, pairs);
     KCHECK();
     return 0;
 }

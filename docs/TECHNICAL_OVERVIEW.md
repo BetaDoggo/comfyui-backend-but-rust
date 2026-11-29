@@ -360,7 +360,14 @@ are tiled through shared memory in the same summation order, and its weights sta
 head streams through the cast buffers like a text encoder, so it doesn't push the blocks out of VRAM, runs its norms
 and GEMMs over all rows at once, and writes its frames on the GPU, in fp16. Its global rows attend in one call per run
 of same-sized blocks, its geometry is built on the host while the feature expansion runs, and the frames come back
-through two pinned buffers, each chunk converted to f32 on every thread while the next copies.
+through two pinned buffers, each chunk converted to f32 on every thread while the next copies, with writes that bypass
+the CPU's cache. Its windows aren't gathered: the int8 attention's quantizers read q, k and v through each window's row
+index (`gpu_int8_attn64_indexed`) and apply the queries' norm and rope on the way in, and the output projection's
+quantizer reads the windows' outputs back in row order (`gpu_quant_rows_indexed`). Only the keys are rotated in memory,
+because the global rows' exact attention reads them there.
+
+w6 decoding is bound by memory traffic on an RTX 5070: a kernel that moves the same bytes without decoding them takes as
+long, and decoding slices of a weight that stay in L2 until their GEMM has read them gained nothing overall.
 
 ## Source layout
 

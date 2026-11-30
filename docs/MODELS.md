@@ -1436,22 +1436,34 @@ The Qwen3-VL text encoders of Krea 2 (4B) and Qwen Image 2.1 (8B) are whole lang
 a text encoder that is already loaded isn't read again. The other text encoders don't write text: H3's 32B stops at its
 50th layer, without the final norm and head, and Qwen3.5 9B, Ling and Qwen3 0.6B aren't ported for it.
 
-Measured on an RTX 5070, warm, at temperature 0 (the 4B's 154 tokens and the 8B's):
+Measured on an RTX 5070, warm, at temperature 0, replies of 131 to 154 tokens:
 
 | | 4B | 8B |
 |---|---|---|
-| Prompt, 151 tokens, with the weights going to VRAM | 0.26 s | 0.56 s |
-| Per token | 9.7 ms | 15.7 ms |
-| Reply of 154 tokens | 1.5 s | 2.4 s |
+| Prompt, 147 tokens, weights in VRAM | 0.16 s | 0.28 s |
+| Prompt, 149 tokens, with the weights going to VRAM | 0.26 s | 0.40 s |
+| Per token | 7.8 to 8.4 ms | 13.6 to 14.3 ms |
 
-With Krea 2 loaded beside it, a 91-token reply through the server took 1.2 s in all. The next 1024x1024, 8-step image took
+Longer conversations, on the 4B. The whole conversation is read again for each reply:
+
+| Prompt tokens | Prompt | Per token |
+|---|---|---|
+| 540 | 0.37 s | 8.5 ms |
+| 1065 | 0.65 s | 9.0 ms |
+| 2115 | 1.29 s | 9.9 ms |
+| 4215 | 2.75 s | 11.5 ms |
+| 7365 | 5.50 s | 14.0 ms |
+
+Where the encoder doesn't fit in VRAM whole, its layers stream: a token took 65 ms with 17 of the 4B's 35 in VRAM.
+
+With Krea 2 loaded beside it, a 91-token reply through the server took 1.0 s in all. The next 1024x1024, 8-step image took
 5.0 s, against 4.9 s without a reply before it, and was the same byte for byte; so were Anima's, and Krea 2's with a text
 encoder LoRA and under `--legacy-offload`. LoRAs on the text encoder are taken off for a reply and baked again by the next
 image that has them; that was run with a made-up LoRA.
 
 Against ComfyUI, `tools/textgen_ref.py` feeds its `BaseGenerate.generate` the same tokens. In f32, with the weights
-dequantized, the first 16 steps' scores are within 2.4e-6 relative on the 4B and 3.5e-6 on the 8B, and ComfyUI's likeliest
-token is this engine's at all 154 steps of each, the end of the reply included. ComfyUI's Generate Text node runs the
+dequantized, the first 16 steps' scores are within 3.9e-6 relative on the 4B and 4.2e-6 on the 8B, and ComfyUI's likeliest
+token is this engine's at all 160 steps of the 4B's reply and 132 of the 8B's, the end included. ComfyUI's Generate Text node runs the
 weights in int8 matmuls and bf16 instead: the 4B's scores there are 2 to 3% from these, and its likeliest token differs at
 6 of the 154 steps.
 
@@ -1459,4 +1471,4 @@ Sampling filters tokens as ComfyUI's `sample_token` does, with its node's defaul
 so a seed repeats here but doesn't give ComfyUI's text.
 
 Refused: pictures in the conversation, prompt and reply past 8192 tokens together, and files that aren't a whole Qwen3-VL
-4B or 8B in int8. Not tested: long conversations, the 8B next to a loaded diffusion model, and Qwen3-VL fine-tunes.
+4B or 8B in int8. Not tested: the 8B next to a loaded diffusion model, and Qwen3-VL fine-tunes.

@@ -89,6 +89,10 @@ extern "C" {
         lq: i32, lk: i32, out: PM, out_stride: i64, scale: f32, causal: i32, s: PM) -> i32;
     /// `out[n] (+)= s[n] * q[n, ..] . x` for one row `x`, already rotated (csrc/textgen.cu).
     pub fn gpu_tg_gemv_i8(q: P, s_: P, x: P, out: PM, n: i32, k: i32, accumulate: i32, s: PM) -> i32;
+    /// Whether the device and the model's widths suit `gpu_tg_token`.
+    pub fn gpu_tg_can_token(d: i32, ff: i32) -> i32;
+    /// A whole token's forward pass in one launch; `token` is a `textgen::Token`, read before this returns.
+    pub fn gpu_tg_token(token: P, s: PM) -> i32;
     /// Attention of a few query rows over cached keys, `offset` as `gpu_attn_small`'s `causal`. Heads 128 wide
     /// (csrc/nemotron.cu).
     pub fn gpu_nm_attn_rows(q: P, q_stride: i64, k: P, v: P, kv_stride: i64, hq: i32, hk: i32, d: i32, lq: i32, lk: i32, out: PM,

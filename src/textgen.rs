@@ -66,20 +66,25 @@ impl Sampling {
         range("repetition penalty", self.repetition_penalty, 0.01, 5.0)
     }
 
-    /// The next token from its scores, in which the tokens already `seen` are penalized first. `draw` is from 0 to 1.
-    fn pick(&self, logits: &mut [f32], seen: &[bool], draw: f32) -> u32 {
+    /// The next token from its scores, in which the tokens already `seen`, each listed once, are penalized first. `draw` is
+    /// from 0 to 1.
+    fn pick(&self, logits: &mut [f32], seen: &[u32], draw: f32) -> u32 {
         if self.repetition_penalty != 1.0 || self.presence_penalty != 0.0 {
-            for (v, _) in logits.iter_mut().zip(seen).filter(|(_, seen)| **seen) {
+            for &id in seen {
+                let v = &mut logits[id as usize];
                 *v = if *v < 0.0 { *v * self.repetition_penalty } else { *v / self.repetition_penalty } - self.presence_penalty;
             }
         }
-        let best = |l: &[f32]| (0..l.len()).fold(0, |b, i| if l[i] > l[b] { i } else { b });
+        let max = greatest(logits);
         if self.temperature == 0.0 {
-            return best(logits) as u32;
+            return logits.iter().position(|v| *v == max).unwrap_or(0) as u32;
         }
         let t = self.temperature;
+        // a score below what min_p allows is dropped here, with room for rounding, as nearly every one is: min_p is applied
+        // to what is left
+        let floor = if self.min_p > 0.0 { max + t * (self.min_p.ln() - 0.1) } else { f32::NEG_INFINITY };
         // likeliest first
-        let mut top: Vec<(f32, u32)> = logits.iter().enumerate().map(|(i, v)| (v / t, i as u32)).collect();
+        let mut top: Vec<(f32, u32)> = logits.iter().enumerate().filter(|(_, v)| **v >= floor).map(|(i, v)| (v / t, i as u32)).collect();
         let order = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
         if self.top_k > 0 && self.top_k < top.len() {
             top.select_nth_unstable_by(self.top_k - 1, order);
@@ -109,6 +114,19 @@ impl Sampling {
         }
         top[p.len() - 1].1
     }
+}
+
+/// The greatest value, in lanes the compiler can run side by side.
+fn greatest(v: &[f32]) -> f32 {
+    let mut m = [f32::NEG_INFINITY; 16];
+    let chunks = v.chunks_exact(16);
+    let rest = chunks.remainder().iter().fold(f32::NEG_INFINITY, |m, &x| if x > m { x } else { m });
+    for c in chunks {
+        for (m, &x) in m.iter_mut().zip(c) {
+            *m = if x > *m { x } else { *m };
+        }
+    }
+    m.into_iter().fold(rest, f32::max)
 }
 
 /// SplitMix64, as a draw from 0 to 1 (excluded).
@@ -183,6 +201,31 @@ struct Row {
     qkv: DevBuf,
     attn: DevBuf,
     gu: DevBuf,
+    /// A row of the embedding table on its way to `x`, where the table isn't in VRAM.
+    emb: DevBuf,
+}
+
+/// csrc/textgen.cu's `TgToken`: one token's forward pass.
+#[repr(C)]
+pub struct Token {
+    /// `TgLayer`s, of 14 pointers each.
+    pub layers: PM,
+    pub norm: PM,
+    pub head: PM,
+    pub shead: PM,
+    /// This token's row.
+    pub rope: PM,
+    pub x: PM,
+    pub qkv: PM,
+    pub attn: PM,
+    pub gu: PM,
+    pub logits: PM,
+    pub nlayers: i32,
+    pub d: i32,
+    pub ff: i32,
+    pub vocab: i32,
+    pub pos: i32,
+    pub eps: f32,
 }
 
 /// Whether `st` is a text encoder that can write text: Qwen3-VL 4B or 8B in int8, with the layers and the norm that
@@ -271,20 +314,44 @@ impl TextEncoder {
         k!(gpu_tg_gemv_i8(b.at(l.off("w")), b.at(l.off("s")), w.xr.ptr(), out.ptr(), vocab as i32, d as i32, 0, s(st)))
     }
 
-    /// The embedding of `id` into `x`.
-    fn embed_one(&self, c: &Cache, id: u32, x: &DevBuf, st: &Stream) -> Result<()> {
+    /// The embedding of `id` into `w.x`.
+    fn embed_one(&self, c: &Cache, id: u32, w: &Row, st: &Stream) -> Result<()> {
         let (d, t) = (self.spec.d, id as usize);
         if head_name(&self.st, &self.spec) != "lm_head" {
             let (b, l) = &c.head;
-            return k!(gpu_embed_dequant(b.at(l.off("w") + t * d), b.at(l.off("s") + t * 4), x.ptr(), 1, d as i32, 1, s(st)));
+            return k!(gpu_embed_dequant(b.at(l.off("w") + t * d), b.at(l.off("s") + t * 4), w.x.ptr(), 1, d as i32, 1, s(st)));
         }
         let name = format!("{}embed_tokens", self.spec.pre);
         let row = &self.st.bytes(&format!("{name}.weight"))?[t * d..(t + 1) * d];
         let scale = &self.st.bytes(&format!("{name}.weight_scale"))?[t * 4..t * 4 + 4];
-        let b = DevBuf::alloc_async(d + 16, st)?;
-        b.upload(0, row, st)?;
-        b.upload(d, scale, st)?;
-        k!(gpu_embed_dequant(b.ptr(), b.at(d), x.ptr(), 1, d as i32, 1, s(st)))
+        w.emb.upload(0, row, st)?;
+        w.emb.upload(d, scale, st)?;
+        k!(gpu_embed_dequant(w.emb.ptr(), w.emb.at(d), w.x.ptr(), 1, d as i32, 1, s(st)))
+    }
+
+    /// Every layer's pointers for `gpu_tg_token` (`TgLayer`), with the encoder's units held, if they are all in VRAM; `None`
+    /// where the token has to go through the layers one by one.
+    fn hold_layers(&mut self, c: &Cache, st: &Stream) -> Result<Option<DevBuf>> {
+        let Spec { d, ff, .. } = self.spec;
+        let n = self.ws.len();
+        // SAFETY: reads a device attribute
+        if unsafe { crate::ffi::gpu_tg_can_token(d as i32, ff as i32) } == 0 || self.ws.resident() != n {
+            return Ok(None);
+        }
+        let mut table: Vec<u8> = Vec::new();
+        for i in 0..n + c.tail.len() {
+            let (base, lay) = match c.tail.get(i.wrapping_sub(n)) {
+                Some((b, l)) => (b.ptr(), l),
+                None => (self.ws.acquire(i, st)?, &self.ws.layouts[i]),
+            };
+            let own = ["wqkv", "sqkv", "wo", "so", "wgu", "sgu", "wd", "sd", "ln1", "ln2", "qn", "kn"].map(|key| off(base, lay.off(key)));
+            let caches = [c.keys[i].ptr(), c.values[i].ptr()];
+            table.extend(own.iter().chain(&caches).flat_map(|p| (*p as u64).to_le_bytes()));
+        }
+        let b = DevBuf::alloc_async(table.len(), st)?;
+        b.upload(0, &table, st)?;
+        st.sync()?;
+        Ok(Some(b))
     }
 
     /// The layers over the token at `pos`, whose embedding is in `w.x`.
@@ -325,7 +392,7 @@ impl TextEncoder {
     /// The reply to the prompt `ids`, at most `max_tokens` of it, without the token that ends it, and whether the model
     /// ended it. `on_token` hears each token as it comes, and stops the run with [`Cancelled`] by returning false. The
     /// encoder's weights are kept in VRAM for the run while there is room, over the diffusion model's.
-    pub fn generate(&mut self, ids: &[u32], max_tokens: usize, sampling: &Sampling, st: &Stream, mut dump: Option<&mut Dump>,
+    pub fn generate(&mut self, ids: &[u32], max_tokens: usize, sampling: &Sampling, st: &Stream, dump: Option<&mut Dump>,
         on_token: &mut dyn FnMut(u32) -> bool) -> Result<(Vec<u32>, bool)> {
         sampling.check()?;
         ensure!(!ids.is_empty() && max_tokens > 0, "a reply needs a prompt and at least one token");
@@ -335,15 +402,23 @@ impl TextEncoder {
         }
         self.load_extra()?;
         self.ws.run_often(true)?;
-        let out = self.generate_held(ids, max_tokens, sampling, st, dump.as_deref_mut(), on_token);
+        let mut held = false;
+        let out = self.generate_held(ids, max_tokens, sampling, st, dump, on_token, &mut held);
+        if held {
+            for i in 0..self.ws.len() {
+                self.ws.release(i, st)?;
+            }
+        }
         let back = self.ws.run_often(false);
         let out = out?;
         back?;
         Ok(out)
     }
 
+    /// `held` is set when the encoder's units are, which the caller lets go.
+    #[allow(clippy::too_many_arguments)]
     fn generate_held(&mut self, ids: &[u32], max_tokens: usize, sampling: &Sampling, st: &Stream, mut dump: Option<&mut Dump>,
-        on_token: &mut dyn FnMut(u32) -> bool) -> Result<(Vec<u32>, bool)> {
+        on_token: &mut dyn FnMut(u32) -> bool, held: &mut bool) -> Result<(Vec<u32>, bool)> {
         let Spec { d, ff, .. } = self.spec;
         let vocab = self.st.info(&format!("{}.weight", head_name(&self.st, &self.spec)))?.shape[0];
         let t0 = Instant::now();
@@ -351,43 +426,65 @@ impl TextEncoder {
         let c = self.cache(cap, st)?;
         let (hidden, l, _) = self.forward(ids, &[], Some(&c), st)?;
         let f = |n: usize| DevBuf::alloc_async(n * 4, st);
-        let w = Row { x: f(d)?, xr: f(ff.max(HQ * HD))?, qkv: f((HQ + 2 * HK) * HD)?, attn: f(HQ * HD)?, gu: f(2 * ff)? };
+        let w = Row { x: f(d)?, xr: f(ff.max(HQ * HD))?, qkv: f((HQ + 2 * HK) * HD)?, attn: f(HQ * HD)?, gu: f(2 * ff)?, emb: f(d / 4 + 4)? };
         let logits_d = f(vocab)?;
         let rope = f(cap * HD)?;
         rope.upload(0, &crate::st::f32_bytes(&rope_table(&position_ids(cap, &[]))), st)?;
         self.score(&c, off(hidden.ptr(), (l - 1) * d * 4), &w, vocab, &logits_d, st)?;
 
+        *held = true;
+        let table = self.hold_layers(&c, st)?;
+        let token = table.as_ref().map(|t| {
+            let (b, l) = &c.head;
+            Token {
+                layers: t.ptr(), norm: b.at(l.off("norm")), head: b.at(l.off("w")), shead: b.at(l.off("s")), rope: rope.ptr(), x: w.x.ptr(), qkv: w.qkv.ptr(),
+                attn: w.attn.ptr(), gu: w.gu.ptr(), logits: logits_d.ptr(), nlayers: c.keys.len() as i32, d: d as i32, ff: ff as i32, vocab: vocab as i32,
+                pos: 0, eps: EPS,
+            }
+        });
+
         let mut bytes = PinnedBuf::alloc(vocab * 4)?;
         let mut logits = vec![0f32; vocab];
-        let mut seen = vec![false; vocab];
+        let mut seen: Vec<u32> = Vec::new();
         let mut rng = Rng(sampling.seed);
         let mut reply = Vec::new();
         let mut ended = false;
         let mut prompt_s = 0.0;
         for step in 0..max_tokens {
             logits_d.download(0, bytes.as_mut_slice(), st)?;
-            logits.iter_mut().zip(bytes.as_mut_slice().chunks_exact(4)).for_each(|(v, b)| *v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            // SAFETY: any four bytes are an f32, and the buffer holds `vocab` of them
+            logits.copy_from_slice(unsafe { std::slice::from_raw_parts(bytes.ptr() as *const f32, vocab) });
             if step == 0 {
                 prompt_s = t0.elapsed().as_secs_f64();
             }
             if let Some(d) = dump.as_deref_mut().filter(|_| step < DUMP_STEPS) {
                 d.insert(format!("logits.{step}"), ("F32".into(), vec![vocab], bytes.as_mut_slice().to_vec()));
             }
-            ensure!(logits.iter().all(|v| v.is_finite()), "the model's scores aren't finite at token {step}");
+            // an infinity's and a NaN's exponent is all ones
+            let bad = logits.iter().fold(false, |b, v| b | (v.to_bits() & 0x7f80_0000 == 0x7f80_0000));
+            ensure!(!bad, "the model's scores aren't finite at token {step}");
             let id = sampling.pick(&mut logits, &seen, rng.draw());
             if STOP.contains(&id) {
                 ended = true;
                 break;
             }
-            seen[id as usize] = true;
+            if !seen.contains(&id) {
+                seen.push(id);
+            }
             reply.push(id);
             if !on_token(id) {
                 bail!(Cancelled);
             }
             if step + 1 < max_tokens {
-                self.embed_one(&c, id, &w.x, st)?;
-                self.forward_row(&c, &w, &rope, l + step, st)?;
-                self.score(&c, w.x.ptr(), &w, vocab, &logits_d, st)?;
+                self.embed_one(&c, id, &w, st)?;
+                let pos = l + step;
+                if let Some(t) = &token {
+                    let t = Token { rope: rope.at(pos * HD * 4), pos: pos as i32, ..*t };
+                    k!(gpu_tg_token(&t as *const Token as *const _, s(st)))?;
+                } else {
+                    self.forward_row(&c, &w, &rope, pos, st)?;
+                    self.score(&c, w.x.ptr(), &w, vocab, &logits_d, st)?;
+                }
             }
         }
         st.sync()?;
@@ -425,7 +522,7 @@ mod tests {
     const PLAIN: Sampling = Sampling { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, repetition_penalty: 1.0, presence_penalty: 0.0, seed: 0 };
 
     /// Every token `s` can draw from `logits`.
-    fn drawn(s: Sampling, logits: &[f32], seen: &[bool]) -> Vec<u32> {
+    fn drawn(s: Sampling, logits: &[f32], seen: &[u32]) -> Vec<u32> {
         let mut v: Vec<u32> = (0..1000).map(|i| s.pick(&mut logits.to_vec(), seen, i as f32 / 1000.0)).collect();
         v.sort();
         v.dedup();
@@ -436,7 +533,7 @@ mod tests {
     fn filters_keep_what_comfy_keeps() {
         // probabilities 0.1, 0.4, 0.2, 0.3
         let l: Vec<f32> = [0.1f32, 0.4, 0.2, 0.3].iter().map(|p| p.ln()).collect();
-        let none = [false; 4];
+        let none = [];
         assert_eq!(drawn(PLAIN, &l, &none), [0, 1, 2, 3]);
         assert_eq!(drawn(Sampling { top_k: 2, ..PLAIN }, &l, &none), [1, 3]);
         // 0.4 and 0.3 reach 0.65 together
@@ -446,7 +543,7 @@ mod tests {
         assert_eq!(drawn(Sampling { min_p: 0.6, ..PLAIN }, &l, &none), [1, 3]);
         assert_eq!(drawn(Sampling { temperature: 0.0, ..PLAIN }, &l, &none), [1]);
         // a token already written gives way: 0.4's score -0.92 doubles to below 0.3's -1.2
-        let seen = [false, true, false, false];
+        let seen = [1];
         assert_eq!(drawn(Sampling { temperature: 0.0, repetition_penalty: 2.0, ..PLAIN }, &l, &seen), [3]);
         assert_eq!(drawn(Sampling { temperature: 0.0, presence_penalty: 0.5, ..PLAIN }, &l, &seen), [3]);
     }
@@ -457,7 +554,7 @@ mod tests {
         let mut rng = Rng(7);
         let mut n = [0; 4];
         for _ in 0..20_000 {
-            n[PLAIN.pick(&mut l.clone(), &[false; 4], rng.draw()) as usize] += 1;
+            n[PLAIN.pick(&mut l.clone(), &[], rng.draw()) as usize] += 1;
         }
         for (n, p) in n.iter().zip([0.1, 0.4, 0.2, 0.3]) {
             assert!((*n as f64 / 20_000.0 - p).abs() < 0.015, "{n} of 20000 for {p}");

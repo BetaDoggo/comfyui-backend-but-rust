@@ -381,10 +381,15 @@ long, and decoding slices of a weight that stay in L2 until their GEMM has read 
 [`src/textgen.rs`](../src/textgen.rs) runs the Qwen3-VL text encoders as language models. The prompt goes through the
 encoder's own layers and GEMMs ([`src/te.rs`](../src/te.rs)), which keep each layer's keys and values. The rest of the model (the
 4B's last layer, the final norm and the output head) is read by the first reply and held in pinned RAM, and takes VRAM
-only during one. Each token after that is one row through every layer: the ConvRot rotation, then a
-kernel in [`csrc/textgen.cu`](../csrc/textgen.cu) that multiplies the int8 weights as it reads them, so a token costs
-about one read of the weights, where dequantizing them first would cost several. The scores come back to the host, where
-the next token is drawn.
+only during one. Each token after that is one row through every layer: the ConvRot rotation, then a multiply in
+[`csrc/textgen.cu`](../csrc/textgen.cu) that decodes the int8 weights as it reads them, so a token costs about one read of
+the weights, where dequantizing them first would cost several. The scores come back to the host, where the next token is
+drawn.
+
+A layer is about a dozen such steps, most of them too short to fill the GPU, and as separate kernels they cost more in
+launches and drains than in work. So with the weights all in VRAM a token is one cooperative kernel, a block on every SM,
+whose phases meet at grid barriers; each block rotates its own copy of the row in shared memory. Without them all in VRAM,
+the layers run one by one through the separate kernels, which give the same text.
 
 An encoder normally runs once per prompt and is streamed, because giving it VRAM would push out a model that runs every
 step. Writing text turns that round: for the run, the set is prioritized as the diffusion model would be, its units fault
@@ -403,7 +408,7 @@ csrc/attn_int8.cu   INT8 attention wrapper, the default
 csrc/h3.cu          MiniMax H3 kernels
 csrc/qwen21.cu      Qwen Image 2.1: VAE shortcuts, prefix attention for text and reference tokens
 csrc/ming.cu        Ming-Image: the text encoder's grouped router and int8 experts, the DiT's patches and sandwich norms
-csrc/textgen.cu     text generation: one row through int8 ConvRot weights
+csrc/textgen.cu     text generation: one token through int8 ConvRot weights
 csrc/sensenova.cu   SenseNova U1.6: q/k norm and rope, patch embedding (GELU, 2D rope, space to depth), pixel shuffle, the denoised pixels
 csrc/seedvr.cu      SeedVR2: patch embedding input, window attention reordering, VAE pixel shuffle and temporal taps
 csrc/relayvsr.cu    RelayVSR: tensor-core sliding-window attention over several planes, int8 key cache, LQ projection, Flash output

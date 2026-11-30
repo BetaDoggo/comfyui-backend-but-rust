@@ -1471,4 +1471,4 @@ Sampling filters tokens as ComfyUI's `sample_token` does, with its node's defaul
 so a seed repeats here but doesn't give ComfyUI's text.
 
 Refused: pictures in the conversation, prompt and reply past 8192 tokens together, and files that aren't a whole Qwen3-VL
-4B or 8B in int8. Not tested: the 8B next to a loaded diffusion model, and Qwen3-VL fine-tunes.
+4B or 8B in int8. Not timed: the 8B next to a loaded diffusion model, and Qwen3-VL fine-tunes.

@@ -56,4 +56,6 @@ button's. The permissions are **View Extension Tab Text Chat** and **Expand Prom
   section and stopped. Ctrl+Z and the cog were checked on SwarmUI's own markup outside it.
 * There too, the chat kept earlier messages, followed the system message, repeated a reply with the same seed, stopped, and
   showed cut-off replies and refusals. Only with the 4B.
-* Not tried by the maintainer yet, and a rewrite while an image is generating hasn't been run from SwarmUI.
+* Through the extension's API calls there, a rewrite sent during a Krea 2 image waited for it and left it unchanged byte
+  for byte, and the 8B replied beside the loaded Krea 2.
+* Not tried by the maintainer yet.

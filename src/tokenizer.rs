@@ -18,8 +18,27 @@ pub struct Tokenizer {
     vocab: HashMap<String, u32>,
     ranks: HashMap<(String, String), u32>,
     special: Vec<(String, u32)>,
+    /// The added tokens that decoding leaves out, as transformers' `skip_special_tokens` does.
+    hidden: Vec<u32>,
     re: Regex,
     byte_enc: [char; 256],
+}
+
+/// Tokens back to the bytes of the text: [`Tokenizer::decoder`].
+pub struct Decoder {
+    bytes: HashMap<u32, Vec<u8>>,
+}
+
+impl Decoder {
+    /// The bytes of `id`, which may be part of a character, and none for a special token or one past the vocabulary.
+    pub fn token(&self, id: u32) -> &[u8] {
+        self.bytes.get(&id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn text(&self, ids: &[u32]) -> String {
+        let b: Vec<u8> = ids.iter().flat_map(|&t| self.token(t).iter().copied()).collect();
+        String::from_utf8_lossy(&b).into_owned()
+    }
 }
 
 fn bytes_to_unicode() -> [char; 256] {
@@ -83,13 +102,27 @@ impl Tokenizer {
             }
         }
         let cfg: serde_json::Value = serde_json::from_str(config)?;
-        let mut special = Vec::new();
+        let (mut special, mut hidden) = (Vec::new(), Vec::new());
         for (id, t) in cfg["added_tokens_decoder"].as_object().ok_or_else(|| anyhow!("tokenizer config"))? {
-            special.push((t["content"].as_str().unwrap().to_string(), id.parse::<u32>()?));
+            let id = id.parse::<u32>()?;
+            if t["special"].as_bool() == Some(true) {
+                hidden.push(id);
+            }
+            special.push((t["content"].as_str().unwrap().to_string(), id));
         }
         // longest first so that overlapping specials split greedily
         special.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        Ok(Tokenizer { vocab, ranks, special, re: Regex::new(PRETOKENIZE)?, byte_enc: bytes_to_unicode() })
+        Ok(Tokenizer { vocab, ranks, special, hidden, re: Regex::new(PRETOKENIZE)?, byte_enc: bytes_to_unicode() })
+    }
+
+    /// A table from tokens to bytes, which only generating text needs.
+    pub fn decoder(&self) -> Decoder {
+        let byte_dec: HashMap<char, u8> = self.byte_enc.iter().enumerate().map(|(b, c)| (*c, b as u8)).collect();
+        let mut bytes: HashMap<u32, Vec<u8>> =
+            self.vocab.iter().map(|(t, id)| (*id, t.chars().filter_map(|c| byte_dec.get(&c).copied()).collect())).collect();
+        bytes.extend(self.special.iter().map(|(t, id)| (*id, t.clone().into_bytes())));
+        bytes.retain(|id, _| !self.hidden.contains(id));
+        Decoder { bytes }
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
@@ -429,6 +462,18 @@ pub fn anima_tokens(qwen: &Tokenizer, t5: &T5Tokenizer, segments: &[(String, f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoding_gives_the_text_back() {
+        let t = Tokenizer::new().unwrap();
+        let d = t.decoder();
+        for text in ["A lighthouse, 3 boats\n\nfog at dawn.", "caf\u{e9} \u{706f}\u{5854} \u{1f5fc} it's", "<think>\nno\n</think>"] {
+            assert_eq!(d.text(&t.encode(text).unwrap()), text);
+        }
+        // the turn markers are left out
+        assert_eq!(d.text(&t.encode("fog<|im_end|>").unwrap()), "fog");
+        assert!(d.token(151_900).is_empty());
+    }
 
     #[test]
     fn emphasis_matches_comfy() {

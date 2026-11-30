@@ -393,6 +393,7 @@ when `progress.interrupted()` turns true (SwarmUI's cancel button → `POST /int
 | `POST /queue {delete}`, `POST /interrupt {prompt_id}` | cancel | ✔ |
 | `POST /free {unload_models, free_memory}` | "Free VRAM" | ✔ → `Engine::free_memory`. `unload_models` drops the models and the loader cache; `free_memory` alone moves the weights from VRAM to RAM and keeps the models loaded |
 | `POST /upload/image`, `GET /view` | fallback when Swarm nodes are missing / `SaveImage` | ✔ |
+| `GET /v1/models`, `POST /v1/chat/completions` | not SwarmUI's: the [Expand Prompt extension](../promptexpand-extension/README.md), or any OpenAI client | ✔ → `Engine::writes_text`, `Engine::generate_text`. Run on the worker between prompts; see [Text generation](../README.md#text-generation) |
 | `/api/*` aliases | "EnableFrontendDev" setting | ✔ |
 
 ## 9. Known gaps

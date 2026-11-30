@@ -651,6 +651,27 @@ impl Engine for MockEngine {
         Ok(ImageBatch::from_u8(req.batch_size, req.height, req.width, 3, vec![128; n]))
     }
 
+    fn writes_text(&self, model: &ModelFile) -> bool {
+        // the real engine reads the weights; the mock's files have none
+        ["qwen3vl_4b", "qwen3vl_8b"].iter().any(|n| model.name.contains(n))
+    }
+
+    /// Echoes the last turn, and cuts it to `max_tokens` words.
+    fn generate_text(&self, req: &TextGenerateRequest, progress: &mut dyn ProgressSink) -> EngineResult<TextReply> {
+        tracing::info!("[mock] generate_text {} {} turn(s) max {} {:?}", req.model.name, req.turns.len(), req.max_tokens, req.sampling);
+        let words: Vec<&str> = req.turns.last().map(|t| t.text.split_whitespace().collect()).unwrap_or_default();
+        let n = words.len().min(req.max_tokens as usize);
+        for i in 0..n {
+            if progress.interrupted() {
+                return Err(EngineError::Interrupted);
+            }
+            progress.progress(i as u32 + 1, req.max_tokens);
+            std::thread::sleep(self.step_delay);
+        }
+        let prompt = req.turns.iter().map(|t| t.text.split_whitespace().count()).sum::<usize>();
+        Ok(TextReply { text: words[..n].join(" "), prompt_tokens: prompt as u32, tokens: n as u32, ended: n == words.len() })
+    }
+
     fn nemotron_load(&self, model: &ModelFile) -> EngineResult<()> {
         tracing::info!("[mock] nemotron_load {}", model.name);
         Ok(())

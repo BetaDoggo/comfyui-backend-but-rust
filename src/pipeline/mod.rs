@@ -19,6 +19,7 @@ mod relayvsr;
 mod sd;
 mod seedvr;
 mod sensenova;
+mod text;
 
 pub use anima::{AnimaRequest, SnapRefRequest, StyleRequest};
 pub use h3::{adapt_canvas, h3_clip_frames, h3_presentation, h3_tokens, image_pictures, ref2va_pictures, ref2va_size, ref2va_video, resize as h3_resize, size_short_edge, H3Audio, H3Conds, H3Picture, H3Request, H3Stage, H3Video, VideoFrames};
@@ -31,6 +32,7 @@ pub use relayvsr::{Frames as RelayVsrFrames, RelayVsrRequest};
 pub use sd::{is_sd, SdRequest, SizeCond};
 pub use seedvr::SeedVrRequest;
 pub use sensenova::SenseNovaRequest;
+pub use text::{TextReply, TextRequest};
 pub use crate::samplers::Inpaint;
 
 use crate::cuda::{self, DevBuf, Event, Stream};

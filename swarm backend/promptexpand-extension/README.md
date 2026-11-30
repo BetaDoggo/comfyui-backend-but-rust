@@ -1,0 +1,59 @@
+# Expand Prompt for SwarmUI
+
+A SwarmUI extension that adds an **Expand Prompt** button above the prompt box, and a **Text Chat** tab. The button rewrites
+the prompt in more detail with a text encoder the **comfy-rust** backend already has, so it needs no other program, model
+or API key. The tab is a plain chat with the same models, for testing them.
+
+## Install
+
+1. Copy this folder into `SwarmUI/src/Extensions/`, then restart SwarmUI. It rebuilds with the extension.
+
+   SwarmUI names each compiled extension after its folder's git commit and reuses it. So after changing the C# of an
+   extension that isn't its own git repository, delete `SwarmUI/src/bin/extensions/SwarmExtensionpromptexpand-extension`
+   before restarting.
+2. Use comfy-rust built with the native engine, with a Qwen3-VL 4B (Krea 2's) or 8B text encoder in the text encoder
+   folder.
+
+There is no address to set: the extension finds the running backend, either the self-starting one or a **ComfyUI API By
+URL** one that points at `comfy-server`.
+
+## Expand Prompt
+
+* **Expand Prompt** replaces the prompt with the model's. Ctrl+Z in the prompt box takes it back. Each click writes a
+  different one.
+* While it works the button is **Stop Writing**, which keeps the prompt as it is.
+* The cog chooses the model and the instruction it follows. Both are kept in the browser. Without a choice, the first
+  model in the list is used.
+
+Pick the encoder your image model uses, the 4B for Krea 2: the other one has to be read from disk, and so does the next
+image's. A reply waits for the generation that is running, but not for queued ones. The first one also loads the encoder,
+which can take more than a minute from a slow drive.
+
+The model sees only the prompt's words:
+
+* `<lora:...>`, `<embed:...>`, `<preset:...>`, `<trigger>`, `<comment:...>` and `<param[...]:...>` go after the new text.
+* From the first `<segment:...>`, `<region:...>`, `<object:...>`, `<break>`, `<base>`, `<refiner>`, `<video>` or other
+  section on, the prompt is left as it is.
+* Tags that stand for words, such as `<random:...>` and `<wildcard:...>`, are refused with an error, because the model
+  can't keep them.
+
+Nothing is changed if the model's reply is cut off at 1024 tokens or anything fails. The permission is **Expand Prompts**.
+
+## Text Chat
+
+The whole chat is sent with each message, after the system message if there is one. Enter sends, Shift+Enter starts a new
+line, and **Stop** gives the message back. **Retry reply** writes the last one again, the same one if the seed is set. Each
+reply says which model wrote it, its tokens and the time from sending it, waiting included.
+
+The chat is text alone, and Markdown is shown as written. It lives in the page: reloading it, or **Clear chat**, ends it. A
+chat and its longest reply have to fit 8192 tokens, and a longer one is refused. Its model is chosen apart from the
+button's. The permissions are **View Extension Tab Text Chat** and **Expand Prompts**.
+
+## Status
+
+* The extension builds against SwarmUI.
+* In a separate SwarmUI instance, with a self-starting comfy-rust backend, the button rewrote prompts, kept a `<segment>`
+  section and stopped. Ctrl+Z and the cog were checked on SwarmUI's own markup outside it.
+* There too, the chat kept earlier messages, followed the system message, repeated a reply with the same seed, stopped, and
+  showed cut-off replies and refusals. Only with the 4B.
+* Not tried by the maintainer yet, and a rewrite while an image is generating hasn't been run from SwarmUI.

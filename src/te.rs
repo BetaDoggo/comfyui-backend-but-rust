@@ -30,6 +30,25 @@ pub const KREA2: Spec = Spec { d: 2560, ff: 9728, pre: "model.language_model.", 
 pub const QWEN21: Spec = Spec { d: 4096, ff: 12288, pre: "model.", taps: &[36] };
 
 impl Spec {
+    /// The weights of layer `i`.
+    pub(crate) fn layer(&self, st: &SafeTensors, i: usize) -> Result<Layout> {
+        let n = |x: &str| format!("{}layers.{i}.{x}", self.pre);
+        let mut l = Layout::new();
+        l.raw(st, "wqkv", &[n("self_attn.q_proj.weight"), n("self_attn.k_proj.weight"), n("self_attn.v_proj.weight")])?;
+        l.raw(st, "sqkv", &[n("self_attn.q_proj.weight_scale"), n("self_attn.k_proj.weight_scale"), n("self_attn.v_proj.weight_scale")])?;
+        l.raw(st, "wo", &[n("self_attn.o_proj.weight")])?;
+        l.raw(st, "so", &[n("self_attn.o_proj.weight_scale")])?;
+        l.raw(st, "wgu", &[n("mlp.gate_proj.weight"), n("mlp.up_proj.weight")])?;
+        l.raw(st, "sgu", &[n("mlp.gate_proj.weight_scale"), n("mlp.up_proj.weight_scale")])?;
+        l.raw(st, "wd", &[n("mlp.down_proj.weight")])?;
+        l.raw(st, "sd", &[n("mlp.down_proj.weight_scale")])?;
+        l.f32(st, "ln1", &n("input_layernorm.weight"), 0.0)?;
+        l.f32(st, "ln2", &n("post_attention_layernorm.weight"), 0.0)?;
+        l.f32(st, "qn", &n("self_attn.q_norm.weight"), 0.0)?;
+        l.f32(st, "kn", &n("self_attn.k_norm.weight"), 0.0)?;
+        Ok(l)
+    }
+
     /// The encoder in `st`, told apart by where its layers are and how wide.
     pub fn detect(st: &SafeTensors) -> Result<Spec> {
         for spec in [KREA2, QWEN21] {
@@ -45,23 +64,25 @@ impl Spec {
     }
 }
 
-const HQ: usize = 32;
-const HK: usize = 8;
-const HD: usize = 128;
-const EPS: f32 = 1e-6;
+pub(crate) const HQ: usize = 32;
+pub(crate) const HK: usize = 8;
+pub(crate) const HD: usize = 128;
+pub(crate) const EPS: f32 = 1e-6;
 const THETA: f32 = 5_000_000.0;
 pub const IMAGE_PAD: u32 = 151655;
-const IM_START: u32 = 151644;
+pub(crate) const IM_START: u32 = 151644;
 /// `<|endoftext|>`, ComfyUI's pad token for Qwen3-VL, which SwarmUI drops from each prompt piece's tokens.
-const PAD: u32 = 151643;
+pub(crate) const PAD: u32 = 151643;
 const VISION_BLOCK: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 pub struct TextEncoder {
-    st: SafeTensors,
-    ws: WeightSet,
-    tok: Tokenizer,
+    pub(crate) st: SafeTensors,
+    pub(crate) ws: WeightSet,
+    pub(crate) tok: Tokenizer,
     lora: crate::lora::State,
     pub spec: Spec,
+    /// What only generating text uses, read by its first request.
+    pub(crate) gen: Option<crate::textgen::Extra>,
 }
 
 pub struct Cond {
@@ -275,28 +296,13 @@ impl TextEncoder {
         let n_layers = *spec.taps.last().unwrap(); // the last tap is the state after that many layers
         let mut layouts = Vec::new();
         for i in 0..n_layers {
-            let p = format!("{}layers.{i}.", spec.pre);
-            let n = |x: &str| format!("{p}{x}");
-            let mut l = Layout::new();
-            l.raw(&st, "wqkv", &[n("self_attn.q_proj.weight"), n("self_attn.k_proj.weight"), n("self_attn.v_proj.weight")])?;
-            l.raw(&st, "sqkv", &[n("self_attn.q_proj.weight_scale"), n("self_attn.k_proj.weight_scale"), n("self_attn.v_proj.weight_scale")])?;
-            l.raw(&st, "wo", &[n("self_attn.o_proj.weight")])?;
-            l.raw(&st, "so", &[n("self_attn.o_proj.weight_scale")])?;
-            l.raw(&st, "wgu", &[n("mlp.gate_proj.weight"), n("mlp.up_proj.weight")])?;
-            l.raw(&st, "sgu", &[n("mlp.gate_proj.weight_scale"), n("mlp.up_proj.weight_scale")])?;
-            l.raw(&st, "wd", &[n("mlp.down_proj.weight")])?;
-            l.raw(&st, "sd", &[n("mlp.down_proj.weight_scale")])?;
-            l.f32(&st, "ln1", &n("input_layernorm.weight"), 0.0)?;
-            l.f32(&st, "ln2", &n("post_attention_layernorm.weight"), 0.0)?;
-            l.f32(&st, "qn", &n("self_attn.q_norm.weight"), 0.0)?;
-            l.f32(&st, "kn", &n("self_attn.k_norm.weight"), 0.0)?;
-            layouts.push(l);
+            layouts.push(spec.layer(&st, i)?);
         }
         let p = plan(&layouts, vram_budget, 2);
         let ws = WeightSet::load("text encoder", &st, layouts, p, threads)?;
         ws.once_per_prompt();
         let _ = s0;
-        Ok(TextEncoder { st, ws, tok: Tokenizer::new()?, lora: Default::default(), spec })
+        Ok(TextEncoder { st, ws, tok: Tokenizer::new()?, lora: Default::default(), spec, gen: None })
     }
 
     /// Bake `loras` into the encoder. Returns true if any weight changed.
@@ -314,7 +320,7 @@ impl TextEncoder {
     /// every row by `whole`, as SwarmTextEncodeAdvanced weights it, and every row by `scale` (`ConditioningMultiply`).
     pub fn encode_krea(&mut self, ids: &[u32], images: &[&Embeds], rows: &[(usize, f32)], whole: f32, scale: f32, st: &Stream)
         -> Result<Cond> {
-        let (taps, l, _) = self.forward(ids, images, st)?;
+        let (taps, l, _) = self.forward(ids, images, None, st)?;
         let template_end = template_end(ids);
         let len = l - template_end;
         let width = self.spec.taps.len() * self.spec.d;
@@ -358,7 +364,7 @@ impl TextEncoder {
     pub fn encode_qwen21(&mut self, ids: &[u32], images: &[&Embeds], keep_vision: bool, row_weights: &[(usize, f32)], scale: f32, st: &Stream)
         -> Result<Cond> {
         let ids = ids.to_vec();
-        let (taps, l, spans) = self.forward(&ids, images, st)?;
+        let (taps, l, spans) = self.forward(&ids, images, None, st)?;
         // positions in the sequence with the images in it
         let (mut starts, mut grown, mut next) = (Vec::new(), 0, spans.iter());
         for (i, &t) in ids.iter().enumerate() {
@@ -408,8 +414,10 @@ impl TextEncoder {
     }
 
     /// The encoder's hidden states at its taps, f32 [tokens, taps * d], with `images` in place of the first
-    /// `<|image_pad|>` tokens, and where they went.
-    fn forward(&mut self, ids: &[u32], images: &[&Embeds], st: &Stream) -> Result<(DevBuf, usize, Vec<Span>)> {
+    /// `<|image_pad|>` tokens, and where they went. For generating text (`gen`), every layer runs, each leaves its keys and
+    /// values in the cache, and the last hidden states are returned instead: f32 [tokens, d].
+    pub(crate) fn forward(&mut self, ids: &[u32], images: &[&Embeds], gen: Option<&crate::textgen::Cache>, st: &Stream)
+        -> Result<(DevBuf, usize, Vec<Span>)> {
         let Spec { d: dm, ff, pre, taps: tap_at } = self.spec;
         let qkv_w = self.spec.qkv();
         let pads: Vec<usize> = ids.iter().enumerate().filter(|(_, &t)| t == IMAGE_PAD).map(|(i, _)| i).take(images.len()).collect();
@@ -473,18 +481,25 @@ impl TextEncoder {
         let qkv = DevBuf::alloc_async(l * qkv_w * 4, st)?;
         let attn = DevBuf::alloc_async(l * HQ * HD * 4, st)?;
         let gu = DevBuf::alloc_async(l * 2 * ff * 4, st)?;
-        let taps = DevBuf::alloc_async(l * tap_at.len() * dm * 4, st)?;
+        // unused when generating text
+        let taps = DevBuf::alloc_async(if gen.is_some() { 4 } else { l * tap_at.len() * dm * 4 }, st)?;
+        let layers = self.ws.len() + gen.map_or(0, |g| g.tail.len());
         let (m, xp) = (l as i32, x.ptr());
 
-        for i in 0..=*tap_at.last().unwrap() {
-            if let Some(t) = tap_at.iter().position(|&t| t == i) {
-                memcpy_2d_d2d(off(taps.ptr(), t * dm * 4), tap_at.len() * dm * 4, xp, dm * 4, dm * 4, l, st)?;
+        for i in 0..=layers {
+            if gen.is_none() {
+                if let Some(t) = tap_at.iter().position(|&t| t == i) {
+                    memcpy_2d_d2d(off(taps.ptr(), t * dm * 4), tap_at.len() * dm * 4, xp, dm * 4, dm * 4, l, st)?;
+                }
             }
-            if i == self.ws.len() {
+            if i == layers {
                 break;
             }
-            let base = self.ws.acquire(i, st)?;
-            let lay = &self.ws.layouts[i];
+            let tail = gen.and_then(|g| g.tail.get(i.wrapping_sub(self.ws.len())));
+            let (base, lay) = match tail {
+                Some((b, lay)) => (b.ptr(), lay),
+                None => (self.ws.acquire(i, st)?, &self.ws.layouts[i]),
+            };
             let w = |key: &str| off(base, lay.off(key));
 
             // ComfyUI runs text encoders with full_precision_mm: weights are dequantized and the
@@ -499,6 +514,9 @@ impl TextEncoder {
             lin(xr.ptr(), "wqkv", "sqkv", qkv_w, dm, qkv.ptr(), 0.0)?;
             k!(gpu_qk_norm_rope(DT_F32, HD as i32, qkv.ptr(), qkv_w as i64, 0, (HQ * HD) as i32, HQ as i32, HK as i32, w("qn"),
                 w("kn"), EPS, rope_d.ptr(), 2, m, s(st)))?;
+            if let Some(g) = gen {
+                g.keep(i, 0, qkv.ptr(), l, st)?;
+            }
             k!(gpu_attn_small(DT_F32, qkv.ptr(), qkv_w as i64, off(qkv.ptr(), HQ * HD * 4),
                 off(qkv.ptr(), (HQ + HK) * HD * 4), qkv_w as i64, HQ as i32, HK as i32, HD as i32, m, m, attn.ptr(),
                 (HQ * HD) as i64, 1.0 / (HD as f32).sqrt(), 1, s(st)))?;
@@ -511,13 +529,15 @@ impl TextEncoder {
             k!(gpu_rotate_rows_f32(PRO_SWIGLU, gu.ptr(), (2 * ff) as i64, ff as i64, null(), 0.0, xr.ptr(), m,
                 ff as i32, s(st)))?;
             lin(xr.ptr(), "wd", "sd", dm, ff, xp, 1.0)?;
-            self.ws.release(i, st)?;
+            if tail.is_none() {
+                self.ws.release(i, st)?;
+            }
             if let Some(d) = deepstack.get(i) {
                 let (p, c) = ([xp as crate::ffi::P, d.ptr() as crate::ffi::P], [1.0f32, 1.0]);
                 k!(gpu_lincomb(xp, (l * dm) as i64, 2, p.as_ptr(), c.as_ptr(), s(st)))?;
             }
         }
-        Ok((taps, l, spans))
+        Ok((if gen.is_some() { x } else { taps }, l, spans))
     }
 }
 

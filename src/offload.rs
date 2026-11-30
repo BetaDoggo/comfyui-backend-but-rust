@@ -870,8 +870,19 @@ impl WeightSet {
             l.streams.iter().for_each(|s| s.store(true, Ordering::Relaxed));
         }
         if let Some(c) = &self.comfy {
-            comfy_memory::set_transient(c.id);
+            comfy_memory::set_transient(c.id, true);
         }
+    }
+
+    /// Before and after a run that goes through a [`Self::once_per_prompt`] set many times (writing text): while `on`, its
+    /// units take VRAM from the models that ran before it. They stay there until another model needs the room.
+    pub fn run_often(&mut self, on: bool) -> Result<()> {
+        let Some(c) = &self.comfy else { return Ok(()) };
+        comfy_memory::set_transient(c.id, !on);
+        if on {
+            self.prioritize()?;
+        }
+        Ok(())
     }
 
     /// True when `unit`'s image can go to VRAM as it is.

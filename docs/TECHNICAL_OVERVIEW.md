@@ -376,6 +376,21 @@ because the global rows' exact attention reads them there.
 w6 decoding is bound by memory traffic on an RTX 5070: a kernel that moves the same bytes without decoding them takes as
 long, and decoding slices of a weight that stay in L2 until their GEMM has read them gained nothing overall.
 
+### Text generation
+
+[`src/textgen.rs`](../src/textgen.rs) runs the Qwen3-VL text encoders as language models. The prompt goes through the
+encoder's own layers and GEMMs ([`src/te.rs`](../src/te.rs)), which keep each layer's keys and values. The rest of the model (the
+4B's last layer, the final norm and the output head) is read by the first reply and held in pinned RAM, and takes VRAM
+only during one. Each token after that is one row through every layer: the ConvRot rotation, then a
+kernel in [`csrc/textgen.cu`](../csrc/textgen.cu) that multiplies the int8 weights as it reads them, so a token costs
+about one read of the weights, where dequantizing them first would cost several. The scores come back to the host, where
+the next token is drawn.
+
+An encoder normally runs once per prompt and is streamed, because giving it VRAM would push out a model that runs every
+step. Writing text turns that round: for the run, the set is prioritized as the diffusion model would be, its units fault
+into VRAM over the diffusion model's, and they go when the next image needs the room. Under `--legacy-offload` the
+diffusion blocks are demoted to make room and the encoder returns to streaming after.
+
 ## Source layout
 
 ```
@@ -388,6 +403,7 @@ csrc/attn_int8.cu   INT8 attention wrapper, the default
 csrc/h3.cu          MiniMax H3 kernels
 csrc/qwen21.cu      Qwen Image 2.1: VAE shortcuts, prefix attention for text and reference tokens
 csrc/ming.cu        Ming-Image: the text encoder's grouped router and int8 experts, the DiT's patches and sandwich norms
+csrc/textgen.cu     text generation: one row through int8 ConvRot weights
 csrc/sensenova.cu   SenseNova U1.6: q/k norm and rope, patch embedding (GELU, 2D rope, space to depth), pixel shuffle, the denoised pixels
 csrc/seedvr.cu      SeedVR2: patch embedding input, window attention reordering, VAE pixel shuffle and temporal taps
 csrc/relayvsr.cu    RelayVSR: tensor-core sliding-window attention over several planes, int8 key cache, LQ projection, Flash output

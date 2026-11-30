@@ -361,6 +361,25 @@ fn text_encoders_that_share_a_type_are_told_apart() {
 }
 
 #[test]
+fn only_whole_language_models_write_text() {
+    let files = Files::new("writers");
+    let whole: Vec<(&str, &str, &[usize])> = vec![
+        ("model.language_model.layers.0.input_layernorm.weight", "BF16", &[2560]),
+        ("model.language_model.layers.0.self_attn.q_norm.weight", "BF16", &[128]),
+        ("model.language_model.layers.35.self_attn.q_proj.weight_scale", "F32", &[4096, 1]),
+        ("model.language_model.embed_tokens.weight_scale", "F32", &[151936, 1]),
+        ("model.language_model.norm.weight", "BF16", &[2560]),
+    ];
+    assert!(writes_text(&files.file("whole", &whole)));
+    // without any one of them, as an encoder cut to the layers it conditions on
+    for i in 0..whole.len() {
+        let mut part = whole.clone();
+        part.remove(i);
+        assert!(!writes_text(&files.file(&format!("without-{i}"), &part)), "without {}", whole[i].0);
+    }
+}
+
+#[test]
 fn nemotron_files_are_told_by_their_metadata() {
     let files = Files::new("nemotron");
     let format = |f: &str| Some(json!({ "nemotron_image": f }));

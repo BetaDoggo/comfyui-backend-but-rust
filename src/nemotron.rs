@@ -112,8 +112,6 @@ extern "C" {
     fn gpu_nm_router(x: P, ldx: i64, w: P, bias: P, rows: i32, e: i32, k: i32, topk: i32, scale: f32, idx: PM, wts: PM, s: PM) -> i32;
     fn gpu_nm_moe_combine(x: PM, ldx: i64, shared: P, y: P, wts: P, rows: i32, topk: i32, d: i32, s: PM) -> i32;
     fn gpu_nm_sample(logits: P, ld: i64, rows: i32, v: i32, temperature: f32, seeds: P, step: u64, out: PM, s: PM) -> i32;
-    fn gpu_nm_attn_rows(q: P, q_stride: i64, k: P, v: P, kv_stride: i64, hq: i32, hk: i32, d: i32, lq: i32, lk: i32, out: PM, out_stride: i64, scale: f32,
-        offset: i32, s: PM) -> i32;
     fn gpu_nm_codebook_lookup(codebook: P, idx: P, n: i32, d: i32, out: PM, s: PM) -> i32;
     fn gpu_nm_rope2d(x: PM, ld: i64, gh: i32, gw: i32, heads: i32, theta: f32, s: PM) -> i32;
     fn gpu_nm_tanh(x: PM, n: i64, s: PM) -> i32;
@@ -683,7 +681,7 @@ impl Model {
                             k!(gpu_attn_small(DT_F32, src, QKV as i64, kc.at(base), vc.at(base), KVW as i64, HQ as i32, HK as i32, HD as i32, t as i32,
                                 (state.pos + t) as i32, o, (HQ * HD) as i64, scale, (state.pos + 1) as i32, s(st)))?;
                         } else {
-                            nk!(gpu_nm_attn_rows(src, QKV as i64, kc.at(base), vc.at(base), KVW as i64, HQ as i32, HK as i32, HD as i32, t as i32,
+                            k!(gpu_nm_attn_rows(src, QKV as i64, kc.at(base), vc.at(base), KVW as i64, HQ as i32, HK as i32, HD as i32, t as i32,
                                 (state.pos + t) as i32, o, (HQ * HD) as i64, scale, (state.pos + 1) as i32, s(st)))?;
                         }
                     }

@@ -1,0 +1,249 @@
+//! `/v1/models` and `/v1/chat/completions`: the part of OpenAI's API that prompt-expanding clients use, such as the
+//! Expand Prompt extension, over [`swarm_engine_api::Engine::generate_text`]. The models are the text encoder files that
+//! can write text. A request runs on the worker thread between prompts, ahead of the queued ones, and stops when its
+//! client goes away.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json as AxJson;
+use serde_json::{json, Value as Json};
+use swarm_engine_api::{ChatRole, ChatTurn, Engine, EngineError, ModelFile, ModelFolder, PreviewImage, ProgressSink, TextGenerateRequest, TextSampling};
+
+use crate::env::ServerEnv;
+use crate::routes::AppState;
+
+/// Tokens written when the request doesn't say.
+const MAX_TOKENS: u64 = 1024;
+
+/// What doesn't change the reply, so it may be left unread.
+const HARMLESS: &[&str] = &["user", "metadata", "store", "service_tier", "keep_alive", "stream_options", "safety_identifier", "prompt_cache_key"];
+
+fn seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// OpenAI's error body.
+fn error(status: StatusCode, message: impl Into<String>) -> Response {
+    let kind = if status.is_client_error() { "invalid_request_error" } else { "server_error" };
+    (status, AxJson(json!({ "error": { "message": message.into(), "type": kind, "param": null, "code": null } }))).into_response()
+}
+
+/// The text encoders that can write text, by the names SwarmUI shows.
+fn text_models(env: &ServerEnv, engine: &dyn Engine) -> Vec<ModelFile> {
+    let names = env.models.list(ModelFolder::TextEncoders);
+    names.iter().filter_map(|n| env.models.resolve(ModelFolder::TextEncoders, n)).filter(|f| engine.writes_text(f)).collect()
+}
+
+pub async fn models(State(s): State<AppState>) -> AxJson<Json> {
+    let found = tokio::task::spawn_blocking(move || text_models(&s.env, s.engine.as_ref())).await.unwrap_or_default();
+    let list: Vec<Json> = found.iter().map(|f| json!({ "id": f.name, "object": "model", "created": 0, "owned_by": "comfy-rust" })).collect();
+    AxJson(json!({ "object": "list", "data": list }))
+}
+
+/// A message's text. Pictures and other parts are refused: the engine would answer without them.
+fn message_text(content: &Json) -> Result<String, String> {
+    match content {
+        Json::String(t) => Ok(t.clone()),
+        Json::Array(parts) => {
+            let mut out = String::new();
+            for p in parts {
+                match (p["type"].as_str(), p["text"].as_str()) {
+                    (Some("text"), Some(t)) => out.push_str(t),
+                    (Some(t), _) => return Err(format!("message parts of type {t} aren't supported: this server takes text alone")),
+                    _ => return Err("a message part without a type".into()),
+                }
+            }
+            Ok(out)
+        }
+        _ => Err("a message's content must be text".into()),
+    }
+}
+
+/// The request's model name and the rest of it, or what is wrong with it. `seed` is used when the request has none.
+fn parse(body: &Json, seed: u64) -> Result<(String, TextGenerateRequest), String> {
+    let o = body.as_object().ok_or("the body isn't a JSON object")?;
+    let mut sampling = TextSampling { seed, ..Default::default() };
+    let (mut model, mut turns, mut max_tokens) = (String::new(), Vec::new(), MAX_TOKENS);
+    for (key, v) in o {
+        // an explicit null is the same as leaving the key out
+        if v.is_null() || HARMLESS.contains(&key.as_str()) {
+            continue;
+        }
+        let number = || v.as_f64().ok_or(format!("{key} must be a number"));
+        let whole = || v.as_u64().ok_or(format!("{key} must be a whole number, 0 or more"));
+        match key.as_str() {
+            "model" => model = v.as_str().ok_or("model must be a name")?.to_string(),
+            "messages" => {
+                for m in v.as_array().ok_or("messages must be a list")? {
+                    let role = match m["role"].as_str() {
+                        Some("system" | "developer") => ChatRole::System,
+                        Some("user") => ChatRole::User,
+                        Some("assistant") => ChatRole::Assistant,
+                        r => return Err(format!("messages with the role {} aren't supported", r.unwrap_or("(none)"))),
+                    };
+                    turns.push(ChatTurn { role, text: message_text(&m["content"])? });
+                }
+            }
+            "max_tokens" | "max_completion_tokens" => max_tokens = whole()?,
+            "seed" => sampling.seed = v.as_i64().map(|s| s as u64).or(v.as_u64()).ok_or("seed must be a whole number")?,
+            "temperature" => sampling.temperature = number()?,
+            "top_p" => sampling.top_p = number()?,
+            "presence_penalty" => sampling.presence_penalty = number()?,
+            // not OpenAI's, but what local servers take
+            "top_k" => sampling.top_k = u32::try_from(whole()?).map_err(|_| "top_k is too large")?,
+            "min_p" => sampling.min_p = number()?,
+            "repetition_penalty" => sampling.repetition_penalty = number()?,
+            "n" if v.as_u64() == Some(1) => {}
+            "stream" | "logprobs" if v == &json!(false) => {}
+            "frequency_penalty" if v.as_f64() == Some(0.0) => {}
+            "response_format" if v["type"] == json!("text") => {}
+            "stop" | "tools" if v.as_array().is_some_and(Vec::is_empty) => {}
+            _ => return Err(format!("{key} = {v} isn't supported by this server")),
+        }
+    }
+    if turns.iter().all(|t| t.role != ChatRole::User) {
+        return Err("messages needs a user message".into());
+    }
+    if max_tokens == 0 {
+        return Err("max_tokens must be at least 1".into());
+    }
+    let max_tokens = u32::try_from(max_tokens).map_err(|_| "max_tokens is too large")?;
+    let model_file = ModelFile { folder: ModelFolder::TextEncoders, name: model.clone(), path: Default::default() };
+    Ok((model, TextGenerateRequest { model: model_file, turns, max_tokens, sampling }))
+}
+
+/// The engine's progress, which only hears whether the client is still there.
+struct CallSink(Arc<AtomicBool>);
+
+impl ProgressSink for CallSink {
+    fn progress(&mut self, _: u32, _: u32) {}
+    fn preview(&mut self, _: PreviewImage) {}
+    fn interrupted(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Dropped with the request's future, which happens early when the client disconnects.
+struct Gone(Arc<AtomicBool>);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+pub async fn chat_completions(State(s): State<AppState>, body: Bytes) -> Response {
+    let body: Json = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(e) => return error(StatusCode::BAD_REQUEST, format!("the body isn't JSON: {e}")),
+    };
+    let id = uuid::Uuid::new_v4();
+    let (model, mut req) = match parse(&body, id.as_u64_pair().0) {
+        Ok(r) => r,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    let (env, engine) = (s.env.clone(), s.engine.clone());
+    let name = model.clone();
+    let file = tokio::task::spawn_blocking(move || {
+        let f = env.models.resolve(ModelFolder::TextEncoders, &name);
+        f.filter(|f| engine.writes_text(f))
+    });
+    match file.await {
+        Ok(Some(f)) => req.model = f,
+        _ => return error(StatusCode::NOT_FOUND, format!("'{model}' isn't a text encoder this server can write text with (GET /v1/models lists them)")),
+    }
+    let gone = Gone(Arc::new(AtomicBool::new(false)));
+    let flag = gone.0.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    s.queue.call(Box::new(move |engine| {
+        // the client may have left while other work ran
+        let r = if flag.load(Ordering::SeqCst) { Err(EngineError::Interrupted) } else { engine.generate_text(&req, &mut CallSink(flag)) };
+        let _ = tx.send(r);
+    }));
+    let reply = match rx.await {
+        Ok(Ok(r)) => r,
+        Ok(Err(EngineError::Interrupted)) => return error(StatusCode::SERVICE_UNAVAILABLE, "interrupted"),
+        Ok(Err(e @ (EngineError::Unsupported(_) | EngineError::InvalidInput(_)))) => return error(StatusCode::BAD_REQUEST, e.to_string()),
+        Ok(Err(e)) => {
+            tracing::error!("text generation failed: {e:?}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"));
+        }
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "text generation stopped without a reply"),
+    };
+    AxJson(json!({
+        "id": format!("chatcmpl-{}", id.simple()),
+        "object": "chat.completion",
+        "created": seconds(),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": reply.text.trim() },
+            "logprobs": null,
+            "finish_reason": if reply.ended { "stop" } else { "length" },
+        }],
+        "usage": {
+            "prompt_tokens": reply.prompt_tokens,
+            "completion_tokens": reply.tokens,
+            "total_tokens": reply.prompt_tokens + reply.tokens,
+        },
+    }))
+    .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with(extra: Json) -> Result<(String, TextGenerateRequest), String> {
+        let mut b = json!({ "model": "qwen3vl_4b.safetensors", "messages": [{ "role": "user", "content": "a lake" }] });
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        parse(&b, 7)
+    }
+
+    #[test]
+    fn magic_prompt_requests_are_read() {
+        // what SwarmUI's MagicPrompt sends an OpenAI API backend
+        let b = json!({
+            "model": "qwen3vl_4b.safetensors",
+            "messages": [{ "role": "system", "content": "Enhance." }, { "role": "user", "content": "a lake" }],
+            "temperature": 1.0, "max_tokens": 1000, "top_p": 0.9, "stream": false,
+        });
+        let (model, r) = parse(&b, 7).unwrap();
+        assert_eq!(model, "qwen3vl_4b.safetensors");
+        assert_eq!(r.turns.iter().map(|t| (t.role, t.text.as_str())).collect::<Vec<_>>(), [(ChatRole::System, "Enhance."), (ChatRole::User, "a lake")]);
+        assert_eq!((r.max_tokens, r.sampling.temperature, r.sampling.top_p, r.sampling.seed), (1000, 1.0, 0.9, 7));
+        // and what it leaves out keeps its default
+        assert_eq!(r.sampling.top_k, TextSampling::default().top_k);
+        assert_eq!(with(json!({ "seed": 5 })).unwrap().1.sampling.seed, 5);
+    }
+
+    #[test]
+    fn what_would_be_dropped_is_refused() {
+        for (extra, named) in [
+            (json!({ "stream": true }), "stream"),
+            (json!({ "n": 2 }), "n = 2"),
+            (json!({ "stop": ["\n"] }), "stop"),
+            (json!({ "frequency_penalty": 0.5 }), "frequency_penalty"),
+            (json!({ "tools": [{ "type": "function" }] }), "tools"),
+            (json!({ "response_format": { "type": "json_object" } }), "response_format"),
+            (json!({ "something_new": 1 }), "something_new"),
+            (json!({ "messages": [{ "role": "tool", "content": "x" }] }), "tool"),
+            (json!({ "messages": [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "data:," } }] }] }), "image_url"),
+            (json!({ "messages": [{ "role": "system", "content": "x" }] }), "user message"),
+            (json!({ "max_tokens": 0 }), "max_tokens"),
+            (json!({ "max_tokens": -1 }), "max_tokens"),
+        ] {
+            let e = with(extra.clone()).expect_err(&extra.to_string());
+            assert!(e.contains(named), "{extra}: {e}");
+        }
+        with(json!({ "stop": null, "user": "me", "n": 1, "frequency_penalty": 0, "tools": [], "response_format": { "type": "text" } })).unwrap();
+        let parts = json!({ "messages": [{ "role": "user", "content": [{ "type": "text", "text": "a " }, { "type": "text", "text": "lake" }] }] });
+        assert_eq!(with(parts).unwrap().1.turns[0].text, "a lake");
+    }
+}

@@ -1426,3 +1426,37 @@ been compared with the reference code; its images are clean.
 Refused: LoRAs, reference and init images, other text encoders or VAEs, samplers, `--steer`, batches above 8, sizes that
 aren't multiples of 16, and any file but the converter's. Not tested: sizes other than 1024x1024, temperature 0, and
 batches above 2.
+
+## Text generation
+
+The Qwen3-VL text encoders of Krea 2 (4B) and Qwen Image 2.1 (8B) are whole language models in int8, and
+[`src/textgen.rs`](../src/textgen.rs) writes text with them: prompt expansion, or any chat turn. It runs from the CLI
+(`--generate-text`) and through the server's
+[`/v1/chat/completions`](../swarm%20backend/README.md#text-generation). The files are the ones the image models use, and
+a text encoder that is already loaded isn't read again. The other text encoders don't write text: H3's 32B stops at its
+50th layer, without the final norm and head, and Qwen3.5 9B, Ling and Qwen3 0.6B aren't ported for it.
+
+Measured on an RTX 5070, warm, at temperature 0 (the 4B's 154 tokens and the 8B's):
+
+| | 4B | 8B |
+|---|---|---|
+| Prompt, 151 tokens, with the weights going to VRAM | 0.26 s | 0.56 s |
+| Per token | 9.7 ms | 15.7 ms |
+| Reply of 154 tokens | 1.5 s | 2.4 s |
+
+With Krea 2 loaded beside it, a 91-token reply through the server took 1.2 s in all. The next 1024x1024, 8-step image took
+5.0 s, against 4.9 s without a reply before it, and was the same byte for byte; so were Anima's, and Krea 2's with a text
+encoder LoRA and under `--legacy-offload`. LoRAs on the text encoder are taken off for a reply and baked again by the next
+image that has them; that was run with a made-up LoRA.
+
+Against ComfyUI, `tools/textgen_ref.py` feeds its `BaseGenerate.generate` the same tokens. In f32, with the weights
+dequantized, the first 16 steps' scores are within 2.4e-6 relative on the 4B and 3.5e-6 on the 8B, and ComfyUI's likeliest
+token is this engine's at all 154 steps of each, the end of the reply included. ComfyUI's Generate Text node runs the
+weights in int8 matmuls and bf16 instead: the 4B's scores there are 2 to 3% from these, and its likeliest token differs at
+6 of the 154 steps.
+
+Sampling filters tokens as ComfyUI's `sample_token` does, with its node's defaults. The random draw is this engine's own,
+so a seed repeats here but doesn't give ComfyUI's text.
+
+Refused: pictures in the conversation, prompt and reply past 8192 tokens together, and files that aren't a whole Qwen3-VL
+4B or 8B in int8. Not tested: long conversations, the 8B next to a loaded diffusion model, and Qwen3-VL fine-tunes.

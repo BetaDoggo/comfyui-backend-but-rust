@@ -115,6 +115,13 @@ impl Executor {
                     }
                     self.engine.free_memory(unload_models, free_memory);
                 }
+                Some(Work::Call(call)) => {
+                    let engine = self.engine.as_ref();
+                    if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(engine))) {
+                        tracing::error!("internal error: {}", panic_message(&p));
+                    }
+                    wait = idle_after();
+                }
                 Some(Work::Prompt(item)) => {
                     let entry = self.run_prompt(&item);
                     // Like ComfyUI's `task_done` then `executing None`: history must exist before

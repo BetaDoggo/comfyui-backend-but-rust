@@ -222,9 +222,35 @@ struct Args {
     /// --prompt-file, --seed, --width, --height (multiples of 16), --count, --batch (up to 8) and --temperature
     #[arg(long, group = "mode")]
     nemotron: bool,
-    /// Nemotron-Labs-Image: softmax temperature of the image tokens (the model card's 0.9); 0 takes the likeliest token
-    #[arg(long, default_value_t = 0.9)]
-    temperature: f32,
+    /// Softmax temperature of Nemotron-Labs-Image's image tokens (default 0.9, the model card's) or of --generate-text's
+    /// (default 0.7); 0 takes the likeliest token
+    #[arg(long)]
+    temperature: Option<f32>,
+    /// Write text instead of an image: --prompt (or each line of --prompt-file) rewritten as a detailed prompt, or answered
+    /// under --system. --te picks the model, a Qwen3-VL 4B (the default) or 8B text encoder. --seed and --count apply
+    #[arg(long, group = "mode")]
+    generate_text: bool,
+    /// --generate-text: the system turn, in place of the one that asks for a detailed image prompt; empty for none
+    #[arg(long)]
+    system: Option<String>,
+    /// --generate-text: the most tokens written
+    #[arg(long, default_value_t = 512)]
+    max_tokens: usize,
+    /// --generate-text: draw from this many of the likeliest tokens, 0 for all [default: 64]
+    #[arg(long)]
+    top_k: Option<usize>,
+    /// --generate-text: draw from the likeliest tokens that reach this probability together [default: 0.95]
+    #[arg(long)]
+    top_p: Option<f32>,
+    /// --generate-text: draw from tokens at least this many times as likely as the likeliest [default: 0.05]
+    #[arg(long)]
+    min_p: Option<f32>,
+    /// --generate-text: divides the scores of tokens already written, 1 for none [default: 1.05]
+    #[arg(long)]
+    repetition_penalty: Option<f32>,
+    /// --generate-text: taken off the scores of tokens already written [default: 0]
+    #[arg(long)]
+    presence_penalty: Option<f32>,
     /// MiniMax H3: block-sparse attention, "sol" (Sol-Attn's adaptive threshold) or "sla" (top-k), as ComfyUI's
     /// BlockSparseAttention node, or "sol3" (Sol³, as MagoNodes' Sol³ Sparse Attention node)
     #[arg(long)]
@@ -1018,7 +1044,7 @@ fn run_nemotron(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
                 height: args.height,
                 seed: args.seed + first as u64,
                 images: k,
-                temperature: args.temperature,
+                temperature: args.temperature.unwrap_or(0.9),
             };
             let t0 = Instant::now();
             let mut last = Instant::now();
@@ -1038,6 +1064,61 @@ fn run_nemotron(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         }
     }
     eprintln!("total {:.1}s", t_start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+    use diffusion::textgen::{Role, Sampling, EXPAND};
+    // what writing text has no use for is refused rather than dropped
+    let unused = [
+        (!args.lora.is_empty(), "--lora"),
+        (!args.image.is_empty() || !args.ref_image.is_empty(), "--image / --ref-image"),
+        (args.init_image.is_some() || args.style_image.is_some() || args.snapref.is_some(), "--init-image / --style-image / --snapref"),
+        (args.dit.is_some() || args.vae.is_some(), "--dit / --vae"),
+        (args.sampler.is_some() || args.steps.is_some() || args.cfg.is_some() || args.shift.is_some(), "--sampler / --steps / --cfg / --shift"),
+        (args.ref_noise.is_some(), "--ref-noise"),
+        (args.batch > 1, "--batch"),
+    ];
+    if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
+        bail!("--generate-text doesn't take {flag}");
+    }
+    let d = Sampling::default();
+    let sampling = Sampling {
+        temperature: args.temperature.unwrap_or(d.temperature),
+        top_k: args.top_k.unwrap_or(d.top_k),
+        top_p: args.top_p.unwrap_or(d.top_p),
+        min_p: args.min_p.unwrap_or(d.min_p),
+        repetition_penalty: args.repetition_penalty.unwrap_or(d.repetition_penalty),
+        presence_penalty: args.presence_penalty.unwrap_or(d.presence_penalty),
+        seed: args.seed,
+    };
+    let system = args.system.as_deref().unwrap_or(EXPAND);
+    let mut gen = pipeline::Generator::new(&load)?;
+    for prompt in args.prompts()? {
+        for i in 0..args.count {
+            let mut turns = Vec::new();
+            if !system.is_empty() {
+                turns.push((Role::System, system.to_string()));
+            }
+            turns.push((Role::User, prompt.clone()));
+            let req = pipeline::TextRequest {
+                text_encoder: load.te.clone(),
+                turns,
+                max_tokens: args.max_tokens,
+                sampling: Sampling { seed: args.seed.wrapping_add(i as u64), ..sampling },
+            };
+            let mut dump = pipeline::Dump::new();
+            let r = gen.generate_text(&req, args.dump.as_ref().map(|_| &mut dump), |_, _| true)?;
+            println!("{}", r.text.trim());
+            if !r.ended {
+                eprintln!("cut short at {} tokens (--max-tokens)", r.tokens);
+            }
+            if let Some(p) = &args.dump {
+                write_safetensors(p, &dump)?;
+                eprintln!("dump written to {}", p.display());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1565,6 +1646,9 @@ fn main() -> Result<()> {
     };
     if args.h3 || args.h3_image {
         return run_h3(&args, load);
+    }
+    if args.generate_text {
+        return run_generate_text(&args, load);
     }
     if args.nemotron {
         return run_nemotron(&args, load);

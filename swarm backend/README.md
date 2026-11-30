@@ -15,6 +15,7 @@ pixal3d-extension/  the Pixal3D tab: SwarmUI extension and its ComfyUI node
 relayvsr-extension/ the RelayVSR stage: SwarmUI extension that upscales video with RelayVSR's stock nodes
 nemotron-extension/ Nemotron-Labs-Image: SwarmUI extension that sends comfy-rust's own node for that model
 longvideo-extension/ the Long Video tab: SwarmUI extension that makes a video in sections with MiniMax H3
+promptexpand-extension/ Expand Prompt and the Text Chat tab: SwarmUI extension that uses this server's text generation
 docs/
   INPUT_MAPPING.md   what SwarmUI sends for each native family, and what the engine receives
   COMPATIBILITY.md   every Swarm parameter probed live, and the node classes served through the generic custom_node route
@@ -200,6 +201,24 @@ NVIDIA's `nvngx_vsr.dll`, with its runtime from the `nvidia-vfx` wheel beside it
 `RTXVideoSuperResolution` node that the RTXVSRExtension sends, through `Engine::nvidia_vsr`. Nothing to install in
 SwarmUI's Python for this backend: the engine loads NVIDIA's libraries itself. The effect stays loaded while its mode and
 sizes repeat, and is freed when the server goes idle or is asked to free memory.
+
+## Text generation
+
+The server answers the part of OpenAI's API that prompt-expanding clients use: `GET /v1/models` lists the text encoders
+that can write text (the Qwen3-VL 4B and 8B), and `POST /v1/chat/completions` replies with one
+([Models](../docs/MODELS.md#text-generation) has speeds and limits). A reply waits for the prompt that is running, not for
+those queued after it, and stops if the client disconnects.
+
+In SwarmUI, the [Expand Prompt extension](promptexpand-extension/README.md) adds a button that rewrites the prompt and a
+Text Chat tab. It finds the server by itself. Other OpenAI clients need this server's address: `http://127.0.0.1:8188` for
+`start-backend.bat`, or the port SwarmUI's log gives for a self-starting backend, which may change when it restarts. Pick
+the encoder your image model uses, `qwen3vl_4b` for Krea 2 or the 8B for Qwen Image 2.1: switching between them reads the
+other file again.
+
+What a request leaves out takes the defaults of ComfyUI's Generate Text node (`temperature` 0.7, `top_k` 64, `top_p` 0.95,
+`min_p` 0.05, `repetition_penalty` 1.05), a random seed and 1024 tokens. Refused, with an error naming it: `stream`,
+pictures, `tools`, `stop`, `n` above 1, `frequency_penalty`, JSON `response_format`, and any parameter the server doesn't
+know.
 
 ## Idle memory
 

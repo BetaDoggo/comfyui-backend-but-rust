@@ -178,6 +178,17 @@ pub trait Engine: Send + Sync + 'static {
         Err(EngineError::Unsupported("Nemotron-Labs-Image (NemotronImageLoad)".into()))
     }
 
+    /// Whether [`Self::generate_text`] takes this text encoder file. Read from its header, without loading it, while other
+    /// work may be running. Default: none.
+    fn writes_text(&self, _model: &ModelFile) -> bool {
+        false
+    }
+
+    /// See [`TextGenerateRequest`]. Default: unsupported.
+    fn generate_text(&self, _req: &TextGenerateRequest, _progress: &mut dyn ProgressSink) -> EngineResult<TextReply> {
+        Err(EngineError::Unsupported("text generation".into()))
+    }
+
     /// See [`ImageToSplatRequest`]: the gaussian splat as a 3DGS `.ply` file. Default: unsupported.
     fn image_to_splat(&self, _req: &ImageToSplatRequest, _progress: &mut dyn ProgressSink) -> EngineResult<Vec<u8>> {
         Err(EngineError::Unsupported("image to gaussian splat (TripoSplatImageToSplat)".into()))

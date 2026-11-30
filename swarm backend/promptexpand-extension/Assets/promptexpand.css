@@ -1,0 +1,96 @@
+.promptexpand-buttons {
+    display: inline-flex;
+    gap: 0.25rem;
+    margin-bottom: 0.25rem;
+}
+.promptexpand-buttons button {
+    padding: 0 0.5rem;
+    line-height: 1.4;
+}
+#promptexpand_model {
+    width: 100%;
+}
+#promptexpand_instruction {
+    width: 100%;
+    min-height: 12rem;
+}
+.textchat-root {
+    display: flex;
+    gap: 0.75rem;
+    height: calc(100vh - 6rem);
+    padding: 0.5rem;
+    box-sizing: border-box;
+}
+.textchat-side {
+    flex: 0 0 17rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    overflow-y: auto;
+}
+.textchat-side label {
+    display: flex;
+    flex-direction: column;
+}
+#textchat_temperature, #textchat_max_tokens, #textchat_seed {
+    width: 100% !important;
+}
+#textchat_system {
+    min-height: 8rem;
+}
+.textchat-status {
+    overflow-wrap: anywhere;
+    color: var(--text-soft, inherit);
+}
+.textchat-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+.textchat-log {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+.textchat-turn {
+    max-width: 85%;
+    padding: 0.4rem 0.7rem;
+    border: 1px solid var(--light-border);
+    border-radius: 0.5rem;
+}
+.textchat-user {
+    align-self: flex-end;
+    background-color: color-mix(in srgb, transparent 75%, var(--emphasis));
+}
+.textchat-assistant {
+    align-self: flex-start;
+}
+.textchat-text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.textchat-note {
+    margin-top: 0.25rem;
+    font-size: 0.8rem;
+    color: var(--text-soft, inherit);
+}
+.textchat-entry {
+    display: flex;
+    gap: 0.5rem;
+}
+.textchat-entry textarea {
+    flex: 1;
+    min-height: 4rem;
+}
+.small-window .textchat-root {
+    flex-direction: column;
+}
+.small-window .textchat-side {
+    flex: 0 0 auto;
+    max-height: 40%;
+}

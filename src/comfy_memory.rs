@@ -416,11 +416,12 @@ pub fn unregister(id: u64) {
 }
 
 /// `id` runs once per prompt, such as a text encoder: unless every registered model's weights fit in three quarters of
-/// the card together, its units are streamed through the cast buffers and take no VRAM from the others.
-pub fn set_transient(id: u64) {
+/// the card together, its units are streamed through the cast buffers and take no VRAM from the others. `on` false
+/// makes it a model that runs often again, from when it is next prioritized.
+pub fn set_transient(id: u64, on: bool) {
     let _ = with(|st| {
         let i = st.index(id)?;
-        st.vbars[i].transient = true;
+        st.vbars[i].transient = on;
         Ok(())
     });
 }

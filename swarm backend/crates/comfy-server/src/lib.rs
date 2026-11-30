@@ -2,6 +2,7 @@
 //! backend. It validates and executes ComfyUI prompts by lowering each node into
 //! calls on a [`swarm_engine_api::Engine`].
 
+pub mod chat;
 pub mod config;
 pub mod encode;
 pub mod env;

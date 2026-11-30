@@ -1754,6 +1754,43 @@ async fn pixal3d_image_to_3d_saves_a_glb() {
     assert!(info["Pixal3DImageTo3D"]["input"]["optional"]["mask"].is_array());
 }
 
+/// What SwarmUI's MagicPrompt extension asks of an OpenAI API backend: the models, then a reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn chat_completions_answer_between_prompts() {
+    let s = TestServer::start(20).await;
+    let ids: Vec<String> = s.get("v1/models").await["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ids, ["qwen3vl_4b.safetensors", "qwen3vl_8b_int8_convrot.safetensors"]);
+
+    let ask = |text: &str, extra: Value| {
+        let mut b = json!({
+            "model": "qwen3vl_4b.safetensors", "temperature": 1.0, "max_tokens": 1000, "top_p": 0.9, "stream": false,
+            "messages": [{ "role": "system", "content": "Enhance." }, { "role": "user", "content": text }],
+        });
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    };
+    // with a prompt running and another waiting, the reply comes before the waiting one
+    let wf = fixture("krea2_t2i.json");
+    let mut prompts = Vec::new();
+    for _ in 0..2 {
+        let r: Value = s.post("prompt", json!({ "prompt": wf })).await.json().await.unwrap();
+        prompts.push(r["prompt_id"].as_str().expect("accepted").to_string());
+    }
+    let r: Value = s.post("v1/chat/completions", ask("a lake at dawn", json!({}))).await.json().await.unwrap();
+    assert_eq!(r["choices"][0]["message"], json!({ "role": "assistant", "content": "a lake at dawn" }), "{r}");
+    assert_eq!(r["choices"][0]["finish_reason"], "stop");
+    assert_eq!(r["usage"], json!({ "prompt_tokens": 5, "completion_tokens": 4, "total_tokens": 9 }));
+    assert!(s.get(&format!("history/{}", prompts[1])).await.get(&prompts[1]).is_none(), "the waiting prompt ran first");
+
+    let r: Value = s.post("v1/chat/completions", ask("a lake at dawn", json!({ "max_tokens": 2 }))).await.json().await.unwrap();
+    assert_eq!((&r["choices"][0]["message"]["content"], &r["choices"][0]["finish_reason"]), (&json!("a lake"), &json!("length")));
+    for (extra, status) in [(json!({ "stream": true }), 400), (json!({ "model": "qwen_3_600m.safetensors" }), 404), (json!({ "model": "../x" }), 404)] {
+        let r = s.post("v1/chat/completions", ask("x", extra.clone())).await;
+        assert_eq!(r.status().as_u16(), status, "{extra}");
+        assert!(r.json::<Value>().await.unwrap()["error"]["message"].is_string());
+    }
+}
+
 /// The engine's own node for Nemotron-Labs-Image, as an extension would wire it: the node makes the images, SaveImage
 /// keeps them.
 #[tokio::test(flavor = "multi_thread")]

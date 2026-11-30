@@ -44,6 +44,7 @@ pub mod snapref;
 pub mod st;
 pub mod steer;
 pub mod te;
+pub mod textgen;
 pub mod tokenizer;
 pub mod trellis;
 pub mod trellis_vae;

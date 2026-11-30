@@ -587,6 +587,61 @@ pub struct NemotronImageRequest {
     pub temperature: f64,
 }
 
+/// Who wrote a turn of a [`TextGenerateRequest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatRole {
+    System,
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatTurn {
+    pub role: ChatRole,
+    pub text: String,
+}
+
+/// How a [`TextGenerateRequest`]'s tokens are drawn. The defaults are those of ComfyUI's Generate Text node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextSampling {
+    /// 0 takes the likeliest token.
+    pub temperature: f64,
+    /// 0 is all of them.
+    pub top_k: u32,
+    pub top_p: f64,
+    pub min_p: f64,
+    pub repetition_penalty: f64,
+    pub presence_penalty: f64,
+    pub seed: u64,
+}
+
+impl Default for TextSampling {
+    fn default() -> Self {
+        Self { temperature: 0.7, top_k: 64, top_p: 0.95, min_p: 0.05, repetition_penalty: 1.05, presence_penalty: 0.0, seed: 0 }
+    }
+}
+
+/// `POST /v1/chat/completions`: the next turn of a conversation, written by a text encoder that is a whole language model.
+#[derive(Clone, Debug)]
+pub struct TextGenerateRequest {
+    /// `text_encoders`: a file [`crate::Engine::writes_text`] takes
+    pub model: ModelFile,
+    /// Put in the model's own chat template.
+    pub turns: Vec<ChatTurn>,
+    /// The most tokens written.
+    pub max_tokens: u32,
+    pub sampling: TextSampling,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextReply {
+    pub text: String,
+    pub prompt_tokens: u32,
+    pub tokens: u32,
+    /// False when `max_tokens` cut it short.
+    pub ended: bool,
+}
+
 /// `TripoSplatImageToSplat` (the gaussian splat node of the Pixal3D SwarmUI extension): an image and its object mask to
 /// a 3D gaussian splat, following Comfy-Org's Idol example workflow from `TripoSplatPreprocessImage` to
 /// `VAEDecodeTripoSplat`. Works for TripoSplat and its fine-tune Idol.

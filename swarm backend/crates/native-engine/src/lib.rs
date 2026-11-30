@@ -717,6 +717,14 @@ impl Engine for NativeEngine {
         self.generate_nemotron(req, progress)
     }
 
+    fn writes_text(&self, model: &ModelFile) -> bool {
+        writes_text(model)
+    }
+
+    fn generate_text(&self, req: &TextGenerateRequest, progress: &mut dyn ProgressSink) -> EngineResult<TextReply> {
+        self.run_text(req, progress)
+    }
+
     fn nemotron_load(&self, model: &ModelFile) -> EngineResult<()> {
         self.load_nemotron(model)
     }

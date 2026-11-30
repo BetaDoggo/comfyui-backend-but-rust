@@ -6,6 +6,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value as Json};
+use swarm_engine_api::Engine;
 
 #[derive(Clone, Debug)]
 pub struct QueueItem {
@@ -56,13 +57,18 @@ pub struct FreeRequest {
     pub free_memory: bool,
 }
 
+/// Work outside any prompt, such as a chat reply. It answers whoever asked for it itself.
+pub type Call = Box<dyn FnOnce(&dyn Engine) + Send>;
+
 pub enum Work {
     Prompt(QueueItem),
+    Call(Call),
     Free(FreeRequest),
 }
 
 struct Inner {
     pending: Vec<QueueItem>,
+    calls: VecDeque<Call>,
     running: Option<QueueItem>,
     history: VecDeque<HistoryEntry>,
     next_number: i64,
@@ -79,7 +85,7 @@ pub struct PromptQueue {
 impl PromptQueue {
     pub fn new(max_history: usize) -> Self {
         Self {
-            inner: Mutex::new(Inner { pending: Vec::new(), running: None, history: VecDeque::new(), next_number: 0, free: None }),
+            inner: Mutex::new(Inner { pending: Vec::new(), calls: VecDeque::new(), running: None, history: VecDeque::new(), next_number: 0, free: None }),
             cv: Condvar::new(),
             max_history,
             interrupt: AtomicBool::new(false),
@@ -104,6 +110,12 @@ impl PromptQueue {
         self.cv.notify_all();
     }
 
+    /// Run `call` on the worker thread once what runs now is done, ahead of the pending prompts.
+    pub fn call(&self, call: Call) {
+        self.inner.lock().unwrap().calls.push_back(call);
+        self.cv.notify_all();
+    }
+
     /// Blocks until there is something to do.
     /// The next work, waiting up to `wait` for it (for ever without one).
     pub fn next_work(&self, wait: Option<Duration>) -> Option<Work> {
@@ -112,6 +124,9 @@ impl PromptQueue {
         loop {
             if let Some(f) = g.free.take() {
                 return Some(Work::Free(f));
+            }
+            if let Some(c) = g.calls.pop_front() {
+                return Some(Work::Call(c));
             }
             if !g.pending.is_empty() {
                 let item = g.pending.remove(0);

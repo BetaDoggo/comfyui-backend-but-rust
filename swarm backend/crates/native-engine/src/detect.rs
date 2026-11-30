@@ -271,6 +271,11 @@ pub(crate) fn nemotron_file(path: &std::path::Path) -> bool {
     diffusion::st::SafeTensors::open(path).is_ok_and(|s| s.metadata.get("nemotron_image").is_some_and(|f| f == diffusion::nemotron::FORMAT))
 }
 
+/// True for the Qwen3-VL 4B and 8B text encoders, which are whole language models.
+pub(crate) fn writes_text(file: &ModelFile) -> bool {
+    diffusion::st::SafeTensors::open(&file.path).is_ok_and(|s| diffusion::textgen::writes_text(&s))
+}
+
 /// True for MiniMax H3's video or audio VAE, which load when they decode.
 pub(crate) fn is_h3_vae(file: &ModelFile) -> bool {
     read_header(&file.path).is_ok_and(|h| h.get("decoder.transformer_blocks.0.scale1").is_some() || h.get("pre_block.attn.zero_k_bias").is_some())

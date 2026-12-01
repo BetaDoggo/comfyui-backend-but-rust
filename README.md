@@ -1,17 +1,11 @@
 # ComfyUI backend, but Rust
 
 > [!CAUTION]
-> # VIBECODED WIP. DO NOT USE THIS.
->
-> **Unless you hate yourself, use ComfyUI.** This entire project was vibecoded by an AI. It is a work in progress that
-> runs on one person's machine, has no stability guarantees, and hasn't been reviewed by anyone who could tell you
-> whether it's a good idea. It drives your GPU through hand-written CUDA kernels. Expect crashes, refused features,
-> and images that differ from ComfyUI's. Nobody will support you.
+> # VIBECODED WIP. Tailored to my hardware specifically (rtx 5070, 64GB ddr4), though it might have some things that you can use.
 
-A Rust and CUDA backend that speaks ComfyUI's API and replaces the ComfyUI features SwarmUI uses most, so SwarmUI can
-generate without Python or ComfyUI. The goal is speed first.
+It mimics the comfyui api that SwarmUI uses so that it can be used as a drop-in replacement. It starts in ~4 seconds vs the 1 minute+ that comfy tends to take. Smaller models also initialize faster (larger ones are closer because you can't beat hardware limits). It will never have feature parity, it will only support the things I actually use.
 
-It really generates with these image, video and image-to-3D models, from specific checkpoints only:
+It supports the following models:
 
 | Family | Generates | 1024x1024 sampling here | ComfyUI |
 |---|---|---|---|

@@ -308,6 +308,29 @@ public class LongVideoExtension : Extension
         return (await File.ReadAllBytesAsync(path), type);
     }
 
+    /// <summary>A file as a still picture that ffmpeg and the backend both read: anything but PNG and JPG becomes a PNG. SwarmUI
+    /// counts every webp and gif as an animation, whose first frame this is.</summary>
+    static Image StillPicture(byte[] data, MediaType type, string url)
+    {
+        if (type.MetaType != MediaMetaType.Image && type.MetaType != MediaMetaType.Animation)
+        {
+            throw new SwarmUserErrorException($"'{url}' isn't a picture.");
+        }
+        if (type == MediaType.ImagePng || type == MediaType.ImageJpg)
+        {
+            return new Image(data, type);
+        }
+        try
+        {
+            return new Image(new Image(data, type).ToMagick);
+        }
+        catch (Exception ex)
+        {
+            Logs.Debug($"Long Video: {ex.ReadableString()}");
+            throw new SwarmUserErrorException($"'{url}' isn't a picture SwarmUI can read.");
+        }
+    }
+
     /// <summary>Where a project's files go in the user's output folder, without extension.</summary>
     static string OutPath(string project, string label)
     {
@@ -507,7 +530,7 @@ public class LongVideoExtension : Extension
                 infos.Add(await Probe(work, $"{i}.mp4"));
             }
             await work.Write("list.txt", Encoding.UTF8.GetBytes(ClipJoin.ConcatList(infos.Count)));
-            await RunFfmpeg(work, "Couldn't join the sections", ClipJoin.Arguments(infos, raw.Value<bool?>("sound") ?? false, "out.mp4"));
+            await RunFfmpeg(work, "Couldn't join the sections", ClipJoin.Arguments(infos, raw.Value<bool?>("sound") ?? false, raw.Value<bool?>("blend_sound") ?? false, "out.mp4"));
             ClipInfo joined = await Probe(work, "out.mp4");
             T2IParamInput input = new(session);
             input.Set(T2IParamTypes.OverrideOutpathFormat, OutPath($"{raw["project"]}", "final"));
@@ -607,7 +630,7 @@ public class LongVideoExtension : Extension
         string madeMetadata = null;
         await T2IEngine.CreateImageTask(input, "0", claim, send, e => error ??= e, true, (image, metadata) =>
         {
-            if (!image.IsReal || image.File.Type.MetaType != (isVideo ? MediaMetaType.Video : MediaMetaType.Image))
+            if (!image.IsReal || (image.File.Type.MetaType == MediaMetaType.Video) != isVideo)
             {
                 return;
             }
@@ -703,11 +726,7 @@ public class LongVideoExtension : Extension
         foreach (JToken path in raw["pictures"] as JArray ?? [])
         {
             (byte[] data, MediaType type) = await ReadFile(session, $"{path}");
-            if (type.MetaType != MediaMetaType.Image)
-            {
-                throw new SwarmUserErrorException($"'{path}' isn't a picture.");
-            }
-            pictures.Add(new Image(data, type));
+            pictures.Add(StillPicture(data, type, $"{path}"));
         }
         if (isVideo && pictures.Count > MaxPictures)
         {
@@ -733,6 +752,11 @@ public class LongVideoExtension : Extension
         }
         (byte[] source, MediaType sourceType) = await ReadFile(session, previous);
         bool isClip = sourceType.MetaType == MediaMetaType.Video;
+        if (!isClip)
+        {
+            Image still = StillPicture(source, sourceType, previous);
+            (source, sourceType) = (still.RawData, still.Type);
+        }
         using WorkFolder work = new();
         string file = $"source.{sourceType.Extension}";
         await work.Write(file, source);

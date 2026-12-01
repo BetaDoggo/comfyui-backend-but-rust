@@ -257,6 +257,43 @@
     grid-template-columns: repeat(auto-fill, minmax(12.5rem, 1fr));
     gap: 0.3rem 0.8rem;
 }
+.longvideo-resolution {
+    margin-top: 0.5rem;
+}
+.longvideo-resolution-heading {
+    font-size: 0.9rem;
+    opacity: 0.8;
+}
+.longvideo-sizes {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 0.3rem 1.2rem;
+}
+.longvideo-slider {
+    flex: 0 1 15rem;
+    min-width: 12.5rem;
+}
+.longvideo-slider .auto-slider-range {
+    width: 100%;
+    margin: 0.2rem 0;
+}
+.longvideo-sizes label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: 0.9rem;
+    margin: 0;
+}
+.longvideo-sizes input[type=number] {
+    width: 6rem;
+    min-width: 0;
+}
+.longvideo-sizes select {
+    width: 13rem;
+    min-width: 0;
+}
 .longvideo-params label {
     display: flex;
     align-items: center;

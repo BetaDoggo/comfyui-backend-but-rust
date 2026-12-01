@@ -54,6 +54,12 @@ public static class ClipJoin
     /// <summary>Fades the sound this long at each end of a clip, in seconds, so the joins don't click.</summary>
     const double Fade = 0.02;
 
+    /// <summary>The longest that blended sound reaches past a join on either side, in seconds.</summary>
+    const double Blend = 0.5;
+
+    /// <summary>How far the sound of two clips reaches past the join between them: not into more than half of either.</summary>
+    static double Reach(ClipInfo a, ClipInfo b) => Math.Min(Blend, Math.Min(a.Seconds, b.Seconds) / 2);
+
     static string N(double v) => v.ToString("0.######", CultureInfo.InvariantCulture);
 
     /// <summary>The list <c>-f concat</c> reads.</summary>
@@ -68,14 +74,33 @@ public static class ClipJoin
     public static string[] TailSoundArguments(string file, ClipInfo info, int start, int frames, string output) =>
         ["-v", "error", "-i", file, "-map", "0:a:0", "-af", $"apad,atrim=start={N(start / info.Fps)}:duration={N(frames / info.Fps)},asetpts=PTS-STARTPTS", "-c:a", "pcm_s16le", output];
 
+    /// <summary>Filters that make clip <paramref name="i"/>'s sound, <c>a0</c> and so on of <paramref name="d"/> seconds, longer
+    /// by mirrored sound at its ends, as <c>c0</c> and so on.</summary>
+    static IEnumerable<string> Carry(int i, double d, double before, double after)
+    {
+        int parts = 1 + (before > 0 ? 1 : 0) + (after > 0 ? 1 : 0);
+        yield return $"[a{i}]asplit={parts}{(before > 0 ? $"[p{i}]" : "")}[b{i}]{(after > 0 ? $"[q{i}]" : "")}";
+        if (before > 0)
+        {
+            yield return $"[p{i}]atrim=0:{N(before)},asetpts=PTS-STARTPTS,areverse[r{i}]";
+        }
+        if (after > 0)
+        {
+            yield return $"[q{i}]atrim=start={N(d - after)},asetpts=PTS-STARTPTS,areverse[s{i}]";
+        }
+        yield return $"{(before > 0 ? $"[r{i}]" : "")}[b{i}]{(after > 0 ? $"[s{i}]" : "")}concat=n={parts}:v=0:a=1[c{i}]";
+    }
+
     /// <summary>Joins the clips. Clips of the same format, size and frame rate keep their video as it is. Others are scaled to
     /// fit the first clip's size, with borders, and encoded again. With <paramref name="sound"/>, every clip's sound is cut or padded
-    /// to its frames' length; without, the video has none.</summary>
-    public static string[] Arguments(IReadOnlyList<ClipInfo> clips, bool sound, string output)
+    /// to its frames' length; without, the video has none. With <paramref name="blend"/> too, the sounds fade into each other
+    /// across the joins. The clips share no sound to do that with, so each is carried past its ends with its own, mirrored.</summary>
+    public static string[] Arguments(IReadOnlyList<ClipInfo> clips, bool sound, bool blend, string output)
     {
         ClipInfo first = clips[0];
         bool same = clips.All(c => c.Format == first.Format && c.Width == first.Width && c.Height == first.Height && c.Fps == first.Fps);
         sound = sound && clips.Any(c => c.HasAudio);
+        blend = blend && sound && clips.Count > 1;
         List<string> args = ["-v", "error"];
         if (same)
         {
@@ -99,16 +124,33 @@ public static class ClipJoin
             if (sound)
             {
                 string d = N(c.Seconds);
+                string fadeIn = blend && i > 0 ? "" : $",afade=t=in:d={N(Fade)}";
+                string fadeOut = blend && i < clips.Count - 1 ? "" : $",afade=t=out:st={N(Math.Max(0, c.Seconds - Fade))}:d={N(Fade)}";
                 filters.Add(c.HasAudio
-                    ? $"[{i + offset}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,apad,atrim=0:{d},asetpts=PTS-STARTPTS,afade=t=in:d={N(Fade)},afade=t=out:st={N(Math.Max(0, c.Seconds - Fade))}:d={N(Fade)}[a{i}]"
+                    ? $"[{i + offset}:a:0]aformat=sample_rates=48000:channel_layouts=stereo,apad,atrim=0:{d},asetpts=PTS-STARTPTS{fadeIn}{fadeOut}[a{i}]"
                     : $"anullsrc=r=48000:cl=stereo,atrim=0:{d}[a{i}]");
-                joins += $"[a{i}]";
+                joins += blend ? "" : $"[a{i}]";
+                if (blend)
+                {
+                    filters.AddRange(Carry(i, c.Seconds, i > 0 ? Reach(clips[i - 1], c) : 0, i < clips.Count - 1 ? Reach(c, clips[i + 1]) : 0));
+                    if (i > 0)
+                    {
+                        filters.Add($"[{(i == 1 ? "c0" : $"j{i - 1}")}][c{i}]acrossfade=d={N(2 * Reach(clips[i - 1], c))}:c1=qsin:c2=qsin[{(i == clips.Count - 1 ? "a" : $"j{i}")}]");
+                    }
+                }
             }
         }
-        if (joins.Length > 0)
+        if (joins.Length > 0 && blend)
+        {
+            filters.Add($"{joins}concat=n={clips.Count}:v=1:a=0[v]");
+        }
+        else if (joins.Length > 0)
         {
             string outputs = (same ? "" : "[v]") + (sound ? "[a]" : "");
             filters.Add($"{joins}concat=n={clips.Count}:v={(same ? 0 : 1)}:a={(sound ? 1 : 0)}{outputs}");
+        }
+        if (filters.Count > 0)
+        {
             args.AddRange(["-filter_complex", string.Join(";", filters)]);
         }
         args.AddRange(["-map", same ? "0:v:0" : "[v]"]);

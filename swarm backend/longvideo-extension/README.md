@@ -22,14 +22,20 @@ clip that gets the end of the section before it as a reference video. It runs on
 * **Sections** run left to right. Click one to open it, and **+** to add one at the end. Each has its own steps, sampler,
   scheduler, CFG, size, length, seed and prompt, and its **Run** runs that section alone. A new section copies the settings
   of the one before it.
+* **Resolution** works as SwarmUI's does: an **Aspect Ratio** with a **Side Length**, or **Custom** with a width and a height, and
+  the size they make above them. Sizes are the ones SwarmUI makes of the same two, rounded to multiples of 32 for video and to
+  what the image model takes for a picture. Choosing an image model sets section 1's side length to the model's own until
+  the picture has been run, unless the size is custom. A project from before this opens with the ratio and side length that
+  make its size, or as Custom.
 * **Run all** runs every section in order, each as a new take (a first section of your own footage stays as it is). **Run
   remaining** runs those that haven't been run or are out of date. Changing a prompt or a setting doesn't put a section out of
   date; changing the take it was made from does. Both join the video at the end, and stop at the first section that fails.
   **Stop all**, or the running section's **Stop**, ends the row.
 * **Pictures of your own**: paste pictures into a section's prompt box, or drop files or pictures from SwarmUI's history on it.
   They are that section's references, after those it gets from other sections, named `<Picture 1>` and so on in the prompt.
-  MiniMax H3 takes 9 in all. They can be added while something runs. Where section 1 makes a picture they go to the image
-  model as SwarmUI's prompt images, which some image models don't use.
+  Webp, gif and other formats are sent as PNG, and an animation as its first frame. MiniMax H3 takes 9 in all. They can be
+  added while something runs. Where section 1 makes a picture they go to the image model as SwarmUI's prompt images, which
+  some image models don't use.
 * **Section 1** makes a video or a picture, or takes your own: **Add your own**, or drop files on it. A picture is a
   reference for the sections after it and isn't in the final video. The cog's **Give section 1's picture to every
   section** decides whether only section 2 gets it. Your own video is in the final video unless you untick that.
@@ -59,9 +65,14 @@ clip that gets the end of the section before it as a reference video. It runs on
 * **Sound** is off by default, in the cog: sections play muted and joined videos have none. The sections' files keep theirs,
   so turning it on needs no new run, only **Join now**. It is encoded again when joining, with a 0.02 s fade at each end of a
   clip.
+* **Blend the sound between sections**, in the cog and off by default, fades each section's sound into the next when joining,
+  over up to half a second on each side of a join, in place of those short fades. Sections share no sound to fade with, so each
+  is carried past its end, and before its start, with a mirrored copy of its own, which keeps the picture and sound in step
+  and leaves no dip. That suits steady sound; speech or a sharp noise right at a join can be heard backwards under the other
+  section. Turning it on or off needs no new run, only **Join now**.
 * **Pass the sound from the previous section**, in the cog and off by default, sends the overlap's sound with its video, as
   `<Audio 1>`, so that the new section's sound can follow it. Without it a section's sound takes nothing from the one
-  before. It needs an overlap, and does nothing after a clip without sound. H3 makes new sound that refers to it rather than
+  before. **Sound** is on while it is. It needs an overlap, and does nothing after a clip without sound. H3 makes new sound that refers to it rather than
   carrying the same sound on, so a join can still be heard. A longer overlap gives it more to follow. It needs a
   comfy-server with reference audio; older ones refuse it with an error.
 * Clips of one size are joined without encoding the video again. Others are scaled to fit the first clip's size.

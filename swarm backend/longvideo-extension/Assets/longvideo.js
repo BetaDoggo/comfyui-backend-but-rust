@@ -7,6 +7,27 @@ class LongVideoProject {
     /** The reference pictures MiniMax H3 takes. */
     static MaxPictures = 9;
 
+    /** SwarmUI's aspect ratios, as sizes for a side length of 512. They must match its params.js. */
+    static Aspects = {
+        '1:1': [512, 512],
+        '4:3': [576, 448],
+        '3:2': [608, 416],
+        '8:5': [608, 384],
+        '16:9': [672, 384],
+        '21:9': [768, 320],
+        '3:4': [448, 576],
+        '2:3': [416, 608],
+        '5:8': [384, 608],
+        '9:16': [384, 672],
+        '9:21': [320, 768]
+    };
+
+    /** What sizes are rounded to for MiniMax H3's video, which takes no others. */
+    static VideoPrecision = 32;
+
+    /** Its widest ratios stay within the 8192 a width or height can be. */
+    static MaxSide = 4096;
+
     constructor(data = null) {
         Object.assign(this, LongVideoProject.clean(data ?? {}));
     }
@@ -29,11 +50,40 @@ class LongVideoProject {
     }
 
     static defaultVideo() {
-        return { steps: 4, sampler: 'res_multistep', scheduler: 'simple', cfg: 1, width: 768, height: 512, frames: 124, seed: -1 };
+        return { steps: 4, sampler: 'res_multistep', scheduler: 'simple', cfg: 1, aspect: '3:2', side: 640, width: 768, height: 512, frames: 124, seed: -1 };
     }
 
     static defaultImage() {
-        return { steps: 20, sampler: '', scheduler: '', cfg: 4, width: 1024, height: 1024, seed: -1 };
+        return { steps: 20, sampler: '', scheduler: '', cfg: 4, aspect: '1:1', side: 1024, width: 1024, height: 1024, seed: -1 };
+    }
+
+    /** The width and height SwarmUI makes of an aspect ratio and a side length. */
+    static size(aspect, side, precision) {
+        return LongVideoProject.Aspects[aspect].map(v => Math.max(precision, Math.round(v * side / 512 / precision) * precision));
+    }
+
+    /** The aspect ratio and side length that make a size, or 'Custom' and the nearest side length. */
+    static aspectOf(width, height) {
+        let near = Math.max(64, Math.round(Math.sqrt(width * height) / 32) * 32);
+        let off = a => Math.abs(Math.log(LongVideoProject.Aspects[a][0] / LongVideoProject.Aspects[a][1] * height / width));
+        for (let aspect of Object.keys(LongVideoProject.Aspects).sort((a, b) => off(a) - off(b))) {
+            for (let by of [0, 32, -32, 64, -64, 96, -96, 128, -128]) {
+                for (let precision of [LongVideoProject.VideoPrecision, 16]) {
+                    let [w, h] = LongVideoProject.size(aspect, near + by, precision);
+                    if (w == width && h == height) {
+                        return { aspect: aspect, side: near + by };
+                    }
+                }
+            }
+        }
+        return { aspect: 'Custom', side: near };
+    }
+
+    /** Sets the width and height a section's aspect ratio and side length make. Custom ones stay. */
+    static applySide(params, precision) {
+        if (params.aspect != 'Custom') {
+            [params.width, params.height] = LongVideoProject.size(params.aspect, params.side, precision);
+        }
     }
 
     static newSection(like = null) {
@@ -78,6 +128,10 @@ class LongVideoProject {
                 height: Math.round(number(v.height, or.height, 64, 8192)),
                 seed: Math.round(number(v.seed, -1, -1, Number.MAX_SAFE_INTEGER))
             };
+            // projects from before sections had an aspect ratio have only the size
+            let found = LongVideoProject.aspectOf(result.width, result.height);
+            result.aspect = v.aspect == 'Custom' || Object.hasOwn(LongVideoProject.Aspects, text(v.aspect)) ? v.aspect : found.aspect;
+            result.side = Math.round(number(v.side, found.side, 64, LongVideoProject.MaxSide));
             if (or.frames) {
                 result.frames = LongVideoProject.alignDown(number(v.frames, or.frames, LongVideoProject.MinFrames, LongVideoProject.MaxFrames));
             }
@@ -136,12 +190,18 @@ class LongVideoProject {
                 anchor: settings.anchor !== false,
                 match_brightness: settings.match_brightness !== false,
                 sound: settings.sound === true,
-                pass_sound: settings.pass_sound === true
+                pass_sound: settings.pass_sound === true,
+                blend_sound: settings.blend_sound === true
             },
             sections: sections,
             focused: sections.some(s => s.id == data.focused) ? data.focused : sections[0].id,
             outputs: list(data.outputs).filter(o => isPath(o.path)).map(o => ({ path: o.path, key: text(o.key), width: number(o.width, 0, 0, 1e6), height: number(o.height, 0, 0, 1e6), frames: number(o.frames, 0, 0, 1e9) }))
         };
+    }
+
+    /** Whether sections play and join with their sound. Passing it from section to section needs it on. */
+    get hasSound() {
+        return this.settings.sound || this.settings.pass_sound;
     }
 
     index(id) {
@@ -350,7 +410,7 @@ class LongVideoProject {
 
     /** What an output is made of. */
     outputKey(clips) {
-        return (this.settings.sound ? 'sound ' : '') + clips.map(t => t.id).join(' ');
+        return (this.hasSound ? (this.settings.blend_sound ? 'blended sound ' : 'sound ') : '') + clips.map(t => t.id).join(' ');
     }
 
     /** The clips to join now: a whole video of at least two sections that isn't among the outputs yet. */
@@ -912,7 +972,7 @@ class LongVideoTab {
         }
         let key = this.project.outputKey(clips);
         this.status('Joining the sections...');
-        this.start('LongVideoJoinWS', { project: this.project.name, clips: clips.map(t => t.path), sound: this.project.settings.sound }, { kind: 'join' }, 'output', output => {
+        this.start('LongVideoJoinWS', { project: this.project.name, clips: clips.map(t => t.path), sound: this.project.hasSound, blend_sound: this.project.settings.blend_sound }, { kind: 'join' }, 'output', output => {
             this.project.addOutput({ ...output, key: key });
             this.status('The video is in the outputs.');
         });
@@ -1084,7 +1144,7 @@ class LongVideoTab {
         else if (take) {
             let media = take.kind == 'image'
                 ? this.make('img', { src: this.url(take.path), alt: `Section ${i + 1}'s picture` })
-                : this.make('video', { src: this.url(take.path), controls: true, loop: true, muted: !this.project.settings.sound, preload: 'metadata' });
+                : this.make('video', { src: this.url(take.path), controls: true, loop: true, muted: !this.project.hasSound, preload: 'metadata' });
             media.addEventListener('error', () => box.append(this.make('div', { class: 'longvideo-missing' }, 'This take\'s file can\'t be opened. It may have been moved or deleted.')));
             box.append(media);
         }
@@ -1250,9 +1310,7 @@ class LongVideoTab {
                 p.scheduler = v;
                 this.store();
             }),
-            this.number('CFG', p, 'cfg', { min: 0, max: 100, step: 0.5 }),
-            this.number('Width', p, 'width', { min: 64, max: 8192, step: 32, round: 32 }),
-            this.number('Height', p, 'height', { min: 64, max: 8192, step: 32, round: 32 }));
+            this.number('CFG', p, 'cfg', { min: 0, max: 100, step: 0.5 }));
         if (!isImage) {
             grid.append(this.choice('Length', p.frames, LongVideoProject.lengths().map(f => [f, `${this.seconds(f)} (${f})`]), v => {
                 p.frames = parseInt(v);
@@ -1278,13 +1336,93 @@ class LongVideoTab {
                 } }), afterImage ? ' Start from the picture' : ' Start from the last frame'));
         }
         let notes = this.make('div');
-        if (!isImage) {
-            let first = this.project.firstClip(), size = first >= 0 && first < i ? this.project.take(first) ?? this.project.sections[first].video : null;
-            if (size && (size.width != p.width || size.height != p.height)) {
-                notes.append(this.make('div', { class: 'longvideo-note' }, `S${first + 1} is ${size.width}x${size.height}: joined videos are scaled to fit the first clip's size.`));
+        let sized = () => {
+            notes.replaceChildren();
+            if (!isImage) {
+                let first = this.project.firstClip(), size = first >= 0 && first < i ? this.project.take(first) ?? this.project.sections[first].video : null;
+                if (size && (size.width != p.width || size.height != p.height)) {
+                    notes.append(this.make('div', { class: 'longvideo-note' }, `S${first + 1} is ${size.width}x${size.height}: joined videos are scaled to fit the first clip's size.`));
+                }
             }
-        }
-        return this.make('div', {}, grid, notes);
+        };
+        sized();
+        return this.make('div', {}, grid, this.resolution(p, isImage ? this.imagePrecision() : LongVideoProject.VideoPrecision, sized), notes);
+    }
+
+    /** What SwarmUI rounds the image model's sizes to. */
+    imagePrecision() {
+        let model = this.info.image_models.find(m => m.name == this.project.settings.image_model);
+        let compat = typeof modelsHelpers == 'undefined' ? null : modelsHelpers.compatClasses[model?.class];
+        return compat?.resolutionPrecision || 16;
+    }
+
+    /** A section's size the way SwarmUI's Resolution group has it: an aspect ratio with a side length, or Custom with a width and height. */
+    resolution(p, precision, changed) {
+        let box = this.make('div', { class: 'longvideo-resolution' });
+        let heading = this.make('div', { class: 'longvideo-resolution-heading' });
+        let show = () => {
+            heading.textContent = `Resolution: ${p.aspect == 'Custom' ? describeAspectRatio(p.width, p.height) : p.aspect} (${p.width}x${p.height})`;
+            changed();
+        };
+        let names = { '1:1': '1:1 (Square)', '4:3': '4:3 (Old PC)', '3:2': '3:2 (Semi-wide)', '16:9': '16:9 (Standard Widescreen)', '21:9': '21:9 (Ultra-Widescreen)', '2:3': '2:3 (Semi-tall)', '9:16': '9:16 (Tall)', '9:21': '9:21 (Ultra-Tall)' };
+        let build = () => {
+            let row = this.make('div', { class: 'longvideo-sizes' }, this.choice('Aspect Ratio', p.aspect, [...Object.keys(LongVideoProject.Aspects), 'Custom'].map(a => [a, names[a] ?? a]), v => {
+                p.aspect = v;
+                LongVideoProject.applySide(p, precision);
+                this.store();
+                build();
+                box.querySelector('select').focus();
+            }, 'The shape of the picture. Custom sets a width and height instead'));
+            if (p.aspect == 'Custom') {
+                row.append(this.slider('Width', p, 'width', 32, 8192, show), this.slider('Height', p, 'height', 32, 8192, show),
+                    this.make('button', { class: 'basic-button longvideo-swap', title: 'Swap the width and the height', 'aria-label': 'Swap the width and the height', onclick: () => {
+                        [p.width, p.height] = [p.height, p.width];
+                        this.store();
+                        build();
+                        box.querySelector('.longvideo-swap').focus();
+                    } }, '\u21C6'));
+            }
+            else {
+                row.append(this.slider('Side Length', p, 'side', 1, LongVideoProject.MaxSide, () => {
+                    LongVideoProject.applySide(p, precision);
+                    show();
+                }, 'The side of a square with about as many pixels as the picture'));
+            }
+            box.replaceChildren(heading, row);
+            show();
+        };
+        build();
+        return box;
+    }
+
+    /** A number with SwarmUI's power-of-two slider below it, which steps between the powers of two. Other numbers can be typed. */
+    slider(label, object, key, round, limit, changed, title = '') {
+        let min = 256, max = 2048;
+        let range = this.make('input', { class: 'auto-slider-range', type: 'range', min: min, max: max, step: 1, 'aria-label': `${label} slider` });
+        let follow = () => {
+            range.value = potToLinear(Math.min(max, Math.max(min, object[key])), max, min, 32);
+            updateRangeStyle(range);
+        };
+        let set = value => {
+            object[key] = Math.min(limit, Math.max(64, Math.round(value / round) * round));
+            changed();
+        };
+        let number = this.make('input', { type: 'number', value: object[key], min: 64, max: limit, step: 32, onchange: () => {
+            let value = parseFloat(number.value);
+            set(isFinite(value) ? value : object[key]);
+            number.value = object[key];
+            follow();
+            this.store();
+        } });
+        range.addEventListener('input', () => {
+            set(linearToPot(parseInt(range.value), max, min, 32));
+            number.value = object[key];
+            follow();
+        });
+        range.addEventListener('change', () => this.store());
+        let box = this.make('div', { class: 'longvideo-slider', title: title }, this.make('label', {}, label, number), this.make('div', { class: 'auto-slider-range-wrapper' }, range));
+        follow();
+        return box;
     }
 
     promptBox(s, i) {
@@ -1447,6 +1585,12 @@ class LongVideoTab {
             box.value = settings[key];
             return box;
         };
+        let muteSections = () => {
+            let video = this.el('timeline').querySelector('.longvideo-player video');
+            if (video) {
+                video.muted = !this.project.hasSound;
+            }
+        };
         let imageClass = this.info.image_models.find(m => m.name == settings.image_model)?.class ?? '';
         let groups = [
             this.make('div', { class: 'longvideo-group' }, this.make('label', {}, 'Video model', select('video_model', this.info.video_models, 'Choose a MiniMax H3 model...')), loraList('video_loras', ['minimax-h3'])),
@@ -1463,20 +1607,25 @@ class LongVideoTab {
                     this.store();
                 } }), ' Match each section\'s brightness to the one before it'),
                 this.make('div', { class: 'longvideo-hint' }, 'Sections come out a little darker than what they continue, and that adds up. This applies to sections run from now on.'),
-                this.make('label', { class: 'longvideo-check' }, this.make('input', { type: 'checkbox', checked: settings.sound, onchange: e => {
+                this.make('label', { class: 'longvideo-check' }, this.make('input', { type: 'checkbox', checked: this.project.hasSound, disabled: settings.pass_sound, onchange: e => {
                     settings.sound = e.target.checked;
-                    let video = this.el('timeline').querySelector('.longvideo-player video');
-                    if (video) {
-                        video.muted = !settings.sound;
-                    }
+                    muteSections();
                     this.render();
+                    this.renderSettings();
                 } }), ' Sound'),
                 this.make('div', { class: 'longvideo-hint' }, 'Off, sections play muted and joined videos have no sound. The sections\' files keep theirs.'),
+                this.make('label', { class: 'longvideo-check' }, this.make('input', { type: 'checkbox', checked: settings.blend_sound, disabled: !this.project.hasSound, onchange: e => {
+                    settings.blend_sound = e.target.checked;
+                    this.render();
+                } }), ' Blend the sound between sections'),
+                this.make('div', { class: 'longvideo-hint' }, 'Joined videos fade each section\'s sound into the next over a second. Needs no new run, only Join now.'),
                 this.make('label', { class: 'longvideo-check' }, this.make('input', { type: 'checkbox', checked: settings.pass_sound, onchange: e => {
                     settings.pass_sound = e.target.checked;
+                    muteSections();
                     this.render();
+                    this.renderSettings();
                 } }), ' Pass the sound from the previous section'),
-                this.make('div', { class: 'longvideo-hint' }, 'The overlap\'s sound goes with its video, as <Audio 1>, for the new section\'s own sound to follow. Only where there is an overlap.'))
+                this.make('div', { class: 'longvideo-hint' }, 'The overlap\'s sound goes with its video, as <Audio 1>, for the new section\'s own sound to follow. Only where there is an overlap. Turns Sound on.'))
         ];
         let size = this.cache ? `${this.cache.files} ${this.cache.files == 1 ? 'file' : 'files'}, ${this.megabytes(this.cache.bytes)}` : '';
         groups.push(this.make('div', { class: 'longvideo-group' },
@@ -1515,13 +1664,13 @@ class LongVideoTab {
         }, 0, e => this.status(`${e}`, true));
     }
 
-    /** Section 1's picture starts at the image model's own size, until it has been run. */
+    /** Section 1's picture starts at the image model's own side length, until it has been run. A custom size stays. */
     applyImageSize() {
         let model = this.info.image_models.find(m => m.name == this.project.settings.image_model);
         let first = this.project.sections[0];
         if (model?.width > 0 && model?.height > 0 && !first.takes.some(t => t.kind == 'image')) {
-            first.image.width = model.width;
-            first.image.height = model.height;
+            first.image.side = Math.round(Math.sqrt(model.width * model.height));
+            LongVideoProject.applySide(first.image, this.imagePrecision());
         }
     }
 }

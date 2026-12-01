@@ -32,6 +32,11 @@
     display: flex;
     flex-direction: column;
 }
+.textchat-side .textchat-check {
+    flex-direction: row;
+    align-items: center;
+    gap: 0.4rem;
+}
 #textchat_temperature, #textchat_max_tokens, #textchat_seed {
     width: 100% !important;
 }

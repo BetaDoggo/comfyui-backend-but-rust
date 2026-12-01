@@ -370,12 +370,34 @@ fn only_whole_language_models_write_text() {
         ("model.language_model.embed_tokens.weight_scale", "F32", &[151936, 1]),
         ("model.language_model.norm.weight", "BF16", &[2560]),
     ];
-    assert!(writes_text(&files.file("whole", &whole)));
+    let file = files.file("whole", &whole);
+    assert!(writes_text(&file) && !thinks(&file));
     // without any one of them, as an encoder cut to the layers it conditions on
     for i in 0..whole.len() {
         let mut part = whole.clone();
         part.remove(i);
         assert!(!writes_text(&files.file(&format!("without-{i}"), &part)), "without {}", whole[i].0);
+    }
+    // Qwen3.5 9B
+    let whole: Vec<(&str, &str, &[usize])> = vec![
+        ("model.language_model.norm.weight", "BF16", &[4096]),
+        ("model.language_model.layers.0.linear_attn.A_log", "F32", &[32]),
+        ("model.language_model.layers.31.self_attn.q_norm.weight", "BF16", &[256]),
+        ("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", "I8", &[8192, 4096]),
+        ("model.language_model.layers.0.linear_attn.in_proj_qkv.weight_scale", "F32", &[8192, 1]),
+        ("model.language_model.layers.31.self_attn.q_proj.weight", "I8", &[8192, 4096]),
+        ("model.language_model.layers.31.self_attn.q_proj.weight_scale", "F32", &[8192, 1]),
+        ("model.language_model.embed_tokens.weight", "I8", &[16, 4096]),
+        ("model.language_model.embed_tokens.weight_scale", "F32", &[16, 1]),
+        ("lm_head.weight", "I8", &[16, 4096]),
+        ("lm_head.weight_scale", "F32", &[16, 1]),
+    ];
+    let file = files.file("whole35", &whole);
+    assert!(writes_text(&file) && thinks(&file));
+    for i in 0..whole.len() {
+        let mut part = whole.clone();
+        part.remove(i);
+        assert!(!writes_text(&files.file(&format!("without35-{i}"), &part)), "without {}", whole[i].0);
     }
 }
 

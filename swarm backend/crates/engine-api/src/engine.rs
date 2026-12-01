@@ -184,6 +184,12 @@ pub trait Engine: Send + Sync + 'static {
         false
     }
 
+    /// Whether a text encoder file that writes text can think before it replies. Read as [`Self::writes_text`] is. Default:
+    /// none.
+    fn thinks(&self, _model: &ModelFile) -> bool {
+        false
+    }
+
     /// See [`TextGenerateRequest`]. Default: unsupported.
     fn generate_text(&self, _req: &TextGenerateRequest, _progress: &mut dyn ProgressSink) -> EngineResult<TextReply> {
         Err(EngineError::Unsupported("text generation".into()))

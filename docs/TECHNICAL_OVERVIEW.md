@@ -391,6 +391,11 @@ launches and drains than in work. So with the weights all in VRAM a token is one
 whose phases meet at grid barriers; each block rotates its own copy of the row in shared memory. Without them all in VRAM,
 the layers run one by one through the separate kernels, which give the same text.
 
+Qwen3.5 ([`src/qwen35gen.rs`](../src/qwen35gen.rs)) does the same through [`src/qwen35.rs`](../src/qwen35.rs)'s layers, with a
+token kernel of its own. Three layers of four are linear attention, which keep a state per head and the convolution's last
+three inputs instead of keys and values. So these layers cost the same at any length, and only every fourth one grows with the
+conversation.
+
 An encoder normally runs once per prompt and is streamed, because giving it VRAM would push out a model that runs every
 step. Writing text turns that round: for the run, the set is prioritized as the diffusion model would be, its units fault
 into VRAM over the diffusion model's, and they go when the next image needs the room. Under `--legacy-offload` the

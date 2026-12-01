@@ -1,4 +1,4 @@
-"""ComfyUI's text generation with a Qwen3-VL text encoder, compared with a dump of --generate-text.
+"""ComfyUI's text generation with a Qwen3-VL or Qwen3.5 text encoder, compared with a dump of --generate-text.
 
 Run with SwarmUI's ComfyUI (python_embeded). First dump the engine's greedy reply:
 
@@ -11,6 +11,9 @@ then, with the same text encoder file (the 4B unless --te):
 It feeds ComfyUI the dump's prompt tokens and, for the scores, the dump's reply tokens, so every step is compared on the
 same text. The weights run in f32, as the engine runs them; --bf16 uses the dtype ComfyUI generates in, and --quantized
 also its int8 matmuls (`use_quantized_matmul`), which are what its Generate Text node runs.
+
+Qwen3.5 in f32 runs the prompt and the reply in one pass instead, without the recurrent state, because ComfyUI's one-token
+kernels for it take bf16 alone.
 """
 import argparse
 import os
@@ -63,6 +66,8 @@ stage.reset_clip_options()
 stage.set_clip_options({"layer": None})
 stage.set_clip_options({"execution_device": device})
 
+qwen35 = "Qwen35" in type(inner).__name__
+STOP = (248044, 248046) if qwen35 else (151643, 151645)
 captured = []
 
 
@@ -70,7 +75,7 @@ def forced(logits, *a, **k):
     """Keep the scores, and go on with the dump's token."""
     i = len(captured)
     captured.append(logits[0].float().cpu())
-    t = tokens[i] if i < len(tokens) else 151645
+    t = tokens[i] if i < len(tokens) else STOP[1]
     return torch.tensor([[t]], device=logits.device)
 
 
@@ -80,9 +85,17 @@ if not args.bf16:
 matmul = comfy.ops.use_quantized_matmul(stage, device) if args.quantized else contextlib.nullcontext()
 with torch.no_grad(), comfy.model_management.cuda_device_context(device), matmul:
     embeds, _, _, info = inner.process_tokens([ids], device)
-    pos, masks, deep = inner.transformer.build_image_inputs(embeds, info)
-    inner.transformer.generate(embeds, do_sample=False, max_length=min(len(tokens) + 1, 4096), position_ids=pos, visual_pos_masks=masks,
-                               deepstack_embeds=deep, execution_dtype=torch.bfloat16 if args.bf16 else torch.float32)
+    length = min(len(tokens) + 1, 4096)
+    if not qwen35:
+        pos, masks, deep = inner.transformer.build_image_inputs(embeds, info)
+        inner.transformer.generate(embeds, do_sample=False, max_length=length, position_ids=pos, visual_pos_masks=masks, deepstack_embeds=deep,
+                                   execution_dtype=torch.bfloat16 if args.bf16 else torch.float32)
+    elif args.bf16:
+        inner.transformer.generate(embeds, do_sample=False, max_length=length, mtp=False, execution_dtype=torch.bfloat16)
+    else:
+        embeds, _, _, _ = inner.process_tokens([ids + tokens], device)
+        x = inner.transformer.model.forward(None, embeds=embeds.float(), attention_mask=None)[0]
+        captured = [inner.transformer.logits(x[:, :i])[0, -1].float().cpu() for i in range(len(ids), len(ids) + length)]
 
 worst = 0.0
 for i in range(steps):
@@ -94,4 +107,4 @@ for i in range(steps):
     print(f"step {i:2d}: relative {rel:.2e}, greatest difference {(ours - ref).abs().max():.2e}, likeliest {ours.argmax().item()} {ref.argmax().item()}")
 agree = sum(captured[i].argmax().item() == t for i, t in enumerate(tokens))
 print(f"worst relative difference {worst:.2e}; ComfyUI's likeliest token is the reply's at {agree} of {len(tokens)} steps")
-print("ComfyUI ends there too:", len(captured) > len(tokens) and captured[len(tokens)].argmax().item() in (151643, 151645))
+print("ComfyUI ends there too:", len(captured) > len(tokens) and captured[len(tokens)].argmax().item() in STOP)

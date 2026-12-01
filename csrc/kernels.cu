@@ -1274,6 +1274,25 @@ GPU_API int gpu_delta_conv(const float* x, const void* w, float* out, int L, int
     return 0;
 }
 
+// One row of the same, after the three rows in hist [3][C], which move up by one.
+__global__ void delta_conv_step_kernel(const float* x, float* hist, const bf16* w, float* out, int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const bf16* wc = w + (int64_t)c * 4;
+    const float v[4] = {hist[c], hist[C + c], hist[2 * C + c], x[c]};
+    float acc = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) acc += __bfloat162float(wc[k]) * v[k];
+    out[c] = silu_f(acc);
+#pragma unroll
+    for (int k = 0; k < 3; ++k) hist[k * C + c] = v[k + 1];
+}
+GPU_API int gpu_delta_conv_step(const float* x, float* hist, const void* w, float* out, int C, void* stream) {
+    delta_conv_step_kernel<<<(C + 255) / 256, 256, 0, (cudaStream_t)stream>>>(x, hist, (const bf16*)w, out, C);
+    KCHECK();
+    return 0;
+}
+
 // L2-normalizes the d-wide heads of q and k in place (query | key halves of a [L, 2*H*d] row).
 __global__ void delta_normalize_kernel(float* x, int64_t stride, int H, int d) {
     __shared__ float red[33];
@@ -1290,13 +1309,14 @@ __global__ void delta_normalize_kernel(float* x, int64_t stride, int H, int d) {
 // The delta rule as the plain recursion its chunked form computes: one block per value head, one
 // thread per state column, state in shared memory.
 __global__ void delta_rule_kernel(const float* mix, const float* a, const float* b, const float* dt, const float* alog,
-                                  float* out, int L, int Hv, int Hk, int d, float scale) {
+                                  float* out, int L, int Hv, int Hk, int d, float scale, float* state, int resume) {
     extern __shared__ float sm[];  // state [d][d] | k | q
     float* kq = sm + d * d;
     const int h = blockIdx.x, c = threadIdx.x;
     const int hk = h / (Hv / Hk);
     const int64_t kdim = (int64_t)Hk * d, row = 2 * kdim + (int64_t)Hv * d;
-    for (int k = 0; k < d; ++k) sm[k * d + c] = 0.f;
+    float* kept = state + (int64_t)h * d * d;
+    for (int k = 0; k < d; ++k) sm[k * d + c] = resume ? kept[k * d + c] : 0.f;
     const float decay = -expf(alog[h]);
     for (int s = 0; s < L; ++s) {
         const float* m = mix + (int64_t)s * row;
@@ -1322,16 +1342,20 @@ __global__ void delta_rule_kernel(const float* mix, const float* a, const float*
         out[((int64_t)s * Hv + h) * d + c] = o;
         __syncthreads();
     }
+    if (!state) return;
+    for (int k = 0; k < d; ++k) kept[k * d + c] = sm[k * d + c];
 }
-// mix [L, q | k | v] is normalized in place. a, b [L, Hv]; dt, alog [Hv]; out [L, Hv, d].
+// mix [L, q | k | v] is normalized in place. a, b [L, Hv]; dt, alog [Hv]; out [L, Hv, d]. state [Hv, d, d], if not null, is
+// where the state goes, and with `resume` where it comes from; otherwise it starts at zero.
 GPU_API int gpu_delta_rule(float* mix, const float* a, const float* b, const float* dt, const float* alog, float* out,
-                             int L, int Hv, int Hk, int d, void* stream) {
+                             int L, int Hv, int Hk, int d, float* state, int resume, void* stream) {
+    if (resume && !state) return -1;
     cudaStream_t st = (cudaStream_t)stream;
     const int64_t row = 2 * (int64_t)Hk * d + (int64_t)Hv * d;
     delta_normalize_kernel<<<L * 2 * Hk, d, 0, st>>>(mix, row, Hk, d);
     const size_t smem = (size_t)(d * d + 2 * d) * sizeof(float);
     if (smem > 48 * 1024) cudaFuncSetAttribute(delta_rule_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-    delta_rule_kernel<<<Hv, d, smem, st>>>(mix, a, b, dt, alog, out, L, Hv, Hk, d, 1.f / sqrtf((float)d));
+    delta_rule_kernel<<<Hv, d, smem, st>>>(mix, a, b, dt, alog, out, L, Hv, Hk, d, 1.f / sqrtf((float)d), state, resume);
     KCHECK();
     return 0;
 }

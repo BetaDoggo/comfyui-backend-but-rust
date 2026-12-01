@@ -1,16 +1,19 @@
-//! Text generation with the Qwen3-VL text encoders.
+//! Text generation with the Qwen3-VL and Qwen3.5 text encoders.
 
 use diffusion::pipeline;
 use diffusion::textgen::{Role, Sampling};
 use swarm_engine_api::*;
 
-use crate::detect::writes_text;
+use crate::detect::{thinks, writes_text};
 use crate::{internal, unsupported, NativeEngine};
 
 impl NativeEngine {
     pub(crate) fn run_text(&self, req: &TextGenerateRequest, progress: &mut dyn ProgressSink) -> EngineResult<TextReply> {
         if !writes_text(&req.model) {
-            return Err(unsupported(format!("text generation with {} (the Qwen3-VL 4B and 8B text encoders in int8 write text)", req.model.name)));
+            return Err(unsupported(format!("text generation with {} (the Qwen3-VL 4B and 8B and the Qwen3.5 9B text encoders in int8 write text)", req.model.name)));
+        }
+        if req.thinking && !thinks(&req.model) {
+            return Err(unsupported(format!("thinking with {} (only Qwen3.5 thinks)", req.model.name)));
         }
         let turn = |t: &ChatTurn| {
             let role = match t.role {
@@ -35,6 +38,7 @@ impl NativeEngine {
             text_encoder: req.model.path.clone(),
             turns: req.turns.iter().map(turn).collect(),
             max_tokens: req.max_tokens as usize,
+            thinking: req.thinking,
             sampling,
         };
         let out = self.gen().generate_text(&r, None, |_, tokens| {

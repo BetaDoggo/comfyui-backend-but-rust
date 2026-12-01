@@ -1429,12 +1429,21 @@ batches above 2.
 
 ## Text generation
 
-The Qwen3-VL text encoders of Krea 2 (4B) and Qwen Image 2.1 (8B) are whole language models in int8, and
-[`src/textgen.rs`](../src/textgen.rs) writes text with them: prompt expansion, or any chat turn. It runs from the CLI
+The Qwen3-VL text encoders of Krea 2 (4B) and Qwen Image 2.1 (8B) and MOSS Image's Qwen3.5 9B are whole language models
+in int8, and [`src/textgen.rs`](../src/textgen.rs) and [`src/qwen35gen.rs`](../src/qwen35gen.rs) write text with them:
+prompt expansion, or any chat turn. It runs from the CLI
 (`--generate-text`) and through the server's
 [`/v1/chat/completions`](../swarm%20backend/README.md#text-generation). The files are the ones the image models use, and
 a text encoder that is already loaded isn't read again. The other text encoders don't write text: H3's 32B stops at its
-50th layer, without the final norm and head, and Qwen3.5 9B, Ling and Qwen3 0.6B aren't ported for it.
+50th layer, without the final norm and head, and Ling and Qwen3 0.6B aren't ported for it.
+
+Qwen3.5 answers without thinking first unless asked: its template opens the reply with an empty thinking block, as ComfyUI's
+does. With thinking on (`--thinking`, or `enable_thinking` on the server) it opens an unfinished one, and the reply's text is
+what follows the block's end. The thinking counts towards the longest reply, 6144 tokens there by default, and a reply cut
+off inside it is empty. Expanding three short prompts, most replies took 1100 to 3100 tokens in all, 17 to 50 s, and some
+went on past 4096. Other sampling settings, the model card's presence penalty of 1.5 among them, didn't make them shorter. Its
+draft head, which ComfyUI guesses several tokens ahead with, isn't used. Beside Krea 2 or another family it is held next to
+that family's own text encoder, so going back and forth reads neither again; with MOSS Image it is that family's encoder.
 
 Measured on an RTX 5070, warm, at temperature 0, replies of 131 to 154 tokens:
 
@@ -1443,6 +1452,18 @@ Measured on an RTX 5070, warm, at temperature 0, replies of 131 to 154 tokens:
 | Prompt, 147 tokens, weights in VRAM | 0.16 s | 0.28 s |
 | Prompt, 149 tokens, with the weights going to VRAM | 0.26 s | 0.40 s |
 | Per token | 7.8 to 8.4 ms | 13.6 to 14.3 ms |
+
+Qwen3.5 9B, replies of 107 to 172 tokens: 0.3 s for a 153-token prompt with the weights in VRAM and 0.4 s with them going
+there, and 15.1 to 15.7 ms a token. The 8B took 14.8 to 15.8 ms in the same session. Its 6.9 GB of layers and 1 GB head were
+all in VRAM. Its longer prompts:
+
+| Prompt tokens | Prompt | Per token |
+|---|---|---|
+| 520 | 1.1 s | 15.5 ms |
+| 1024 | 1.4 s | 15.7 ms |
+| 2034 | 3.2 s | 15.8 ms |
+| 4111 | 7.7 s | 16.8 ms |
+| 5947 | 13.3 s | 16.7 ms |
 
 Longer conversations, on the 4B. The whole conversation is read again for each reply:
 
@@ -1454,7 +1475,8 @@ Longer conversations, on the 4B. The whole conversation is read again for each r
 | 4215 | 2.75 s | 11.5 ms |
 | 7365 | 5.50 s | 14.0 ms |
 
-Where the encoder doesn't fit in VRAM whole, its layers stream: a token took 65 ms with 17 of the 4B's 35 in VRAM.
+Where the encoder doesn't fit in VRAM whole, its layers stream: a token took 65 ms with 17 of the 4B's 35 in VRAM, and
+100 ms with 19 of the 9B's 32.
 
 With Krea 2 loaded beside it, a 91-token reply through the server took 1.0 s in all. The next 1024x1024, 8-step image took
 5.0 s, against 4.9 s without a reply before it, and was the same byte for byte; so were Anima's, and Krea 2's with a text
@@ -1467,8 +1489,18 @@ token is this engine's at all 160 steps of the 4B's reply and 132 of the 8B's, t
 weights in int8 matmuls and bf16 instead: the 4B's scores there are 2 to 3% from these, and its likeliest token differs at
 6 of the 154 steps.
 
+Qwen3.5 9B's first 16 steps are within 3.4e-6 relative of ComfyUI's in f32, and the likeliest token is the same at all 160
+steps. A 22-token reply agrees at every step and in where it ends, and a 60-token one after 5947 tokens at every step, within
+5.7e-5. ComfyUI's one-token kernels for this model take bf16 alone, so the f32 comparison runs the prompt and the reply in one
+pass. ComfyUI's own generation, in bf16, has the same likeliest token at 158 of the 160 steps, with scores 1 to 2% from these.
+The prompt tokens are ComfyUI's.
+
+Through the server, Krea 2's, Anima's and MOSS Image's images before and after the 9B's replies were the same byte for byte, and
+its reply was the same beside each. Beside MOSS Image a token took 19 to 21 ms.
+
 Sampling filters tokens as ComfyUI's `sample_token` does, with its node's defaults. The random draw is this engine's own,
 so a seed repeats here but doesn't give ComfyUI's text.
 
 Refused: pictures in the conversation, prompt and reply past 8192 tokens together, and files that aren't a whole Qwen3-VL
-4B or 8B in int8. Not timed: the 8B next to a loaded diffusion model, and Qwen3-VL fine-tunes.
+4B or 8B, or Qwen3.5 9B, in int8 with int8 embeddings and head. Not timed: the 8B next to a loaded diffusion model. Not tried:
+fine-tunes of these models, and the 9B in SwarmUI.

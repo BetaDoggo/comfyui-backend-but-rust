@@ -140,8 +140,8 @@ target/release/diffusion.exe --ming -p "a travel poster of a stone lighthouse, n
 target/release/diffusion.exe --sdxl --scheduler normal -p "no humans, scenery, a lighthouse on a rocky coast at sunset" -o lighthouse_xl.png
 ```
 
-`--generate-text` writes a detailed prompt from a short one instead of an image, with Krea 2's or Qwen Image 2.1's text
-encoder ([Text generation](docs/MODELS.md#text-generation)); the server offers the same to SwarmUI through the
+`--generate-text` writes a detailed prompt from a short one instead of an image, with Krea 2's, Qwen Image 2.1's or
+MOSS Image's text encoder ([Text generation](docs/MODELS.md#text-generation)); the server offers the same to SwarmUI through the
 [Expand Prompt extension](swarm%20backend/promptexpand-extension/README.md):
 
 ```bash

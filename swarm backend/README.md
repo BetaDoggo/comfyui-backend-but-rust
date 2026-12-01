@@ -205,18 +205,20 @@ sizes repeat, and is freed when the server goes idle or is asked to free memory.
 ## Text generation
 
 The server answers the part of OpenAI's API that prompt-expanding clients use: `GET /v1/models` lists the text encoders
-that can write text (the Qwen3-VL 4B and 8B), and `POST /v1/chat/completions` replies with one
+that can write text (the Qwen3-VL 4B and 8B and the Qwen3.5 9B), and `POST /v1/chat/completions` replies with one
 ([Models](../docs/MODELS.md#text-generation) has speeds and limits). A reply waits for the prompt that is running, not for
 those queued after it, and stops if the client disconnects.
 
 In SwarmUI, the [Expand Prompt extension](promptexpand-extension/README.md) adds a button that rewrites the prompt and a
 Text Chat tab. It finds the server by itself. Other OpenAI clients need this server's address: `http://127.0.0.1:8188` for
 `start-backend.bat`, or the port SwarmUI's log gives for a self-starting backend, which may change when it restarts. Pick
-the encoder your image model uses, `qwen3vl_4b` for Krea 2 or the 8B for Qwen Image 2.1: switching between them reads the
-other file again.
+the encoder your image model uses, `qwen3vl_4b` for Krea 2 or the 8B for Qwen Image 2.1: switching between those two reads
+the other file again. The Qwen3.5 9B, MOSS Image's, is held beside either in RAM.
 
 What a request leaves out takes the defaults of ComfyUI's Generate Text node (`temperature` 0.7, `top_k` 64, `top_p` 0.95,
-`min_p` 0.05, `repetition_penalty` 1.05), a random seed and 1024 tokens. Refused, with an error naming it: `stream`,
+`min_p` 0.05, `repetition_penalty` 1.05), a random seed and 1024 tokens. `"chat_template_kwargs": {"enable_thinking": true}`
+has the Qwen3.5 9B think first, with 6144 tokens unless the request says; `/v1/models` gives each model's `thinking`, and the
+others refuse it. The reply leaves the thinking out, so one cut off inside it is empty with `finish_reason` `length`. Refused, with an error naming it: `stream`,
 pictures, `tools`, `stop`, `n` above 1, `frequency_penalty`, JSON `response_format`, and any parameter the server doesn't
 know.
 

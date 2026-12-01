@@ -628,15 +628,19 @@ pub struct TextGenerateRequest {
     pub model: ModelFile,
     /// Put in the model's own chat template.
     pub turns: Vec<ChatTurn>,
-    /// The most tokens written.
+    /// The most tokens written, thinking included.
     pub max_tokens: u32,
+    /// Think before replying: for a model [`crate::Engine::thinks`] is true for. The reply's text leaves the thinking out.
+    pub thinking: bool,
     pub sampling: TextSampling,
 }
 
 #[derive(Clone, Debug)]
 pub struct TextReply {
+    /// Empty if `max_tokens` came while the model was thinking.
     pub text: String,
     pub prompt_tokens: u32,
+    /// Thinking included.
     pub tokens: u32,
     /// False when `max_tokens` cut it short.
     pub ended: bool,

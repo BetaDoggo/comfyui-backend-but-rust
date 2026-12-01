@@ -805,6 +805,8 @@ impl Family {
 pub struct Generator {
     env: Env,
     te: Option<SharedTe>,
+    /// MOSS Image's text encoder, writing text beside another family; MOSS Image keeps its own (see [`text`]).
+    te35: Option<moss::Te>,
     vae: Option<(PathBuf, vae::Vae)>,
     family: Family,
     /// SeedVR2, which restores any family's pictures: kept beside the family (see [`seedvr`]).
@@ -846,7 +848,7 @@ impl Generator {
             dynamic: o.resident_blocks.is_none() && o.comfy_memory.is_none(),
             comfy: o.comfy_memory.is_some(),
         };
-        Ok(Generator { env, te: None, vae: None, family: Family::None, seedvr: None, seedvr_vae: None, relayvsr: None, relayvsr_vae: None })
+        Ok(Generator { env, te: None, te35: None, vae: None, family: Family::None, seedvr: None, seedvr_vae: None, relayvsr: None, relayvsr_vae: None })
     }
 
     /// The stream the models run on.
@@ -864,6 +866,9 @@ impl Generator {
         self.family = Family::None;
         if !kind.uses_shared_te() {
             self.te = None;
+        }
+        if kind != Kind::Moss {
+            self.te35 = None;
         }
         self.family = Family::new(kind);
         cuda::trim_pool()
@@ -887,6 +892,7 @@ impl Generator {
             return Ok(());
         }
         self.te = None;
+        self.te35 = None;
         if self.family.kind().is_some_and(Kind::uses_shared_te) {
             self.family.state().unwrap().clear_prompts();
         }
@@ -932,6 +938,7 @@ impl Generator {
         let synced = self.env.st.sync();
         self.family = Family::None;
         self.te = None;
+        self.te35 = None;
         self.vae = None;
         self.seedvr = None;
         self.seedvr_vae = None;

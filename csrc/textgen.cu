@@ -70,9 +70,10 @@ enum { TG_PLAIN, TG_RMS, TG_SWIGLU };
 
 __device__ __forceinline__ float tg_silu(float x) { return x / (1.f + expf(-x)); }
 
-// The row at x, normalized or gated, then ConvRot-rotated, into xr (tg_at). wb holds kPart floats.
+// The row at x, normalized or gated, then ConvRot-rotated, into xr (tg_at), and what normalizing multiplied it by. wb holds
+// kPart floats.
 template <int PRO>
-__device__ __forceinline__ void tg_rotate(const float* x, int up, const float* w, float eps, int K, float* xr, float* wb, float* red) {
+__device__ __forceinline__ float tg_rotate(const float* x, int up, const float* w, float eps, int K, float* xr, float* wb, float* red) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int ngroups = K / 256;
     float ss = 0.f;
@@ -136,6 +137,7 @@ __device__ __forceinline__ void tg_rotate(const float* x, int up, const float* w
         __syncwarp();
     }
     __syncthreads();
+    return rstd;
 }
 
 __device__ __forceinline__ float tg_dot16(uint4 u, const float* xr) {
@@ -198,27 +200,78 @@ __device__ __forceinline__ void tg_norm_rope(const float* x, const float* w, flo
     }
 }
 
-__device__ __forceinline__ void tg_attention(const TgToken& t, const TgLayer& l, float* p, float* part, float* qs, float* ks, float* red) {
+// The head's 256 values at x, RMS-normalized with w, the first 64 of them turned by rope (gpu_partial_rope), into out; one
+// warp.
+__device__ __forceinline__ void tg35_norm_rope(const float* x, const float* w, float eps, const float* rope, float* out) {
+    const int lane = threadIdx.x & 31;
+    float v[8], o[8];
+    float ss = 0.f;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const float4 a = *reinterpret_cast<const float4*>(x + lane * 8 + 4 * h);
+        v[4 * h] = a.x; v[4 * h + 1] = a.y; v[4 * h + 2] = a.z; v[4 * h + 3] = a.w;
+        ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+    }
+    const float rstd = rsqrtf(warp_sum(ss) / 256.f + eps);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o[j] = v[j] * rstd * w[lane * 8 + j];
+    if (lane < 8) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = lane * 8 + j, other = i ^ 32;
+            const float y = x[other] * rstd * w[other], c = rope[2 * (i & 31)], s = rope[2 * (i & 31) + 1];
+            o[j] = i < 32 ? o[j] * c - y * s : o[j] * c + y * s;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) out[lane * 8 + j] = o[j];
+}
+
+// What the two models' attention layers differ in: Qwen3.5's turns a part of each head, and has a gate after each head's query.
+struct Tg3 {
+    enum { HQ = kHQ, HK = kHK, HD = kHD, Q = kHD, GATE = 0 };
+    static __device__ __forceinline__ void rope(const float* x, const float* w, float eps, const float* r, float* out) { tg_norm_rope(x, w, eps, r, out); }
+};
+struct Tg35 {
+    enum { HQ = 16, HK = 4, HD = 256, Q = 2 * HD, GATE = 1 };
+    static __device__ __forceinline__ void rope(const float* x, const float* w, float eps, const float* r, float* out) { tg35_norm_rope(x, w, eps, r, out); }
+};
+
+// T::HD / 128 vectors of four to a lane
+template <class T>
+__device__ __forceinline__ float tg_dot_row(const float* a, const float* b) {
+    const int lane = threadIdx.x & 31;
+    float acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < T::HD / 128; ++i) {
+        const float4 x = *reinterpret_cast<const float4*>(a + lane * 4 + i * 128), y = *reinterpret_cast<const float4*>(b + lane * 4 + i * 128);
+        acc += x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w;
+    }
+    return warp_sum(acc);
+}
+
+template <class T, class Token, class Layer>
+__device__ __forceinline__ void tg_attention(const Token& t, const Layer& l, float* p, float* part, float* qs, float* ks, float* red) {
+    constexpr int HQ = T::HQ, HK = T::HK, HD = T::HD, V = HD / 128;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, e = threadIdx.x;
     const int n = t.pos + 1;
-    const float scale = 1.f / sqrtf((float)kHD);
-    for (int h = blockIdx.x; h < kHQ; h += gridDim.x) {
-        const int kh = h / (kHQ / kHK);
-        const float* vnow = t.qkv + kHQ * kHD + kHK * kHD + kh * kHD;
-        if (warp == 0) tg_norm_rope(t.qkv + h * kHD, l.qn, t.eps, t.rope, qs);
-        if (warp == 1) tg_norm_rope(t.qkv + kHQ * kHD + kh * kHD, l.kn, t.eps, t.rope, ks);
+    const float scale = 1.f / sqrtf((float)HD);
+    for (int h = blockIdx.x; h < HQ; h += gridDim.x) {
+        const int kh = h / (HQ / HK);
+        const float* q = t.qkv + h * T::Q;
+        const float* know = t.qkv + HQ * T::Q + kh * HD;
+        const float* vnow = know + HK * HD;
+        if (warp == 0) T::rope(q, l.qn, t.eps, t.rope, qs);
+        if (warp == 1) T::rope(know, l.kn, t.eps, t.rope, ks);
         __syncthreads();
-        if (h % (kHQ / kHK) == 0 && e < kHD) {
-            const int64_t at = (int64_t)t.pos * (kHK * kHD) + kh * kHD + e;
+        if (h % (HQ / HK) == 0 && e < HD) {
+            const int64_t at = (int64_t)t.pos * (HK * HD) + kh * HD + e;
             l.keys[at] = ks[e];
             l.values[at] = vnow[e];
         }
         // this token's key and value come from where they were made: the cache's copy may not be visible yet
         for (int j = warp; j < n; j += kTgWarps) {
-            const float4 q = *reinterpret_cast<const float4*>(qs + lane * 4);
-            const float4 k = j == t.pos ? *reinterpret_cast<const float4*>(ks + lane * 4)
-                                        : *reinterpret_cast<const float4*>(l.keys + (int64_t)j * (kHK * kHD) + kh * kHD + lane * 4);
-            const float s = warp_sum(q.x * k.x + q.y * k.y + q.z * k.z + q.w * k.w) * scale;
+            const float s = tg_dot_row<T>(qs, j == t.pos ? ks : l.keys + (int64_t)j * (HK * HD) + kh * HD) * scale;
             if (lane == 0) p[j] = s;
         }
         __syncthreads();
@@ -232,19 +285,25 @@ __device__ __forceinline__ void tg_attention(const TgToken& t, const TgLayer& l,
             sum += x;
         }
         sum = block_sum(sum, red);
-        float a[4] = {0.f, 0.f, 0.f, 0.f};
+        float a[4 * V] = {};
         for (int j = warp; j < n; j += kTgWarps) {
-            const float4 v = *reinterpret_cast<const float4*>((j == t.pos ? vnow : l.values + (int64_t)j * (kHK * kHD) + kh * kHD) + lane * 4);
+            const float* row = j == t.pos ? vnow : l.values + (int64_t)j * (HK * HD) + kh * HD;
             const float w = p[j];
-            a[0] += w * v.x; a[1] += w * v.y; a[2] += w * v.z; a[3] += w * v.w;
+#pragma unroll
+            for (int i = 0; i < V; ++i) {
+                const float4 v = *reinterpret_cast<const float4*>(row + lane * 4 + i * 128);
+                a[4 * i] += w * v.x; a[4 * i + 1] += w * v.y; a[4 * i + 2] += w * v.z; a[4 * i + 3] += w * v.w;
+            }
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) part[warp * kHD + lane * 4 + i] = a[i];
+        for (int i = 0; i < 4 * V; ++i) part[warp * HD + lane * 4 + (i >> 2) * 128 + (i & 3)] = a[i];
         __syncthreads();
-        if (e < kHD) {
+        if (e < HD) {
             float acc = 0.f;
-            for (int w = 0; w < kTgWarps; ++w) acc += part[w * kHD + e];
-            t.attn[h * kHD + e] = acc / sum;
+            for (int w = 0; w < kTgWarps; ++w) acc += part[w * HD + e];
+            acc /= sum;
+            if (T::GATE) acc *= sigmoid_f(q[HD + e]);
+            t.attn[h * HD + e] = acc;
         }
         __syncthreads();
     }
@@ -263,7 +322,7 @@ __global__ void __launch_bounds__(kTgThreads) tg_token_kernel(TgToken t) {
         tg_rotate<TG_RMS>(t.x, 0, l.ln1, t.eps, t.d, xr, part, red);
         tg_gemv(l.wqkv, l.sqkv, xr, part, t.qkv, qkv_w, t.d, false);
         grid.sync();
-        tg_attention(t, l, xr, part, qs, ks, red);
+        tg_attention<Tg3>(t, l, xr, part, qs, ks, red);
         grid.sync();
         tg_rotate<TG_PLAIN>(t.attn, 0, nullptr, 0.f, kHQ * kHD, xr, part, red);
         tg_gemv(l.wo, l.so, xr, part, t.x, t.d, kHQ * kHD, true);
@@ -277,6 +336,193 @@ __global__ void __launch_bounds__(kTgThreads) tg_token_kernel(TgToken t) {
     }
     tg_rotate<TG_RMS>(t.x, 0, t.norm, t.eps, t.d, xr, part, red);
     tg_gemv(t.head, t.shead, xr, part, t.logits, t.vocab, t.d, false);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The same for Qwen3.5, whose layers are GatedDeltaNet linear attention (a 1D convolution over the last four tokens, then a
+// recurrent state per head instead of cached keys and values) three times out of four.
+// ---------------------------------------------------------------------------------------------
+constexpr int kDHV = 32, kDHK = 16, kDD = 128;  // the delta rule's value heads, key heads and head width
+constexpr int kDQK = 2 * kDHK * kDD, kDC = kDQK + kDHV * kDD, kDV = kDHV * kDD;  // q and k | all of q, k and v | v
+
+struct Tg35Layer {
+    const int8_t* w1; const float* s1;  // linear: qkv [kDC]; attention: each head's query and gate [2 * HQ * HD]
+    const int8_t* w2; const float* s2;  // linear: z [kDV]; attention: k and v [2 * HK * HD]
+    const int8_t* wo; const float* so;
+    const int8_t* wgu; const float* sgu;
+    const int8_t* wd; const float* sd;
+    const float* ln1; const float* ln2;
+    // attention only
+    const float* qn; const float* kn;
+    float* keys; float* values;
+    // linear only
+    const bf16* wa; const bf16* wb; const bf16* conv;
+    const float* dt; const float* alog; const float* dn;
+    float* hist;   // [3][kDC], the rows before this one
+    float* state;  // [kDHV][kDD][kDD]
+};
+
+struct Tg35Token {
+    const Tg35Layer* layers;
+    const float* norm; const int8_t* head; const float* shead;
+    const float* rope;
+    float* x;
+    float* qkv;   // [kDC], and the attention's [2 * HQ * HD + 2 * HK * HD]
+    float* z;     // [kDV]
+    float* gates; // [2 * kDHV]
+    float* attn;  // [kDV]
+    float* gu; float* logits;
+    int nlayers, d, ff, vocab, pos;
+    float eps;
+};
+
+// gates[r] = wa (then wb) [r, k] . (x normalized), this block's share of the rows
+__device__ __forceinline__ void tg35_gates(const Tg35Token& t, const Tg35Layer& l, float rstd, float* red) {
+    for (int r = blockIdx.x; r < 2 * kDHV; r += gridDim.x) {
+        const bf16* w = (r < kDHV ? l.wa : l.wb) + (int64_t)(r % kDHV) * t.d;
+        float acc = 0.f;
+        for (int k = threadIdx.x * 4; k < t.d; k += 4 * kTgThreads) {
+            const float4 x = *reinterpret_cast<const float4*>(t.x + k), n = *reinterpret_cast<const float4*>(l.ln1 + k);
+            const uint2 u = *reinterpret_cast<const uint2*>(w + k);
+            acc += x.x * rstd * n.x * __uint_as_float(u.x << 16) + x.y * rstd * n.y * __uint_as_float(u.x & 0xffff0000u) +
+                   x.z * rstd * n.z * __uint_as_float(u.y << 16) + x.w * rstd * n.w * __uint_as_float(u.y & 0xffff0000u);
+        }
+        acc = block_sum(acc, red);
+        if (threadIdx.x == 0) t.gates[r] = acc;
+        __syncthreads();
+    }
+}
+
+// silu of the convolution's channel c at this token
+__device__ __forceinline__ float tg35_conv(const Tg35Token& t, const Tg35Layer& l, int c) {
+    const bf16* w = l.conv + (int64_t)c * 4;
+    return tg_silu(__bfloat162float(w[0]) * l.hist[c] + __bfloat162float(w[1]) * l.hist[kDC + c] + __bfloat162float(w[2]) * l.hist[2 * kDC + c] +
+                   __bfloat162float(w[3]) * t.qkv[c]);
+}
+
+// The delta rule's step (delta_rule_kernel) for this block's heads, with its norm and gate, into t.attn.
+__device__ __forceinline__ void tg35_delta(const Tg35Token& t, const Tg35Layer& l, float* tmp, float* part, float* qs, float* ks, float* red) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, e = threadIdx.x;
+    float* vs = tmp;
+    float* dl = tmp + kDD;
+    for (int h = blockIdx.x; h < kDHV; h += gridDim.x) {
+        const int hk = h / (kDHV / kDHK);
+        float q = 0.f, k = 0.f;
+        if (e < kDD) {
+            q = tg35_conv(t, l, hk * kDD + e);
+            k = tg35_conv(t, l, (kDHK + hk) * kDD + e);
+            vs[e] = tg35_conv(t, l, kDQK + h * kDD + e);
+        }
+        const float qn = fmaxf(sqrtf(block_sum(q * q, red)), 1e-12f);
+        const float kn = fmaxf(sqrtf(block_sum(k * k, red)), 1e-12f);
+        if (e < kDD) {
+            qs[e] = q / qn * (1.f / sqrtf((float)kDD));
+            ks[e] = k / kn;
+        }
+        __syncthreads();
+        const float aa = t.gates[h] + l.dt[h];
+        const float g = expf(-expf(l.alog[h]) * (aa > 20.f ? aa : log1pf(expf(aa))));
+        const float beta = sigmoid_f(t.gates[kDHV + h]);
+        // a thread holds four columns of four rows of the state
+        float* state = l.state + (int64_t)h * kDD * kDD + warp * 4 * kDD + lane * 4;
+        float s[4][4], acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float4 v = *reinterpret_cast<const float4*>(state + r * kDD);
+            s[r][0] = v.x * g; s[r][1] = v.y * g; s[r][2] = v.z * g; s[r][3] = v.w * g;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[c] = fmaf(ks[warp * 4 + r], s[r][c], acc[c]);
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) part[warp * kDD + lane * 4 + c] = acc[c];
+        __syncthreads();
+        if (e < kDD) {
+            float sum = 0.f;
+            for (int w = 0; w < kTgWarps; ++w) sum += part[w * kDD + e];
+            dl[e] = (vs[e] - sum) * beta;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int c = 0; c < 4; ++c) acc[c] = 0.f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                s[r][c] = fmaf(ks[warp * 4 + r], dl[lane * 4 + c], s[r][c]);
+                acc[c] = fmaf(qs[warp * 4 + r], s[r][c], acc[c]);
+            }
+            *reinterpret_cast<float4*>(state + r * kDD) = make_float4(s[r][0], s[r][1], s[r][2], s[r][3]);
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) part[warp * kDD + lane * 4 + c] = acc[c];
+        __syncthreads();
+        float o = 0.f;
+        if (e < kDD) {
+            for (int w = 0; w < kTgWarps; ++w) o += part[w * kDD + e];
+        }
+        const float rstd = rsqrtf(block_sum(o * o, red) / (float)kDD + t.eps);
+        if (e < kDD) t.attn[h * kDD + e] = o * rstd * l.dn[e] * tg_silu(t.z[h * kDD + e]);
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(kTgThreads) tg35_token_kernel(Tg35Token t) {
+    extern __shared__ __align__(16) float sm[];
+    __shared__ __align__(16) float qs[Tg35::HD], ks[Tg35::HD];
+    __shared__ float red[33];
+    float* part = sm;
+    float* xr = part + kPart;
+    cg::grid_group grid = cg::this_grid();
+    const int qg_w = Tg35::HQ * Tg35::Q, kv_w = 2 * Tg35::HK * Tg35::HD;
+    for (int i = 0; i < t.nlayers; ++i) {
+        const Tg35Layer l = t.layers[i];
+        const bool linear = l.hist != nullptr;
+        const float rstd = tg_rotate<TG_RMS>(t.x, 0, l.ln1, t.eps, t.d, xr, part, red);
+        tg_gemv(l.w1, l.s1, xr, part, t.qkv, linear ? kDC : qg_w, t.d, false);
+        tg_gemv(l.w2, l.s2, xr, part, linear ? t.z : t.qkv + qg_w, linear ? kDV : kv_w, t.d, false);
+        if (linear) tg35_gates(t, l, rstd, red);
+        grid.sync();
+        if (linear) {
+            tg35_delta(t, l, xr, part, qs, ks, red);
+            grid.sync();
+            for (int c = blockIdx.x * kTgThreads + threadIdx.x; c < kDC; c += gridDim.x * kTgThreads) {
+                const float a = l.hist[kDC + c], b = l.hist[2 * kDC + c];
+                l.hist[c] = a;
+                l.hist[kDC + c] = b;
+                l.hist[2 * kDC + c] = t.qkv[c];
+            }
+        } else {
+            tg_attention<Tg35>(t, l, xr, part, qs, ks, red);
+            grid.sync();
+        }
+        tg_rotate<TG_PLAIN>(t.attn, 0, nullptr, 0.f, kDV, xr, part, red);
+        tg_gemv(l.wo, l.so, xr, part, t.x, t.d, kDV, true);
+        grid.sync();
+        tg_rotate<TG_RMS>(t.x, 0, l.ln2, t.eps, t.d, xr, part, red);
+        tg_gemv(l.wgu, l.sgu, xr, part, t.gu, 2 * t.ff, t.d, false);
+        grid.sync();
+        tg_rotate<TG_SWIGLU>(t.gu, t.ff, nullptr, 0.f, t.ff, xr, part, red);
+        tg_gemv(l.wd, l.sd, xr, part, t.x, t.d, t.ff, true);
+        grid.sync();
+    }
+    tg_rotate<TG_RMS>(t.x, 0, t.norm, t.eps, t.d, xr, part, red);
+    tg_gemv(t.head, t.shead, xr, part, t.logits, t.vocab, t.d, false);
+}
+
+// One block for each SM, with kPart + ff floats of shared memory.
+template <class T>
+int tg_launch(void (*kernel)(T), T t, cudaStream_t stream) {
+    if (t.d % 512 || t.ff % 512 || t.d > 16384 || t.ff > 16384 || t.ff < 8192 || t.pos >= 8192) return -1;
+    int dev = 0, sms = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const size_t smem = (kPart + t.ff) * sizeof(float);
+    cudaFuncSetAttribute((const void*)kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    void* args[] = {&t};
+    const cudaError_t e = cudaLaunchCooperativeKernel((const void*)kernel, dim3(sms), dim3(kTgThreads), args, smem, stream);
+    if (e != cudaSuccess) return (int)e;
+    KCHECK();
+    return 0;
 }
 
 }  // namespace
@@ -296,16 +542,9 @@ GPU_API int gpu_tg_can_token(int d, int ff) {
 }
 
 GPU_API int gpu_tg_token(const void* token, void* stream) {
-    TgToken t = *(const TgToken*)token;
-    if (t.d % 512 || t.ff % 512 || t.d > 16384 || t.ff > 16384 || t.ff < 8192 || t.pos >= 8192) return -1;
-    int dev = 0, sms = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    const size_t smem = (kPart + t.ff) * sizeof(float);
-    cudaFuncSetAttribute(tg_token_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-    void* args[] = {&t};
-    const cudaError_t e = cudaLaunchCooperativeKernel((void*)tg_token_kernel, dim3(sms), dim3(kTgThreads), args, smem, (cudaStream_t)stream);
-    if (e != cudaSuccess) return (int)e;
-    KCHECK();
-    return 0;
+    return tg_launch(tg_token_kernel, *(const TgToken*)token, (cudaStream_t)stream);
+}
+
+GPU_API int gpu_tg35_token(const void* token, void* stream) {
+    return tg_launch(tg35_token_kernel, *(const Tg35Token*)token, (cudaStream_t)stream);
 }

@@ -23,7 +23,7 @@ public class PromptExpandExtension : Extension
     public override void OnPreInit()
     {
         ExtensionName = "Expand Prompt";
-        Description = "Rewrites the prompt in more detail, and chats, with a Qwen3-VL text encoder on the comfy-rust backend.";
+        Description = "Rewrites the prompt in more detail, and chats, with a Qwen text encoder on the comfy-rust backend.";
         License = "GPL-3.0";
         ScriptFiles.Add("Assets/promptexpand.js");
         ScriptFiles.Add("Assets/textchat.js");
@@ -114,7 +114,7 @@ public class PromptExpandExtension : Extension
         }
     }
 
-    [API.APIDescription("The text models of the comfy-rust backend.", "\"models\": [\"qwen3vl_4b.safetensors\"]")]
+    [API.APIDescription("The text models of the comfy-rust backend, and those of them that can think before they reply.", "\"models\": [\"qwen3vl_4b.safetensors\"], \"thinking\": []")]
     public static async Task<JObject> PromptExpandModels(HttpContext context)
     {
         JObject result = await Call("/v1/models", null, context);
@@ -122,7 +122,12 @@ public class PromptExpandExtension : Extension
         {
             return result;
         }
-        return new() { ["models"] = new JArray((result["data"] as JArray ?? []).Select(m => $"{m["id"]}")) };
+        JArray models = result["data"] as JArray ?? [];
+        return new()
+        {
+            ["models"] = new JArray(models.Select(m => $"{m["id"]}")),
+            ["thinking"] = new JArray(models.Where(m => m.Value<bool?>("thinking") == true).Select(m => $"{m["id"]}"))
+        };
     }
 
     [API.APIDescription("Has a text model of the comfy-rust backend reply. Takes what the backend's /v1/chat/completions does, which refuses what it doesn't know.", "\"text\": \"...\", \"cut_off\": false, \"prompt_tokens\": 20, \"tokens\": 120")]
@@ -135,6 +140,11 @@ public class PromptExpandExtension : Extension
         }
         JToken choice = result["choices"]?.FirstOrDefault();
         string text = $"{choice?["message"]?["content"]}".Trim();
+        bool cutOff = $"{choice?["finish_reason"]}" == "length";
+        if (text.Length == 0 && cutOff)
+        {
+            return new() { ["error"] = "The model was still thinking at the longest reply's length, so there is no reply. Try again, or turn off thinking." };
+        }
         if (text.Length == 0)
         {
             return new() { ["error"] = "The model wrote nothing. Try again." };
@@ -142,7 +152,7 @@ public class PromptExpandExtension : Extension
         return new()
         {
             ["text"] = text,
-            ["cut_off"] = $"{choice["finish_reason"]}" == "length",
+            ["cut_off"] = cutOff,
             ["prompt_tokens"] = result["usage"]?["prompt_tokens"],
             ["tokens"] = result["usage"]?["completion_tokens"]
         };

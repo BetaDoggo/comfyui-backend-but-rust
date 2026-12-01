@@ -18,8 +18,9 @@ use swarm_engine_api::{ChatRole, ChatTurn, Engine, EngineError, ModelFile, Model
 use crate::env::ServerEnv;
 use crate::routes::AppState;
 
-/// Tokens written when the request doesn't say.
+/// Tokens written when the request doesn't say, and those of a model that thinks first.
 const MAX_TOKENS: u64 = 1024;
+const MAX_THINKING_TOKENS: u64 = 6144;
 
 /// What doesn't change the reply, so it may be left unread.
 const HARMLESS: &[&str] = &["user", "metadata", "store", "service_tier", "keep_alive", "stream_options", "safety_identifier", "prompt_cache_key"];
@@ -41,8 +42,13 @@ fn text_models(env: &ServerEnv, engine: &dyn Engine) -> Vec<ModelFile> {
 }
 
 pub async fn models(State(s): State<AppState>) -> AxJson<Json> {
-    let found = tokio::task::spawn_blocking(move || text_models(&s.env, s.engine.as_ref())).await.unwrap_or_default();
-    let list: Vec<Json> = found.iter().map(|f| json!({ "id": f.name, "object": "model", "created": 0, "owned_by": "comfy-rust" })).collect();
+    let found = tokio::task::spawn_blocking(move || -> Vec<(ModelFile, bool)> {
+        text_models(&s.env, s.engine.as_ref()).into_iter().map(|f| { let thinks = s.engine.thinks(&f); (f, thinks) }).collect()
+    });
+    let found = found.await.unwrap_or_default();
+    // "thinking" isn't OpenAI's: whether the model takes enable_thinking
+    let list: Vec<Json> =
+        found.iter().map(|(f, thinks)| json!({ "id": f.name, "object": "model", "created": 0, "owned_by": "comfy-rust", "thinking": thinks })).collect();
     AxJson(json!({ "object": "list", "data": list }))
 }
 
@@ -69,7 +75,7 @@ fn message_text(content: &Json) -> Result<String, String> {
 fn parse(body: &Json, seed: u64) -> Result<(String, TextGenerateRequest), String> {
     let o = body.as_object().ok_or("the body isn't a JSON object")?;
     let mut sampling = TextSampling { seed, ..Default::default() };
-    let (mut model, mut turns, mut max_tokens) = (String::new(), Vec::new(), MAX_TOKENS);
+    let (mut model, mut turns, mut max_tokens, mut thinking) = (String::new(), Vec::new(), None, false);
     for (key, v) in o {
         // an explicit null is the same as leaving the key out
         if v.is_null() || HARMLESS.contains(&key.as_str()) {
@@ -90,7 +96,7 @@ fn parse(body: &Json, seed: u64) -> Result<(String, TextGenerateRequest), String
                     turns.push(ChatTurn { role, text: message_text(&m["content"])? });
                 }
             }
-            "max_tokens" | "max_completion_tokens" => max_tokens = whole()?,
+            "max_tokens" | "max_completion_tokens" => max_tokens = Some(whole()?),
             "seed" => sampling.seed = v.as_i64().map(|s| s as u64).or(v.as_u64()).ok_or("seed must be a whole number")?,
             "temperature" => sampling.temperature = number()?,
             "top_p" => sampling.top_p = number()?,
@@ -99,6 +105,16 @@ fn parse(body: &Json, seed: u64) -> Result<(String, TextGenerateRequest), String
             "top_k" => sampling.top_k = u32::try_from(whole()?).map_err(|_| "top_k is too large")?,
             "min_p" => sampling.min_p = number()?,
             "repetition_penalty" => sampling.repetition_penalty = number()?,
+            // as vLLM and llama.cpp take it
+            "chat_template_kwargs" => {
+                for (name, v) in v.as_object().ok_or("chat_template_kwargs must be an object")? {
+                    match (name.as_str(), v.as_bool()) {
+                        ("enable_thinking", Some(on)) => thinking = on,
+                        ("enable_thinking", None) => return Err("enable_thinking must be true or false".into()),
+                        _ => return Err(format!("chat_template_kwargs {name} isn't supported by this server")),
+                    }
+                }
+            }
             "n" if v.as_u64() == Some(1) => {}
             "stream" | "logprobs" if v == &json!(false) => {}
             "frequency_penalty" if v.as_f64() == Some(0.0) => {}
@@ -110,12 +126,13 @@ fn parse(body: &Json, seed: u64) -> Result<(String, TextGenerateRequest), String
     if turns.iter().all(|t| t.role != ChatRole::User) {
         return Err("messages needs a user message".into());
     }
+    let max_tokens = max_tokens.unwrap_or(if thinking { MAX_THINKING_TOKENS } else { MAX_TOKENS });
     if max_tokens == 0 {
         return Err("max_tokens must be at least 1".into());
     }
     let max_tokens = u32::try_from(max_tokens).map_err(|_| "max_tokens is too large")?;
     let model_file = ModelFile { folder: ModelFolder::TextEncoders, name: model.clone(), path: Default::default() };
-    Ok((model, TextGenerateRequest { model: model_file, turns, max_tokens, sampling }))
+    Ok((model, TextGenerateRequest { model: model_file, turns, max_tokens, thinking, sampling }))
 }
 
 /// The engine's progress, which only hears whether the client is still there.
@@ -224,6 +241,17 @@ mod tests {
     }
 
     #[test]
+    fn thinking_is_asked_for_in_the_template_arguments() {
+        let (_, r) = with(json!({})).unwrap();
+        assert_eq!((r.thinking, r.max_tokens as u64), (false, MAX_TOKENS));
+        let (_, r) = with(json!({ "chat_template_kwargs": { "enable_thinking": true } })).unwrap();
+        assert_eq!((r.thinking, r.max_tokens as u64), (true, MAX_THINKING_TOKENS));
+        let (_, r) = with(json!({ "chat_template_kwargs": { "enable_thinking": true }, "max_tokens": 50 })).unwrap();
+        assert_eq!((r.thinking, r.max_tokens), (true, 50));
+        assert!(!with(json!({ "chat_template_kwargs": { "enable_thinking": false } })).unwrap().1.thinking);
+    }
+
+    #[test]
     fn what_would_be_dropped_is_refused() {
         for (extra, named) in [
             (json!({ "stream": true }), "stream"),
@@ -236,6 +264,8 @@ mod tests {
             (json!({ "messages": [{ "role": "tool", "content": "x" }] }), "tool"),
             (json!({ "messages": [{ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "data:," } }] }] }), "image_url"),
             (json!({ "messages": [{ "role": "system", "content": "x" }] }), "user message"),
+            (json!({ "chat_template_kwargs": { "enable_thinking": "yes" } }), "enable_thinking"),
+            (json!({ "chat_template_kwargs": { "preserve_thinking": true } }), "preserve_thinking"),
             (json!({ "max_tokens": 0 }), "max_tokens"),
             (json!({ "max_tokens": -1 }), "max_tokens"),
         ] {

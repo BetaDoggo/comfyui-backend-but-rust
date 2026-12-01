@@ -11,31 +11,48 @@ use half::bf16;
 use std::path::Path;
 
 pub const D: usize = 4096;
-const FF: usize = 12288;
-const LAYERS: usize = 32;
-const EPS: f32 = 1e-6;
+pub(crate) const FF: usize = 12288;
+pub(crate) const LAYERS: usize = 32;
+pub(crate) const EPS: f32 = 1e-6;
 // linear attention
-const HV: usize = 32;
+pub(crate) const HV: usize = 32;
 const HK: usize = 16;
-const DV: usize = 128;
-const CONV: usize = 2 * HK * DV + HV * DV; // q | k | v = 8192
-const VAL: usize = HV * DV;
+pub(crate) const DV: usize = 128;
+pub(crate) const CONV: usize = 2 * HK * DV + HV * DV; // q | k | v = 8192
+pub(crate) const VAL: usize = HV * DV;
 // self attention
-const HA: usize = 16;
-const HKV: usize = 4;
-const HD: usize = 256;
-const ROPE_PAIRS: usize = 32;
+pub(crate) const HA: usize = 16;
+pub(crate) const HKV: usize = 4;
+pub(crate) const HD: usize = 256;
+pub(crate) const ROPE_PAIRS: usize = 32;
 const THETA: f32 = 10_000_000.0;
-const PRE: &str = "model.language_model.";
+pub(crate) const PRE: &str = "model.language_model.";
 
 pub const TEMPLATE: &str = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n";
 
 pub struct TextEncoder {
-    st: SafeTensors,
-    ws: WeightSet,
+    pub(crate) st: SafeTensors,
+    pub(crate) ws: WeightSet,
     /// final RMSNorm, f32
-    norm: DevBuf,
+    pub(crate) norm: DevBuf,
     lora: crate::lora::State,
+    /// The output head, which only generating text uses, read by its first request.
+    pub(crate) head: Option<crate::cuda::PinnedBuf>,
+}
+
+/// What a token leaves for the next ones in a layer, f32.
+pub(crate) enum Memory {
+    /// Attention's keys and values, [tokens, HKV * HD] each.
+    Attention { keys: DevBuf, values: DevBuf },
+    /// The convolution's last three inputs [3, CONV], and the delta rule's state [HV, DV, DV].
+    Linear { hist: DevBuf, state: DevBuf },
+}
+
+/// What [`TextEncoder::layers`] goes on from, and leaves: none for encoding.
+pub(crate) struct Past<'a> {
+    pub memory: &'a [Memory],
+    /// Tokens already in it: 0 for a prompt, and then one token at a time.
+    pub pos: usize,
 }
 
 /// RMSNorm weight + 1 as f32, rounded the way ComfyUI's bf16 parameter is.
@@ -43,7 +60,7 @@ fn plus_one(st: &SafeTensors, name: &str) -> Result<Vec<f32>> {
     Ok(st.f32_vec(name, true)?.into_iter().map(|x| bf16::from_f32(x + 1.0).to_f32()).collect())
 }
 
-fn is_linear(i: usize) -> bool {
+pub(crate) fn is_linear(i: usize) -> bool {
     (i + 1) % 4 != 0
 }
 
@@ -98,7 +115,7 @@ impl TextEncoder {
         let norm = DevBuf::alloc(v.len() * 4)?;
         norm.upload(0, &crate::st::f32_bytes(&v), s0)?;
         s0.sync()?;
-        Ok(TextEncoder { st, ws, norm, lora: Default::default() })
+        Ok(TextEncoder { st, ws, norm, lora: Default::default(), head: None })
     }
 
     /// Bake `loras` into the encoder. Returns true if any weight changed.
@@ -107,7 +124,19 @@ impl TextEncoder {
     }
 
     /// ids -> hidden states f32 [len, 4096].
-    pub fn encode(&mut self, ids: &[u32], st: &Stream, mut probe: Option<&mut dyn FnMut(&str, &DevBuf, usize)>) -> Result<DevBuf> {
+    pub fn encode(&mut self, ids: &[u32], st: &Stream, probe: Option<&mut dyn FnMut(&str, &DevBuf, usize)>) -> Result<DevBuf> {
+        let l = ids.len();
+        let x = self.embed(ids, st)?;
+        let rope = rope_rows(0, l, st)?;
+        self.layers(&x, l, rope.ptr(), None, st, probe)?;
+        let out = DevBuf::alloc_async(l * D * 4, st)?;
+        k!(gpu_prologue_rows(DT_F32, PRO_RMS, x.ptr(), D as i64, null(), 0, 0, self.norm.ptr(), EPS, null(), null(), out.ptr(), D as i64, l as i32,
+            D as i32, s(st)))?;
+        Ok(out)
+    }
+
+    /// The embeddings of `ids`, f32 [len, 4096].
+    pub(crate) fn embed(&self, ids: &[u32], st: &Stream) -> Result<DevBuf> {
         let l = ids.len();
         let emb = self.st.bytes(&format!("{PRE}embed_tokens.weight"))?;
         let emb_s = self.st.bytes(&format!("{PRE}embed_tokens.weight_scale"))?;
@@ -125,21 +154,18 @@ impl TextEncoder {
         let x = DevBuf::alloc_async(l * D * 4, st)?;
         k!(gpu_embed_dequant(q_d.ptr(), s_d.ptr(), x.ptr(), l as i32, D as i32, 1, s(st)))?;
 
-        let mut rope = Vec::with_capacity(l * ROPE_PAIRS * 2);
-        for pos in 0..l {
-            for j in 0..ROPE_PAIRS {
-                let inv = 1.0f32 / THETA.powf(j as f32 / ROPE_PAIRS as f32);
-                let a = inv * pos as f32;
-                rope.push(a.cos());
-                rope.push(a.sin());
-            }
-        }
-        let rope_d = DevBuf::alloc_async(rope.len() * 4, st)?;
-        rope_d.upload(0, &crate::st::f32_bytes(&rope), st)?;
+        Ok(x)
+    }
 
+    /// The layers over the `l` rows at `x`, in place, with their rows of the RoPE table at `rope`.
+    pub(crate) fn layers(&mut self, x: &DevBuf, l: usize, rope: PM, past: Option<Past>, st: &Stream,
+        mut probe: Option<&mut dyn FnMut(&str, &DevBuf, usize)>) -> Result<()> {
+        // a token after a prompt
+        let row = past.as_ref().is_some_and(|p| p.pos > 0);
+        anyhow::ensure!(!row || l == 1, "{l} rows after a prompt");
         let n = DevBuf::alloc_async(l * D * 4, st)?;
         let xr = DevBuf::alloc_async(l * FF * 4, st)?;
-        let wf = DevBuf::alloc_async(2 * FF * D * 4, st)?; // largest dequantized weight
+        let wf = DevBuf::alloc_async(if row { 4 } else { 2 * FF * D * 4 }, st)?; // largest dequantized weight
         let gu = DevBuf::alloc_async(l * 2 * FF * 4, st)?;
         let proj = DevBuf::alloc_async(l * CONV * 4, st)?;
         let mix = DevBuf::alloc_async(l * CONV * 4, st)?;
@@ -158,6 +184,9 @@ impl TextEncoder {
             let w = |key: &str| off(base, lay.off(key));
             // x @ ((q*s) H)^T == (x H) @ (q*s)^T, so the activation is rotated instead of the weight
             let lin = |a: PM, wq: &str, sq: &str, rows: usize, kk: usize, out: PM, beta: f32| -> Result<()> {
+                if row {
+                    return k!(gpu_tg_gemv_i8(w(wq), w(sq), a, out, rows as i32, kk as i32, (beta != 0.0) as i32, s(st)));
+                }
                 k!(gpu_dequant_i8(w(wq), w(sq), wf.ptr(), rows as i64, kk as i64, s(st)))?;
                 k!(gpu_gemm(a, kk as i64, wf.ptr(), kk as i64, out, rows as i64, null(), l as i64, rows as i64, kk as i64, 1, DT_F32, DT_F32,
                     1.0, beta, s(st)))
@@ -180,8 +209,22 @@ impl TextEncoder {
                     k!(gpu_gemm(n.ptr(), d, aw.ptr(), d, out.ptr(), HV as i64, null(), l as i64, HV as i64, d, 1, DT_F32, DT_F32, 1.0, 0.0,
                         s(st)))?;
                 }
-                k!(gpu_delta_conv(proj.ptr(), w("conv"), mix.ptr(), m, CONV as i32, s(st)))?;
-                k!(gpu_delta_rule(mix.ptr(), a.ptr(), b.ptr(), w("dt"), w("alog"), delta.ptr(), m, HV as i32, HK as i32, DV as i32, s(st)))?;
+                let kept = match past.as_ref().map(|p| &p.memory[i]) {
+                    Some(Memory::Linear { hist, state }) => Some((hist, state)),
+                    Some(_) => anyhow::bail!("layer {i} isn't attention"),
+                    None => None,
+                };
+                match kept {
+                    Some((hist, _)) if row => k!(gpu_delta_conv_step(proj.ptr(), hist.ptr(), w("conv"), mix.ptr(), CONV as i32, s(st)))?,
+                    _ => k!(gpu_delta_conv(proj.ptr(), w("conv"), mix.ptr(), m, CONV as i32, s(st)))?,
+                }
+                if let Some((hist, _)) = kept.filter(|_| !row) {
+                    let rows = l.min(3);
+                    k!(gpu_zero_f32(hist.ptr(), (3 * CONV) as i64, s(st)))?;
+                    crate::cuda::memcpy_d2d(hist.at((3 - rows) * CONV * 4), off(proj.ptr(), (l - rows) * CONV * 4), rows * CONV * 4, st)?;
+                }
+                k!(gpu_delta_rule(mix.ptr(), a.ptr(), b.ptr(), w("dt"), w("alog"), delta.ptr(), m, HV as i32, HK as i32, DV as i32,
+                    kept.map_or(std::ptr::null_mut(), |(_, state)| state.ptr()), row as i32, s(st)))?;
                 k!(gpu_prologue_rows(DT_F32, PRO_RMS, delta.ptr(), DV as i64, null(), 0, 0, w("dn"), EPS, null(), null(), xr.ptr(), DV as i64,
                     (l * HV) as i32, DV as i32, s(st)))?;
                 k!(gpu_mul_silu(xr.ptr(), z.ptr(), (l * VAL) as i64, s(st)))?;
@@ -195,11 +238,20 @@ impl TextEncoder {
                 let (qs, gs) = (mix.ptr(), delta.ptr());
                 memcpy_2d_d2d(qs, HD * 4, proj.ptr(), 2 * HD * 4, HD * 4, l * HA, st)?;
                 memcpy_2d_d2d(gs, HD * 4, off(proj.ptr(), HD * 4), 2 * HD * 4, HD * 4, l * HA, st)?;
-                k!(gpu_partial_rope(qs, attn_row as i64, w("qn"), EPS, rope_d.ptr(), m, HA as i32, HD as i32, ROPE_PAIRS as i32, s(st)))?;
-                k!(gpu_partial_rope(kv.ptr(), (2 * HKV * HD) as i64, w("kn"), EPS, rope_d.ptr(), m, HKV as i32, HD as i32, ROPE_PAIRS as i32,
+                k!(gpu_partial_rope(qs, attn_row as i64, w("qn"), EPS, rope, m, HA as i32, HD as i32, ROPE_PAIRS as i32, s(st)))?;
+                k!(gpu_partial_rope(kv.ptr(), (2 * HKV * HD) as i64, w("kn"), EPS, rope, m, HKV as i32, HD as i32, ROPE_PAIRS as i32,
                     s(st)))?;
-                k!(gpu_attn_small(DT_F32, qs, attn_row as i64, kv.ptr(), off(kv.ptr(), HKV * HD * 4), (2 * HKV * HD) as i64, HA as i32,
-                    HKV as i32, HD as i32, m, m, proj.ptr(), attn_row as i64, 1.0 / (HD as f32).sqrt(), 1, s(st)))?;
+                let (mut keys, mut values, mut stride, mut lk) = (kv.ptr(), off(kv.ptr(), HKV * HD * 4), 2 * HKV * HD, l);
+                if let Some(p) = &past {
+                    let Memory::Attention { keys: kc, values: vc } = &p.memory[i] else { anyhow::bail!("layer {i} is attention") };
+                    anyhow::ensure!((p.pos + l) * HKV * HD * 4 <= kc.size(), "past the tokens there is room for");
+                    let at = p.pos * HKV * HD * 4;
+                    memcpy_2d_d2d(kc.at(at), HKV * HD * 4, keys, stride * 4, HKV * HD * 4, l, st)?;
+                    memcpy_2d_d2d(vc.at(at), HKV * HD * 4, values, stride * 4, HKV * HD * 4, l, st)?;
+                    (keys, values, stride, lk) = (kc.ptr(), vc.ptr(), HKV * HD, p.pos + l);
+                }
+                k!(gpu_attn_small(DT_F32, qs, attn_row as i64, keys, values, stride as i64, HA as i32, HKV as i32, HD as i32, m, lk as i32, proj.ptr(),
+                    attn_row as i64, 1.0 / (HD as f32).sqrt(), (lk - l + 1) as i32, s(st)))?;
                 k!(gpu_prologue_rows(DT_F32, PRO_GATE, proj.ptr(), attn_row as i64, gs, attn_row as i64, 0, null(), 0.0, null(), null(),
                     z.ptr(), attn_row as i64, m, attn_row as i32, s(st)))?;
                 rotate(z.ptr(), attn_row, attn_row)?;
@@ -207,7 +259,7 @@ impl TextEncoder {
             }
             if i == 0 {
                 if let Some(p) = probe.as_mut() {
-                    p("te_attn0_x", &x, l * D * 4);
+                    p("te_attn0_x", x, l * D * 4);
                 }
             }
             k!(gpu_rotate_rows_f32(PRO_RMS, xp, d, 0, w("ln2"), EPS, xr.ptr(), m, D as i32, s(st)))?;
@@ -217,12 +269,26 @@ impl TextEncoder {
             self.ws.release(i, st)?;
             if let Some(p) = probe.as_mut() {
                 if matches!(i, 0 | 3 | 31) {
-                    p(&format!("te_layer{i}"), &x, l * D * 4);
+                    p(&format!("te_layer{i}"), x, l * D * 4);
                 }
             }
         }
-        let out = DevBuf::alloc_async(l * D * 4, st)?;
-        k!(gpu_prologue_rows(DT_F32, PRO_RMS, xp, d, null(), 0, 0, self.norm.ptr(), EPS, null(), null(), out.ptr(), d, m, D as i32, s(st)))?;
-        Ok(out)
+        Ok(())
     }
+}
+
+/// `len` rows of the RoPE table from `first`, [ROPE_PAIRS][(cos, sin)] each.
+pub(crate) fn rope_rows(first: usize, len: usize, st: &Stream) -> Result<DevBuf> {
+    let mut rope = Vec::with_capacity(len * ROPE_PAIRS * 2);
+    for pos in first..first + len {
+        for j in 0..ROPE_PAIRS {
+            let inv = 1.0f32 / THETA.powf(j as f32 / ROPE_PAIRS as f32);
+            let a = inv * pos as f32;
+            rope.push(a.cos());
+            rope.push(a.sin());
+        }
+    }
+    let b = DevBuf::alloc_async(rope.len() * 4, st)?;
+    b.upload(0, &crate::st::f32_bytes(&rope), st)?;
+    Ok(b)
 }

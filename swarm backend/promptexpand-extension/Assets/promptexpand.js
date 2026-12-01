@@ -44,16 +44,31 @@ class PromptExpandText {
 
 /** The calls to SwarmUI, which passes them on to comfy-rust. */
 class PromptExpandServer {
-    /** The models there are, and the one to use: the saved one, or the first. */
+    /** The models there are, the one to use (the saved one, or the first), and those that can think before they reply. */
     static models(savedKey) {
         return new Promise((resolve, reject) => genericRequest('PromptExpandModels', {}, data => {
             if (data.models.length == 0) {
-                reject(new Error('comfy-rust found no text encoder that can write text. It needs a Qwen3-VL 4B or 8B file in the text encoder folder.'));
+                reject(new Error('comfy-rust found no text encoder that can write text. It needs a Qwen3-VL 4B or 8B or a Qwen3.5 9B file in the text encoder folder.'));
                 return;
             }
             let saved = localStorage.getItem(savedKey);
-            resolve([data.models, data.models.includes(saved) ? saved : data.models[0]]);
+            resolve([data.models, data.models.includes(saved) ? saved : data.models[0], data.thinking]);
         }, 0, e => reject(new Error(`${e}`))));
+    }
+
+    /** Has the request's model think first. The reply leaves the thinking out. */
+    static think(request) {
+        request.chat_template_kwargs = { enable_thinking: true };
+    }
+
+    /** Keeps a Think First box saved, and off while the model can't. Returns what to call with whether it can. */
+    static thinkingBox(box, savedKey) {
+        box.onchange = () => localStorage.setItem(savedKey, box.checked);
+        return canThink => {
+            box.disabled = !canThink;
+            box.checked = canThink && localStorage.getItem(savedKey) == 'true';
+            box.title = canThink ? 'Slower: the model reasons before it replies. Its thoughts are left out.' : "This model can't think before it replies. Qwen3.5 can.";
+        };
     }
 
     /** A model's reply. genericRequest can't be stopped, so this is its own request. Calling models() first renews the session. */
@@ -99,6 +114,7 @@ class PromptExpand {
             <div class="modal-body">
                 <label for="promptexpand_model" class="translate">Model</label>
                 <select id="promptexpand_model" class="auto-dropdown"></select>
+                <label><input type="checkbox" id="promptexpand_thinking" autocomplete="off"> <span class="translate">Think first</span></label>
                 <br><br><label for="promptexpand_instruction" class="translate">Instruction</label>
                 <textarea id="promptexpand_instruction" class="auto-text"></textarea>
             </div>
@@ -108,7 +124,12 @@ class PromptExpand {
             </div>${modalFooter()}`);
         this.modelSelect = getRequiredElementById('promptexpand_model');
         this.instructionBox = getRequiredElementById('promptexpand_instruction');
-        this.modelSelect.onchange = () => localStorage.setItem('promptexpand_model', this.modelSelect.value);
+        this.thinking = [];
+        this.setThinking = PromptExpandServer.thinkingBox(getRequiredElementById('promptexpand_thinking'), 'promptexpand_thinking');
+        this.modelSelect.onchange = () => {
+            localStorage.setItem('promptexpand_model', this.modelSelect.value);
+            this.setThinking(this.thinking.includes(this.modelSelect.value));
+        };
         this.instructionBox.onchange = () => this.saveInstruction();
         getRequiredElementById('promptexpand_reset').onclick = () => {
             this.instructionBox.value = PromptExpand.DefaultInstruction;
@@ -142,8 +163,11 @@ class PromptExpand {
     showSettings() {
         this.instructionBox.value = this.instruction();
         this.modelSelect.replaceChildren();
-        PromptExpandServer.models('promptexpand_model').then(([models, chosen]) => {
+        this.setThinking(false);
+        PromptExpandServer.models('promptexpand_model').then(([models, chosen, thinking]) => {
             this.modelSelect.replaceChildren(...models.map(m => new Option(m, m, false, m == chosen)));
+            this.thinking = thinking;
+            this.setThinking(thinking.includes(chosen));
         }).catch(e => showError(e.message));
         $('#promptexpand_modal').modal('show');
     }
@@ -175,9 +199,12 @@ class PromptExpand {
     }
 
     async write(prompt, signal) {
-        let [_, model] = await PromptExpandServer.models('promptexpand_model');
-        let messages = [{ role: 'system', content: this.instruction() }, { role: 'user', content: prompt }];
-        let reply = await PromptExpandServer.write({ model: model, messages: messages }, signal);
+        let [_, model, thinking] = await PromptExpandServer.models('promptexpand_model');
+        let request = { model: model, messages: [{ role: 'system', content: this.instruction() }, { role: 'user', content: prompt }] };
+        if (thinking.includes(model) && localStorage.getItem('promptexpand_thinking') == 'true') {
+            PromptExpandServer.think(request);
+        }
+        let reply = await PromptExpandServer.write(request, signal);
         if (reply.cut_off) {
             throw new Error("The model's reply was cut off at its longest length, so the prompt was left alone. Try again, or ask for less in the instruction.");
         }

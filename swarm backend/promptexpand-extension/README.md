@@ -11,8 +11,8 @@ or API key. The tab is a plain chat with the same models, for testing them.
    SwarmUI names each compiled extension after its folder's git commit and reuses it. So after changing the C# of an
    extension that isn't its own git repository, delete `SwarmUI/src/bin/extensions/SwarmExtensionpromptexpand-extension`
    before restarting.
-2. Use comfy-rust built with the native engine, with a Qwen3-VL 4B (Krea 2's) or 8B text encoder in the text encoder
-   folder.
+2. Use comfy-rust built with the native engine, with a Qwen3-VL 4B (Krea 2's) or 8B, or a Qwen3.5 9B (MOSS
+   Image's), text encoder in the text encoder folder.
 
 There is no address to set: the extension finds the running backend, either the self-starting one or a **ComfyUI API By
 URL** one that points at `comfy-server`.
@@ -24,9 +24,11 @@ URL** one that points at `comfy-server`.
 * While it works the button is **Stop Writing**, which keeps the prompt as it is.
 * The cog chooses the model and the instruction it follows. Both are kept in the browser. Without a choice, the first
   model in the list is used.
+* **Think first** in the cog has the model reason before it writes, and its thoughts are left out. Only the Qwen3.5 9B can. It
+  took 17 to 50 s for most prompts, and some never got to the reply.
 
-Pick the encoder your image model uses, the 4B for Krea 2: the other one has to be read from disk, and so does the next
-image's. A reply waits for the generation that is running, but not for queued ones. The first one also loads the encoder,
+Pick the encoder your image model uses, the 4B for Krea 2: with the 8B, it has to be read from disk, and so does the next
+image's. The 9B is held beside the image model's encoder, so only its first reply reads it. A reply waits for the generation that is running, but not for queued ones. The first one also loads the encoder,
 which can take more than a minute from a slow drive.
 
 The model sees only the prompt's words:
@@ -37,13 +39,16 @@ The model sees only the prompt's words:
 * Tags that stand for words, such as `<random:...>` and `<wildcard:...>`, are refused with an error, because the model
   can't keep them.
 
-Nothing is changed if the model's reply is cut off at 1024 tokens or anything fails. The permission is **Expand Prompts**.
+Nothing is changed if the model's reply is cut off at 1024 tokens (6144 with **Think first**) or anything fails. The permission is **Expand Prompts**.
 
 ## Text Chat
 
 The whole chat is sent with each message, after the system message if there is one. Enter sends, Shift+Enter starts a new
 line, and **Stop** gives the message back. **Retry reply** writes the last one again, the same one if the seed is set. Each
 reply says which model wrote it, its tokens and the time from sending it, waiting included.
+
+**Think first** is there too, apart from the button's. An empty **Longest reply** is 1024 tokens, or 6144 with thinking, which
+counts. Later messages don't see the earlier thoughts.
 
 The chat is text alone, and Markdown is shown as written. It lives in the page: reloading it, or **Clear chat**, ends it. A
 chat and its longest reply have to fit 8192 tokens, and a longer one is refused. Its model is chosen apart from the
@@ -58,4 +63,6 @@ button's. The permissions are **View Extension Tab Text Chat** and **Expand Prom
   showed cut-off replies and refusals. Only with the 4B.
 * Through the extension's API calls there, a rewrite sent during a Krea 2 image waited for it and left it unchanged byte
   for byte, and the 8B replied beside the loaded Krea 2.
+* The Qwen3.5 9B was run through the server, but not through SwarmUI. **Think first** was checked with it on SwarmUI's own
+  markup outside it, in the cog, the button and the chat.
 * Not tried by the maintainer yet.

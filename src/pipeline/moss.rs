@@ -31,11 +31,17 @@ struct Model {
     lora: lora::State,
 }
 
+/// The text encoder, with its file and tokenizer.
+pub(super) struct Te {
+    pub path: PathBuf,
+    pub enc: qwen35::TextEncoder,
+    pub tok: tokenizer::Tokenizer,
+}
+
 #[derive(Default)]
 pub(super) struct Moss {
     model: Option<Model>,
-    te: Option<(PathBuf, qwen35::TextEncoder)>,
-    tokenizer: Option<tokenizer::Tokenizer>,
+    pub(super) te: Option<Te>,
     vae: Option<(PathBuf, flux2vae::Vae)>,
     /// Latest encoded tokens, most recent last.
     contexts: Vec<(TokenKey, moss::Context)>,
@@ -52,8 +58,8 @@ impl FamilyState for Moss {
     }
 
     fn set_text_encoder_loras(&mut self, _: Option<&mut SharedTe>, loras: &[lora::Lora], st: &Stream) -> Result<()> {
-        let Some((_, te)) = &mut self.te else { return nothing_for(loras, "text encoder") };
-        if te.apply_loras(loras, st)? {
+        let Some(te) = &mut self.te else { return nothing_for(loras, "text encoder") };
+        if te.enc.apply_loras(loras, st)? {
             self.clear_prompts();
         }
         Ok(())
@@ -109,7 +115,7 @@ pub fn moss_tokens(t: &tokenizer::Tokenizer, segments: &[(String, f32)]) -> Resu
 impl Moss {
     /// The tokens of a prompt, one pair per chunk.
     fn key(&self, prompt: &Prompt) -> Result<TokenKey> {
-        let t = self.tokenizer.as_ref().context("no text encoder loaded")?;
+        let t = &self.te.as_ref().context("no text encoder loaded")?.tok;
         prompt.chunks.iter().map(|segments| {
             let (ids, mut factors) = moss_tokens(t, segments)?;
             factors.iter_mut().for_each(|f| *f *= prompt.scale);
@@ -124,7 +130,7 @@ impl Moss {
             return Ok(());
         }
         let m = self.model.as_mut().context("no diffusion model loaded")?;
-        let te = &mut self.te.as_mut().context("no text encoder loaded")?.1;
+        let te = &mut self.te.as_mut().context("no text encoder loaded")?.enc;
         let t0 = Instant::now();
         let total: usize = key.iter().map(|(ids, _)| ids.len()).sum();
         let hidden = DevBuf::alloc_async(total * qwen35::D * 4, st)?;
@@ -228,20 +234,23 @@ impl Generator {
         self.enter(Kind::Moss)?;
         let env = &self.env;
         let f = self.family.moss().context("MOSS Image not entered")?;
-        if f.te.as_ref().is_some_and(|(p, _)| p == path) {
+        // one that has written text stays this family's
+        let wrote = self.te35.take().filter(|t| t.path == path);
+        if f.te.as_ref().is_some_and(|t| t.path == path) {
             return Ok(());
         }
         env.st.sync()?;
         f.clear_prompts();
-        f.te = None;
-        let t0 = Instant::now();
-        if f.tokenizer.is_none() {
-            f.tokenizer = Some(tokenizer::Tokenizer::qwen35()?);
+        f.te = wrote;
+        if f.te.is_some() {
+            return Ok(());
         }
+        let t0 = Instant::now();
         let size = qwen35::weight_bytes(&st::SafeTensors::open(path)?)?;
         let keep = env.reserve + moss_need(env.max_width, env.max_height, 1);
         let budget = if cuda::device_free()? >= size + keep { size } else { 0 };
-        f.te = Some((path.to_path_buf(), qwen35::TextEncoder::load(path, budget, env.threads, &env.st)?));
+        let enc = qwen35::TextEncoder::load(path, budget, env.threads, &env.st)?;
+        f.te = Some(Te { path: path.to_path_buf(), enc, tok: tokenizer::Tokenizer::qwen35()? });
         eprintln!("text encoder ready in {:.1}s", t0.elapsed().as_secs_f64());
         Ok(())
     }

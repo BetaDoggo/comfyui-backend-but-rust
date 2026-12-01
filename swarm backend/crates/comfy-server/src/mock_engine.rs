@@ -653,12 +653,19 @@ impl Engine for MockEngine {
 
     fn writes_text(&self, model: &ModelFile) -> bool {
         // the real engine reads the weights; the mock's files have none
-        ["qwen3vl_4b", "qwen3vl_8b"].iter().any(|n| model.name.contains(n))
+        ["qwen3vl_4b", "qwen3vl_8b", "qwen3.5_9b"].iter().any(|n| model.name.contains(n))
+    }
+
+    fn thinks(&self, model: &ModelFile) -> bool {
+        model.name.contains("qwen3.5_9b")
     }
 
     /// Echoes the last turn, and cuts it to `max_tokens` words.
     fn generate_text(&self, req: &TextGenerateRequest, progress: &mut dyn ProgressSink) -> EngineResult<TextReply> {
-        tracing::info!("[mock] generate_text {} {} turn(s) max {} {:?}", req.model.name, req.turns.len(), req.max_tokens, req.sampling);
+        tracing::info!("[mock] generate_text {} {} turn(s) max {} thinking {} {:?}", req.model.name, req.turns.len(), req.max_tokens, req.thinking, req.sampling);
+        if req.thinking && !self.thinks(&req.model) {
+            return Err(EngineError::Unsupported(format!("thinking with {}", req.model.name)));
+        }
         let words: Vec<&str> = req.turns.last().map(|t| t.text.split_whitespace().collect()).unwrap_or_default();
         let n = words.len().min(req.max_tokens as usize);
         for i in 0..n {

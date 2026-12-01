@@ -227,15 +227,19 @@ struct Args {
     #[arg(long)]
     temperature: Option<f32>,
     /// Write text instead of an image: --prompt (or each line of --prompt-file) rewritten as a detailed prompt, or answered
-    /// under --system. --te picks the model, a Qwen3-VL 4B (the default) or 8B text encoder. --seed and --count apply
+    /// under --system. --te picks the model, a Qwen3-VL 4B (the default) or 8B text encoder, or a Qwen3.5
+    /// 9B one. --seed and --count apply
     #[arg(long, group = "mode")]
     generate_text: bool,
     /// --generate-text: the system turn, in place of the one that asks for a detailed image prompt; empty for none
     #[arg(long)]
     system: Option<String>,
-    /// --generate-text: the most tokens written
-    #[arg(long, default_value_t = 512)]
-    max_tokens: usize,
+    /// --generate-text: the most tokens written, thinking included [default: 512, or 6144 with --thinking]
+    #[arg(long)]
+    max_tokens: Option<usize>,
+    /// --generate-text with Qwen3.5: think before replying. The thinking isn't printed
+    #[arg(long)]
+    thinking: bool,
     /// --generate-text: draw from this many of the likeliest tokens, 0 for all [default: 64]
     #[arg(long)]
     top_k: Option<usize>,
@@ -1104,14 +1108,15 @@ fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
             let req = pipeline::TextRequest {
                 text_encoder: load.te.clone(),
                 turns,
-                max_tokens: args.max_tokens,
+                max_tokens: args.max_tokens.unwrap_or(if args.thinking { 6144 } else { 512 }),
+                thinking: args.thinking,
                 sampling: Sampling { seed: args.seed.wrapping_add(i as u64), ..sampling },
             };
             let mut dump = pipeline::Dump::new();
             let r = gen.generate_text(&req, args.dump.as_ref().map(|_| &mut dump), |_, _| true)?;
             println!("{}", r.text.trim());
             if !r.ended {
-                eprintln!("cut short at {} tokens (--max-tokens)", r.tokens);
+                eprintln!("cut short{} at {} tokens (--max-tokens)", if args.thinking && r.text.is_empty() { " while thinking" } else { "" }, r.tokens);
             }
             if let Some(p) = &args.dump {
                 write_safetensors(p, &dump)?;

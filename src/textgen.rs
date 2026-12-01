@@ -1,7 +1,7 @@
 //! Text generation with the Qwen3-VL text encoders of [`crate::te`]: the prompt runs through the encoder's own layers, as
 //! for an image, and each new token through them one row at a time, with the earlier tokens' keys and values cached. The
 //! weights stay the encoder's: only what encoding has no use for (the 4B's last layer, the final norm and the output
-//! head) is read for this.
+//! head) is read for this. Qwen3.5's side is [`crate::qwen35gen`].
 //!
 //! The sampling is ComfyUI's `BaseGenerate.sample_token`, with the random draw from a generator of our own.
 
@@ -228,9 +228,93 @@ pub struct Token {
     pub eps: f32,
 }
 
-/// Whether `st` is a text encoder that can write text: Qwen3-VL 4B or 8B in int8, with the layers and the norm that
-/// encoding alone doesn't need.
+/// Fails for a request no model can take.
+pub(crate) fn check_request(ids: &[u32], max_tokens: usize, sampling: &Sampling) -> Result<()> {
+    sampling.check()?;
+    ensure!(!ids.is_empty() && max_tokens > 0, "a reply needs a prompt and at least one token");
+    if ids.len() + max_tokens > MAX_CONTEXT {
+        return Err(crate::lora::Unsupported(format!("{} prompt tokens and {max_tokens} more: the context is {MAX_CONTEXT} tokens", ids.len())).into());
+    }
+    Ok(())
+}
+
+/// What [`write_reply`] wrote.
+pub(crate) struct Written {
+    /// Without the token that ends the reply.
+    pub tokens: Vec<u32>,
+    /// Whether the model ended it.
+    pub ended: bool,
+    prompt_s: f64,
+    wrote_s: f64,
+}
+
+impl Written {
+    pub fn report(&self, ids: &[u32], resident: usize, units: usize) {
+        // the first token comes out of the prompt's run
+        let steps = (self.tokens.len() + self.ended as usize).saturating_sub(1).max(1);
+        eprintln!("text: {} prompt tokens in {:.2}s, {} tokens in {:.2}s ({:.1} ms a token), {resident} of {units} units in VRAM", ids.len(), self.prompt_s,
+            self.tokens.len(), self.wrote_s, self.wrote_s * 1e3 / steps as f64);
+    }
+}
+
+/// The reply to `ids`, whose last token's scores are in `scores` (f32, one for each token of the vocabulary) or on their way
+/// there since `t0`. `next(id, pos)` leaves the scores after the token `id` at `pos` there.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_reply(ids: &[u32], max_tokens: usize, sampling: &Sampling, stop: &[u32], scores: &DevBuf, t0: Instant, st: &Stream,
+    mut dump: Option<&mut Dump>, on_token: &mut dyn FnMut(u32) -> bool, next: &mut dyn FnMut(u32, usize) -> Result<()>) -> Result<Written> {
+    let vocab = scores.size() / 4;
+    let mut bytes = PinnedBuf::alloc(vocab * 4)?;
+    let mut logits = vec![0f32; vocab];
+    let mut seen: Vec<u32> = Vec::new();
+    let mut rng = Rng(sampling.seed);
+    let mut reply = Vec::new();
+    let mut ended = false;
+    let mut prompt_s = 0.0;
+    for step in 0..max_tokens {
+        scores.download(0, bytes.as_mut_slice(), st)?;
+        // SAFETY: any four bytes are an f32, and the buffer holds `vocab` of them
+        logits.copy_from_slice(unsafe { std::slice::from_raw_parts(bytes.ptr() as *const f32, vocab) });
+        if step == 0 {
+            prompt_s = t0.elapsed().as_secs_f64();
+        }
+        if let Some(d) = dump.as_deref_mut().filter(|_| step < DUMP_STEPS) {
+            d.insert(format!("logits.{step}"), ("F32".into(), vec![vocab], bytes.as_mut_slice().to_vec()));
+        }
+        // an infinity's and a NaN's exponent is all ones
+        let bad = logits.iter().fold(false, |b, v| b | (v.to_bits() & 0x7f80_0000 == 0x7f80_0000));
+        ensure!(!bad, "the model's scores aren't finite at token {step}");
+        let id = sampling.pick(&mut logits, &seen, rng.draw());
+        if stop.contains(&id) {
+            ended = true;
+            break;
+        }
+        if !seen.contains(&id) {
+            seen.push(id);
+        }
+        reply.push(id);
+        if !on_token(id) {
+            bail!(Cancelled);
+        }
+        if step + 1 < max_tokens {
+            next(id, ids.len() + step)?;
+        }
+    }
+    st.sync()?;
+    if let Some(d) = dump {
+        let raw = |v: &[u32]| ("I32".to_string(), vec![v.len()], v.iter().flat_map(|t| (*t as i32).to_le_bytes()).collect());
+        d.insert("ids".into(), raw(ids));
+        d.insert("tokens".into(), raw(&reply));
+    }
+    Ok(Written { tokens: reply, ended, prompt_s, wrote_s: t0.elapsed().as_secs_f64() - prompt_s })
+}
+
+/// Whether `st` is a text encoder that can write text: Qwen3-VL 4B or 8B, or Qwen3.5 9B, in int8, with the layers and the
+/// norm that encoding alone doesn't need.
 pub fn writes_text(st: &crate::st::SafeTensors) -> bool {
+    crate::qwen35gen::writes_text(st) || qwen3vl_writes_text(st)
+}
+
+fn qwen3vl_writes_text(st: &crate::st::SafeTensors) -> bool {
     let Ok(spec) = Spec::detect(st) else { return false };
     let has = |x: &str| st.has(&format!("{}{x}", spec.pre));
     has("layers.35.self_attn.q_proj.weight_scale") && has("layers.0.self_attn.q_norm.weight") && has("embed_tokens.weight_scale") && has("norm.weight")
@@ -273,7 +357,7 @@ impl TextEncoder {
             return Ok(());
         }
         let d = self.spec.d;
-        ensure!(writes_text(&self.st), "this text encoder file can't write text: it isn't a whole Qwen3-VL 4B or 8B in int8");
+        ensure!(qwen3vl_writes_text(&self.st), "this text encoder file can't write text: it isn't a whole Qwen3-VL 4B or 8B in int8");
         let t0 = Instant::now();
         let pack = |l: &Layout| -> Result<PinnedBuf> {
             let mut b = PinnedBuf::alloc(l.size)?;
@@ -394,12 +478,7 @@ impl TextEncoder {
     /// encoder's weights are kept in VRAM for the run while there is room, over the diffusion model's.
     pub fn generate(&mut self, ids: &[u32], max_tokens: usize, sampling: &Sampling, st: &Stream, dump: Option<&mut Dump>,
         on_token: &mut dyn FnMut(u32) -> bool) -> Result<(Vec<u32>, bool)> {
-        sampling.check()?;
-        ensure!(!ids.is_empty() && max_tokens > 0, "a reply needs a prompt and at least one token");
-        let cap = ids.len() + max_tokens;
-        if cap > MAX_CONTEXT {
-            return Err(crate::lora::Unsupported(format!("{} prompt tokens and {max_tokens} more: the context is {MAX_CONTEXT} tokens", ids.len())).into());
-        }
+        check_request(ids, max_tokens, sampling)?;
         self.load_extra()?;
         self.ws.run_often(true)?;
         let mut held = false;
@@ -417,7 +496,7 @@ impl TextEncoder {
 
     /// `held` is set when the encoder's units are, which the caller lets go.
     #[allow(clippy::too_many_arguments)]
-    fn generate_held(&mut self, ids: &[u32], max_tokens: usize, sampling: &Sampling, st: &Stream, mut dump: Option<&mut Dump>,
+    fn generate_held(&mut self, ids: &[u32], max_tokens: usize, sampling: &Sampling, st: &Stream, dump: Option<&mut Dump>,
         on_token: &mut dyn FnMut(u32) -> bool, held: &mut bool) -> Result<(Vec<u32>, bool)> {
         let Spec { d, ff, .. } = self.spec;
         let vocab = self.st.info(&format!("{}.weight", head_name(&self.st, &self.spec)))?.shape[0];
@@ -443,62 +522,19 @@ impl TextEncoder {
             }
         });
 
-        let mut bytes = PinnedBuf::alloc(vocab * 4)?;
-        let mut logits = vec![0f32; vocab];
-        let mut seen: Vec<u32> = Vec::new();
-        let mut rng = Rng(sampling.seed);
-        let mut reply = Vec::new();
-        let mut ended = false;
-        let mut prompt_s = 0.0;
-        for step in 0..max_tokens {
-            logits_d.download(0, bytes.as_mut_slice(), st)?;
-            // SAFETY: any four bytes are an f32, and the buffer holds `vocab` of them
-            logits.copy_from_slice(unsafe { std::slice::from_raw_parts(bytes.ptr() as *const f32, vocab) });
-            if step == 0 {
-                prompt_s = t0.elapsed().as_secs_f64();
+        let mut next = |id: u32, pos: usize| -> Result<()> {
+            self.embed_one(&c, id, &w, st)?;
+            if let Some(t) = &token {
+                let t = Token { rope: rope.at(pos * HD * 4), pos: pos as i32, ..*t };
+                k!(gpu_tg_token(&t as *const Token as *const _, s(st)))
+            } else {
+                self.forward_row(&c, &w, &rope, pos, st)?;
+                self.score(&c, w.x.ptr(), &w, vocab, &logits_d, st)
             }
-            if let Some(d) = dump.as_deref_mut().filter(|_| step < DUMP_STEPS) {
-                d.insert(format!("logits.{step}"), ("F32".into(), vec![vocab], bytes.as_mut_slice().to_vec()));
-            }
-            // an infinity's and a NaN's exponent is all ones
-            let bad = logits.iter().fold(false, |b, v| b | (v.to_bits() & 0x7f80_0000 == 0x7f80_0000));
-            ensure!(!bad, "the model's scores aren't finite at token {step}");
-            let id = sampling.pick(&mut logits, &seen, rng.draw());
-            if STOP.contains(&id) {
-                ended = true;
-                break;
-            }
-            if !seen.contains(&id) {
-                seen.push(id);
-            }
-            reply.push(id);
-            if !on_token(id) {
-                bail!(Cancelled);
-            }
-            if step + 1 < max_tokens {
-                self.embed_one(&c, id, &w, st)?;
-                let pos = l + step;
-                if let Some(t) = &token {
-                    let t = Token { rope: rope.at(pos * HD * 4), pos: pos as i32, ..*t };
-                    k!(gpu_tg_token(&t as *const Token as *const _, s(st)))?;
-                } else {
-                    self.forward_row(&c, &w, &rope, pos, st)?;
-                    self.score(&c, w.x.ptr(), &w, vocab, &logits_d, st)?;
-                }
-            }
-        }
-        st.sync()?;
-        let wrote = t0.elapsed().as_secs_f64() - prompt_s;
-        // the first token comes out of the prompt's run
-        let steps = (reply.len() + ended as usize).saturating_sub(1).max(1);
-        eprintln!("text: {} prompt tokens in {:.2}s, {} tokens in {wrote:.2}s ({:.1} ms a token), {} of {} units in VRAM", ids.len(), prompt_s, reply.len(),
-            wrote * 1e3 / steps as f64, self.ws.resident(), self.ws.len());
-        if let Some(d) = dump {
-            let raw = |v: &[u32]| ("I32".to_string(), vec![v.len()], v.iter().flat_map(|t| (*t as i32).to_le_bytes()).collect());
-            d.insert("ids".into(), raw(ids));
-            d.insert("tokens".into(), raw(&reply));
-        }
-        Ok((reply, ended))
+        };
+        let r = write_reply(ids, max_tokens, sampling, &STOP, &logits_d, t0, st, dump, on_token, &mut next)?;
+        r.report(ids, self.ws.resident(), self.ws.len());
+        Ok((r.tokens, r.ended))
     }
 
     /// The tokens of [`chat`]'s text.

@@ -721,6 +721,10 @@ impl Engine for NativeEngine {
         writes_text(model)
     }
 
+    fn thinks(&self, model: &ModelFile) -> bool {
+        thinks(model)
+    }
+
     fn generate_text(&self, req: &TextGenerateRequest, progress: &mut dyn ProgressSink) -> EngineResult<TextReply> {
         self.run_text(req, progress)
     }

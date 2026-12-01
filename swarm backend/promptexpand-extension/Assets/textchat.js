@@ -18,7 +18,14 @@ class TextChat {
         this.againButton = elem('again');
         this.clearButton = elem('clear');
         this.status = elem('status');
-        this.model.onchange = () => localStorage.setItem('promptexpand_chat_model', this.model.value);
+        this.thinking = [];
+        this.thinkingBox = elem('thinking');
+        this.setThinking = PromptExpandServer.thinkingBox(this.thinkingBox, 'promptexpand_chat_thinking');
+        this.setThinking(false);
+        this.model.onchange = () => {
+            localStorage.setItem('promptexpand_chat_model', this.model.value);
+            this.setThinking(this.thinking.includes(this.model.value));
+        };
         this.sendButton.onclick = () => this.running ? this.running.abort() : this.send();
         this.againButton.onclick = () => this.again();
         this.clearButton.onclick = () => {
@@ -44,8 +51,10 @@ class TextChat {
 
     async loadModels() {
         try {
-            let [models, chosen] = await PromptExpandServer.models('promptexpand_chat_model');
+            let [models, chosen, thinking] = await PromptExpandServer.models('promptexpand_chat_model');
             this.model.replaceChildren(...models.map(m => new Option(m, m, false, m == chosen)));
+            this.thinking = thinking;
+            this.setThinking(thinking.includes(chosen));
             this.status.innerText = '';
         }
         catch (e) {
@@ -93,7 +102,7 @@ class TextChat {
         await this.reply(this.turns.slice(0, -1));
     }
 
-    request(turns, model) {
+    request(turns, model, canThink) {
         let messages = turns.map(t => ({ role: t.role, content: t.content }));
         let system = this.system.value.trim();
         if (system) {
@@ -109,6 +118,9 @@ class TextChat {
                 request[key] = Number(input.value);
             }
         }
+        if (canThink && this.thinkingBox.checked) {
+            PromptExpandServer.think(request);
+        }
         return request;
     }
 
@@ -119,9 +131,9 @@ class TextChat {
         this.status.innerText = '';
         this.render(turns);
         try {
-            let [_, model] = await PromptExpandServer.models('promptexpand_chat_model');
+            let [_, model, thinking] = await PromptExpandServer.models('promptexpand_chat_model');
             let start = Date.now();
-            let reply = await PromptExpandServer.write(this.request(turns, model), abort.signal);
+            let reply = await PromptExpandServer.write(this.request(turns, model, thinking.includes(model)), abort.signal);
             let seconds = (Date.now() - start) / 1000;
             let note = `${model}: ${reply.prompt_tokens} tokens read, ${reply.tokens} written, ${seconds.toFixed(1)} s${reply.cut_off ? '. Cut off at the longest reply.' : ''}`;
             this.turns = [...turns, { role: 'assistant', content: reply.text, note: note }];

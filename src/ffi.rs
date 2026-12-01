@@ -93,6 +93,8 @@ extern "C" {
     pub fn gpu_tg_can_token(d: i32, ff: i32) -> i32;
     /// A whole token's forward pass in one launch; `token` is a `textgen::Token`, read before this returns.
     pub fn gpu_tg_token(token: P, s: PM) -> i32;
+    /// The same for Qwen3.5's layers; `token` is a `qwen35gen::Token`.
+    pub fn gpu_tg35_token(token: P, s: PM) -> i32;
     /// Attention of a few query rows over cached keys, `offset` as `gpu_attn_small`'s `causal`. Heads 128 wide
     /// (csrc/nemotron.cu).
     pub fn gpu_nm_attn_rows(q: P, q_stride: i64, k: P, v: P, kv_stride: i64, hq: i32, hk: i32, d: i32, lq: i32, lk: i32, out: PM,
@@ -126,7 +128,11 @@ extern "C" {
     pub fn gpu_to_rgb8(x: P, cstride: i32, out: PM, p: i64, s: PM) -> i32;
     pub fn gpu_adaln_weight(w: P, sc: P, out: PM, n: i32, s: PM) -> i32;
     pub fn gpu_delta_conv(x: P, w: P, out: PM, l: i32, c: i32, s: PM) -> i32;
-    pub fn gpu_delta_rule(mix: PM, a: P, b: P, dt: P, alog: P, out: PM, l: i32, hv: i32, hk: i32, d: i32, s: PM) -> i32;
+    /// One row of `gpu_delta_conv` after the three in `hist`, which move up by one.
+    pub fn gpu_delta_conv_step(x: P, hist: PM, w: P, out: PM, c: i32, s: PM) -> i32;
+    /// `state` (null for none) gets the recurrent state, which starts from it with `resume` and from zero otherwise.
+    pub fn gpu_delta_rule(mix: PM, a: P, b: P, dt: P, alog: P, out: PM, l: i32, hv: i32, hk: i32, d: i32, state: PM, resume: i32,
+        s: PM) -> i32;
     pub fn gpu_mul_silu(x: PM, z: P, n: i64, s: PM) -> i32;
     pub fn gpu_rope_rows(x: PM, stride: i64, rope: P, l: i32, h: i32, d: i32, s: PM) -> i32;
     pub fn gpu_gelu_f32(x: PM, n: i64, approximate: i32, s: PM) -> i32;

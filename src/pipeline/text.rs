@@ -1,34 +1,121 @@
-//! Text generation with the shared Qwen3-VL text encoder (see [`crate::textgen`]), beside whichever family is loaded.
+//! Text generation with the shared Qwen3-VL text encoder (see [`crate::textgen`]) or with MOSS Image's Qwen3.5
+//! ([`crate::qwen35gen`]), beside whichever family is loaded.
 
-use super::{shared_te_loras, Dump, Generator, Kind};
+use super::moss::Te;
+use super::{shared_te_loras, Dump, Env, Family, FamilyState, Generator, Kind};
+use crate::offload::{self, WeightSet};
 use crate::textgen::{Role, Sampling};
-use crate::{cuda, offload};
+use crate::{cuda, lora, qwen35, qwen35gen, st, tokenizer};
 use anyhow::Result;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 pub struct TextRequest {
-    /// A Qwen3-VL 4B or 8B text encoder.
+    /// A Qwen3-VL 4B or 8B text encoder, or a Qwen3.5 9B one.
     pub text_encoder: PathBuf,
     /// The conversation, put in the model's chat template.
     pub turns: Vec<(Role, String)>,
+    /// Thinking included.
     pub max_tokens: usize,
+    /// Qwen3.5: think before replying. The thinking is left out of the reply. Other models are refused.
+    pub thinking: bool,
     pub sampling: Sampling,
 }
 
 #[derive(Clone, Debug)]
 pub struct TextReply {
+    /// Empty if `max_tokens` came while the model was thinking.
     pub text: String,
     pub prompt_tokens: usize,
+    /// Thinking included.
     pub tokens: usize,
     /// False when `max_tokens` cut it short.
     pub ended: bool,
 }
 
+/// Tokens back to text as they come: one may end inside a character.
+struct Pieces<F> {
+    decoder: tokenizer::Decoder,
+    /// The token that ends the thinking, until it comes: what is before it isn't text.
+    until: Option<u32>,
+    /// The text's tokens.
+    text: Vec<u32>,
+    /// Bytes not passed on yet.
+    pending: Vec<u8>,
+    written: usize,
+    progress: F,
+}
+
+impl<F: FnMut(&str, usize) -> bool> Pieces<F> {
+    fn new(decoder: tokenizer::Decoder, until: Option<u32>, progress: F) -> Self {
+        Pieces { decoder, until, text: Vec::new(), pending: Vec::new(), written: 0, progress }
+    }
+
+    fn token(&mut self, id: u32) -> bool {
+        self.written += 1;
+        if let Some(end) = self.until {
+            if id == end {
+                self.until = None;
+            }
+            return (self.progress)("", self.written);
+        }
+        self.text.push(id);
+        self.pending.extend_from_slice(self.decoder.token(id));
+        let n = match std::str::from_utf8(&self.pending) {
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            _ => self.pending.len(),
+        };
+        let piece = String::from_utf8_lossy(&self.pending[..n]).into_owned();
+        self.pending.drain(..n);
+        (self.progress)(&piece, self.written)
+    }
+
+    fn reply(&self, prompt: usize, (tokens, ended): (Vec<u32>, bool)) -> TextReply {
+        TextReply { text: self.decoder.text(&self.text), prompt_tokens: prompt, tokens: tokens.len(), ended }
+    }
+}
+
+/// Under the older planner the encoder's layers get what VRAM is free past `need` for a reply, and go back to the units there
+/// were, which this returns, after it ([`give_back`]).
+fn take_room(env: &Env, ws: &mut WeightSet, st: &st::SafeTensors, need: usize) -> Result<usize> {
+    let before = ws.resident();
+    if !env.dynamic {
+        return Ok(before);
+    }
+    env.st.sync()?;
+    cuda::trim_pool()?;
+    let room = (cuda::device_free()? + ws.vram_bytes()).saturating_sub(need + env.reserve);
+    let p = offload::plan(&ws.layouts, room, env.slots);
+    ws.set_resident(p.resident, p.slots, st)?;
+    Ok(before)
+}
+
+fn give_back(env: &Env, ws: &mut WeightSet, st: &st::SafeTensors, before: usize) -> Result<()> {
+    if env.dynamic {
+        env.st.sync()?;
+        ws.set_resident(before, env.slots, st)?;
+    }
+    if env.comfy {
+        crate::comfy_memory::node_done()?;
+    }
+    Ok(())
+}
+
+fn weights(ws: &WeightSet) -> usize {
+    ws.layouts.iter().map(|l| l.size).sum()
+}
+
 impl Generator {
     /// The model's reply. `progress(piece, tokens)` hears the text as it is written, and stops the run with
-    /// [`super::Cancelled`] by returning false. Text encoder LoRAs are taken off first, so the model is the file's.
-    pub fn generate_text(&mut self, r: &TextRequest, dump: Option<&mut Dump>, mut progress: impl FnMut(&str, usize) -> bool) -> Result<TextReply> {
+    /// [`super::Cancelled`] by returning false; it hears empty pieces while the model thinks. Text encoder LoRAs are taken off first, so the model is the file's.
+    pub fn generate_text(&mut self, r: &TextRequest, dump: Option<&mut Dump>, progress: impl FnMut(&str, usize) -> bool) -> Result<TextReply> {
         r.sampling.check()?;
+        if qwen35gen::writes_text(&st::SafeTensors::open(&r.text_encoder)?) {
+            return self.generate_text35(r, dump, progress);
+        }
+        if r.thinking {
+            return Err(lora::Unsupported("thinking with this text encoder: only Qwen3.5 thinks".into()).into());
+        }
         self.ensure_te(&r.text_encoder)?;
         if self.family.kind().is_some_and(Kind::uses_shared_te) {
             self.set_text_encoder_loras(&[])?;
@@ -37,44 +124,89 @@ impl Generator {
         }
         let enc = &self.te.as_ref().unwrap().enc;
         let ids = enc.chat_tokens(&r.turns)?;
-        let decoder = enc.tokenizer().decoder();
-        // under the older planner the encoder's layers get what VRAM can be freed for them, and give it back after
+        let mut pieces = Pieces::new(enc.tokenizer().decoder(), None, progress);
         let need = enc.generate_bytes(ids.len(), ids.len() + r.max_tokens)?;
-        if self.env.dynamic {
-            let weights = enc.ws.layouts.iter().map(|l| l.size).sum::<usize>();
-            self.make_room(weights + need)?;
-            self.env.st.sync()?;
-            cuda::trim_pool()?;
-            let room = cuda::device_free()?.saturating_sub(need + self.env.reserve);
-            let enc = &mut self.te.as_mut().unwrap().enc;
-            let p = offload::plan(&enc.ws.layouts, room, self.env.slots);
-            enc.ws.set_resident(p.resident, p.slots, &enc.st)?;
-        }
-        // text not passed on yet: a token may end inside a character
-        let mut pending: Vec<u8> = Vec::new();
-        let mut written = 0;
+        self.make_room(weights(&self.te.as_ref().unwrap().enc.ws) + need)?;
         let enc = &mut self.te.as_mut().unwrap().enc;
-        let out = enc.generate(&ids, r.max_tokens, &r.sampling, &self.env.st, dump, &mut |id| {
-            pending.extend_from_slice(decoder.token(id));
-            written += 1;
-            let n = match std::str::from_utf8(&pending) {
-                Ok(_) => pending.len(),
-                Err(e) if e.error_len().is_none() => e.valid_up_to(),
-                Err(_) => pending.len(),
-            };
-            let piece = String::from_utf8_lossy(&pending[..n]).into_owned();
-            pending.drain(..n);
-            progress(&piece, written)
-        });
-        if self.env.dynamic {
-            self.env.st.sync()?;
-            let enc = &mut self.te.as_mut().unwrap().enc;
-            enc.ws.set_resident(0, self.env.slots, &enc.st)?;
+        let before = take_room(&self.env, &mut enc.ws, &enc.st, need)?;
+        let out = enc.generate(&ids, r.max_tokens, &r.sampling, &self.env.st, dump, &mut |id| pieces.token(id));
+        give_back(&self.env, &mut enc.ws, &enc.st, before)?;
+        Ok(pieces.reply(ids.len(), out?))
+    }
+
+    /// As MOSS Image's own encoder if that family is loaded, and beside the family otherwise.
+    fn generate_text35(&mut self, r: &TextRequest, dump: Option<&mut Dump>, progress: impl FnMut(&str, usize) -> bool) -> Result<TextReply> {
+        let own = matches!(self.family, Family::Moss(_));
+        let mut te = match own {
+            true => {
+                self.ensure_qwen35(&r.text_encoder)?;
+                let Family::Moss(f) = &mut self.family else { unreachable!() };
+                let mut te = f.te.take().unwrap();
+                if te.enc.apply_loras(&[], &self.env.st)? {
+                    f.clear_prompts();
+                }
+                te
+            }
+            false => match self.te35.take().filter(|t| t.path == r.text_encoder) {
+                Some(t) => t,
+                None => self.load_te35(&r.text_encoder)?,
+            },
+        };
+        let out = self.write35(&mut te, r, dump, progress);
+        match &mut self.family {
+            Family::Moss(f) => f.te = Some(te),
+            _ => self.te35 = Some(te),
         }
-        if self.env.comfy {
-            crate::comfy_memory::node_done()?;
+        out
+    }
+
+    fn load_te35(&mut self, path: &Path) -> Result<Te> {
+        self.env.st.sync()?;
+        // nothing else uses the other text encoder
+        if !self.family.kind().is_some_and(Kind::uses_shared_te) {
+            self.te = None;
         }
-        let (tokens, ended) = out?;
-        Ok(TextReply { text: decoder.text(&tokens), prompt_tokens: ids.len(), tokens: tokens.len(), ended })
+        let t0 = Instant::now();
+        let enc = qwen35::TextEncoder::load(path, 0, self.env.threads, &self.env.st)?;
+        eprintln!("text encoder ready in {:.1}s", t0.elapsed().as_secs_f64());
+        Ok(Te { path: path.to_path_buf(), enc, tok: tokenizer::Tokenizer::qwen35()? })
+    }
+
+    fn write35(&mut self, te: &mut Te, r: &TextRequest, dump: Option<&mut Dump>, progress: impl FnMut(&str, usize) -> bool) -> Result<TextReply> {
+        let ids = te.tok.encode(&qwen35gen::chat(&r.turns, r.thinking))?;
+        let mut pieces = Pieces::new(te.tok.decoder(), r.thinking.then_some(qwen35gen::THINK_END), progress);
+        let need = te.enc.generate_bytes(ids.len(), ids.len() + r.max_tokens)?;
+        let enc = &mut te.enc;
+        self.make_room(weights(&enc.ws) + need)?;
+        let before = take_room(&self.env, &mut enc.ws, &enc.st, need)?;
+        let out = enc.generate(&ids, r.max_tokens, &r.sampling, &self.env.st, dump, &mut |id| pieces.token(id));
+        give_back(&self.env, &mut enc.ws, &enc.st, before)?;
+        Ok(pieces.reply(ids.len(), out?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_is_left_out_of_the_text() {
+        let tok = tokenizer::Tokenizer::qwen35().unwrap();
+        let ids = tok.encode("a plan\n</think>\n\nA lake 🌊, as I \"think\".").unwrap();
+        let run = |ids: &[u32], until: Option<u32>| {
+            let mut heard = String::new();
+            let mut p = Pieces::new(tok.decoder(), until, |t: &str, _| {
+                heard.push_str(t);
+                true
+            });
+            assert!(ids.iter().all(|id| p.token(*id)));
+            let r = p.reply(3, (ids.to_vec(), true));
+            assert_eq!(r.text, heard);
+            assert_eq!(r.tokens, ids.len());
+            r.text
+        };
+        assert_eq!(run(&ids, Some(qwen35gen::THINK_END)), "\n\nA lake 🌊, as I \"think\".");
+        assert_eq!(run(&ids[..2], Some(qwen35gen::THINK_END)), "");
+        assert_eq!(run(&ids[..2], None), "a plan");
     }
 }

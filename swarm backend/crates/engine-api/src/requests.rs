@@ -616,6 +616,31 @@ pub struct BeersImageRequest {
     pub kappa: f64,
 }
 
+/// `WeGen2ImageGenerate`: WeGen2's text to image, or with pictures an edit or a composition of them. One file holds the
+/// model, its tokenizer and its pixel patchify, and it draws in pixels with its own sampler: there is no VAE, text
+/// encoder, sampler or scheduler to choose.
+#[derive(Clone, Debug)]
+pub struct WegenImageRequest {
+    /// `diffusion_models` or `checkpoints`: the file tools/wegen2_convert.py writes.
+    pub model: ModelFile,
+    pub prompt: String,
+    /// Edit or combine these pictures, in order (RGB or RGBA, any size: the model resizes them itself); none is text
+    /// to image.
+    pub pictures: Vec<ImageBatch>,
+    /// Multiples of 32.
+    pub width: u32,
+    pub height: u32,
+    /// The first image's seed; image `i` takes `seed + i`.
+    pub seed: u64,
+    pub batch_size: u32,
+    /// Schedule points, the model's way of counting: `steps - 1` updates.
+    pub steps: u32,
+    /// Text guidance; 1 turns it off.
+    pub cfg: f64,
+    /// An edit's guidance by its pictures; 1 turns it off.
+    pub image_cfg: f64,
+}
+
 /// Who wrote a turn of a [`TextGenerateRequest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatRole {

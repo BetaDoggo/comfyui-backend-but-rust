@@ -188,6 +188,16 @@ pub trait Engine: Send + Sync + 'static {
         Err(EngineError::Unsupported("Beers-CPT (BeersImageLoad)".into()))
     }
 
+    /// See [`WegenImageRequest`]: the images, RGB. Default: unsupported.
+    fn wegen2_image(&self, _req: &WegenImageRequest, _progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        Err(EngineError::Unsupported("WeGen2 (WeGen2ImageGenerate)".into()))
+    }
+
+    /// Loads WeGen2 without generating, for SwarmUI's model preload. Default: unsupported.
+    fn wegen2_load(&self, _model: &ModelFile) -> EngineResult<()> {
+        Err(EngineError::Unsupported("WeGen2 (WeGen2ImageLoad)".into()))
+    }
+
     /// Whether [`Self::generate_text`] takes this text encoder file. Read from its header, without loading it, while other
     /// work may be running. Default: none.
     fn writes_text(&self, _model: &ModelFile) -> bool {

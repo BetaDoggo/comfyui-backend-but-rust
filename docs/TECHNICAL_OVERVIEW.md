@@ -99,6 +99,7 @@ the baked weights match ComfyUI's bit for bit. Sampling then runs the normal int
 | TripoSplat / Idol | `src/triposplat.rs`, fp16 | DINOv3 ViT-H, `src/dino3.rs`, and the Flux 2 VAE's encoder | Octree gaussian decoder, `src/triposplat.rs` |
 | Nemotron-Labs-Image | `src/nemotron.rs`, a Nemotron-H language model (Mamba-2, attention, MoE) writing visual tokens: bf16 dense weights, nvfp4 experts | its own tokenizer, in the same file | the L24-SQ ViT token decoder, f32, in the same file |
 | Beers-CPT | `src/beers.rs`, Qwen3-VL 4B with three diffusion heads, int8 ConvRot from the bf16 release at load | the same language model, with the same tokenizer as Krea 2's | none: it draws 16x16 pixel patches; its vision tower reads them back each step |
+| WeGen2 | `src/wegen2.rs`, a 48-layer MoE transformer with understanding and generation weights (A-MoT): nvfp4 routed experts, the rest int8 ConvRot from bf16 at load | the same transformer's understanding side, with its own tokenizer in the same file | none: it draws 32x32 pixel tokens through two convolutions and an MLP |
 | SD 1.x and SDXL | `src/unet.rs`, fp16, transformer linears int8 by default | CLIP-L, and OpenCLIP bigG on SDXL, `src/clip.rs` | The 4-channel KL VAE, `src/sdvae.rs` |
 
 Each model is written directly against its checkpoint, with no general layer or graph abstraction. That is what allows
@@ -122,7 +123,7 @@ The server's native engine turns SwarmUI's requests into the generator's.
 [`detect.rs`](../swarm%20backend/crates/native-engine/src/detect.rs) tells what a file is from its header, shared files read
 the prompts, the model's patches and the sampling, and each family has a file in
 [`families/`](../swarm%20backend/crates/native-engine/src/families/mod.rs) that refuses what its pipeline can't honour. RTX
-Video Super Resolution, 3D, Nemotron-Labs-Image, Beers-CPT and background removal are in
+Video Super Resolution, 3D, Nemotron-Labs-Image, Beers-CPT, WeGen2 and background removal are in
 [`tools/`](../swarm%20backend/crates/native-engine/src/tools/mod.rs).
 
 ## Why it is faster than ComfyUI
@@ -354,6 +355,48 @@ RoPE, the 2x2 unmerge, and the HiGate's mix, rounding as the model's bf16 code d
 
 Every matrix of the vision tower, language model and heads is quantized to int8 ConvRot as the bf16 shards load, one
 weight set of all their blocks in execution order, so the memory manager streams them as it does any family.
+
+### WeGen2
+
+[`src/wegen2.rs`](../src/wegen2.rs) follows WeChatCV's `wegen2` package (`model.py`, `layers.py`, `pipeline.py`). Each of
+the 48 layers has two sets of weights: understanding weights for the prompt's text and reference pictures, and
+generation weights for the picture being made. Both sets have an attention (32 heads, 4 key-value heads, q/k norms,
+interleaved MRoPE) and a MoE of 128 experts with an always-on shared expert; understanding routes a token to 8 experts,
+generation to 24. The two sides attend jointly. The residual stream is AttnRes: at each group's first layer (every six)
+the stream so far becomes a block, and each attention and MoE reads a softmax mix of the blocks and of its own group's
+running sum, weighted by a learned projection of each one's RMS norm. The generation side also mixes in two low-rank
+residuals of each layer, one from the noisy picture's patch features and one from the timestep embedding.
+[`csrc/wegen2.cu`](../csrc/wegen2.cu) holds that mix, the router, the fused nvfp4 MoE GEMMs, the experts' sum and the pixel
+patches.
+
+A picture is tokens of 32x32 pixels: a 16-pixel convolution, GELU and a 2x2 convolution put pixels in (the reference
+pictures through one pair, the noisy picture through another that also gives the residual codes), and a two-layer MLP
+predicts each token's clean pixels. The sampler is the model's own: flow matching with Euler steps on `(x - clean) / t`,
+its schedule shifted by the picture's token count, and text guidance (plus optional guidance by the pictures) with the
+result rescaled to the conditional velocity's norm. The model's own pipeline first rewrites the prompt with a separate
+Qwen3-VL-30B-A3B; the engine doesn't.
+
+The prompt runs once through the understanding side and keeps every layer's keys and values; text is causal, a reference
+picture's tokens see their whole block. Each step then runs only the picture's tokens and its two boundary markers, which
+take the understanding weights, over those keys. Each guidance branch has its own prompt (the conditional one; its
+pictures without the text; for image guidance, the text alone), and the branches' rows run in one pass, so a step reads
+each layer's experts once.
+
+The routed experts are 33 GB of nvfp4 in the file that `tools/wegen2_convert.py` writes; the attention and shared experts
+are bf16 there and run in bf16 (`--lossy` quantizes them to int8 ConvRot as they load: the edits' branch with both
+text and picture amplifies that rounding, and int8 attention's, so WeGen2's attention is flash unless int8 is asked
+for). A MoE layer's routed experts run in three launches with no
+wait on the host: a one-block kernel groups the router's picks by expert, then two grouped GEMMs (gate_up with SwiGLU in
+its epilogue, then down) take every expert at once. They decode the nvfp4 straight into tensor-core fragments, each
+weight rounded to bf16 as the model's bf16 weights would be, so no decoded copy is written. A tile's height (16 to
+128 rows) follows the rows an expert gets, so the markers' single rows don't pay for 128. A last kernel adds each
+token's experts in ascending expert order and the residual. The file's
+expert tensors are page-locked where they are mapped. The generation experts of the first layers stay in VRAM, as many
+as fit after a step's work; the rest are copied to two layer-sized slots on their own stream, the next layer's copy
+overlapping this one's work. The prompt takes the understanding experts a whole layer at a time through the same slots,
+and the markers, a few rows a step, take single understanding experts from a small LRU cache. Their router runs before
+the picture's MoE in each layer, and the experts it picks are copied on the cache's own stream during that MoE; two
+events order the copies after the last GEMMs to read the slots and before the markers' own.
 
 ### MiniMax H3
 

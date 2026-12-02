@@ -25,10 +25,11 @@ It supports the following models:
 | RTX Video Super Resolution | NVIDIA's VFX SDK upscaler, up to x4, as ComfyUI's `RTXVideoSuperResolution` node and as an upscale model; works in SwarmUI, byte-identical to the node | 7 to 10 ms per 512x768 frame to 2x, after a 0.6 to 0.9 s load | NVIDIA's own code |
 | Nemotron-Labs-Image | Text to image, written as visual tokens by a 30B-A3B language model; CLI, and SwarmUI through its extension | 99 s per image, 21.8 ms/token; 2 together in 139 s | not in ComfyUI |
 | Beers-CPT | Text to image in pixels, and edits; CLI, and SwarmUI through its extension. Works, but not worth using | 0.24 s/step at CFG 4, 0.35 s/step for an edit | not in ComfyUI |
+| WeGen2 | Text to image in pixels, edits and compositions, by a 61B MoE; CLI, and SwarmUI through its extension (not tested there yet) | 37 s an image at 1024x1024 and CFG 4 | not in ComfyUI |
 
 The image and video models take every ComfyUI sampler and scheduler and LoRAs, with exceptions listed in
 [Models](docs/MODELS.md): HyperFlow H3 Flash samples with `euler` and `res_multistep` only, and it, MiniMax-H3-Image, Ming-Image, SD 1.x and SDXL refuse LoRAs. Nemotron-Labs-Image isn't diffusion, so it has no sampler and
-refuses LoRAs. Beers-CPT samples with its own Euler only, and refuses LoRAs. Init
+refuses LoRAs. Beers-CPT and WeGen2 sample with their own Euler only, and refuse LoRAs. Init
 images, inpainting and refiners work on the image models. ControlNet and every other model family don't work yet. The
 server accepts far more of SwarmUI's features than that, but they only reach a mock engine, so run this beside a normal
 ComfyUI backend. [Status](docs/STATUS.md) lists what works and what's left, in priority order.
@@ -123,6 +124,13 @@ Beers-CPT uses the folder of [ernie-research/Beers-CPT](https://huggingface.co/e
 `Stable-diffusion/`, its two bf16 shards read in place and quantized to int8 as they load. In SwarmUI it runs through the
 [Beers extension](swarm%20backend/beers-extension/README.md). It works in SwarmUI, per the maintainer, but isn't worth using: its pictures are weak, and 1024x1024 edits can come out wrong; see
 [Models](docs/MODELS.md#beers-cpt).
+
+WeGen2 uses `diffusion_models/WeGen2-nvfp4.safetensors`, one 39.6 GB file holding the model with nvfp4 experts, its
+tokenizer and its pixel patchify. `tools/wegen2_convert.py` writes it from [GrayShine/WeGen2](https://huggingface.co/GrayShine/WeGen2),
+a few shards at a time in RAM, and a converted copy is at [HDiffusion/WeGen2-NVFP4](https://huggingface.co/HDiffusion/WeGen2-NVFP4).
+The original repository states no license for the weights. It page-locks the file's 33 GB of experts, so it needs that
+much free RAM. In SwarmUI it runs through the [WeGen2 extension](swarm%20backend/wegen2-extension/README.md), not tested
+there yet; see [Models](docs/MODELS.md#wegen2).
 
 ### Generate from the command line
 

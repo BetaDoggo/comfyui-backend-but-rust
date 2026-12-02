@@ -67,6 +67,7 @@ const MODEL_FILES: &[&str] = &[
     "diffusion_models/Nemotron-Labs-Image-30B-A3B-nvfp4.safetensors",
     "Stable-Diffusion/Beers-CPT/model-00001-of-00002.safetensors",
     "Stable-Diffusion/Beers-CPT/model-00002-of-00002.safetensors",
+    "diffusion_models/WeGen2-nvfp4.safetensors",
     "clip_vision/dino_v3_L_naf_fp32.safetensors",
     "VAE/Pixal3D/trellis_2_shape_vae_bf16.safetensors",
     "VAE/Pixal3D/trellis_2_texture_vae_bf16.safetensors",
@@ -1890,6 +1891,67 @@ async fn beers_image_generate_makes_a_batch_and_edits() {
 
     // the extension's model preload: a workflow whose only output loads the model
     let load = json!({ "1": { "class_type": "BeersImageLoad", "inputs": { "ckpt_name": ckpt } } });
+    let r = run_like_swarm(&s, load, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+}
+
+/// The engine's own node for WeGen2, as its extension wires it: the file in diffusion_models, SwarmUI's settings, and
+/// prompt images by LoadImage into the `images` Autogrow for an edit or composition.
+#[tokio::test(flavor = "multi_thread")]
+async fn wegen2_image_generate_makes_a_batch_and_edits() {
+    let s = TestServer::start(0).await;
+    let file = "WeGen2-nvfp4.safetensors";
+    let mut wf = json!({
+        "1": { "class_type": "WeGen2ImageGenerate", "inputs": {
+            "unet_name": file, "prompt": "no humans, scenery, a lighthouse on a rocky coast",
+            "width": 96, "height": 64, "seed": 3, "batch_size": 2, "steps": 5, "cfg": 4.0, "image_cfg": 1.0
+        } },
+        "2": { "class_type": "SaveImage", "inputs": { "images": ["1", 0], "filename_prefix": "tests/wegen2" } }
+    });
+    let r = run_like_swarm(&s, wf.clone(), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    let images = r.history_entry()["outputs"]["2"]["images"].as_array().unwrap().clone();
+    assert_eq!(images.len(), 2, "{:#}", r.history);
+    let url = format!("view?filename={}&type=output&subfolder={}", images[0]["filename"].as_str().unwrap(), images[0]["subfolder"].as_str().unwrap());
+    let bytes = s.http.get(s.url(&url)).send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(png_dims(&bytes), (96, 64));
+
+    // an edit of two prompt images of their own sizes, as the extension loads them
+    for (name, w, h) in [("wegen2_picture_0.png", 60, 40), ("wegen2_picture_1.png", 32, 48)] {
+        let img = ImageBatch::from_u8(1, h, w, 3, vec![90; (w * h * 3) as usize]);
+        let part = reqwest::multipart::Part::bytes(encode::png8(&img, 0).unwrap()).file_name(name);
+        let form = reqwest::multipart::Form::new().part("image", part).text("overwrite", "true");
+        let up: Value = s.http.post(s.url("upload/image")).multipart(form).send().await.unwrap().json().await.unwrap();
+        assert_eq!(up["name"], name);
+    }
+    let mut edit = wf.clone();
+    edit["3"] = json!({ "class_type": "LoadImage", "inputs": { "image": "wegen2_picture_0.png" } });
+    edit["4"] = json!({ "class_type": "LoadImage", "inputs": { "image": "wegen2_picture_1.png" } });
+    edit["1"]["inputs"]["images.image_1"] = json!(["3", 0]);
+    edit["1"]["inputs"]["images.image_2"] = json!(["4", 0]);
+    edit["1"]["inputs"]["image_cfg"] = json!(1.5);
+    let r = run_like_swarm(&s, edit, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    // the mock's grey is 8 levels lighter for each picture it got
+    let out = &r.history_entry()["outputs"]["2"]["images"][0];
+    let url = format!("view?filename={}&type=output&subfolder={}", out["filename"].as_str().unwrap(), out["subfolder"].as_str().unwrap());
+    let bytes = s.http.get(s.url(&url)).send().await.unwrap().bytes().await.unwrap();
+    let (img, _) = encode::decode_image(&bytes).unwrap();
+    assert_eq!(img.frame_u8(0)[0], 128 + 2 * 8);
+
+    // sizes off the 32-pixel grid are refused, not rounded
+    wf["1"]["inputs"]["width"] = json!(80);
+    let r = run_like_swarm(&s, wf, |_| {}).await;
+    assert_eq!(r.status(), "error", "{:#}", r.history);
+
+    let info = s.get("object_info/WeGen2ImageGenerate").await;
+    let node = &info["WeGen2ImageGenerate"]["input"];
+    assert!(node["required"]["unet_name"][0].as_array().unwrap().contains(&json!(file)));
+    assert_eq!(node["required"]["width"][1]["step"], 32);
+    assert!(node["optional"]["images"].is_array(), "{:#}", info);
+
+    // the extension's model preload: a workflow whose only output loads the model
+    let load = json!({ "1": { "class_type": "WeGen2ImageLoad", "inputs": { "unet_name": file } } });
     let r = run_like_swarm(&s, load, |_| {}).await;
     assert_eq!(r.status(), "success", "{:#}", r.history);
 }

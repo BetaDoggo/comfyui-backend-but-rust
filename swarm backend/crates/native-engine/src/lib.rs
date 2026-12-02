@@ -741,6 +741,14 @@ impl Engine for NativeEngine {
         self.load_beers(model)
     }
 
+    fn wegen2_image(&self, req: &WegenImageRequest, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        self.generate_wegen2(req, progress)
+    }
+
+    fn wegen2_load(&self, model: &ModelFile) -> EngineResult<()> {
+        self.load_wegen2(model)
+    }
+
     fn image_to_3d(&self, req: &ImageTo3DRequest, progress: &mut dyn ProgressSink) -> EngineResult<Vec<u8>> {
         self.run_pixal3d(req, progress)
     }

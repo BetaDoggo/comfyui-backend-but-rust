@@ -53,7 +53,7 @@ shows, and never drops the setting. **Not tested** means the code accepts it but
 | VAE tiling, Seamless Tileable | Refused | Refused | Refused | Refused | Refused | Only the 256 / 64 tile | - |
 | Background removal | - | - | - | - | - | - | Yes (BiRefNet) |
 
-HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Idol, SeedVR2, RelayVSR, RTX Video Super Resolution, Nemotron-Labs-Image and Beers-CPT aren't in this matrix; their own sections below say what they
+HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Idol, SeedVR2, RelayVSR, RTX Video Super Resolution, Nemotron-Labs-Image, Beers-CPT and WeGen2 aren't in this matrix; their own sections below say what they
 take. ControlNet, regions, IP-Adapter, style models, GLIGEN, LoRA hooks and embeddings are refused on every family. Anima
 takes both `(word:1.2)` and `<weight>`; Qwen Image 2.1's encoder reads `(word:1.2)` as plain text. SD 1.x and SDXL take
 `(word:1.2)` in a plain prompt and `<weight>` through SwarmUI's text node, which reads parentheses literally, as
@@ -1482,6 +1482,84 @@ Measured on an RTX 5070, 1024x1024, warm, 75 steps: text to image 17.8 s (two ev
 Refused: LoRAs, other text encoders, VAEs and samplers, sizes that aren't multiples of 32, a CFG or image CFG below 1,
 and pictures more than 200 times as long as they are wide. Not tested: 2048x2048 (the model card's default size),
 batches above 1, and edits with more than one picture.
+
+## WeGen2
+
+[GrayShine/WeGen2](https://huggingface.co/GrayShine/WeGen2) (WeChatCV) runs from the CLI (`--wegen2`) and through the
+server's `WeGen2ImageGenerate` node, which the [WeGen2 extension](../swarm%20backend/wegen2-extension/README.md) sends from
+SwarmUI. ComfyUI has no port, so this one follows the model's own `wegen2` package.
+[Technical overview](TECHNICAL_OVERVIEW.md#wegen2) has the design.
+
+It is a 61B mixture-of-experts transformer (about 7B active a token) that draws 32x32-pixel tokens with no VAE, and edits
+or combines reference pictures. The release is 123 GB of bf16; `tools/wegen2_convert.py` downloads it a few shards at a
+time into RAM and writes one 39.6 GB file, with the 24 576 routed expert matrices in nvfp4 (each 16-value block's scale
+chosen for the least squared error: 8.6% relative RMS error on every one, within 0.05% of each other) and the rest bf16.
+The engine runs the attention and shared experts in bf16, and attention with flash unless `--attention int8` is given:
+WeGen2 is the one family that doesn't default to int8 attention, because its edits amplify int8's rounding (below).
+**`--lossy`** (Lossy in the SwarmUI backend's settings)
+quantizes them to int8 ConvRot as the file loads, which is about 5% faster but moves edits a long way from the model's
+own output (below).
+
+The model's own pipeline rewrites every prompt with a separate Qwen3-VL-30B-A3B before the model sees it. The engine
+doesn't: the prompt goes in as written. A plain one-sentence prompt made a clean picture here.
+
+Measured on an RTX 5070 (12 GB) with 64 GB of RAM, warm:
+
+| | Time |
+|---|---|
+| Load, first time after writing the file, with `--lossy` (int8 quantization 22 s, page-locking 33 GB of experts and uploading 18 layers' generation experts) | 46 s |
+| Load, file in the OS cache (10 layers' generation experts uploaded) | 9.1 s |
+| 1024x1024, 50 schedule points (49 steps), CFG 4 | 37.1 s |
+| The same with `--attention int8` | 35.9 s, 0.715 s/step |
+| `--attention int8`, CFG 1 (one branch) | 0.59 s/step |
+| `--attention int8`, an edit of one 1024x1024 picture at 1024x1024, CFG 4 | 0.70 s/step |
+| `--lossy`: 1024x1024, CFG 4 | 34.1 s, 0.68 s/step |
+| `--lossy`: CFG 1 | 0.54 s/step |
+| `--lossy`: the edit | 34.2 s, after a 1.9 s prompt |
+
+Over a few steps flash took 0.718 s a step to int8's 0.715; the whole images differ by more, 37.1 s to 35.9 s, which is
+within this GPU's clock noise.
+
+The bf16 attention and shared experts take 5.5 GB of VRAM where int8 takes 2.9 GB, so 10 of the 48 layers' generation
+experts stay in VRAM instead of 18, and a step copies 13 GB over PCIe instead of 10. The profile below is of
+`--lossy`'s int8 weights.
+
+Per 1024x1024 step at CFG 4, profiled with Nsight Systems before the markers' experts were fetched ahead: the routed
+experts' two fused GEMMs take about 0.42 s (about
+22 TFLOP, the rate cuBLAS reached on the same work), the rest of the kernels about 0.13 s, and the GPU waits for the
+rest. 18 of the 48 layers' generation experts stay in VRAM; each step copies the other 30 (10 GB) over PCIe on their
+own stream, about 0.4 s at 25 GB/s, overlapping the work. The two marker tokens copy about 1,400 single understanding
+experts a step (3.7 GB) through a cache too small to keep them. Those copies ran on the compute stream, so the GPU
+waited for them; now the markers are routed before the picture's MoE and their copies run on the cache's own stream
+during it, which took a step from 0.745 s to 0.68 s (0.566 s to 0.537 s at CFG 1) with the same output, byte for byte.
+Before the fused GEMMs, each expert was decoded to bf16 and multiplied by cuBLAS on its own, with the host grouping the
+rows: 1.56 s a step and 79 s an image, of which decoding was about 0.3 s a step.
+
+Compared with the model's own code by `tools/wegen2_ref.py`, which runs the `wegen2` package on the converted file's
+weights (the bf16 model doesn't fit here), at 512x512:
+
+* Text to image, first step: the velocities are 1.2% (with the prompt) and 0.8% (without) off, and one Euler step
+  gives 37.1 dB (with `--lossy`: 1.1%, 0.8% and 35.2 dB).
+* An edit with image CFG 1.5, first step: the branches without the text and without the picture are 1.9% and 1.4% off.
+  The branch with both amplifies rounding in the picture's deep-layer keys and values:
+
+  | Engine | Branch with text and picture | One Euler step |
+  |---|---|---|
+  | `--lossy` (int8 weights), int8 attention | 25.5% off | 10.6 dB |
+  | bf16 weights, `--attention int8` | 18.6% off | 14.8 dB |
+  | bf16 weights, flash attention (the default) | 6.9% off | 27.9 dB |
+
+  The package's own matrices rounded as `--lossy` rounds them (`--fake-int8`) move that branch 10.8%; its own math
+  attention instead of flash moves it 1.5%.
+* The same edit after all 49 steps, with `--lossy`: both make the cabin at night with lit windows, the same fine speckle
+  and reflections, but the package's has no mountain behind it; 12.9 dB. In bf16 it wasn't run to the end.
+
+Not tried: compositions of several pictures, image guidance above 1, batches, and
+sizes other than 512x512 and 1024x1024.
+
+Refused: LoRAs, negative prompts (the unconditional branch is the pictures without the text), samplers, schedules and
+shifts other than the model's, sizes that aren't multiples of 32, guidance below 1, and image guidance above 1 without
+pictures or text guidance.
 
 ## Text generation
 

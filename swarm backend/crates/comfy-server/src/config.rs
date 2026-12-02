@@ -68,8 +68,8 @@ pub struct Config {
     pub no_quant: bool,
 
     /// native engine: faster paths whose images aren't byte-identical to the default ones. Anima's int8
-    /// cross-attention skips the prompt's zero padding (exact in the math), and MOSS Image's int8 blocks use a fast
-    /// SiTU activation.
+    /// cross-attention skips the prompt's zero padding (exact in the math), MOSS Image's int8 blocks use a fast SiTU
+    /// activation, and WeGen2's attention and shared experts are int8.
     #[arg(long, default_value_t = false)]
     pub lossy: bool,
 

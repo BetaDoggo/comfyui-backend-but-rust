@@ -404,6 +404,19 @@ fn only_whole_language_models_write_text() {
 }
 
 #[test]
+fn wegen2_files_are_told_by_their_metadata() {
+    let files = Files::new("wegen2");
+    let format = |f: &str| Some(json!({ "wegen2": f }));
+    let converted = files.with_metadata("converted", &[], format(diffusion::wegen2::FORMAT));
+    assert!(wegen2_file(&converted.path));
+    assert!(!wegen2_file(&files.with_metadata("other", &[], format("other")).path));
+    assert!(!wegen2_file(&files.file("plain", &[]).path));
+    // the normal loader points at the extension rather than listing the families
+    let e = check_dit(&converted).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("WeGen2 extension"), "{e}");
+}
+
+#[test]
 fn beers_is_told_by_its_shards_together() {
     let files = Files::new("beers");
     let first = files.file("model-00001-of-00002", &[

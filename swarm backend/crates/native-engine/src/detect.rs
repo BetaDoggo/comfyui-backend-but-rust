@@ -189,6 +189,12 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         }
         return Ok(Family::H3);
     }
+    if wegen2_file(&file.path) {
+        return Err(unsupported(format!(
+            "{}: WeGen2 runs only through its own node, WeGen2ImageGenerate. In SwarmUI, install the WeGen2 extension (swarm backend/wegen2-extension), which sends it for this model",
+            file.name
+        )));
+    }
     if beers_file(&file.path) {
         return Err(unsupported(format!(
             "{}: Beers-CPT runs only through its own node, BeersImageGenerate. In SwarmUI, install the Beers extension (swarm backend/beers-extension), which sends it for this model",
@@ -284,6 +290,11 @@ pub(crate) fn has_h3_audio_encoder(file: &ModelFile) -> bool {
 /// Whether `path` is a converted Nemotron-Labs-Image file, from its header alone.
 pub(crate) fn nemotron_file(path: &std::path::Path) -> bool {
     diffusion::st::SafeTensors::open(path).is_ok_and(|s| s.metadata.get("nemotron_image").is_some_and(|f| f == diffusion::nemotron::FORMAT))
+}
+
+/// Whether `path` is a converted WeGen2 file, from its header alone.
+pub(crate) fn wegen2_file(path: &std::path::Path) -> bool {
+    diffusion::st::SafeTensors::open(path).is_ok_and(|s| s.metadata.get("wegen2").is_some_and(|f| f == diffusion::wegen2::FORMAT))
 }
 
 /// Whether `path` is either shard of Beers-CPT, from the headers of it and the shards beside it.

@@ -150,6 +150,8 @@ pub const H3_IMAGE: Defaults = Defaults {
 pub const NEMOTRON: &str = "diffusion_models/Nemotron-Labs-Image-30B-A3B-nvfp4.safetensors";
 /// The release's folder, its two shards read in place.
 pub const BEERS: &str = "Stable-diffusion/Beers-CPT";
+/// WeGen2 in the file tools/wegen2_convert.py writes: the model, its tokenizer and its pixel patchify in one.
+pub const WEGEN2: &str = "diffusion_models/WeGen2-nvfp4.safetensors";
 
 pub const QWEN_IMAGE_VAE: &str = "VAE/qwen_image_vae.safetensors";
 pub const FLUX2_VAE: &str = "VAE/flux2-vae.safetensors";

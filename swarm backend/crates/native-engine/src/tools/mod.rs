@@ -4,5 +4,6 @@ pub(crate) mod background;
 pub(crate) mod beers;
 pub(crate) mod nemotron;
 pub(crate) mod text;
+pub(crate) mod wegen2;
 pub(crate) mod to_3d;
 pub(crate) mod vsr;

@@ -614,3 +614,22 @@ one picture, its alpha dropped. The engine resizes them itself, as the model's i
 sends them at their own size. An empty `negative` is the model's unconditional branch, with no prompt at all. The engine
 refuses LoRAs, sizes off the 32-pixel grid, a CFG or image CFG below 1, and files that aren't a shard of Beers-CPT.
 There is no sampler, scheduler, VAE or text encoder to send.
+
+## 19. WeGen2 (through the WeGen2 extension)
+
+WeGen2 holds its model, tokenizer and pixel patchify in one file and draws in pixels with its own sampler. ComfyUI has
+no node for it and SwarmUI no graph, so the server offers its own nodes, and the
+[WeGen2 extension](../wegen2-extension/README.md) sends them in place of SwarmUI's whole workflow when a WeGen2 model is
+selected. They need the file `tools/wegen2_convert.py` writes, in `diffusion_models/` or `Stable-Diffusion/`.
+
+| Node | Inputs | Engine |
+|---|---|---|
+| `WeGen2ImageGenerate` | `unet_name` (`diffusion_models/` or `Stable-Diffusion/`), `prompt`, `width`, `height` (multiples of 32), `seed`, `batch_size`, `steps` (schedule points: the extension sends Steps + 1), `cfg` (CFG Scale), `image_cfg` (WeGen2 Image CFG), and the Autogrow `images.image_1` to `images.image_8`, one `LoadImage` per Prompt Image | `WegenImageRequest` to `Engine::wegen2_image`, which returns the images as an RGB `IMAGE` for `SaveImage` |
+| `WeGen2ImageLoad` (output node) | `unet_name` | `Engine::wegen2_load`: loads the model without generating, for SwarmUI's model preload |
+
+Image `i` of a batch takes seed `seed + i`. With any pictures the request is an edit or composition, and each frame of
+each `IMAGE` is one picture, in order, composited on white where it has alpha. The engine resizes them itself, as the
+model's code does, so the extension sends them at their own size. The unconditional branch is the pictures without the
+prompt, so there is no negative prompt; the extension refuses one. The engine refuses LoRAs, sizes off the 32-pixel
+grid, a CFG or image CFG below 1, an image CFG above 1 without pictures or text guidance, and files that aren't a
+converted WeGen2. There is no sampler, scheduler, VAE or text encoder to send.

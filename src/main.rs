@@ -85,7 +85,8 @@ struct Args {
     attn_variant: i32,
     /// Attention for the DiT blocks: "int8" (SageAttention-style INT8 attention from comfy-kitchen,
     /// fastest) or "flash" (bf16 FlashAttention-2, matches ComfyUI's default numerics most closely).
-    /// Default int8 for every model; on Ming-Image, for the blocks its checkpoint marks for it
+    /// Default int8 for every model but WeGen2, which takes flash; on Ming-Image, for the blocks its checkpoint marks for
+    /// it
     #[arg(long)]
     attention: Option<String>,
     /// Int8 attention on every block of a checkpoint that marks which blocks take it (Ming-Image): the blocks it leaves
@@ -209,7 +210,8 @@ struct Args {
     #[arg(long)]
     no_quant: bool,
     /// Faster paths whose images aren't byte-identical to the default: Anima's int8 cross-attention skips the prompt's
-    /// zero padding (exact in the math), and MOSS Image's int8 blocks use a fast SiTU activation
+    /// zero padding (exact in the math), MOSS Image's int8 blocks use a fast SiTU activation, and WeGen2's attention and
+    /// shared experts are quantized to int8
     #[arg(long)]
     lossy: bool,
     /// Run MiniMax H3 (text to video with audio); --dit and --te then default to its files
@@ -227,7 +229,13 @@ struct Args {
     /// for an edit), --shift (3, or 6 for an edit), --image-cfg, --kappa, --count, --batch and --image
     #[arg(long, group = "mode")]
     beers: bool,
-    /// Beers: an edit's guidance by its pictures (default 1.25; 1 skips the unconditional branch)
+    /// Run WeGen2 (text to image in pixels; with --image, an edit or a composition of the pictures, in order); --dit then
+    /// defaults to its converted file. Takes --prompt, --prompt-file, --seed, --width, --height (multiples of 32), --steps
+    /// (50 schedule points), --cfg (text guidance, 4), --image-cfg (an edit's image guidance, 1), --count and --image
+    #[arg(long, group = "mode")]
+    wegen2: bool,
+    /// Beers: an edit's guidance by its pictures (default 1.25; 1 skips the unconditional branch). WeGen2: its image
+    /// guidance (default 1, off)
     #[arg(long)]
     image_cfg: Option<f32>,
     /// Beers: the two-end-dense schedule's kappa (default 0.35)
@@ -1211,6 +1219,70 @@ fn run_beers(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     Ok(())
 }
 
+fn run_wegen2(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+    use diffusion::wegen2;
+    // what this model has no use for is refused rather than dropped
+    let unused = [
+        (!args.lora.is_empty(), "--lora"),
+        (!args.negative.is_empty(), "--negative (the unconditional branch is the prompt's pictures without its text)"),
+        (!args.ref_image.is_empty() || args.init_image.is_some(), "--ref-image / --init-image (give pictures with --image)"),
+        (args.style_image.is_some() || args.snapref.is_some(), "--style-image / --snapref"),
+        (args.te.is_some() || args.vae.is_some(), "--te / --vae (the model holds its own)"),
+        (args.sampler.is_some(), "--sampler (the model samples with its own Euler)"),
+        (args.shift.is_some() || args.kappa.is_some(), "--shift / --kappa (the model's schedule shifts by the picture's size)"),
+        (args.ref_noise.is_some() || args.dump.is_some() || args.beers_ref.is_some(), "--ref-noise / --dump / --beers-ref (see WEGEN2_DUMP)"),
+        (!args.steer.is_empty() || args.concept.is_some(), "--steer / --concept"),
+    ];
+    if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
+        bail!("WeGen2 doesn't take {flag}");
+    }
+    let pictures = args.image.iter().map(|p| {
+        let img = read_png(p)?;
+        let rgb: Vec<u8> = img.rgb.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
+        wegen2::Picture::reference(&rgb, img.width, img.height, wegen2::REFERENCE_PIXELS)
+    }).collect::<Result<Vec<_>>>()?;
+    let mut gen = pipeline::Generator::new(&load)?;
+    gen.ensure_wegen2(&args.model(&args.dit, families::WEGEN2))?;
+    let prompts = args.prompts()?;
+    let n_jobs = prompts.len() * args.count;
+    let t_start = Instant::now();
+    for (p, prompt) in prompts.iter().enumerate() {
+        for (first, k) in args.batches() {
+            let req = pipeline::WegenRequest {
+                prompt: prompt.clone(),
+                width: args.width,
+                height: args.height,
+                seed: args.seed + first as u64,
+                images: k,
+                steps: args.steps.unwrap_or(wegen2::STEPS),
+                text_guidance: args.cfg.map_or(wegen2::TEXT_GUIDANCE, |c| c as f32),
+                image_guidance: args.image_cfg.unwrap_or(wegen2::IMAGE_GUIDANCE),
+                rescale: None,
+                pictures: pictures.clone(),
+                // flash unless int8 is asked for by name
+                int8_attention: args.attention.is_some() && args.int8_attention()?,
+            };
+            let t0 = Instant::now();
+            let mut last = Instant::now();
+            let images = gen.generate_wegen2(&req, |done, of| {
+                if last.elapsed().as_secs_f64() >= 5.0 || done == of {
+                    eprintln!("  step {done} / {of}, {:.1}s", t0.elapsed().as_secs_f64());
+                    last = Instant::now();
+                }
+                true
+            })?;
+            for (j, rgb) in images.iter().enumerate() {
+                let img_i = p * args.count + first + j;
+                let path = out_path(&args.out, img_i, n_jobs);
+                std::fs::write(&path, pipeline::encode_png(args.width, args.height, rgb)?).with_context(|| format!("writing {}", path.display()))?;
+                eprintln!("[{img_i}] saved {} (seed {}) after {:.1}s", path.display(), req.seed + j as u64, t0.elapsed().as_secs_f64());
+            }
+        }
+    }
+    eprintln!("total {:.1}s", t_start.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::textgen::{Role, Sampling, EXPAND};
     // what writing text has no use for is refused rather than dropped
@@ -1800,6 +1872,9 @@ fn main() -> Result<()> {
     }
     if args.beers {
         return run_beers(&args, load);
+    }
+    if args.wegen2 {
+        return run_wegen2(&args, load);
     }
     if args.anima {
         return run_anima(&args, load);

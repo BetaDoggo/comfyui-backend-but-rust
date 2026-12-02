@@ -15,6 +15,7 @@ mod ming;
 mod moss;
 mod nemotron;
 mod beers;
+mod wegen2;
 mod qwen21;
 mod relayvsr;
 mod sd;
@@ -29,6 +30,7 @@ pub use ming::MingRequest;
 pub use moss::{moss_tokens, MossRequest};
 pub use nemotron::NemotronRequest;
 pub use beers::{BeersRequest, Probe as BeersProbe};
+pub use wegen2::WegenRequest;
 pub use qwen21::Qwen21Request;
 pub use relayvsr::{Frames as RelayVsrFrames, RelayVsrRequest};
 pub use sd::{is_sd, SdRequest, SizeCond};
@@ -71,7 +73,8 @@ pub struct LoadOptions {
     /// Int8 attention on every block of a checkpoint that marks which blocks take it (Ming-Image), not only on those.
     pub override_attention: bool,
     /// Faster paths whose images aren't byte-identical to the default ones (`--lossy`): Anima's int8 cross-attention
-    /// skips the prompt's zero padding, and MOSS Image's int8 blocks take a fast SiTU activation.
+    /// skips the prompt's zero padding, MOSS Image's int8 blocks take a fast SiTU activation, and WeGen2's attention and
+    /// shared experts are int8.
     pub lossy: bool,
     /// `Some(headroom MB)`: ComfyUI's DynamicVRAM memory management ([`crate::comfy_memory`]), the default, keeping
     /// that much VRAM free (ComfyUI's `--reserve-vram`, 256 MB by default). `slots` is then its cast buffer count, and
@@ -720,6 +723,7 @@ enum Kind {
     SenseNova,
     Nemotron,
     Beers,
+    Wegen,
 }
 
 impl Kind {
@@ -758,6 +762,7 @@ enum Family {
     SenseNova(sensenova::SenseNova),
     Nemotron(nemotron::Nemotron),
     Beers(beers::Beers),
+    Wegen(wegen2::Wegen),
 }
 
 impl Family {
@@ -773,6 +778,7 @@ impl Family {
             Kind::SenseNova => Family::SenseNova(Default::default()),
             Kind::Nemotron => Family::Nemotron(Default::default()),
             Kind::Beers => Family::Beers(Default::default()),
+            Kind::Wegen => Family::Wegen(Default::default()),
         }
     }
 
@@ -789,6 +795,7 @@ impl Family {
             Family::SenseNova(_) => Kind::SenseNova,
             Family::Nemotron(_) => Kind::Nemotron,
             Family::Beers(_) => Kind::Beers,
+            Family::Wegen(_) => Kind::Wegen,
         })
     }
 
@@ -805,6 +812,7 @@ impl Family {
             Family::SenseNova(f) => f,
             Family::Nemotron(f) => f,
             Family::Beers(f) => f,
+            Family::Wegen(f) => f,
         })
     }
 }

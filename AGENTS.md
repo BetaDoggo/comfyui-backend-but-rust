@@ -44,6 +44,7 @@ models folder instead of downloading checkpoints.
 | `swarm backend/relayvsr-extension` | RelayVSR stage: SwarmUI extension that adds video upscaling |
 | `swarm backend/nemotron-extension` | Nemotron-Labs-Image: SwarmUI extension that replaces the workflow for that model |
 | `swarm backend/beers-extension` | Beers-CPT: SwarmUI extension that replaces the workflow for that model |
+| `swarm backend/wegen2-extension` | WeGen2: SwarmUI extension that replaces the workflow for that model |
 | `swarm backend/longvideo-extension` | Long Video tab: SwarmUI extension that makes a video in sections with MiniMax H3 |
 | `swarm backend/promptexpand-extension` | Expand Prompt button and Text Chat tab: SwarmUI extension that uses the engine's text generation |
 | `swarm backend/docs/` | Server documentation: input mapping, compatibility, adding models |
@@ -121,8 +122,9 @@ and [Testing](docs/TESTING.md#which-comfyui-each-script-uses) says which ComfyUI
 * JSON websocket frames must begin with the exact bytes `{"type":`.
 * On Windows, pages read through a mapping stay in the working set. Don't evict tensors that are re-read every step,
   because each page then costs a soft fault.
-* Attention defaults to `int8` for every model, H3 included. Flash is only an explicit choice. The one exception is
-  Ming-Image, which follows its checkpoint's per-block marks unless `--override-attention` is given.
+* Attention defaults to `int8` for every model, H3 included. Flash is only an explicit choice. The exceptions are
+  Ming-Image, which follows its checkpoint's per-block marks unless `--override-attention` is given, and WeGen2, which
+  takes flash unless `--attention int8` is given, because its edits amplify int8's rounding.
 
 ## Testing against SwarmUI
 
@@ -159,6 +161,7 @@ dotnet src/bin/live_release/SwarmUI.dll --data_dir <tmp> --settings_file <tmp>/S
 | [RelayVSR extension](swarm%20backend/relayvsr-extension/README.md) | The RelayVSR stage | The stage or its nodes change |
 | [Nemotron extension](swarm%20backend/nemotron-extension/README.md) | Nemotron-Labs-Image in SwarmUI | The extension or its nodes change |
 | [Beers extension](swarm%20backend/beers-extension/README.md) | Beers-CPT in SwarmUI | The extension or its nodes change |
+| [WeGen2 extension](swarm%20backend/wegen2-extension/README.md) | WeGen2 in SwarmUI | The extension or its nodes change |
 | [Long Video extension](swarm%20backend/longvideo-extension/README.md) | The Long Video tab | The tab or its API calls change |
 | [Expand Prompt extension](swarm%20backend/promptexpand-extension/README.md) | The Expand Prompt button and Text Chat tab | The button, the tab or their API calls change |
 | [assets/README.md](assets/README.md) | Tokenizer provenance and licenses | A tokenizer is added |

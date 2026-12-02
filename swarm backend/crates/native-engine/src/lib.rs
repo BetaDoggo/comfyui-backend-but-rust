@@ -733,6 +733,14 @@ impl Engine for NativeEngine {
         self.load_nemotron(model)
     }
 
+    fn beers_image(&self, req: &BeersImageRequest, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        self.generate_beers(req, progress)
+    }
+
+    fn beers_load(&self, model: &ModelFile) -> EngineResult<()> {
+        self.load_beers(model)
+    }
+
     fn image_to_3d(&self, req: &ImageTo3DRequest, progress: &mut dyn ProgressSink) -> EngineResult<Vec<u8>> {
         self.run_pixal3d(req, progress)
     }

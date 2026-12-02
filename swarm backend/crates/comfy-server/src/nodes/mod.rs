@@ -22,6 +22,7 @@ mod segment;
 mod snapref;
 mod broke_style_ref;
 mod three_d;
+mod beers;
 mod nemotron;
 mod nvidia_vsr;
 mod video;
@@ -158,6 +159,7 @@ impl NodeRegistry {
         custom_sampling::register(&mut r, env);
         three_d::register(&mut r, env);
         nemotron::register(&mut r, env);
+        beers::register(&mut r, env);
         snapref::register(&mut r, env);
         broke_style_ref::register(&mut r, env);
         seedvr::register(&mut r, env);

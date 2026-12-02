@@ -14,6 +14,7 @@ mod krea;
 mod ming;
 mod moss;
 mod nemotron;
+mod beers;
 mod qwen21;
 mod relayvsr;
 mod sd;
@@ -27,6 +28,7 @@ pub use krea::{KreaEntry, KreaRequest};
 pub use ming::MingRequest;
 pub use moss::{moss_tokens, MossRequest};
 pub use nemotron::NemotronRequest;
+pub use beers::{BeersRequest, Probe as BeersProbe};
 pub use qwen21::Qwen21Request;
 pub use relayvsr::{Frames as RelayVsrFrames, RelayVsrRequest};
 pub use sd::{is_sd, SdRequest, SizeCond};
@@ -717,6 +719,7 @@ enum Kind {
     Sd,
     SenseNova,
     Nemotron,
+    Beers,
 }
 
 impl Kind {
@@ -754,6 +757,7 @@ enum Family {
     Sd(sd::Sd),
     SenseNova(sensenova::SenseNova),
     Nemotron(nemotron::Nemotron),
+    Beers(beers::Beers),
 }
 
 impl Family {
@@ -768,6 +772,7 @@ impl Family {
             Kind::Sd => Family::Sd(Default::default()),
             Kind::SenseNova => Family::SenseNova(Default::default()),
             Kind::Nemotron => Family::Nemotron(Default::default()),
+            Kind::Beers => Family::Beers(Default::default()),
         }
     }
 
@@ -783,6 +788,7 @@ impl Family {
             Family::Sd(_) => Kind::Sd,
             Family::SenseNova(_) => Kind::SenseNova,
             Family::Nemotron(_) => Kind::Nemotron,
+            Family::Beers(_) => Kind::Beers,
         })
     }
 
@@ -798,6 +804,7 @@ impl Family {
             Family::Sd(f) => f,
             Family::SenseNova(f) => f,
             Family::Nemotron(f) => f,
+            Family::Beers(f) => f,
         })
     }
 }

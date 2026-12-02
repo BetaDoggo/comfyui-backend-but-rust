@@ -98,6 +98,7 @@ the baked weights match ComfyUI's bit for bit. Sampling then runs the normal int
 | RelayVSR | `src/relayvsr.rs`, int8 ConvRot Wan 2.2 TI2V 5B over keyframes | none: a fixed prompt stored in the checkpoint | The Flash decoder, fp16, which also reads the low-quality frames, `src/relayvsr.rs` |
 | TripoSplat / Idol | `src/triposplat.rs`, fp16 | DINOv3 ViT-H, `src/dino3.rs`, and the Flux 2 VAE's encoder | Octree gaussian decoder, `src/triposplat.rs` |
 | Nemotron-Labs-Image | `src/nemotron.rs`, a Nemotron-H language model (Mamba-2, attention, MoE) writing visual tokens: bf16 dense weights, nvfp4 experts | its own tokenizer, in the same file | the L24-SQ ViT token decoder, f32, in the same file |
+| Beers-CPT | `src/beers.rs`, Qwen3-VL 4B with three diffusion heads, int8 ConvRot from the bf16 release at load | the same language model, with the same tokenizer as Krea 2's | none: it draws 16x16 pixel patches; its vision tower reads them back each step |
 | SD 1.x and SDXL | `src/unet.rs`, fp16, transformer linears int8 by default | CLIP-L, and OpenCLIP bigG on SDXL, `src/clip.rs` | The 4-channel KL VAE, `src/sdvae.rs` |
 
 Each model is written directly against its checkpoint, with no general layer or graph abstraction. That is what allows
@@ -121,7 +122,7 @@ The server's native engine turns SwarmUI's requests into the generator's.
 [`detect.rs`](../swarm%20backend/crates/native-engine/src/detect.rs) tells what a file is from its header, shared files read
 the prompts, the model's patches and the sampling, and each family has a file in
 [`families/`](../swarm%20backend/crates/native-engine/src/families/mod.rs) that refuses what its pipeline can't honour. RTX
-Video Super Resolution, 3D, Nemotron-Labs-Image and background removal are in
+Video Super Resolution, 3D, Nemotron-Labs-Image, Beers-CPT and background removal are in
 [`tools/`](../swarm%20backend/crates/native-engine/src/tools/mod.rs).
 
 ## Why it is faster than ComfyUI
@@ -331,6 +332,28 @@ weights (about 4.8 GB) and the decoder (1.2 GB) holds a cache of whole experts, 
 Routing has to reach the host to fill that cache, so each MoE layer waits for its router's choice. The images of one
 prompt run together: the prompt is read once and its state copied to each, and then every step reads the weights once
 for all of them.
+
+### Beers-CPT
+
+[`src/beers.rs`](../src/beers.rs) follows ernie-research's `modeling_cheers_v2.py`. The model draws in pixels: its state
+is one 768-value row per 16x16 patch. Each step the Qwen3-VL vision tower reads the noisy picture, its merged tokens take
+the place of the picture's image tokens in the language model, and three heads turn the language model's states back
+into patches. The low head (4 blocks of width 2560) works on the merged 2x2 tokens; its output is split back to patches
+and mixed with the vision tower's patch embedding by the HiGate, then the high head (6 blocks of width 1024) and a post
+head (3 blocks of width 768) predict the clean picture. The heads prepend a time token, turn half of each head's
+dimensions by a 2D RoPE, and norm q and k. The sampler is the model's own Euler on that prediction, over its
+two-end-dense schedule.
+
+The language model is causal, except that the rows of each picture see each other. Everything before the generated
+picture (the chat turn, and an edit's pictures with the time token at t = 0) doesn't change between steps, so its keys
+and values are computed once per prompt and cached, as the model's own `_gen_step_forward` does, and each step runs only
+the generated picture's time row and image tokens. The text rows of that prefix go through the small f32-accumulating
+attention kernel, and each picture's run through flash attention. The heads' head dims of 80 and 48 are padded to 128
+and 64 for the int8 attention kernel. [`csrc/beers.cu`](../csrc/beers.cu) holds the heads' q/k/v split with norm and
+RoPE, the 2x2 unmerge, and the HiGate's mix, rounding as the model's bf16 code does.
+
+Every matrix of the vision tower, language model and heads is quantized to int8 ConvRot as the bf16 shards load, one
+weight set of all their blocks in execution order, so the memory manager streams them as it does any family.
 
 ### MiniMax H3
 

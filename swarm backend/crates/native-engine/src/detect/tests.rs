@@ -404,6 +404,24 @@ fn only_whole_language_models_write_text() {
 }
 
 #[test]
+fn beers_is_told_by_its_shards_together() {
+    let files = Files::new("beers");
+    let first = files.file("model-00001-of-00002", &[
+        ("cheers_hi_gate.gate_fc1.weight", "BF16", &[0]),
+        ("diffusion_head_high_post.layers.0.attn.qkv_proj.weight", "BF16", &[0]),
+    ]);
+    // the first shard alone is nothing: its sibling holds the time token
+    assert!(!beers_file(&first.path));
+    let second = files.file("model-00002-of-00002", &[("time_token.fc1.weight", "BF16", &[0])]);
+    assert!(beers_file(&first.path));
+    assert!(beers_file(&second.path));
+    // the normal loader points at the extension rather than listing the families
+    let e = check_dit(&second).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("Beers extension"), "{e}");
+    assert!(!beers_file(&files.file("other-00001-of-00001", &[("time_token.fc1.weight", "BF16", &[0])]).path));
+}
+
+#[test]
 fn nemotron_files_are_told_by_their_metadata() {
     let files = Files::new("nemotron");
     let format = |f: &str| Some(json!({ "nemotron_image": f }));

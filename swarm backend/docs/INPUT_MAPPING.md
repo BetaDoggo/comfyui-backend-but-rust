@@ -595,3 +595,22 @@ Read from SwarmUI's workflow code, not captured from a live SwarmUI.
 
 **Engine-side work:** the empty latent is `Image16Ch`'s zeros, which become `LatentFormat::MingImage` as they are sampled:
 the scale isn't the Wan 2.1 latent's, so other models' latents and VAEs are refused with it.
+
+## 18. Beers-CPT (through the Beers extension)
+
+Beers-CPT holds a Qwen3-VL 4B language model, its vision tower and the diffusion heads in one checkpoint, and draws in
+pixels with its own sampler. ComfyUI has no node for it and SwarmUI no graph, so the server offers its own nodes, and the
+[Beers extension](../beers-extension/README.md) sends them in place of SwarmUI's whole workflow when a Beers-CPT model
+is selected. They need the release's folder in `Stable-Diffusion/`, both shards beside each other; either shard names the
+model.
+
+| Node | Inputs | Engine |
+|---|---|---|
+| `BeersImageGenerate` | `ckpt_name` (`Stable-Diffusion/`), `prompt`, `negative`, `width`, `height` (multiples of 32), `seed`, `batch_size`, `steps` (Steps), `cfg` (CFG Scale), `image_cfg` (Beers Image CFG), `shift` (Sigma Shift, else 3, or 6 with pictures), `kappa` (Beers Kappa), and the Autogrow `images.image_1` to `images.image_8`, one `LoadImage` per Prompt Image | `BeersImageRequest` to `Engine::beers_image`, which returns the images as an RGB `IMAGE` for `SaveImage` |
+| `BeersImageLoad` (output node) | `ckpt_name` | `Engine::beers_load`: loads the model without generating, for SwarmUI's model preload |
+
+Image `i` of a batch takes seed `seed + i`. With any pictures the request is an edit, and each frame of each `IMAGE` is
+one picture, its alpha dropped. The engine resizes them itself, as the model's image processor does, so the extension
+sends them at their own size. An empty `negative` is the model's unconditional branch, with no prompt at all. The engine
+refuses LoRAs, sizes off the 32-pixel grid, a CFG or image CFG below 1, and files that aren't a shard of Beers-CPT.
+There is no sampler, scheduler, VAE or text encoder to send.

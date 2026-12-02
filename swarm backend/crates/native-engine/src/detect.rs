@@ -189,6 +189,12 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         }
         return Ok(Family::H3);
     }
+    if beers_file(&file.path) {
+        return Err(unsupported(format!(
+            "{}: Beers-CPT runs only through its own node, BeersImageGenerate. In SwarmUI, install the Beers extension (swarm backend/beers-extension), which sends it for this model",
+            file.name
+        )));
+    }
     // The keys SwarmUI's `isKrea2` tests.
     if ["txtfusion.projector.weight", "blocks.0.attn.gate.weight", "blocks.0.mod.lin"].iter().any(|k| h.get(k).is_none()) {
         return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image, SenseNova U1.6, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image models", file.name)));
@@ -278,6 +284,11 @@ pub(crate) fn has_h3_audio_encoder(file: &ModelFile) -> bool {
 /// Whether `path` is a converted Nemotron-Labs-Image file, from its header alone.
 pub(crate) fn nemotron_file(path: &std::path::Path) -> bool {
     diffusion::st::SafeTensors::open(path).is_ok_and(|s| s.metadata.get("nemotron_image").is_some_and(|f| f == diffusion::nemotron::FORMAT))
+}
+
+/// Whether `path` is either shard of Beers-CPT, from the headers of it and the shards beside it.
+pub(crate) fn beers_file(path: &std::path::Path) -> bool {
+    diffusion::st::SafeTensors::open_shards(path).is_ok_and(|s| diffusion::beers::is_beers(|k| s.has(k)))
 }
 
 /// True for the Qwen3-VL 4B and 8B and the Qwen3.5 9B text encoders, which are whole language models.

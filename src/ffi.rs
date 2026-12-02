@@ -145,6 +145,12 @@ extern "C" {
     /// ([l][64][(cos, sin)]). In place, bf16 or f32.
     pub fn gpu_sn_qk(dtype: i32, buf: PM, row_stride: i64, q_off: i32, k_off: i32, hq: i32, hk: i32, qn: P, qn_hw: P, kn: P, kn_hw: P,
         eps: f32, rope: P, l: i32, s: PM) -> i32;
+    /// Beers-CPT's q, k and v (csrc/beers.cu): per-head RMS norms, a split-half RoPE over the first `rot` values of
+    /// each `period`-row sequence's rows from `first` on, heads zero-padded to `dp`.
+    pub fn gpu_beers_qk(buf: P, row_stride: i64, hq: i32, hk: i32, d: i32, qw: P, kw: P, eps: f32, rope: P, rot: i32, first: i32, period: i32,
+        eager: i32, q_out: PM, k_out: PM, v_out: PM, dp: i32, l: i32, s: PM) -> i32;
+    pub fn gpu_beers_unmerge(inp: P, out: PM, b: i32, hc: i32, wc: i32, c: i32, s: PM) -> i32;
+    pub fn gpu_beers_gate(low: P, hi: P, gate: P, gate_stride: i32, w1: P, b1: P, w2: P, b2: P, eps: f32, out: PM, rows: i32, k: i32, s: PM) -> i32;
     pub fn gpu_sn_gelu_rope2d(x: PM, gh: i32, gw: i32, c: i32, freqs: P, s: PM) -> i32;
     pub fn gpu_sn_space_to_depth2(x: P, out: PM, h: i32, w: i32, c: i32, s: PM) -> i32;
     pub fn gpu_sn_pixel_shuffle(inp: P, out: PM, h: i32, w: i32, c: i32, r: i32, s: PM) -> i32;

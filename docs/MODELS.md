@@ -22,6 +22,7 @@ PCIe 5.0 and 64 GB of RAM. The files each family reads are listed in the [README
 | RelayVSR | A video upscaled x2 or x4 (the RelayVSR extension's stage); works in SwarmUI, compared with ComfyUI through the CLI | `euler`, `simple`, 1 step, CFG 1 | int8 ConvRot keyframe models, fp32 Flash decoders |
 | RTX Video Super Resolution | A picture or video upscaled up to x4, or deblurred, by NVIDIA's VFX SDK; works in SwarmUI, byte-identical to ComfyUI's node | none: no sampling | NVIDIA's `nvngx_vsr.dll` from `nvidia-vfx` 0.2.0.0, with its runtime |
 | Nemotron-Labs-Image | Images, as visual tokens from a language model | none: token temperature 0.9 | the file `tools/nemotron_image_convert.py` writes (`nvfp4-v1`) only |
+| Beers-CPT | Images in pixels, and edits; not worth using | its own Euler on a two-end-dense schedule, 75 steps, CFG 4 (6, and image CFG 1.25, for edits) | the bf16 release, quantized to int8 ConvRot at load |
 
 ## Support matrix
 
@@ -52,7 +53,7 @@ shows, and never drops the setting. **Not tested** means the code accepts it but
 | VAE tiling, Seamless Tileable | Refused | Refused | Refused | Refused | Refused | Only the 256 / 64 tile | - |
 | Background removal | - | - | - | - | - | - | Yes (BiRefNet) |
 
-HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Idol, SeedVR2, RelayVSR, RTX Video Super Resolution and Nemotron-Labs-Image aren't in this matrix; their own sections below say what they
+HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Idol, SeedVR2, RelayVSR, RTX Video Super Resolution, Nemotron-Labs-Image and Beers-CPT aren't in this matrix; their own sections below say what they
 take. ControlNet, regions, IP-Adapter, style models, GLIGEN, LoRA hooks and embeddings are refused on every family. Anima
 takes both `(word:1.2)` and `<weight>`; Qwen Image 2.1's encoder reads `(word:1.2)` as plain text. SD 1.x and SDXL take
 `(word:1.2)` in a plain prompt and `<weight>` through SwarmUI's text node, which reads parentheses literally, as
@@ -1444,6 +1445,43 @@ been compared with the reference code; its images are clean.
 Refused: LoRAs, reference and init images, other text encoders or VAEs, samplers, `--steer`, batches above 8, sizes that
 aren't multiples of 16, and any file but the converter's. Not tested: sizes other than 1024x1024, temperature 0, and
 batches above 2.
+
+## Beers-CPT
+
+[ernie-research/Beers-CPT](https://huggingface.co/ernie-research/Beers-CPT) works in SwarmUI, per the maintainer, but isn't worth using: its pictures are weak, and 1024x1024 edits can come out wrong. It
+runs from the CLI (`--beers`) and through the server's `BeersImageGenerate` node, which the
+[Beers extension](../swarm%20backend/beers-extension/README.md) sends from SwarmUI. ComfyUI has no port, so this one follows
+the model's own `modeling_cheers_v2.py`. [Technical overview](TECHNICAL_OVERVIEW.md#beers-cpt) has the design.
+
+One checkpoint holds a Qwen3-VL 4B language model, its vision tower and three diffusion heads, and draws in pixels. The
+release's two bf16 shards are read in place from their folder and quantized to int8 ConvRot as they load (6 s). Text to
+image is the model's chat turn with a fixed instruction, "Generate an image based on the following description: ", where
+the model's code picks one of its training prefixes at random. An edit puts the pictures before the text, each resized as
+the model's image processor does under the transformers 4.57 its requirements pin: that version ignores the
+processor config's sizes and keeps a picture between 3136 and 1003520 pixels, so a 1024x1024 picture goes in at 992x992.
+
+Against the model's own code (`tools/beers_ref.py`, bf16): token ids, positions, the schedule and the edit pictures' pixels
+match exactly. The rest is as far off as int8 rounding: `beers_ref.py --fake-int8` simulates the engine's int8 matrices in
+the model's own code, and lands about as far from bf16 as the engine does.
+
+| 8 steps, 512x512 | Engine against bf16 | Simulated int8 against bf16 |
+|---|---|---|
+| Vision tower, first step | 3.7% | 3.8% |
+| Language model, first step | 11.2% | 12.8% |
+| Clean prediction, first step | 3.5% | 5.2% |
+| Picture | 25.1 dB | 26.3 dB |
+| Edit picture (CFG 6) | 13.0 dB | 15.9 dB |
+
+At 1024x1024 the first step of an edit is 14.6% off in the language model (simulated int8 12.9%), but the 75-step edit
+tried here came out as a black-and-white woodcut, where the model's own code made a clean picture. Whether int8 rounding
+grown over 75 steps at CFG 6 does that wasn't settled. Edits at 512x512 and text to image at 1024x1024 looked as they should.
+
+Measured on an RTX 5070, 1024x1024, warm, 75 steps: text to image 17.8 s (two evaluations a step), an edit 26 to 28 s
+(three). Load and quantization take about 7 s.
+
+Refused: LoRAs, other text encoders, VAEs and samplers, sizes that aren't multiples of 32, a CFG or image CFG below 1,
+and pictures more than 200 times as long as they are wide. Not tested: 2048x2048 (the model card's default size),
+batches above 1, and edits with more than one picture.
 
 ## Text generation
 

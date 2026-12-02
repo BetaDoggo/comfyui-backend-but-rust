@@ -587,6 +587,35 @@ pub struct NemotronImageRequest {
     pub temperature: f64,
 }
 
+/// `BeersImageGenerate`: Beers-CPT's text to image, or with pictures an edit of them. One checkpoint holds the language
+/// model, its vision tower and the diffusion heads, and draws in pixels with its own sampler: there is no VAE, text
+/// encoder, sampler or scheduler to choose.
+#[derive(Clone, Debug)]
+pub struct BeersImageRequest {
+    /// `checkpoints`: either shard of the release's folder; the other is read from beside it.
+    pub model: ModelFile,
+    pub prompt: String,
+    /// Empty: the model's unconditional branch, which has no prompt at all.
+    pub negative: String,
+    /// Edit these pictures (RGB or RGBA, any size: the model resizes them itself); none is text to image.
+    pub pictures: Vec<ImageBatch>,
+    /// Multiples of 32.
+    pub width: u32,
+    pub height: u32,
+    /// The first image's seed; image `i` takes `seed + i`.
+    pub seed: u64,
+    pub batch_size: u32,
+    pub steps: u32,
+    /// Text guidance; 1 turns it off.
+    pub cfg: f64,
+    /// An edit's guidance by its pictures; 1 drops the branch without them.
+    pub image_cfg: f64,
+    /// The schedule's shift.
+    pub shift: f64,
+    /// The two-end-dense schedule's kappa.
+    pub kappa: f64,
+}
+
 /// Who wrote a turn of a [`TextGenerateRequest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatRole {

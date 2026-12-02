@@ -222,6 +222,21 @@ struct Args {
     /// --prompt-file, --seed, --width, --height (multiples of 16), --count, --batch (up to 8) and --temperature
     #[arg(long, group = "mode")]
     nemotron: bool,
+    /// Run Beers-CPT (text to image in pixels; with --image, an edit of the pictures); --dit then defaults to its folder.
+    /// Takes --prompt, --prompt-file, --negative, --seed, --width, --height (multiples of 32), --steps (75), --cfg (4, or 6
+    /// for an edit), --shift (3, or 6 for an edit), --image-cfg, --kappa, --count, --batch and --image
+    #[arg(long, group = "mode")]
+    beers: bool,
+    /// Beers: an edit's guidance by its pictures (default 1.25; 1 skips the unconditional branch)
+    #[arg(long)]
+    image_cfg: Option<f32>,
+    /// Beers: the two-end-dense schedule's kappa (default 0.35)
+    #[arg(long)]
+    kappa: Option<f64>,
+    /// Beers: compare every stage of the first step, and the image, with a dump of tools/beers_ref.py, whose settings and
+    /// noise it takes (--image gives an edit's picture)
+    #[arg(long)]
+    beers_ref: Option<PathBuf>,
     /// Softmax temperature of Nemotron-Labs-Image's image tokens (default 0.9, the model card's) or of --generate-text's
     /// (default 0.7); 0 takes the likeliest token
     #[arg(long)]
@@ -1071,6 +1086,131 @@ fn run_nemotron(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     Ok(())
 }
 
+fn run_beers(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+    use diffusion::beers;
+    // what this model has no use for is refused rather than dropped
+    let unused = [
+        (!args.lora.is_empty(), "--lora"),
+        (!args.ref_image.is_empty() || args.init_image.is_some(), "--ref-image / --init-image"),
+        (args.style_image.is_some() || args.snapref.is_some(), "--style-image / --snapref"),
+        (args.te.is_some() || args.vae.is_some(), "--te / --vae (the model holds its own)"),
+        (args.sampler.is_some(), "--sampler (the model samples with its own Euler)"),
+        (args.ref_noise.is_some() || args.dump.is_some(), "--ref-noise / --dump (see --beers-ref)"),
+        (!args.steer.is_empty() || args.concept.is_some(), "--steer / --concept"),
+    ];
+    if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
+        bail!("Beers doesn't take {flag}");
+    }
+    let pictures = args.image.iter().map(|p| {
+        let img = read_png(p)?;
+        beers::Picture::new(&img.rgb, img.width, img.height)
+    }).collect::<Result<Vec<_>>>()?;
+    let defaults = if pictures.is_empty() { beers::GENERATE } else { beers::EDIT };
+    let reference = args.beers_ref.as_ref().map(|p| diffusion::st::SafeTensors::open(p)).transpose()?;
+    // the dump's grid, steps, shift, cfg, kappa and image cfg
+    let settings = match &reference {
+        Some(r) => r.f32_vec("settings", false)?,
+        None => Vec::new(),
+    };
+    let (width, height) = match &reference {
+        Some(_) => (settings[1] as usize * beers::PATCH, settings[0] as usize * beers::PATCH),
+        None => (args.width, args.height),
+    };
+    let mut gen = pipeline::Generator::new(&load)?;
+    gen.ensure_beers(&args.model(&args.dit, families::BEERS))?;
+    let prompts = args.prompts()?;
+    let n_jobs = prompts.len() * args.count;
+    let t_start = Instant::now();
+    for (p, prompt) in prompts.iter().enumerate() {
+        for (first, k) in args.batches() {
+            let mut req = pipeline::BeersRequest {
+                prompt: prompt.clone(),
+                negative: args.negative.clone(),
+                width,
+                height,
+                seed: args.seed + first as u64,
+                images: k,
+                steps: args.steps.unwrap_or(beers::STEPS),
+                shift: args.shift.unwrap_or(defaults.shift),
+                cfg: args.cfg.map_or(defaults.cfg, |c| c as f32),
+                image_cfg: args.image_cfg.unwrap_or(beers::IMAGE_CFG),
+                kappa: args.kappa.unwrap_or(beers::KAPPA),
+                pictures: pictures.clone(),
+                noise: None,
+            };
+            if let Some(r) = &reference {
+                req.steps = settings[2] as usize;
+                req.shift = settings[3] as f64;
+                req.cfg = settings[4];
+                req.kappa = settings[5] as f64;
+                req.image_cfg = settings[6];
+                req.noise = Some(r.f32_vec("noise", false)?);
+            }
+            let stream = diffusion::cuda::Stream::new()?;
+            let mut probe = |name: &str, buf: &diffusion::cuda::DevBuf, n: usize, bf: bool| {
+                let Some(r) = &reference else { return };
+                let Ok(want) = r.f32_vec(name, false) else {
+                    eprintln!("  {name:>12}: not in the dump");
+                    return;
+                };
+                let mut raw = vec![0u8; n * if bf { 2 } else { 4 }];
+                if diffusion::cuda::device_sync().and_then(|_| buf.download(0, &mut raw, &stream)).and_then(|_| stream.sync()).is_err() {
+                    eprintln!("  {name:>12}: download failed");
+                    return;
+                }
+                let got: Vec<f32> = if bf {
+                    raw.chunks_exact(2).map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect()
+                } else {
+                    raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+                };
+                if want.len() < n {
+                    eprintln!("  {name:>12}: {} values in the dump, {n} here", want.len());
+                }
+                let (mut num, mut den, mut max) = (0f64, 0f64, 0f64);
+                for (a, b) in got.iter().zip(&want) {
+                    num += ((a - b) as f64).powi(2);
+                    den += (*b as f64).powi(2);
+                    max = max.max((a - b).abs() as f64);
+                }
+                eprintln!("  {name:>12}: relative error {:.3e}, largest difference {max:.3e}", (num / den.max(1e-30)).sqrt());
+            };
+            let t0 = Instant::now();
+            let mut last = Instant::now();
+            let images = gen.generate_beers(&req, |done, of| {
+                if last.elapsed().as_secs_f64() >= 5.0 || done == of {
+                    eprintln!("  step {done} / {of}, {:.1}s", t0.elapsed().as_secs_f64());
+                    last = Instant::now();
+                }
+                true
+            }, reference.as_ref().map(|_| &mut probe as pipeline::BeersProbe))?;
+            if let Some(r) = &reference {
+                // the dump's picture as save_image writes it
+                let want = r.f32_vec("image", false)?;
+                let (w, h) = (width, height);
+                let mut se = 0f64;
+                for y in 0..h {
+                    for x in 0..w {
+                        for c in 0..3 {
+                            let a = images[0][(y * w + x) * 3 + c] as f64;
+                            let b = (want[(c * h + y) * w + x] as f64 * 255.0 + 0.5).floor().clamp(0.0, 255.0);
+                            se += ((a - b) / 255.0).powi(2);
+                        }
+                    }
+                }
+                eprintln!("image: {:.2} dB PSNR against the model's own code", 10.0 * (1.0 / (se / (w * h * 3) as f64)).log10());
+            }
+            for (j, rgb) in images.iter().enumerate() {
+                let img_i = p * args.count + first + j;
+                let path = out_path(&args.out, img_i, n_jobs);
+                std::fs::write(&path, pipeline::encode_png(width, height, rgb)?).with_context(|| format!("writing {}", path.display()))?;
+                eprintln!("[{img_i}] saved {} (seed {}) after {:.1}s", path.display(), req.seed + j as u64, t0.elapsed().as_secs_f64());
+            }
+        }
+    }
+    eprintln!("total {:.1}s", t_start.elapsed().as_secs_f64());
+    Ok(())
+}
+
 fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::textgen::{Role, Sampling, EXPAND};
     // what writing text has no use for is refused rather than dropped
@@ -1657,6 +1797,9 @@ fn main() -> Result<()> {
     }
     if args.nemotron {
         return run_nemotron(&args, load);
+    }
+    if args.beers {
+        return run_beers(&args, load);
     }
     if args.anima {
         return run_anima(&args, load);

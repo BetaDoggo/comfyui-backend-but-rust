@@ -1,6 +1,7 @@
 //! What the engine runs beside the image and video models' sampling.
 
 pub(crate) mod background;
+pub(crate) mod beers;
 pub(crate) mod nemotron;
 pub(crate) mod text;
 pub(crate) mod to_3d;

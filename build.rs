@@ -105,6 +105,7 @@ fn main() {
         Unit { src: csrc.join("qwen21.cu"), fast_math: false, quiet: false },
         Unit { src: csrc.join("sensenova.cu"), fast_math: false, quiet: false },
         Unit { src: csrc.join("nemotron.cu"), fast_math: false, quiet: false },
+        Unit { src: csrc.join("beers.cu"), fast_math: false, quiet: false },
         Unit { src: csrc.join("textgen.cu"), fast_math: false, quiet: false },
         Unit { src: csrc.join("ming.cu"), fast_math: false, quiet: false },
         Unit { src: csrc.join("seedvr.cu"), fast_math: false, quiet: false },

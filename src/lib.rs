@@ -24,6 +24,7 @@ pub mod ming;
 pub mod mingte;
 pub mod moss;
 pub mod nemotron;
+pub mod beers;
 pub mod nvvfx;
 pub mod offload;
 pub mod pipeline;

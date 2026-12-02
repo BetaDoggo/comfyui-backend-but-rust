@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use half::{bf16, f16};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[link(name = "kernel32")]
@@ -108,6 +108,26 @@ impl Drop for SafeTensors {
     }
 }
 
+/// The stem, digits and shard count of a shard's file name, `stem-00001-of-00002.safetensors`.
+fn shard_name(name: &str) -> Option<(&str, usize, usize)> {
+    let rest = name.strip_suffix(".safetensors")?;
+    let (head, count) = rest.rsplit_once("-of-")?;
+    let (stem, index) = head.rsplit_once('-')?;
+    if index.len() != count.len() || !index.bytes().all(|b| b.is_ascii_digit()) || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((stem, count.len(), count.parse().ok()?))
+}
+
+/// The first shard of the model `path` is a shard of (`name-00001-of-00002.safetensors`), or `path` itself.
+pub fn first_shard(path: &Path) -> PathBuf {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    match shard_name(name) {
+        Some((stem, width, count)) => path.with_file_name(format!("{stem}-{:0width$}-of-{count:0width$}.safetensors", 1)),
+        None => path.to_path_buf(),
+    }
+}
+
 /// The length of a safetensors file's header, from the file's first 8 bytes and its size. A file that can't hold it, or a
 /// header past safetensors' own limit, is an error, so nothing allocates or reads by a damaged length.
 pub fn header_len(first: [u8; 8], file_len: u64) -> Result<usize> {
@@ -124,6 +144,19 @@ impl SafeTensors {
     pub fn open(path: &Path) -> Result<Self> {
         let mut st = SafeTensors { mmaps: Vec::new(), tensors: HashMap::new(), metadata: HashMap::new(), pinned: Default::default() };
         st.add_file(path).with_context(|| format!("reading {}", path.display()))?;
+        Ok(st)
+    }
+
+    /// A model's safetensors files: `path`, and when it is one shard of several (`name-00001-of-00002.safetensors`),
+    /// every other shard beside it.
+    pub fn open_shards(path: &Path) -> Result<Self> {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let Some((stem, width, count)) = shard_name(name) else { return Self::open(path) };
+        let mut st = SafeTensors { mmaps: Vec::new(), tensors: HashMap::new(), metadata: HashMap::new(), pinned: Default::default() };
+        for i in 1..=count {
+            let p = path.with_file_name(format!("{stem}-{i:0width$}-of-{count:0width$}.safetensors"));
+            st.add_file(&p).with_context(|| format!("reading {}", p.display()))?;
+        }
         Ok(st)
     }
 
@@ -347,6 +380,15 @@ pub fn f16_bytes(v: &[f32]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shards_name_their_first() {
+        let first = |p: &str| first_shard(Path::new(p)).to_string_lossy().replace('\\', "/");
+        assert_eq!(first("m/Beers/model-00002-of-00002.safetensors"), "m/Beers/model-00001-of-00002.safetensors");
+        assert_eq!(first("m/x-003-of-120.safetensors"), "m/x-001-of-120.safetensors");
+        assert_eq!(first("m/model.safetensors"), "m/model.safetensors");
+        assert_eq!(first("m/v2-of-3.safetensors"), "m/v2-of-3.safetensors");
+    }
 
     /// The error of opening a file of these bytes.
     fn refusal(test: &str, bytes: &[u8]) -> String {

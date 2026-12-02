@@ -684,6 +684,32 @@ impl Engine for MockEngine {
         Ok(())
     }
 
+    fn beers_image(&self, req: &BeersImageRequest, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        tracing::info!(
+            "[mock] beers_image {} {}x{} seed {} x{} steps {} cfg {} image_cfg {} shift {} kappa {} pictures {:?}",
+            req.model.name, req.width, req.height, req.seed, req.batch_size, req.steps, req.cfg, req.image_cfg, req.shift, req.kappa,
+            req.pictures.iter().map(|p| (p.count, p.width, p.height)).collect::<Vec<_>>()
+        );
+        if req.width % 32 != 0 || req.height % 32 != 0 {
+            return Err(EngineError::InvalidInput("Beers-CPT needs width and height positive multiples of 32".into()));
+        }
+        for s in 0..=req.steps {
+            if progress.interrupted() {
+                return Err(EngineError::Interrupted);
+            }
+            progress.progress(s, req.steps);
+        }
+        // grey, 8 levels lighter for each picture an edit got, so a test can see they arrived
+        let pictures: u32 = req.pictures.iter().map(|p| p.count).sum();
+        let n = (req.batch_size * req.width * req.height * 3) as usize;
+        Ok(ImageBatch::from_u8(req.batch_size, req.height, req.width, 3, vec![(128 + 8 * pictures.min(15)) as u8; n]))
+    }
+
+    fn beers_load(&self, model: &ModelFile) -> EngineResult<()> {
+        tracing::info!("[mock] beers_load {}", model.name);
+        Ok(())
+    }
+
     fn image_to_3d(&self, req: &ImageTo3DRequest, progress: &mut dyn ProgressSink) -> EngineResult<Vec<u8>> {
         tracing::info!("[mock] image_to_3d {} {:?} seed {} res {}", req.diffusion_model.name, req.image, req.seed, req.resolution);
         if req.mask.is_none() && !req.image.has_alpha() {

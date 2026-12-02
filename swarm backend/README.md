@@ -14,6 +14,7 @@ swarm-extension/    comfy-rust backend: SwarmUI extension that starts the server
 pixal3d-extension/  the Pixal3D tab: SwarmUI extension and its ComfyUI node
 relayvsr-extension/ the RelayVSR stage: SwarmUI extension that upscales video with RelayVSR's stock nodes
 nemotron-extension/ Nemotron-Labs-Image: SwarmUI extension that sends comfy-rust's own node for that model
+beers-extension/    Beers-CPT: SwarmUI extension that sends comfy-rust's own node for that model
 longvideo-extension/ the Long Video tab: SwarmUI extension that makes a video in sections with MiniMax H3
 promptexpand-extension/ Expand Prompt and the Text Chat tab: SwarmUI extension that uses this server's text generation
 docs/

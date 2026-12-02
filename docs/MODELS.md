@@ -208,8 +208,19 @@ Where it is faster than ComfyUI:
 
 The output is not pixel-identical to ComfyUI. Tokens, Qwen3 hidden states (error 1e-6), the sigma schedule and
 the sampler's noise match, including torch's CUDA Philox layout, which depends on the GPU's core count. The LLM
-adapter output differs by about 1.7%, cause not yet found, so the same seed gives the same picture at
-26 dB PSNR with flash attention and 25 dB with int8.
+adapter output differs by about 1.7%, and that is bf16 rounding, not a bug: ComfyUI's own adapter is 1.5% from the same
+module run in float32, and this engine's is 1.4%. The adapter amplifies rounding, so moving any one rounding point (rope
+or attention in float32 instead of bf16) moves its output by about 1.8% in a torch emulation that otherwise matches
+ComfyUI bit for bit. The same seed gives the same picture at 25 dB PSNR with flash attention and 24 dB with int8.
+
+Measured at 1024x1024, 8 steps, `er_sde`, seed 42, with a scenery prompt, on `ref/ComfyUI`: ComfyUI fed this engine's
+context instead of its own is 25.1 dB from its own image and 29.7 dB from this engine's flash image, so the adapter
+accounts for most of the difference and the diffusion model, sampler and VAE for the rest. ComfyUI with its adapter in
+float32 is 25.9 dB from its own image. Only one prompt and seed were measured for these.
+
+Running the adapter here in float32 was tried and dropped. Its output came within 0.2% of the float32 module's, but the
+images were not reliably closer to ComfyUI's: on three scenery and still-life prompts with different seeds, PSNR to
+ComfyUI changed by +1.9, -4.1 and +2.0 dB with flash attention and +1.7, +0.3 and +1.4 dB with int8.
 
 Anima drifts towards explicit images even on neutral prompts, so choose prompts with care.
 

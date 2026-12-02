@@ -216,13 +216,13 @@ impl FamilyState for Anima {
 }
 
 /// One image's activations in a denoising step.
-fn step_need(width: usize, height: usize) -> usize {
-    anima::step_activation_bytes((height / 16) * (width / 16))
+fn step_need(width: usize, height: usize, int8: bool) -> usize {
+    anima::step_activation_bytes((height / 16) * (width / 16), int8)
 }
 
 /// Peak activation memory of `images` sampled together (denoising step or VAE decode, whichever is larger).
-fn anima_need(width: usize, height: usize, images: usize) -> usize {
-    (images * step_need(width, height)).max(vae::Vae::activation_bytes(height / 8, width / 8))
+fn anima_need(width: usize, height: usize, images: usize, int8: bool) -> usize {
+    (images * step_need(width, height, int8)).max(vae::Vae::activation_bytes(height / 8, width / 8))
 }
 
 /// The tokens of a prompt's `<break>` chunks, as SwarmTextEncodeAdvanced joins their conditioning: each chunk's Qwen3
@@ -335,7 +335,8 @@ impl Anima {
         let nb = m.dit.blocks.len();
         let adapter = self.snapref.as_ref().unwrap();
         adapter.check_mode(&r.mode)?;
-        env.plan(&mut m.dit.blocks, &m.st, anima::reference_bytes(most, adapter.max_rank.max(256)) + anima::ref_kv_bytes(nb, sizes.iter().sum()))?;
+        let int8 = m.dit.is_int8();
+        env.plan(&mut m.dit.blocks, &m.st, anima::reference_bytes(most, adapter.max_rank.max(256), int8) + anima::ref_kv_bytes(nb, sizes.iter().sum()))?;
         let kv = snapref::RefKv::alloc(nb, sizes.clone(), anima::REF_ROW_BYTES)?;
         let caption = &self.contexts.iter().find(|(p, _)| *p == r.caption).context("caption not encoded")?.1;
         let mut row0 = 0;
@@ -376,10 +377,20 @@ impl Generator {
         a.clear_prompts();
         a.model = None;
         let t0 = Instant::now();
-        let dst = st::SafeTensors::open(path)?;
+        let mut dst = st::SafeTensors::open(path)?;
+        let int8 = match anima::format(&dst)? {
+            Some(anima::Format::Int8) => true,
+            Some(anima::Format::Bf16) => {
+                if env.int8_weights {
+                    anima::quantize_blocks(&mut dst, &env.st)?;
+                }
+                env.int8_weights
+            }
+            None => return Err(lora::Unsupported(format!("{}: Anima blocks that are neither int8 ConvRot nor bf16", path.display())).into()),
+        };
         let globals = anima::globals_layout(&dst)?.size;
         let free = cuda::device_free()?;
-        let budget = free.saturating_sub(env.reserve + globals + anima_need(env.max_width, env.max_height, 1));
+        let budget = free.saturating_sub(env.reserve + globals + anima_need(env.max_width, env.max_height, 1, int8));
         let mut dit = anima::Dit::load(&dst, budget, env.slots, env.threads, &env.st)?;
         dit.attn_variant = env.attn_variant;
         dit.int8_attn = env.int8_attn;
@@ -405,7 +416,7 @@ impl Generator {
             a.tokenizers = Some((tokenizer::Tokenizer::new()?, tokenizer::T5Tokenizer::new()?));
         }
         let size = qwen3::weight_bytes(&st::SafeTensors::open(path)?)?;
-        let keep = env.reserve + anima_need(env.max_width, env.max_height, 1);
+        let keep = env.reserve + anima_need(env.max_width, env.max_height, 1, a.model.as_ref().is_none_or(|m| m.dit.is_int8()));
         let budget = if cuda::device_free()? >= size + keep { size } else { 0 };
         a.te = Some((path.to_path_buf(), qwen3::TextEncoder::load(path, budget, env.threads, &env.st)?));
         eprintln!("text encoder ready in {:.1}s", t0.elapsed().as_secs_f64());
@@ -550,12 +561,13 @@ impl Generator {
         let together = {
             let m = a.model.as_mut().context("no diffusion model loaded")?;
             let style_fixed = if style.is_some() {
-                anima::reference_bytes(style_rows, 256) + if style_attention { anima::ref_kv_bytes(m.dit.blocks.len(), style_rows) } else { 0 }
+                anima::reference_bytes(style_rows, 256, m.dit.is_int8()) + if style_attention { anima::ref_kv_bytes(m.dit.blocks.len(), style_rows) } else { 0 }
             } else {
                 0
             };
-            let together = env.batch_fit(&m.dit.blocks, images, style_fixed, step_need(r.width, r.height) + snap_need)?;
-            env.plan(&mut m.dit.blocks, &m.st, anima_need(r.width, r.height, together) + together * snap_need + style_fixed)?;
+            let int8 = m.dit.is_int8();
+            let together = env.batch_fit(&m.dit.blocks, images, style_fixed, step_need(r.width, r.height, int8) + snap_need)?;
+            env.plan(&mut m.dit.blocks, &m.st, anima_need(r.width, r.height, together, int8) + together * snap_need + style_fixed)?;
             together
         };
         stats.text_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -642,7 +654,8 @@ impl Generator {
                 return Ok(());
             }
             if eval > 0 {
-                env.relieve(&mut m.dit.blocks, &m.st, k * step_need(r.width, r.height))?;
+                let int8 = m.dit.is_int8();
+                env.relieve(&mut m.dit.blocks, &m.st, k * step_need(r.width, r.height, int8))?;
             }
             // the style reference, noised to this sigma, through the plain model; its keys are read in this evaluation
             if let Some(ad) = m.dit.adain.as_mut() {

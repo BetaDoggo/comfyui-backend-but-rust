@@ -4,7 +4,7 @@
 
 use crate::cuda::{DevBuf, Stream};
 use crate::dit::Dit as KreaDit;
-use crate::ffi::{k, null, off, s, DT_BF16, DT_F32, P, PM, PRO_ADALN, PRO_PLAIN, PRO_RMS, PRO_SITU, PRO_SITU_FAST};
+use crate::ffi::{k, null, off, s, DT_BF16, P, PM, PRO_ADALN, PRO_PLAIN, PRO_RMS, PRO_SITU, PRO_SITU_FAST};
 use crate::st::Dt;
 use crate::offload::{plan, Layout, Store, WeightSet};
 use crate::st::{bf16_bytes, SafeTensors};
@@ -45,58 +45,10 @@ pub fn is_bf16(st: &SafeTensors) -> bool {
     st.info("layers.0.proj.qkv.weight").is_ok_and(|i| i.dtype == Dt::BF16) && !is_int8(st)
 }
 
-/// Quantize the block projections of a bf16 file to int8 ConvRot in RAM, as an int8 file holds them, with f32 row
-/// scales beside them. The arithmetic is convert_to_quant's `--int8 --scaling_mode row --convrot --simple`, which most
-/// published int8 ConvRot files use: rotated in groups of 256 in float32, scaled by each row's absmax / 127, rounded to
-/// nearest. The file itself is only read.
+/// Quantize the block projections of a bf16 file to int8 ConvRot in RAM ([`crate::quantize`]).
 pub fn quantize_blocks(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
-    let t0 = std::time::Instant::now();
-    let mut names = Vec::new();
-    for i in 0..n_blocks(st) {
-        for (_, name) in PROJ {
-            names.push(format!("layers.{i}.proj.{name}"));
-        }
-    }
-    let shapes = names.iter().map(|n| {
-        let i = st.info(&format!("{n}.weight"))?;
-        match i.shape[..] {
-            [rows, cols] if i.dtype == Dt::BF16 && cols % 256 == 0 => Ok((rows, cols)),
-            _ => anyhow::bail!("{n}.weight: {:?} {:?}, not a bf16 matrix ConvRot can rotate", i.dtype, i.shape),
-        }
-    }).collect::<Result<Vec<_>>>()?;
-    let mut tensors = Vec::new();
-    for (stem, &(rows, cols)) in names.iter().zip(&shapes) {
-        tensors.push((format!("{stem}.weight"), Dt::I8, vec![rows, cols]));
-        tensors.push((format!("{stem}.weight_scale"), Dt::F32, vec![rows]));
-    }
-    let largest = shapes.iter().map(|(r, c)| r * c).max().unwrap_or(0);
-    let max_rows = shapes.iter().map(|s| s.0).max().unwrap_or(0);
-    let w = DevBuf::alloc(largest * 2)?;
-    let wf = DevBuf::alloc(largest * 4)?;
-    let q = DevBuf::alloc(largest)?;
-    let sc = DevBuf::alloc(max_rows * 4)?;
-    // each weight comes before its scales
-    let mut scales = Vec::new();
-    st.add_memory(tensors, |st, name, dst| {
-        if name.ends_with("_scale") {
-            dst.copy_from_slice(&scales);
-            return Ok(());
-        }
-        // still the file's bf16 weight: the new tensors replace it once all are filled
-        let (src, i) = (st.bytes(name)?, st.info(name)?);
-        let (n, kk) = (i.shape[0], i.shape[1]);
-        w.upload(0, src, s0)?;
-        k!(gpu_bf16_to_f32(w.ptr(), wf.ptr(), (n * kk) as i64, s(s0)))?;
-        // seed 0: round to nearest
-        k!(gpu_convrot_requant(DT_F32, wf.ptr(), q.ptr(), sc.ptr(), n as i64, kk as i32, 0, s(s0)))?;
-        q.download(0, dst, s0)?;
-        scales.resize(n * 4, 0);
-        sc.download(0, &mut scales, s0)?;
-        st.evict(name);
-        Ok(())
-    })?;
-    eprintln!("[moss] {} block weights quantized to int8 ConvRot in {:.1}s", names.len(), t0.elapsed().as_secs_f64());
-    Ok(())
+    let names: Vec<String> = (0..n_blocks(st)).flat_map(|i| PROJ.map(|(_, name)| format!("layers.{i}.proj.{name}"))).collect();
+    crate::quantize::to_int8(st, "moss", &names, s0)
 }
 
 pub struct Dit {

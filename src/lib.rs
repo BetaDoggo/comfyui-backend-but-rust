@@ -30,6 +30,7 @@ pub mod pipeline;
 pub mod pixal3d;
 pub mod preview;
 pub mod prof;
+pub mod quantize;
 pub mod qwen21;
 pub mod qwen3;
 pub mod qwen35;

@@ -204,7 +204,7 @@ struct Args {
     /// SD 1.x and SDXL: CLIPSetLastLayer's stop_at_clip_layer, -1 for the last layer, -2 for "clip skip 2"
     #[arg(long, allow_hyphen_values = true)]
     clip_layer: Option<i32>,
-    /// Run a bf16 MOSS Image checkpoint in bf16. By default its blocks are quantized to int8 ConvRot as it loads, for
+    /// Run a bf16 Anima or MOSS Image checkpoint in bf16. By default its blocks are quantized to int8 ConvRot as it loads, for
     /// speed (in RAM; the file is only read)
     #[arg(long)]
     no_quant: bool,

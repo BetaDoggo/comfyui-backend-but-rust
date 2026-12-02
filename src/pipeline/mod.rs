@@ -63,7 +63,7 @@ pub struct LoadOptions {
     pub threads: usize,
     pub attn_variant: i32,
     pub int8_attn: bool,
-    /// Quantize bf16 MOSS Image blocks to int8 ConvRot as they load, for speed (the default on the CLI and server);
+    /// Quantize bf16 Anima and MOSS Image blocks to int8 ConvRot as they load, for speed (the default on the CLI and server);
     /// otherwise they run in bf16.
     pub int8_weights: bool,
     /// Int8 attention on every block of a checkpoint that marks which blocks take it (Ming-Image), not only on those.

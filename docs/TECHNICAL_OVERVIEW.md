@@ -87,7 +87,7 @@ the baked weights match ComfyUI's bit for bit. Sampling then runs the normal int
 | Family | Diffusion model | Text encoder | VAE |
 |---|---|---|---|
 | Krea 2 Turbo | `src/dit.rs`, int8 W8A8 | Qwen3-VL-4B, `src/te.rs` | Qwen-Image (Wan 2.1), `src/vae.rs` |
-| Anima | `src/anima.rs`, int8 ConvRot | Qwen3 0.6B, `src/qwen3.rs` | Qwen-Image (Wan 2.1), `src/vae.rs` |
+| Anima | `src/anima.rs`, int8 ConvRot or bf16 (`src/quantize.rs`) | Qwen3 0.6B, `src/qwen3.rs` | Qwen-Image (Wan 2.1), `src/vae.rs` |
 | MOSS Image | `src/moss.rs`, int8 ConvRot | Qwen3.5 9B, `src/qwen35.rs` | Flux 2, `src/flux2vae.rs` |
 | Qwen Image 2.1 | `src/qwen21.rs`, int8 ConvRot | Qwen3-VL 8B, `src/te.rs` and `src/vision.rs` | RGBA Wan 2.2 layout, `src/vae21.rs` |
 | Ming-Image | `src/ming.rs`, int8 ConvRot | Ling-mini 2.0, a mixture of experts, and a Qwen2 connector, `src/mingte.rs` | RGBA Wan 2.1 layout, `src/vae.rs` |

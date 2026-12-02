@@ -65,6 +65,10 @@ fn families() -> Vec<(Family, &'static str, Tensors)> {
             ("net.llm_adapter.blocks.0.cross_attn.q_proj.weight", "BF16", &[1]),
             ("net.blocks.0.mlp.layer1.weight_scale", "F32", &[1]),
         ]),
+        (Family::Anima, "anima-bf16", vec![
+            ("llm_adapter.blocks.0.cross_attn.q_proj.weight", "BF16", &[1]),
+            ("blocks.0.mlp.layer1.weight", "BF16", &[1]),
+        ]),
         (Family::Moss, "moss-int8", vec![
             ("shared_block_modulation.weight", "BF16", &[1]),
             ("layers.0.proj.ffn_up_gate.weight", "I8", &[1]),
@@ -164,7 +168,7 @@ fn every_family_is_told_by_its_keys() {
 fn a_prefixed_checkpoint_is_the_same_family() {
     let files = Files::new("prefixed");
     for (family, name, tensors) in families() {
-        if matches!(name, "anima" | "qwen21" | "relayvsr") {
+        if matches!(name, "anima" | "anima-bf16" | "qwen21" | "relayvsr") {
             assert_eq!(check_dit(&prefixed(&files, name, &tensors)).unwrap(), family, "{name}");
         }
     }
@@ -176,7 +180,7 @@ fn weights_in_another_format_are_refused() {
     for (family, name, tensors) in families() {
         let wanted = match family {
             Family::Krea2 => "W8A8 (ConvRot int8) Krea 2",
-            Family::Anima => "int8 ConvRot Anima",
+            Family::Anima => "int8 ConvRot or bf16 Anima",
             Family::Moss => "int8 ConvRot or bf16 MOSS Image",
             Family::H3 => "w6a8 MiniMax H3",
             Family::H3Image => "int8 ConvRot MiniMax-H3-Image",
@@ -187,10 +191,10 @@ fn weights_in_another_format_are_refused() {
             Family::Sd => "I8 SD weights",
             Family::SenseNova => "int8 ConvRot SenseNova U1.6",
         };
-        // without its scales; SD's fp16 and MOSS Image's bf16 files have none
+        // without its scales; SD's fp16 and the bf16 files have none
         let other: Tensors = match (family, name) {
             (Family::Sd, _) => tensors.iter().map(|(k, _, s)| (*k, "I8", *s)).collect(),
-            (_, "moss-bf16") => tensors.iter().map(|(k, _, s)| (*k, "F32", *s)).collect(),
+            (_, "moss-bf16" | "anima-bf16") => tensors.iter().map(|(k, _, s)| (*k, "F32", *s)).collect(),
             _ => tensors.iter().filter(|(k, ..)| !k.ends_with("weight_scale") && !k.ends_with("weight_s_rel")).copied().collect(),
         };
         let m = refusal(&files.file(name, &other));
@@ -273,12 +277,10 @@ fn sd_checkpoints_are_sd1_or_sdxl() {
 }
 
 #[test]
-fn moss_int8_is_told_from_bf16() {
-    let files = Files::new("moss");
+fn int8_is_told_from_bf16() {
+    let files = Files::new("bf16");
     for (family, name, tensors) in families() {
-        if family == Family::Moss {
-            assert_eq!(is_int8_moss(&files.file(name, &tensors)).unwrap(), name == "moss-int8");
-        }
+        assert_eq!(has_bf16_blocks(&files.file(name, &tensors), family).unwrap(), name.ends_with("-bf16"), "{name}");
     }
 }
 

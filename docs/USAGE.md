@@ -41,7 +41,7 @@ RTX 5070 12 GB with PCIe 5.0 and 64 GB of RAM. To set up, see the [README](../RE
 | `--image a.png`, `--ref-video a.mp4`, `--ref-video-sound`, `--ref-audio a.wav`, `--first-frame a.png`, `--last-frame b.png` | MiniMax H3: reference pictures, `<Picture n>` in the prompt, reference videos read by `ffmpeg` at 24 fps, `<Video n>`, and reference audio, `<Audio n>` (all repeatable); `--ref-video-sound` passes the videos' soundtracks, which are numbered before the audio; and keyframes stretched to the clip. MiniMax-H3-Image: pictures to edit or refer to. See [reference pictures](MODELS.md#reference-pictures-and-keyframes) |
 | `--qwen21-vae-check ref.safetensors` | Qwen Image 2.1: compare the VAE with `tools/qwen21_ref.py --vae-only` |
 | `--ming-vae-check ref.safetensors` | Ming-Image: compare the VAE with `tools/ming_ref.py --vae-only` |
-| `--no-quant` | MOSS Image: run a bf16 checkpoint in bf16, rather than quantizing its blocks to int8 as it loads. SD 1.x and SDXL: keep the UNet's transformer linears in fp16 rather than int8 |
+| `--no-quant` | Anima (untested) and MOSS Image: run a bf16 checkpoint in bf16, rather than quantizing its blocks to int8 as it loads. SD 1.x and SDXL: keep the UNet's transformer linears in fp16 rather than int8 |
 | `--lossy` | Faster paths whose images aren't byte-identical to the default ones: Anima's int8 cross-attention skips the prompt's zero padding, and MOSS Image's int8 blocks use a fast SiTU activation. See [MODELS.md](MODELS.md#anima) for what each changes |
 | `--flux2-vae-check ref.safetensors` | MOSS Image: compare the Flux 2 VAE encoder with `tools/flux2_vae_ref.py` |
 | `--frames N` | H3 video length, snapped up to the 17k + 5 grid (default 5) |

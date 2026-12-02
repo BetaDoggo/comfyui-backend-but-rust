@@ -6,7 +6,7 @@ PCIe 5.0 and 64 GB of RAM. The files each family reads are listed in the [README
 | Family | Generates | Sampler default | Checkpoint this engine accepts |
 |---|---|---|---|
 | Krea 2 Turbo | Images | `euler`, `simple` | W8A8 int8 only |
-| Anima | Images | `er_sde`, `simple` | int8 ConvRot only |
+| Anima | Images | `er_sde`, `simple` | int8 ConvRot or bf16 |
 | MOSS Image | Images | `euler`, `simple` | int8 ConvRot or bf16, with fused q/k/v |
 | Qwen Image 2.1 | Images with alpha, and edits | `euler`, `simple` | int8 ConvRot only |
 | Ming-Image 0.2 Design | Images with alpha | `euler`, `simple`, 12 steps, CFG 1 | int8 ConvRot only |
@@ -157,6 +157,13 @@ negative prompts and `(word:1.2)` emphasis.
 ```bash
 target/release/diffusion.exe --anima -p "no humans, scenery, mountain lake at sunrise" --seed 42 -o lake.png
 ```
+
+bf16 checkpoints (such as `anima-turbo-v1.2`) load too. By default their blocks are quantized to int8 ConvRot as they load,
+in RAM, with the arithmetic described under [MOSS Image](#moss-image); the file is only read. Pass the file as `--dit`.
+`--no-quant` on the CLI or the server, or No Quant in the SwarmUI backend's settings, runs them in bf16 instead. Files whose
+blocks mix formats are refused. LoRAs bake on the quantized weights as on an int8 file, or in bf16 like ComfyUI. **bf16 files
+are untested**: the code is written and compiles, but nothing has been run, timed or compared with ComfyUI. The numbers below
+are from an int8 file.
 
 Measured at 1024x1024 with 8 steps, CFG 1 and `er_sde`, after warm-up:
 

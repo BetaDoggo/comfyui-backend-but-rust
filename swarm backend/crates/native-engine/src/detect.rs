@@ -100,9 +100,17 @@ pub(crate) fn read_header(path: &Path) -> anyhow::Result<Arc<serde_json::Value>>
     Ok(h)
 }
 
-/// True for a MOSS Image file whose blocks are int8 ConvRot.
-pub(crate) fn is_int8_moss(file: &ModelFile) -> EngineResult<bool> {
-    Ok(read_header(&file.path).map_err(internal)?.get("layers.0.proj.qkv.weight_scale").is_some())
+/// True for a MOSS Image or Anima file whose blocks are bf16, which are quantized as they load.
+pub(crate) fn has_bf16_blocks(file: &ModelFile, family: Family) -> EngineResult<bool> {
+    if !matches!(family, Family::Moss | Family::Anima) {
+        return Ok(false);
+    }
+    let h = read_header(&file.path).map_err(internal)?;
+    let scale = match diffusion::anima::key_prefix(|k| h.get(k).is_some()) {
+        Some(p) => format!("{p}blocks.0.mlp.layer1.weight_scale"),
+        None => "layers.0.proj.qkv.weight_scale".into(),
+    };
+    Ok(h.get(scale).is_none())
 }
 
 /// The file's architecture. Refuses other models and formats before any weights are touched.
@@ -146,8 +154,9 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         return Ok(Family::SenseNova);
     }
     if let Some(p) = diffusion::anima::key_prefix(|k| h.get(k).is_some()) {
-        if h.get(format!("{p}blocks.0.mlp.layer1.weight_scale")).is_none() {
-            return Err(unsupported(format!("{}: this backend only runs int8 ConvRot Anima checkpoints", file.name)));
+        let bf16 = h[format!("{p}blocks.0.mlp.layer1.weight")]["dtype"] == "BF16";
+        if h.get(format!("{p}blocks.0.mlp.layer1.weight_scale")).is_none() && !bf16 {
+            return Err(unsupported(format!("{}: this backend only runs int8 ConvRot or bf16 Anima checkpoints", file.name)));
         }
         return Ok(Family::Anima);
     }

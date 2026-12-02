@@ -95,7 +95,7 @@ public class ComfyRustSelfStartBackend : ComfyUIAPIAbstractBackend
         [ConfigComment("Whether to send latent previews while sampling.")]
         public bool EnablePreviews = false;
 
-        [ConfigComment("Whether to run bf16 checkpoints (MOSS Image) in their original precision.\nBy default they are quantized to int8 as they load: about 2.5 times as fast and half the VRAM, at a small cost in quality. Int8 checkpoints run as stored either way. Restart the backend after changing it.")]
+        [ConfigComment("Whether to run bf16 checkpoints (Anima, MOSS Image) in their original precision.\nBy default they are quantized to int8 as they load: half the VRAM and faster (about 2.5 times on MOSS Image), at a small cost in quality. Int8 checkpoints run as stored either way. Restart the backend after changing it.")]
         public bool NoQuant = false;
 
         [ConfigComment("Whether to use faster paths whose images aren't byte-identical to the default ones.\nAnima's int8 cross-attention skips the prompt's padding (exact in the math, about 3% faster per step), and int8 MOSS Image blocks use a fast activation (about 3% faster). Images change slightly, about as much as switching the attention backend does. Restart the backend after changing it.")]

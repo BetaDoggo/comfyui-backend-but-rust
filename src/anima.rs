@@ -1,11 +1,12 @@
-//! Anima: Cosmos Predict2 MiniTrainDIT (int8 ConvRot blocks) with an LLM adapter that turns Qwen3
-//! hidden states and T5 token ids into cross-attention context. bf16 activations like ComfyUI.
+//! Anima: Cosmos Predict2 MiniTrainDIT with an LLM adapter that turns Qwen3 hidden states and T5 token ids into
+//! cross-attention context. bf16 activations like ComfyUI. The blocks hold int8 ConvRot weights, from the file or
+//! quantized at load ([`quantize_blocks`]), or bf16 weights as stored.
 
 use crate::cuda::{self, DevBuf, Stream};
 use crate::ffi::{k, null, off, s, MergeGroups, DT_BF16, MERGE_GROUPS, P, PM, PRO_GELU, PRO_LAYERNORM, PRO_PLAIN, PRO_RMS, PRO_SILU};
 use crate::offload::{plan, Layout, Store, WeightSet};
 use crate::snapref::{self, Adapter, LoraStream, Mat, Module, RefKv, RefRead};
-use crate::st::SafeTensors;
+use crate::st::{Dt, SafeTensors};
 use anyhow::{bail, Result};
 use half::bf16;
 use std::collections::HashMap;
@@ -43,6 +44,8 @@ pub struct Dit {
     globals: DevBuf,
     gl: Layout,
     pub blocks: WeightSet,
+    /// int8 ConvRot block weights; bf16 otherwise.
+    int8: bool,
     pub attn_variant: i32,
     pub int8_attn: bool,
     /// `--lossy`: int8 cross-attention reads only the prompt's own rows and counts the zero padding in the softmax
@@ -140,7 +143,7 @@ struct TimeEmb {
     tn: DevBuf,
     /// bf16 [3F], the AdaLN LoRA
     lora: DevBuf,
-    /// silu(tn), int8 and its scale
+    /// silu(tn): int8 and its scale, or bf16 for bf16 blocks
     a8t: DevBuf,
     ast: DevBuf,
 }
@@ -157,37 +160,82 @@ fn prefix(st: &SafeTensors) -> Result<&'static str> {
     }
 }
 
-pub fn block_layout(st: &SafeTensors, i: usize) -> Result<Layout> {
+/// How a file stores its block projections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// int8 ConvRot with row scales
+    Int8,
+    /// Run as stored, or quantized at load ([`quantize_blocks`])
+    Bf16,
+}
+
+/// The block projections, as the file names them after `blocks.{i}.`.
+const PROJ: [&str; 16] = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.output_proj", "cross_attn.q_proj",
+    "cross_attn.k_proj", "cross_attn.v_proj", "cross_attn.output_proj", "adaln_modulation_self_attn.1", "adaln_modulation_self_attn.2",
+    "adaln_modulation_cross_attn.1", "adaln_modulation_cross_attn.2", "adaln_modulation_mlp.1", "adaln_modulation_mlp.2", "mlp.layer1",
+    "mlp.layer2"];
+
+/// The format every block projection has; `None` for another one or a mix.
+pub fn format(st: &SafeTensors) -> Result<Option<Format>> {
+    let p = prefix(st)?;
+    let nb = n_blocks(st)?;
+    let all = |dt: Dt, scaled: bool| {
+        (0..nb).all(|i| {
+            PROJ.iter().all(|m| {
+                let name = format!("{p}blocks.{i}.{m}.weight");
+                st.info(&name).is_ok_and(|t| t.dtype == dt) && st.has(&format!("{name}_scale")) == scaled
+            })
+        })
+    };
+    Ok(if nb == 0 {
+        None
+    } else if all(Dt::I8, true) {
+        Some(Format::Int8)
+    } else {
+        all(Dt::BF16, false).then_some(Format::Bf16)
+    })
+}
+
+/// Quantize the block projections of a bf16 file to int8 ConvRot in RAM ([`crate::quantize`]).
+pub fn quantize_blocks(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
+    let p = prefix(st)?;
+    let names: Vec<String> = (0..n_blocks(st)?).flat_map(|i| PROJ.map(|m| format!("{p}blocks.{i}.{m}"))).collect();
+    crate::quantize::to_int8(st, "anima", &names, s0)
+}
+
+pub fn block_layout(st: &SafeTensors, i: usize, int8: bool) -> Result<Layout> {
     let p = prefix(st)?;
     let n = |x: &str| format!("{p}blocks.{i}.{x}");
     let mut l = Layout::new();
-    for (key, a) in [("self", "self_attn"), ("cross", "cross_attn")] {
-        let names = |suffix: &str| [n(&format!("{a}.q_proj.{suffix}")), n(&format!("{a}.k_proj.{suffix}")), n(&format!("{a}.v_proj.{suffix}"))];
-        if key == "self" {
-            l.raw(st, "w_self", &names("weight"))?;
-            l.raw(st, "s_self", &names("weight_scale"))?;
+    // these modules' weights one after another, and their row scales in int8
+    let put = |l: &mut Layout, w: &str, sc: &str, modules: &[String]| -> Result<()> {
+        let names = |what: &str| modules.iter().map(|m| format!("{m}.{what}")).collect::<Vec<_>>();
+        if int8 {
+            l.raw(st, w, &names("weight"))?;
+            l.raw(st, sc, &names("weight_scale"))
         } else {
-            let (w, sc) = (names("weight"), names("weight_scale"));
-            l.raw(st, "w_cq", &w[..1])?;
-            l.raw(st, "s_cq", &sc[..1])?;
-            l.raw(st, "w_ckv", &w[1..])?;
-            l.raw(st, "s_ckv", &sc[1..])?;
+            l.bf16(st, w, &names("weight"))
         }
-        l.raw(st, &format!("wo_{key}"), &[n(&format!("{a}.output_proj.weight"))])?;
-        l.raw(st, &format!("so_{key}"), &[n(&format!("{a}.output_proj.weight_scale"))])?;
+    };
+    for (key, a) in [("self", "self_attn"), ("cross", "cross_attn")] {
+        let qkv = ["q_proj", "k_proj", "v_proj"].map(|x| n(&format!("{a}.{x}")));
+        if key == "self" {
+            put(&mut l, "w_self", "s_self", &qkv)?;
+        } else {
+            put(&mut l, "w_cq", "s_cq", &qkv[..1])?;
+            put(&mut l, "w_ckv", "s_ckv", &qkv[1..])?;
+        }
+        put(&mut l, &format!("wo_{key}"), &format!("so_{key}"), &[n(&format!("{a}.output_proj"))])?;
         l.f32(st, &format!("qn_{key}"), &n(&format!("{a}.q_norm.weight")), 0.0)?;
         l.f32(st, &format!("kn_{key}"), &n(&format!("{a}.k_norm.weight")), 0.0)?;
     }
     // the three modulations (self attention, cross attention, MLP) one after another, so each layer is one GEMM
     for layer in 1..=2 {
-        let names = |what: &str| ["self_attn", "cross_attn", "mlp"].map(|a| n(&format!("adaln_modulation_{a}.{layer}.{what}")));
-        l.raw(st, &format!("w_mod_{layer}"), &names("weight"))?;
-        l.raw(st, &format!("s_mod_{layer}"), &names("weight_scale"))?;
+        let modules = ["self_attn", "cross_attn", "mlp"].map(|a| n(&format!("adaln_modulation_{a}.{layer}")));
+        put(&mut l, &format!("w_mod_{layer}"), &format!("s_mod_{layer}"), &modules)?;
     }
-    l.raw(st, "w_l1", &[n("mlp.layer1.weight")])?;
-    l.raw(st, "s_l1", &[n("mlp.layer1.weight_scale")])?;
-    l.raw(st, "w_l2", &[n("mlp.layer2.weight")])?;
-    l.raw(st, "s_l2", &[n("mlp.layer2.weight_scale")])?;
+    put(&mut l, "w_l1", "s_l1", &[n("mlp.layer1")])?;
+    put(&mut l, "w_l2", "s_l2", &[n("mlp.layer2")])?;
     Ok(l)
 }
 
@@ -232,8 +280,10 @@ pub fn n_blocks(st: &SafeTensors) -> Result<usize> {
 }
 
 /// Rough activation footprint of one denoising step (bytes) for `l` image tokens.
-pub fn step_activation_bytes(l: usize) -> usize {
-    l * (F * 2 /*x*/ + QKV * 2 + F * 2 /*q*/ + F * 2 /*attn*/ + MLP * 2 + MLP /*int8*/ + TOK * 2 + 8) + 2 * l * 2 * F * 2 /*int8 attn*/
+pub fn step_activation_bytes(l: usize, int8: bool) -> usize {
+    // bf16 blocks hold a projection's input in bf16, and its product before it is added
+    let bf16_blocks = if int8 { 0 } else { MLP + F * 2 };
+    l * (bf16_blocks + F * 2 /*x*/ + QKV * 2 + F * 2 /*q*/ + F * 2 /*attn*/ + MLP * 2 + MLP /*int8*/ + TOK * 2 + 8) + 2 * l * 2 * F * 2 /*int8 attn*/
         + (128 << 20)
 }
 
@@ -303,10 +353,14 @@ impl Dit {
         let globals = DevBuf::alloc(gl.size)?;
         globals.upload(0, &host, s0)?;
         s0.sync()?;
-        let layouts = (0..n_blocks(st)?).map(|i| block_layout(st, i)).collect::<Result<Vec<_>>>()?;
+        let int8 = match format(st)? {
+            Some(f) => f == Format::Int8,
+            None => bail!("Anima blocks that are neither int8 ConvRot nor bf16"),
+        };
+        let layouts = (0..n_blocks(st)?).map(|i| block_layout(st, i, int8)).collect::<Result<Vec<_>>>()?;
         let p = plan(&layouts, block_budget, slots);
         let blocks = WeightSet::load("anima blocks", st, layouts, p, threads)?;
-        Ok(Dit { prefix: prefix(st)?.to_string(), globals, gl, blocks, attn_variant: 0, int8_attn: true, lossy: false, mods: HashMap::new(), prof: crate::prof::Prof::new(),
+        Ok(Dit { prefix: prefix(st)?.to_string(), globals, gl, blocks, int8, attn_variant: 0, int8_attn: true, lossy: false, mods: HashMap::new(), prof: crate::prof::Prof::new(),
             step: None, negative: false, recorder: None, sampler: None, steer: Vec::new(), concept: None, ref_blocks: (0, usize::MAX), adain: None })
     }
 
@@ -322,6 +376,11 @@ impl Dit {
     /// The file's key prefix.
     pub fn prefix(&self) -> String {
         self.prefix.clone()
+    }
+
+    /// Whether the blocks hold int8 weights.
+    pub fn is_int8(&self) -> bool {
+        self.int8
     }
 
     /// Forget what was derived from the weights.
@@ -424,14 +483,20 @@ impl Dit {
         let kv = DevBuf::alloc_async(nb * len * KV * 2, st)?;
         let a8 = DevBuf::alloc_async(len * CTX, st)?;
         let asc = DevBuf::alloc_async(len * 4, st)?;
-        k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, ctx.ptr(), CTX as i64, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(),
-            asc.ptr(), len as i32, CTX as i32, 1, s(st)))?;
+        if self.int8 {
+            k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, ctx.ptr(), CTX as i64, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(),
+                asc.ptr(), len as i32, CTX as i32, 1, s(st)))?;
+        }
         for b in 0..nb {
             let base = self.blocks.acquire(b, st)?;
             let lay = &self.blocks.layouts[b];
             let out = off(kv.ptr(), b * len * KV * 2);
-            k!(gpu_int8_gemm(a8.ptr(), off(base, lay.off("w_ckv")), asc.ptr(), off(base, lay.off("s_ckv")), null(), out,
-                len as i64, KV as i64, CTX as i64, DT_BF16, s(st)))?;
+            if self.int8 {
+                k!(gpu_int8_gemm(a8.ptr(), off(base, lay.off("w_ckv")), asc.ptr(), off(base, lay.off("s_ckv")), null(), out,
+                    len as i64, KV as i64, CTX as i64, DT_BF16, s(st)))?;
+            } else {
+                gemm(ctx.ptr(), off(base, lay.off("w_ckv")), out, len, KV, CTX, st)?;
+            }
             k!(gpu_qk_norm_rope(DT_BF16, HD as i32, out, KV as i64, 0, 0, 0, H as i32, null(), off(base, lay.off("kn_cross")),
                 EPS, null(), 0, len as i32, s(st)))?;
             self.blocks.release(b, st)?;
@@ -496,7 +561,7 @@ impl Dit {
     }
 
     /// The timestep embedding at `sigma`: its normalized form (plus `add`, SnapRef's mode embedding), the AdaLN LoRA,
-    /// and silu of the former quantized for the modulation MLPs.
+    /// and silu of the former for the modulation MLPs, quantized for int8 blocks.
     fn time(&self, sigma: f32, add: Option<PM>, st: &Stream) -> Result<TimeEmb> {
         let fi = F as i64;
         // t_emb = norm(sinusoid); adaln_lora = linear_2(silu(linear_1(sinusoid)))
@@ -516,11 +581,16 @@ impl Dit {
         if let Some(e) = add {
             k!(gpu_add_vec_bf16(tn.ptr(), tn.ptr(), e, 0, F as i32, s(st)))?;
         }
-        // silu(t_emb) enters all 84 modulation MLPs, so it is quantized once
-        let a8t = DevBuf::alloc_async(F, st)?;
+        // silu(t_emb) enters all 84 modulation MLPs, so it is made (and quantized) once
+        let a8t = DevBuf::alloc_async(F * if self.int8 { 1 } else { 2 }, st)?;
         let ast = DevBuf::alloc_async(4, st)?;
-        k!(gpu_quant_rows(DT_BF16, PRO_SILU, tn.ptr(), fi, null(), 0, 0, null(), 0.0, null(), null(), a8t.ptr(), ast.ptr(), 1,
-            F as i32, 1, s(st)))?;
+        if self.int8 {
+            k!(gpu_quant_rows(DT_BF16, PRO_SILU, tn.ptr(), fi, null(), 0, 0, null(), 0.0, null(), null(), a8t.ptr(), ast.ptr(), 1,
+                F as i32, 1, s(st)))?;
+        } else {
+            k!(gpu_prologue_rows(DT_BF16, PRO_SILU, tn.ptr(), fi, null(), 0, 0, null(), 0.0, null(), null(), a8t.ptr(), fi, 1, F as i32,
+                s(st)))?;
+        }
         Ok(TimeEmb { tn, lora, a8t, ast })
     }
 
@@ -656,7 +726,10 @@ impl Dit {
             _ => None,
         };
 
-        let a8 = DevBuf::alloc_async(rows * MLP, st)?;
+        // int8 blocks quantize each projection's input to a8; bf16 ones write it to a8 in bf16 and project into y
+        let int8 = self.int8;
+        let a8 = DevBuf::alloc_async(rows * MLP * if int8 { 1 } else { 2 }, st)?;
+        let y = DevBuf::alloc_async(if int8 { 0 } else { rows * F * 2 }, st)?;
         let asc = DevBuf::alloc_async(rows * 4, st)?;
         let qkv = DevBuf::alloc_async(rows * QKV * 2, st)?;
         let attn = DevBuf::alloc_async(rows * F * 2, st)?;
@@ -724,6 +797,14 @@ impl Dit {
         let q = qkv.ptr();
         let nb = self.blocks.len();
 
+        // a bf16 projection of every image's rows: cuBLAS picks its algorithm by the rows, so each keeps its own GEMM
+        let float_proj = |a: PM, w: PM, out: PM, n: usize, kk: usize| -> Result<()> {
+            for i in 0..batch {
+                gemm(off(a, i * l * kk * 2), w, off(out, i * l * n * 2), l, n, kk, st)?;
+            }
+            Ok(())
+        };
+
         for b in 0..nb {
             let base = self.blocks.acquire(b, st)?;
             self.prof.mark("stream", st)?;
@@ -733,13 +814,18 @@ impl Dit {
             if !hit {
                 // The three modulations at once: their first layers as one GEMM, its output quantized as three rows, the
                 // second layers as one GEMM of those rows, of which row j keeps its own third, then the LoRA term. Each
-                // value is computed as three separate chains compute it.
-                k!(gpu_int8_gemm(t.a8t.ptr(), wp("w_mod_1"), t.ast.ptr(), wp("s_mod_1"), null(), y256.ptr(), 1, (3 * ADALN) as i64, fi,
-                    DT_BF16, s(st)))?;
-                k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, y256.ptr(), ADALN as i64, null(), 0, 0, null(), 0.0, null(), null(), a8y.ptr(),
-                    asy.ptr(), 3, ADALN as i32, 1, s(st)))?;
-                k!(gpu_int8_gemm(a8y.ptr(), wp("w_mod_2"), asy.ptr(), wp("s_mod_2"), null(), y3.ptr(), 3, (3 * MOD) as i64, ADALN as i64,
-                    DT_BF16, s(st)))?;
+                // int8 value is computed as three separate chains compute it.
+                if self.int8 {
+                    k!(gpu_int8_gemm(t.a8t.ptr(), wp("w_mod_1"), t.ast.ptr(), wp("s_mod_1"), null(), y256.ptr(), 1, (3 * ADALN) as i64, fi,
+                        DT_BF16, s(st)))?;
+                    k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, y256.ptr(), ADALN as i64, null(), 0, 0, null(), 0.0, null(), null(), a8y.ptr(),
+                        asy.ptr(), 3, ADALN as i32, 1, s(st)))?;
+                    k!(gpu_int8_gemm(a8y.ptr(), wp("w_mod_2"), asy.ptr(), wp("s_mod_2"), null(), y3.ptr(), 3, (3 * MOD) as i64, ADALN as i64,
+                        DT_BF16, s(st)))?;
+                } else {
+                    gemm(t.a8t.ptr(), wp("w_mod_1"), y256.ptr(), 1, 3 * ADALN, F, st)?;
+                    gemm(y256.ptr(), wp("w_mod_2"), y3.ptr(), 3, 3 * MOD, ADALN, st)?;
+                }
                 k!(gpu_add_vec_rows_bf16(bm, MOD as i64, y3.ptr(), (4 * MOD) as i64, t.lora.ptr(), 3, MOD as i32, s(st)))?;
             }
             let shift = |j: usize| off(bm, j * MOD * 2);
@@ -752,28 +838,59 @@ impl Dit {
                 k!(gpu_prologue_rows(DT_BF16, PRO_LAYERNORM, xp, fi, null(), 0, 0, null(), EPS, scale(j), shift(j), out, fi, m, F as i32,
                     s(st)))
             };
-            // an output projection: gate * (W a + lora(a)) added to x
-            let out_proj = |module: Module, w: &str, sc: &str, j: usize, input: PM, width: usize| -> Result<()> {
-                k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, input, width as i64, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), m,
-                    width as i32, 1, s(st)))?;
-                match (mat(module), lb) {
-                    (Some((a, mm)), Some((_, lt, dl, yb))) => {
-                        k!(gpu_int8_gemm(a8.ptr(), wp(w), asc.ptr(), wp(sc), null(), yb, rows as i64, fi, width as i64, DT_BF16, s(st)))?;
-                        lora_delta(a, mm, input, width, rows, lt, dl, F, st)?;
-                        k!(gpu_add_gated_bf16(yb, fi, dl, fi, null(), m, F as i32, s(st)))?;
-                        k!(gpu_add_gated_bf16(xp, fi, yb, fi, gate(j), m, F as i32, s(st)))
-                    }
-                    _ => k!(gpu_int8_gemm_residual(a8.ptr(), wp(w), asc.ptr(), wp(sc), null(), gate(j), xp, xp, rows as i64, fi,
-                        width as i64, DT_BF16, s(st))),
+            // layer norm j's modulated output in a8, and a projection of it
+            let in_norm = |j: usize| -> Result<()> {
+                if !int8 {
+                    return normed(j, a8.ptr());
                 }
+                k!(gpu_quant_rows(DT_BF16, PRO_LAYERNORM, xp, fi, null(), 0, 0, null(), EPS, scale(j), shift(j), a8.ptr(), asc.ptr(), m,
+                    F as i32, 1, s(st)))
+            };
+            let in_proj = |w: &str, sc: &str, out: PM, n: usize| -> Result<()> {
+                if !int8 {
+                    return float_proj(a8.ptr(), wp(w), out, n, F);
+                }
+                k!(gpu_int8_gemm(a8.ptr(), wp(w), asc.ptr(), wp(sc), null(), out, rows as i64, n as i64, fi, DT_BF16, s(st)))
+            };
+            // an output projection: gate * (W a + lora(a)) added to x, a being `pro` of the input
+            let out_proj = |module: Module, w: &str, sc: &str, j: usize, pro: i32, input: PM, width: usize| -> Result<()> {
+                let wi = width as i64;
+                // a in bf16, written to `to` unless it is the input
+                let activated = |to: PM| -> Result<PM> {
+                    if pro == PRO_PLAIN {
+                        return Ok(input);
+                    }
+                    k!(gpu_prologue_rows(DT_BF16, pro, input, wi, null(), 0, 0, null(), 0.0, null(), null(), to, wi, m, width as i32, s(st)))?;
+                    Ok(to)
+                };
+                let lora = mat(module).zip(lb);
+                if int8 {
+                    k!(gpu_quant_rows(DT_BF16, pro, input, wi, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), m,
+                        width as i32, 1, s(st)))?;
+                    let Some(((a, mm), (xn, lt, dl, yb))) = lora else {
+                        return k!(gpu_int8_gemm_residual(a8.ptr(), wp(w), asc.ptr(), wp(sc), null(), gate(j), xp, xp, rows as i64, fi, wi,
+                            DT_BF16, s(st)));
+                    };
+                    k!(gpu_int8_gemm(a8.ptr(), wp(w), asc.ptr(), wp(sc), null(), yb, rows as i64, fi, wi, DT_BF16, s(st)))?;
+                    lora_delta(a, mm, activated(xn)?, width, rows, lt, dl, F, st)?;
+                    k!(gpu_add_gated_bf16(yb, fi, dl, fi, null(), m, F as i32, s(st)))?;
+                    return k!(gpu_add_gated_bf16(xp, fi, yb, fi, gate(j), m, F as i32, s(st)));
+                }
+                // x + gate * (a @ W^T), each rounded to bf16 as torch does
+                let act = activated(a8.ptr())?;
+                float_proj(act, wp(w), y.ptr(), F, width)?;
+                if let Some(((a, mm), (_, lt, dl, _))) = lora {
+                    lora_delta(a, mm, act, width, rows, lt, dl, F, st)?;
+                    k!(gpu_add_gated_bf16(y.ptr(), fi, dl, fi, null(), m, F as i32, s(st)))?;
+                }
+                k!(gpu_add_gated_bf16(xp, fi, y.ptr(), fi, gate(j), m, F as i32, s(st)))
             };
 
             // self attention
             self.prof.mark("mod", st)?;
-            k!(gpu_quant_rows(DT_BF16, PRO_LAYERNORM, xp, fi, null(), 0, 0, null(), EPS, scale(0), shift(0), a8.ptr(), asc.ptr(), m,
-                F as i32, 1, s(st)))?;
+            in_norm(0)?;
             self.prof.mark("quant", st)?;
-            k!(gpu_int8_gemm(a8.ptr(), wp("w_self"), asc.ptr(), wp("s_self"), null(), q, rows as i64, QKV as i64, fi, DT_BF16, s(st)))?;
+            in_proj("w_self", "s_self", q, QKV)?;
             if let (Some((a, mm)), Some((xn, lt, dl, _))) = (mat(Module::SelfQkv), lb) {
                 normed(0, xn)?;
                 lora_delta(a, mm, xn, F, rows, lt, dl, QKV, st)?;
@@ -842,14 +959,13 @@ impl Dit {
                     p("block0_self_attn_raw", &attn, rows * F * 2);
                 }
             }
-            out_proj(Module::SelfOut, "wo_self", "so_self", 0, attn.ptr(), F)?;
+            out_proj(Module::SelfOut, "wo_self", "so_self", 0, PRO_PLAIN, attn.ptr(), F)?;
             self.prof.mark("out proj", st)?;
 
             // cross attention, k and v come from the per-prompt cache
-            k!(gpu_quant_rows(DT_BF16, PRO_LAYERNORM, xp, fi, null(), 0, 0, null(), EPS, scale(1), shift(1), a8.ptr(), asc.ptr(), m,
-                F as i32, 1, s(st)))?;
+            in_norm(1)?;
             self.prof.mark("quant", st)?;
-            k!(gpu_int8_gemm(a8.ptr(), wp("w_cq"), asc.ptr(), wp("s_cq"), null(), q, rows as i64, fi, fi, DT_BF16, s(st)))?;
+            in_proj("w_cq", "s_cq", q, F)?;
             self.prof.mark("gemm cq", st)?;
             if let (Some((a, mm)), Some((xn, lt, dl, _))) = (mat(Module::CrossQ), lb) {
                 normed(1, xn)?;
@@ -879,38 +995,20 @@ impl Dit {
                 }
             }
             self.prof.mark("cross attn", st)?;
-            out_proj(Module::CrossOut, "wo_cross", "so_cross", 1, attn.ptr(), F)?;
+            out_proj(Module::CrossOut, "wo_cross", "so_cross", 1, PRO_PLAIN, attn.ptr(), F)?;
             self.prof.mark("out proj", st)?;
 
             // MLP
-            k!(gpu_quant_rows(DT_BF16, PRO_LAYERNORM, xp, fi, null(), 0, 0, null(), EPS, scale(2), shift(2), a8.ptr(), asc.ptr(), m,
-                F as i32, 1, s(st)))?;
+            in_norm(2)?;
             self.prof.mark("quant", st)?;
-            k!(gpu_int8_gemm(a8.ptr(), wp("w_l1"), asc.ptr(), wp("s_l1"), null(), hid.ptr(), rows as i64, MLP as i64, fi, DT_BF16, s(st)))?;
+            in_proj("w_l1", "s_l1", hid.ptr(), MLP)?;
             self.prof.mark("gemm mlp1", st)?;
             if let (Some((a, mm)), Some((xn, lt, dl, _))) = (mat(Module::Mlp1), lb) {
                 normed(2, xn)?;
                 lora_delta(a, mm, xn, F, rows, lt, dl, MLP, st)?;
                 k!(gpu_add_gated_bf16(hid.ptr(), MLP as i64, dl, MLP as i64, null(), m, MLP as i32, s(st)))?;
             }
-            match (mat(Module::Mlp2), lb) {
-                (Some((a, mm)), Some((g, lt, dl, yb))) => {
-                    k!(gpu_quant_rows(DT_BF16, PRO_GELU, hid.ptr(), MLP as i64, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(),
-                        asc.ptr(), m, MLP as i32, 1, s(st)))?;
-                    k!(gpu_int8_gemm(a8.ptr(), wp("w_l2"), asc.ptr(), wp("s_l2"), null(), yb, rows as i64, fi, MLP as i64, DT_BF16, s(st)))?;
-                    k!(gpu_prologue_rows(DT_BF16, PRO_GELU, hid.ptr(), MLP as i64, null(), 0, 0, null(), 0.0, null(), null(), g,
-                        MLP as i64, m, MLP as i32, s(st)))?;
-                    lora_delta(a, mm, g, MLP, rows, lt, dl, F, st)?;
-                    k!(gpu_add_gated_bf16(yb, fi, dl, fi, null(), m, F as i32, s(st)))?;
-                    k!(gpu_add_gated_bf16(xp, fi, yb, fi, gate(2), m, F as i32, s(st)))?;
-                }
-                _ => {
-                    k!(gpu_quant_rows(DT_BF16, PRO_GELU, hid.ptr(), MLP as i64, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(),
-                        asc.ptr(), m, MLP as i32, 1, s(st)))?;
-                    k!(gpu_int8_gemm_residual(a8.ptr(), wp("w_l2"), asc.ptr(), wp("s_l2"), null(), gate(2), xp, xp, rows as i64, fi,
-                        MLP as i64, DT_BF16, s(st)))?;
-                }
-            }
+            out_proj(Module::Mlp2, "w_l2", "s_l2", 2, PRO_GELU, hid.ptr(), MLP)?;
             self.prof.mark("mlp2", st)?;
             self.blocks.release(b, st)?;
             if let (Some(step), Some(_), false) = (self.step, sigma, matches!(pass, Pass::Reference { .. })) {
@@ -959,6 +1057,11 @@ impl Dit {
     }
 }
 
+/// A bf16 block's projection; none has a bias.
+fn gemm(a: PM, w: PM, out: PM, rows: usize, n: usize, kk: usize, st: &Stream) -> Result<()> {
+    k!(gpu_gemm(a, kk as i64, w, kk as i64, out, n as i64, null(), rows as i64, n as i64, kk as i64, 1, DT_BF16, DT_BF16, 1.0, 0.0, s(st)))
+}
+
 /// A projection's LoRA delta: `up(down(x)) * scale` into `out` (bf16, row stride `ldo`), each part into its own
 /// columns. `x` is bf16 [rows, k] with row stride `ldx`; `tmp` takes [rows, parts * rank].
 #[allow(clippy::too_many_arguments)]
@@ -981,8 +1084,8 @@ pub fn snapref_step_bytes(l: usize, ref_rows: usize, groups: usize, rank: usize)
 
 /// Activation memory of SnapRef's reference stream over `l` reference tokens with a LoRA scratch of rank `rank`, the
 /// keys it keeps aside.
-pub fn reference_bytes(l: usize, rank: usize) -> usize {
-    step_activation_bytes(l) + l * (MLP * 2 * 2 + F * 2 + 3 * rank * 2)
+pub fn reference_bytes(l: usize, rank: usize, int8: bool) -> usize {
+    step_activation_bytes(l, int8) + l * (MLP * 2 * 2 + F * 2 + 3 * rank * 2)
 }
 
 /// Bytes of the keys and values kept for `rows` reference tokens in a model of `blocks` blocks.

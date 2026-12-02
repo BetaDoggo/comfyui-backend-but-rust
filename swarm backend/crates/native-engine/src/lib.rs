@@ -58,7 +58,7 @@ pub struct NativeOptions {
     pub threads: usize,
     /// Send latent previews while sampling.
     pub live_previews: bool,
-    /// Quantize bf16 MOSS Image blocks to int8 ConvRot as they load (the default); false runs them in bf16.
+    /// Quantize bf16 Anima and MOSS Image blocks to int8 ConvRot as they load (the default); false runs them in bf16.
     pub int8_weights: bool,
     /// Int8 attention on every block of a checkpoint that marks which blocks take it (`--override-attention`).
     pub override_attention: bool,
@@ -247,8 +247,8 @@ impl Engine for NativeEngine {
 
     fn load_diffusion_model(&self, req: &LoadDiffusionModel) -> EngineResult<ModelHandle> {
         // int8 files run as stored, but casting a bf16 file to fp8 isn't done here
-        if req.weight_dtype != WeightDtype::Default && check_dit(&req.file)? == Family::Moss && !is_int8_moss(&req.file)? {
-            return Err(unsupported(format!("{}: weight dtype {:?} on a bf16 MOSS Image file (choose default, which quantizes it to int8 unless the server has --no-quant)", req.file.name, req.weight_dtype)));
+        if req.weight_dtype != WeightDtype::Default && has_bf16_blocks(&req.file, check_dit(&req.file)?)? {
+            return Err(unsupported(format!("{}: weight dtype {:?} on a bf16 file (choose default, which quantizes it to int8 unless the server has --no-quant)", req.file.name, req.weight_dtype)));
         }
         self.load_model(&req.file)
     }

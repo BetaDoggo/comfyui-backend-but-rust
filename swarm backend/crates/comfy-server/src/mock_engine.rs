@@ -346,9 +346,10 @@ impl Engine for MockEngine {
             req.model.patches.iter().map(|p| match p {
                 ModelPatch::AttnTokenWeights { .. } => "AttnTokenWeights".to_string(),
                 ModelPatch::SnapRef(p) => format!(
-                    "SnapRef({} mode={} references={:?} strength={} fidelity={} megapixels={} in_uncond={} stitch={} guidance={:?})",
+                    "SnapRef({} modes={:?} mix={} references={:?} strength={} fidelity={} megapixels={} in_uncond={} stitch={} guidance={:?})",
                     p.adapter.name,
-                    p.mode,
+                    p.modes,
+                    p.mix,
                     p.references.iter().map(|(img, w)| format!("{}x{} w{w}", img.width, img.height)).collect::<Vec<_>>(),
                     p.strength,
                     p.fidelity,
@@ -356,6 +357,15 @@ impl Engine for MockEngine {
                     p.ref_in_uncond,
                     p.stitch,
                     p.ref_guidance,
+                ),
+                ModelPatch::SnapRefMoss(p) => format!(
+                    "SnapRefMoss({} references={:?} strength={} fidelity={} background={} matte={})",
+                    p.adapter.name,
+                    p.references.iter().map(|(img, m, w)| format!("{}x{}{} w{w}", img.width, img.height, if m.is_some() { " masked" } else { "" })).collect::<Vec<_>>(),
+                    p.strength,
+                    p.fidelity,
+                    p.background,
+                    p.matte.as_ref().map_or("none", |m| m.name.as_str()),
                 ),
                 ModelPatch::StyleReference(p) => format!(
                     "StyleReference(image={}x{} stats_match={} restyle={} megapixels={})",

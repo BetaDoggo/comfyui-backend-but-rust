@@ -45,6 +45,8 @@ pub mod sdvae;
 pub mod sensenova;
 pub mod seedvr_vae;
 pub mod snapref;
+pub mod isnetis;
+pub mod snapref_moss;
 pub mod st;
 pub mod steer;
 pub mod te;

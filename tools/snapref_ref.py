@@ -4,12 +4,18 @@
 usage: python snapref_ref.py <out_dir> <snapref node dir> <adapter.safetensors> <reference.png> [prompt]
                              [--seed N] [--size W H] [--steps N] [--cfg X] [--negative TEXT] [--mode cs|char|style]
                              [--strength X] [--fidelity X] [--latent ours.safetensors]
+                             [--mix-style style.png ...] [--character-mode Character|"Character & Style"] [--style-strength X]
 
 Run it with SwarmUI's python_embeded and ComfyUI (ref/ComfyUI is too old), with SWARM_DIR set to the SwarmUI folder
 and MODELS_ROOT to the models folder. <snapref node dir> is the node package, e.g. the
 `comfy_node/snapref` folder of the SwarmUI-SnapRef extension. `--strength` is the SwarmUI extension's: every
 reference's weight. Dumps the reference stream's keys and values of the first and last blocks (from the node's
 cache), the target stream's first and last block outputs on the first evaluation, the samples and the image.
+
+With `--mix-style`, the node's SnapRef (Mix) runs instead (`SnapRefMixSockets`, of a node from 2026-12-02 on): the
+reference as `character` (read in `--character-mode`, at `--strength`) and up to two style pictures as `style` and
+`style_2` (at `--style-strength`). Compare with `diffusion --snapref-mode mix --snapref-roles char,style ...` (`cs` for
+Character & Style). `--latent` then takes each picture's latent from the dump (`ref_latent`, `ref_latent_1`, ...).
 """
 import argparse
 import importlib.util
@@ -34,6 +40,9 @@ ap.add_argument("--mode", default="cs")
 ap.add_argument("--strength", type=float, default=1.0)
 ap.add_argument("--fidelity", type=float, default=1.0)
 ap.add_argument("--latent", help="a --dump of this engine: use its reference latent instead of ComfyUI's VAE encode")
+ap.add_argument("--mix-style", action="append", default=[], help="SnapRef (Mix): a style picture (at most two)")
+ap.add_argument("--character-mode", default="Character")
+ap.add_argument("--style-strength", type=float, default=1.0)
 args, _ = ap.parse_known_args()
 sys.argv = [sys.argv[0]]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -82,21 +91,34 @@ vae = comfy.sd.VAE(sd=comfy.utils.load_torch_file(VAE))
 dm = model.model.diffusion_model
 
 encode_image = snapref._encode_image
+encoded = {"n": 0}
 
 
 def recorded_encode(*a, **kw):
     lat, size = encode_image(*a, **kw)
+    i = encoded["n"]
+    name = "ref_latent" if i == 0 else f"ref_latent_{i}"
     if args.latent:
         from safetensors.torch import load_file
-        lat = load_file(args.latent)["ref_latent"].reshape(lat.shape).to(lat)
-    put("ref_latent", lat)
+        lat = load_file(args.latent)[name].reshape(lat.shape).to(lat)
+    put(name, lat)
+    encoded["n"] += 1
     return lat, size
 
 
+def picture(path):
+    return torch.from_numpy(np.asarray(Image.open(path).convert("RGB")).astype(np.float32) / 255.0)[None]
+
+
 snapref._encode_image = recorded_encode
-img = torch.from_numpy(np.asarray(Image.open(args.reference).convert("RGB")).astype(np.float32) / 255.0)[None]
-(patched,) = snapref.SnapRef().apply(model, clip, vae, img, os.path.basename(args.adapter), args.mode, False, 1.0,
-                                     strength=0.0, weight_1=args.strength, fidelity=args.fidelity)
+img = picture(args.reference)
+if args.mix_style:
+    styles = {name: picture(p) for name, p in zip(("style", "style_2"), args.mix_style)}
+    (patched,) = snapref.SnapRefMixSockets().apply(model, clip, vae, os.path.basename(args.adapter), args.character_mode,
+                                                   args.strength, args.style_strength, args.fidelity, character=img, **styles)
+else:
+    (patched,) = snapref.SnapRef().apply(model, clip, vae, img, os.path.basename(args.adapter), args.mode, False, 1.0,
+                                         strength=0.0, weight_1=args.strength, fidelity=args.fidelity)
 
 # the target stream's blocks on the first evaluation (the reference stream runs them too, before it)
 evals = {"n": 0}

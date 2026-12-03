@@ -242,6 +242,16 @@ extern "C" {
     pub fn gpu_tanh_bf16(x: PM, n: i64, s: PM) -> i32;
     pub fn gpu_scale_bf16(x: PM, n: i64, scale: f32, s: PM) -> i32;
     pub fn gpu_attn_merge(groups: *const MergeGroups, n: i32, out: PM, b: i32, sq: i32, h: i32, d: i32, s: PM) -> i32;
+    // SnapRef Moss (csrc/snapref_moss.cu)
+    /// `dst` = `src` with the split-half RoPE pairs `pair0..pair0 + npairs` of every head turned by `cs` ([npairs][(cos, sin)]).
+    pub fn gpu_rope_shift_bf16(src: P, src_stride: i64, dst: PM, dst_stride: i64, rows: i64, heads: i32, hd: i32, pair0: i32, npairs: i32,
+        cs: P, s: PM) -> i32;
+    /// `x = rnd(x * factor[head])`, then `x = rnd(x * extra)` unless `extra` is 1 (`factor` f32 on the device).
+    pub fn gpu_scale_heads_bf16(x: PM, stride: i64, rows: i64, heads: i32, hd: i32, factor: P, extra: f32, s: PM) -> i32;
+    pub fn gpu_im2col_nhwc(x: P, h: i32, w: i32, c: i32, k: i32, stride: i32, pad: i32, dil: i32, ow: i32, y0: i32, rows: i32,
+        out: PM, s: PM) -> i32;
+    pub fn gpu_maxpool2_nhwc(x: P, h: i32, w: i32, c: i32, out: PM, s: PM) -> i32;
+    pub fn gpu_resize_hp_nhwc(x: P, h: i32, w: i32, c: i32, out: PM, oh: i32, ow: i32, s: PM) -> i32;
     /// Krea 2's attention token weights: `x[rows[r] * stride + c] *= factors[r]` in bf16 (`rows` i32, `factors` f32).
     pub fn gpu_scale_rows_bf16(x: PM, stride: i64, rows: P, factors: P, n: i32, cols: i32, s: PM) -> i32;
     /// `gpu_int8_attn` with `bias` (f32 [lk], every image's) added to each key's logits.

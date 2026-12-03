@@ -1,8 +1,10 @@
 //! `SnapRef`: ArcAnima's reference adapter for Anima (https://github.com/ArcAnima/SnapRef), as the
 //! SwarmUI-SnapRef extension emits it. The node's inputs become a [`ModelPatch::SnapRef`]; the engine encodes the
-//! pictures and runs the reference stream.
+//! pictures and runs the reference stream. `SnapRefMixSockets` (SnapRef (Mix)) is the node pack's Mix: character
+//! pictures and style pictures together, each in its own mode. `SnapRefMossAdvanced` is SnapRef Moss, the adapter for
+//! MOSS Image, with the node from its own repository (ComfyUI-SnapRef-Moss).
 
-use swarm_engine_api::{ModelFolder, ModelPatch, SnapRefPatch, TextEncodeMode, TextEncodeRequest};
+use swarm_engine_api::{ModelFolder, ModelPatch, SnapRefMossPatch, SnapRefPatch, TextEncodeMode, TextEncodeRequest};
 
 use super::loaders::resolve;
 use super::{input_err, NodeOutput, NodeRegistry};
@@ -78,12 +80,14 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 true => Some((opt_float("ref_guidance", 4.5)?, i.opt_string("correction")?.unwrap_or("apg").to_string(), opt_float("ref_end", 1.0)?)),
                 false => None,
             };
+            let mode = i.string("mode")?.to_string();
             let patch = SnapRefPatch {
                 adapter,
                 vae: i.vae("vae")?.clone(),
                 caption,
+                modes: vec![mode; references.len()],
+                mix: false,
                 references,
-                mode: i.string("mode")?.to_string(),
                 ref_in_uncond: i.boolean("ref_in_uncond")?,
                 ref_megapixels: i.float("ref_megapixels")?,
                 strength: opt_float("strength", 0.0)?,
@@ -94,4 +98,167 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
             Ok(NodeOutput::one(Value::Model(i.model("model")?.with_patch(ModelPatch::SnapRef(Box::new(patch))))))
         },
     );
+
+    // mix.py's make_node
+    r.add(
+        env,
+        |env| {
+            let strength = |n: &str, tip: &str| float(n, 1.0, 0.0, 2.0, 0.05).tooltip(tip);
+            NodeSchema::new("SnapRefMixSockets", "SnapRef (Mix)", "SnapRef")
+                .describe("The character from one picture and the art style from another, in one generation. Connect character, style or both; an IMAGE batch counts every picture in it (eight pictures at most). Write only the scene in the prompt.")
+                .input(link("model", "MODEL"))
+                .input(link("clip", "CLIP"))
+                .input(link("vae", "VAE"))
+                .input(combo("adapter", &adapter_files(env)).tooltip("SnapRef weights (models/loras). Style pictures need an adapter with a style branch, e.g. snapref_v2s_pre"))
+                .input(combo("character_mode", &["Character", "Character & Style"]).tooltip("how the character pictures are read. Character: the character only, so the style pictures set the look (most style). Character & Style: the character with its own look; it stays closer to the picture and takes less from the style pictures"))
+                .input(strength("character_strength", "how much the character pictures count, LINEAR: 1 = as trained, 0 = left out, 2 = twice"))
+                .input(strength("style_strength", "how much the style pictures count, LINEAR: 1 = as trained, 0 = left out, 2 = twice"))
+                .input(float("fidelity", 1.0, 0.0, 1.0, 0.05).tooltip("1 = keep every detail of the pictures; lower = follow the prompt more freely (e.g. to change the outfit)"))
+                .input(link("character", "IMAGE").optional().tooltip("a picture of the character. Write only the scene in the prompt"))
+                .input(link("character_2", "IMAGE").optional().tooltip("another picture of the SAME character (e.g. full body)"))
+                .input(link("style", "IMAGE").optional().tooltip("a picture in the art style you want; its character is not taken. Without a character picture, write the character in the prompt"))
+                .input(link("style_2", "IMAGE").optional().tooltip("another picture in the same art style"))
+                .output("MODEL", "MODEL")
+        },
+        |i, ctx| {
+            let character_mode = match i.string("character_mode")? {
+                "Character" => "char",
+                "Character & Style" => "cs",
+                m => return Err(input_err(format!("SnapRef (Mix): character_mode {m}"))),
+            };
+            // every frame of each input, in socket order; a side of strength 0 is left out (mix_rules.pictures)
+            let mut references = Vec::new();
+            let mut modes = Vec::new();
+            for (names, mode, strength) in [(["character", "character_2"], character_mode, "character_strength"), (["style", "style_2"], "style", "style_strength")] {
+                let w = i.float(strength)?;
+                for name in names {
+                    let Some(img) = i.opt_image(name)? else { continue };
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    for f in 0..img.count {
+                        references.push((img.slice(f, 1), w));
+                        modes.push(mode.to_string());
+                    }
+                }
+            }
+            let model = i.model("model")?;
+            if references.is_empty() {
+                return Ok(NodeOutput::one(Value::Model(model.clone())));
+            }
+            if references.len() > MIX_PICTURES {
+                return Err(input_err(format!("SnapRef Mix: at most {MIX_PICTURES} pictures ({} given; an IMAGE batch counts every picture in it)", references.len())));
+            }
+            let adapter = resolve(ctx.env, &[ModelFolder::Loras], i.string("adapter")?)?;
+            // the reference stream's prompt is the empty one
+            let caption = ctx.engine.encode_text(&TextEncodeRequest { text_encoder: i.clip("clip")?.clone(), mode: TextEncodeMode::Plain { text: String::new() } })?;
+            let patch = SnapRefPatch {
+                adapter,
+                vae: i.vae("vae")?.clone(),
+                caption,
+                references,
+                modes,
+                mix: true,
+                ref_in_uncond: false,
+                ref_megapixels: 1.0,
+                strength: 0.0,
+                fidelity: i.float("fidelity")?,
+                stitch: false,
+                ref_guidance: None,
+            };
+            // one SnapRef reader per model: Mix replaces a SnapRef node earlier in the chain, as the node does
+            let mut model = model.clone();
+            if model.patches.iter().any(|p| matches!(p, ModelPatch::SnapRef(_))) {
+                tracing::warn!("SnapRef (Mix): the model already carries a SnapRef node; Mix replaces it");
+                model.patches.retain(|p| !matches!(p, ModelPatch::SnapRef(_)));
+            }
+            Ok(NodeOutput::one(Value::Model(model.with_patch(ModelPatch::SnapRef(Box::new(patch))))))
+        },
+    );
 }
+
+/// SnapRef Moss's `adapter_files`: its files in the LoRA folder, as `loras/<name>` (the node's own `models/snapref_moss`
+/// folder isn't one of this server's).
+fn moss_adapter_files(env: &ServerEnv) -> Vec<String> {
+    let names: Vec<String> = env.models.list(ModelFolder::Loras).into_iter().filter(|n| {
+        let base = n.rsplit(['/', '\\']).next().unwrap_or(n).to_lowercase();
+        base.contains("snapref") && base.contains("moss")
+    }).map(|n| format!("loras/{n}")).collect();
+    if names.is_empty() { vec![MOSS_NO_ADAPTER.to_string()] } else { names }
+}
+
+const MOSS_NO_ADAPTER: &str = "put an adapter in models/snapref_moss";
+/// SnapRef Moss's most pictures (`MAX_REFERENCES`).
+const MOSS_PICTURES: usize = 4;
+
+/// `SnapRefMossAdvanced`: SnapRef Moss with IMAGE and MASK inputs.
+pub fn register_moss(r: &mut NodeRegistry, env: &ServerEnv) {
+    r.add(
+        env,
+        |env| {
+            let weight = |n: &str| float(n, 1.0, 0.0, 2.0, 0.05).optional().tooltip("How much this picture counts AGAINST the other pictures, LINEAR (0.25 = a quarter of the others' pull, 0 = ignored). The total stays what Strength says, so with one picture it changes nothing.");
+            let mask = |i: usize| link(&format!("mask_{i}"), "MASK").optional().tooltip(&format!("mask of image_{i} as Load Image gives it: 1 = transparent or painted out. That part is not read (and, where fully masked, painted white)"));
+            let mut s = NodeSchema::new("SnapRefMossAdvanced", "SnapRef Moss (Advanced)", "SnapRef Moss")
+                .describe("SnapRef Moss with IMAGE / MASK inputs: one to four pictures of one character, read as trained.")
+                .input(link("model", "MODEL"))
+                .input(link("vae", "VAE"))
+                .input(combo("adapter", &moss_adapter_files(env)).tooltip("SnapRef Moss adapter (models/snapref_moss)"))
+                .input(link("image_1", "IMAGE").tooltip("a picture of the character (the first of a batch); shrunk to at most 0.5 megapixels as in training, never enlarged"))
+                .input(float("strength", 1.0, 0.0, 2.0, 0.05).tooltip("How strongly the picture(s) are read, LINEAR: 1 = as trained, 0 = off (the model alone), up to 2."))
+                .input(float("fidelity", 1.0, 0.0, 1.0, 0.05).tooltip("1 = as trained: keep every detail of the picture. Lower = the prompt gets more room (the negative pass reads the picture too, so CFG pushes less toward it)."))
+                .input(combo("background", &["auto", "remove", "keep"]).tooltip("Which part of a picture is read. auto: the character only (the mask or transparency when there is one, else isnetis; without it the whole picture, with a notice). remove: the same, but an error when no mask can be made. keep: the whole picture"));
+            for i in 2..=MOSS_PICTURES {
+                s = s.input(link(&format!("image_{i}"), "IMAGE").optional().tooltip("another picture of the SAME character (the first of a batch)"));
+            }
+            for i in 1..=MOSS_PICTURES {
+                s = s.input(mask(i));
+            }
+            for i in 1..=MOSS_PICTURES {
+                s = s.input(weight(&format!("weight_{i}")));
+            }
+            s.output("MODEL", "MODEL")
+        },
+        |i, ctx| {
+            let model = i.model("model")?;
+            let background = i.string("background")?;
+            if !["auto", "remove", "keep"].contains(&background) {
+                return Err(input_err("SnapRef Moss: background must be one of auto, remove, keep"));
+            }
+            let mut references = Vec::new();
+            for n in 1..=MOSS_PICTURES {
+                let Some(img) = i.opt_image(&format!("image_{n}"))? else { continue };
+                let w = if i.get(&format!("weight_{n}")).is_none() { 1.0 } else { i.float(&format!("weight_{n}"))? };
+                if w <= 0.0 {
+                    continue;
+                }
+                let mask = i.opt_mask(&format!("mask_{n}"))?.cloned();
+                references.push((img.slice(0, 1), mask, w));
+            }
+            let strength = i.float("strength")?;
+            // the node passes the model through with no picture or strength 0
+            if references.is_empty() || strength == 0.0 {
+                tracing::info!("SnapRef Moss: {}: the model is passed through unchanged", if references.is_empty() { "no picture" } else { "strength 0" });
+                return Ok(NodeOutput::one(Value::Model(model.clone())));
+            }
+            let name = i.string("adapter")?;
+            if name == MOSS_NO_ADAPTER {
+                return Err(input_err("SnapRef Moss: no adapter file. Put the SnapRef Moss .safetensors into the LoRA folder"));
+            }
+            let adapter = resolve(ctx.env, &[ModelFolder::Loras], name.strip_prefix("loras/").unwrap_or(name))?;
+            let matte = (background != "keep").then(|| ctx.env.models.resolve(ModelFolder::BackgroundRemoval, "isnetis.onnx")).flatten();
+            let patch = SnapRefMossPatch {
+                adapter,
+                vae: i.vae("vae")?.clone(),
+                references,
+                strength,
+                fidelity: i.float("fidelity")?,
+                background: background.to_string(),
+                matte,
+            };
+            Ok(NodeOutput::one(Value::Model(model.with_patch(ModelPatch::SnapRefMoss(Box::new(patch))))))
+        },
+    );
+}
+
+/// Mix's most pictures (`mix_rules.MAX_PICTURES`).
+const MIX_PICTURES: usize = 8;

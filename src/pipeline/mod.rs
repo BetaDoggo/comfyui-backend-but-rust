@@ -27,7 +27,7 @@ pub use anima::{AnimaRequest, SnapRefRequest, StyleRequest};
 pub use h3::{adapt_canvas, h3_clip_frames, h3_presentation, h3_tokens, image_pictures, ref2va_pictures, ref2va_size, ref2va_video, resize as h3_resize, size_short_edge, H3Audio, H3Conds, H3Picture, H3Request, H3Stage, H3Video, VideoFrames};
 pub use krea::{KreaEntry, KreaRequest};
 pub use ming::MingRequest;
-pub use moss::{moss_tokens, MossRequest};
+pub use moss::{moss_tokens, MossRequest, SnapRefMossRequest};
 pub use nemotron::NemotronRequest;
 pub use beers::{BeersRequest, Probe as BeersProbe};
 pub use wegen2::WegenRequest;
@@ -80,6 +80,24 @@ pub struct LoadOptions {
     /// that much VRAM free (ComfyUI's `--reserve-vram`, 256 MB by default). `slots` is then its cast buffer count, and
     /// `resident_blocks` is refused. `None` is the legacy planner (`--legacy-offload`).
     pub comfy_memory: Option<usize>,
+}
+
+/// `SkipLayerGuidanceDiTSimple`: the negative prompt's evaluations leave these blocks out (each passes its input on
+/// unchanged) while the sigma is from `sigma_end` to `sigma_start`, both included; the positive's run every block.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkipLayers {
+    pub blocks: Vec<usize>,
+    /// The node's `start_percent` and `end_percent` as sigmas (`percent_to_sigma`).
+    pub sigma_start: f32,
+    pub sigma_end: f32,
+}
+
+impl SkipLayers {
+    /// Whether the evaluation at `sigma` skips, compared in float64 as the node compares `sigma[0].item()`.
+    pub fn applies(&self, sigma: f32) -> bool {
+        let s = sigma as f64;
+        s >= self.sigma_end as f64 && s <= self.sigma_start as f64
+    }
 }
 
 /// What the families share in a request: a sampler, its sigmas and the guidance.

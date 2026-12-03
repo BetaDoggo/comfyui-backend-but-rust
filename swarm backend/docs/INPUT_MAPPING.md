@@ -206,7 +206,7 @@ Flow-matching sampling with the Flux-style resolution-dependent shift. Attention
 | Size / batch / seed / cfg / steps | as Krea 2 | `Image16Ch`, etc. |
 | LoRAs | `LoraLoader` (`anima/lora` class) | model + text-encoder LoRA patches |
 | ControlNet (Anima LLLite) | `ModelPatchLoader` + `AnimaLLLiteApply` | `ModelPatch::AnimaLLLite` (see "Shared features") |
-| SnapRef group (SwarmUI-SnapRef extension) | `SnapRef` after the model loader and LoRAs: the prompt images as `image`, `image_2` to `image_5` (at most 5, each `weight_N` = SnapRef Strength), `adapter` = the chosen version's file in the LoRA folder (SwarmUI downloads it first), `mode` (`cs`, `char`, or `style`, which the extension only sends with `v2s-pre1`), `ref_megapixels`, `ref_caption`, `fidelity`, `ref_in_uncond` false. The prompt images then no longer reach the text encoder | `ModelPatch::SnapRef` |
+| SnapRef group (SwarmUI-SnapRef extension) | `SnapRef` after the model loader and LoRAs: the prompt images as `image`, `image_2` to `image_5` (at most 5, each `weight_N` = SnapRef Strength), `adapter` = the chosen version's file in the LoRA folder (SwarmUI downloads it first), `mode` (`cs`, `char`, or `style`, which the extension only sends with `v2s-pre1`), `ref_megapixels`, `ref_caption`, `fidelity`, `ref_in_uncond` false. In Mix mode it sends `SnapRefMixSockets` instead: the first prompt image as `character` (the first two with SnapRef Mix Character Images 2), up to two more as `style` and `style_2`, `character_mode` = SnapRef Mix Character Mode, `character_strength` = SnapRef Strength, `style_strength` = SnapRef Style Strength, `fidelity`. With the MOSS Image weights (SnapRef Model *Moss PRE1*) it sends `SnapRefMossAdvanced` instead: up to four prompt images as `image_1` to `image_4`, each Load Image's mask output as `mask_N`, `weight_N` 1, `adapter` = `loras/` and the weights' file name, `strength` = SnapRef Strength, `fidelity`, `background` = SnapRef Background, after downloading `isnetis.onnx` into `background_removal` unless Background is Keep, then `SkipLayerGuidanceDiTSimple` (`double_layers` empty, `single_layers` `22`, 0 to 1) unless SnapRef Skip Layer Guidance is off. The prompt images then no longer reach the text encoder | `ModelPatch::SnapRef` (`mix` set for Mix), `ModelPatch::SnapRefMoss`, `ModelPatch::SkipLayerGuidance` |
 | Broke Anima Style Reference group (SwarmUI-BrokeAnimaStyleReference extension) | `BrokeAnimaStyleReference` after the model loader, LoRAs and SnapRef: the first prompt image as `image` (not resized), `stats_match` = Style Match, `restyle` = Style Restyle, `reference_megapixels` = Style Megapixels, and the text encoder as `clip` for its fixed caption (Anima's, or Krea 2's on a `krea-2` model). Anima and Krea 2 only. The prompt images then no longer reach the text encoder. Can't be combined with SnapRef | `ModelPatch::StyleReference` |
 
 Note: SwarmUI's "Images: N" becomes N separate prompts with consecutive seeds (`batch_size` stays 1);
@@ -272,7 +272,7 @@ audio flow shifts; Qwen3-VL 32B encoding with multimodal refs; keyframe conditio
 
 | Role | Node | File SwarmUI asks for | Notes |
 |---|---|---|---|
-| Diffusion model | `UNETLoader` | user's model (`Comfy-Org/MOSS-Image`, bf16 or int8) | `fp8_e4m3fn` default |
+| Diffusion model | `UNETLoader` | user's model (`Comfy-Org/MOSS-Image`, bf16 or int8) | `fp8_e4m3fn` default (`fp8_e4m3fn_fast` on 30xx+). An int8 file runs as stored; a bf16 file is quantized to int8 as it loads, and an fp8 dtype on it is refused under `--no-quant` |
 | Text encoder | `CLIPLoader` | `qwen3.5_9b_int8_convrot.safetensors` (or the `Qwen Model` param) | `type = "moss_image"` |
 | VAE | `VAELoader` | `Flux/flux2-vae.safetensors` (or the user's `DefaultFlux2VAE`) | |
 
@@ -291,7 +291,9 @@ audio flow shifts; Qwen3-VL 32B encoding with multimodal refs; keyframe conditio
 | CFG, steps, seed, LoRAs, init image | as Krea 2 | as Krea 2 |
 
 **Engine-side work:** Qwen3.5 9B encoding, the MOSS DiT, and the Flux 2 VAE (128-ch latent at /16).
-The upstream SkipLayerGuidance tip relies on a Swarm extension node that isn't in the default graph.
+The upstream SkipLayerGuidance tip relies on a Swarm extension node that isn't in the default graph. The SwarmUI-SnapRef
+extension sends `SkipLayerGuidanceDiTSimple` with SnapRef Moss, which the server runs natively for MOSS Image
+(`ModelPatch::SkipLayerGuidance`; double layers, and any other family, are refused).
 
 ---
 
@@ -410,8 +412,8 @@ when `progress.interrupted()` turns true (SwarmUI's cancel button → `POST /int
 * **SwarmUI quirks seen while testing:** Use Reference Only with several prompt images keeps batch index 1,
   which is the second reference rather than the generation. The custom-sampler path applies the end step
   to a schedule it has already split at the start step.
-* The upstream MOSS SkipLayerGuidance tip relies on an extension node that SwarmUI never emits, so it is not
-  in the backlog.
+* SwarmUI itself never emits the upstream MOSS SkipLayerGuidance tip's node; `SkipLayerGuidanceDiTSimple` comes only
+  from the SwarmUI-SnapRef extension, and only MOSS Image's single blocks are supported.
 * **Possible upstream SwarmUI bug:** for MiniMax H3 (and Wan / HunyuanVideo 1.5) SwarmUI sends
   `VAEDecodeTiled.temporal_size = 9999`, but ComfyUI declares `max: 4096` for that input, so stock ComfyUI
   validation should reject it. This server relaxes that one limit so H3 works.

@@ -257,11 +257,44 @@ Style mode on `v2s-pre1`, compared with the SwarmUI-SnapRef extension's copy of 
 Both images look the same as ComfyUI's. In Style mode the lighthouse keeps the prompt's scene and takes the picture's
 outlines and flat colors; `cs` also copies the picture's wave.
 
+Mix (the node pack's SnapRef (Mix) node, `SnapRefMixSockets`, from 2026-12-02; experimental upstream, never trained)
+takes a character from some pictures and an art style from others in one generation. Each picture is encoded in its
+own mode at 1 megapixel with an empty caption: the character pictures in `char` (or `cs`), the style pictures in
+`style` with the reference-stream branch. The target reads them all, each at the log of its side's strength, but a
+style picture only from block 10 of 28 on (14 of 40 on Anima 2.9B); before that its keys are left out. The target
+branches run in every evaluation that reads a style picture. Fidelity works as in the other modes. The SwarmUI-SnapRef
+extension sends it as its Mix mode. Compared with the node in ComfyUI on `v2s-pre1`, with the robot from above as
+the character, a 1024x1024 woodblock-print scenery as the style, 8 turbo steps at 1024x1024 and this engine's
+reference latents:
+
+| | Strength 1, CFG 1 | `cs` at 1.25, style at 0.8, Fidelity 0.5, CFG 3 |
+|---|---|---|
+| Reference keys / values (both pictures), first block | 0.26% / 0.22% | |
+| Reference keys / values, last block | 0.53% / 1.0% | 0.56% / 1.2% |
+| Target first block, first evaluation | 1.1% | 1.1%, the negative's 1.2% |
+| Target last block, first evaluation | 3.7% (`char` alone: 3.4%) | 3.6% |
+| Image PSNR, flash / int8 attention | 15.2 / 15.1 dB | 13.9 / 14.5 dB |
+| This engine's int8 against its flash | 15.8 dB | 14.9 dB |
+
+The pictures look the same as ComfyUI's: the robot, drawn with the scenery's thick outlines and flat fills. The first
+block's error equals `char` mode's to four digits, as it should when neither engine reads the style picture there.
+Through `comfy-server` over HTTP the image is byte-identical to the CLI's. Mix was not run in SwarmUI itself, and
+the extension's Mix mode only compiled. Not run: `character_2`, `style_2`, IMAGE batches, and the simple node's Mix
+mode, which this server doesn't have (it loads its pictures by file name from ComfyUI's input folder). A Mix node
+replaces a SnapRef node earlier on the same model, as the node does.
+
 ```bash
 target/release/diffusion.exe --anima --snapref Lora/snapref_v2a.safetensors --image robot.png -p "no humans, robot, sitting on a park bench, autumn leaves"
 ```
 
 `--snapref-mode`, `--snapref-strength`, `--snapref-fidelity` and `--snapref-megapixels` are the extension's parameters.
+For Mix, `--snapref-mode mix` with `--snapref-roles`, each `--image`'s mode in order (`char,style`; without it the first
+picture is the character and the others the style, as the node's `mix_roles`), and `--snapref-style-strength` for the
+style pictures:
+
+```bash
+target/release/diffusion.exe --anima --snapref Lora/snapref_v2s_pre1.safetensors --snapref-mode mix --image robot.png --image woodblock.png -p "no humans, robot, sitting on a park bench, autumn leaves"
+```
 
 Compared with ComfyUI's own node (`tools/snapref_ref.py`, `tools/snapref_cmp.py`) on v2a, a 1024x1024 picture of a
 robot and an 8-step turbo run at 1024x1024, both engines start from this engine's reference latent:
@@ -306,8 +339,10 @@ server, or No Quant in the SwarmUI backend's settings, runs them in bf16 instead
 | `--no-quant` | 9.1 GB of blocks | 1439 to 1529 ms/evaluation, 7 of 42 blocks streamed | 0.7% | 27.3 dB |
 
 At 20 steps the int8 picture is 29.5 dB from the bf16 one, the same composition. LoRAs bake on both: in
-bf16 like ComfyUI, and on the quantized weights as on an int8 file. An fp8 weight dtype from `UNETLoader` is refused on a
-bf16 file. The maintainer reports MossYume works in SwarmUI; the measurements, `--no-quant` and LoRAs were run through the CLI.
+bf16 like ComfyUI, and on the quantized weights as on an int8 file. An fp8 weight dtype from `UNETLoader`, which
+SwarmUI picks by default for MOSS Image, asks for 8-bit weights: a bf16 file gets them as int8, quantized as it loads
+(run through `comfy-server` over HTTP with `fp8_e4m3fn_fast`, and works in SwarmUI itself per the maintainer), and is refused under `--no-quant`, which
+would keep it bf16. The maintainer reports MossYume works in SwarmUI; the measurements, `--no-quant` and LoRAs were run through the CLI.
 
 ```bash
 target/release/diffusion.exe --moss -p "a stone lighthouse on a sea cliff at dawn, no people" --steps 20 --cfg 4 --negative "blurry" -o lighthouse.png
@@ -342,6 +377,65 @@ The output is not pixel-identical to ComfyUI. Token ids match, Qwen3.5 hidden st
 layers run as the plain delta-rule recursion on the GPU), and the image embedder matches exactly. The text embedder
 differs by 0.5%, because torch's bf16 GEMM isn't exact at those sizes. The same seed gives the same picture at about
 34 dB PSNR with int8 attention and 33 dB with flash.
+
+### SnapRef Moss
+
+[SnapRef Moss](https://huggingface.co/0ppxnhximxr/SnapRef-Moss-PRE1) is a reference adapter for MOSS Image: one to four
+pictures of one character, and only the scene in the prompt. This backend runs its `SnapRefMossAdvanced` node natively
+([`src/snapref_moss.rs`](../src/snapref_moss.rs), the read in [`src/moss.rs`](../src/moss.rs)), and the SwarmUI-SnapRef
+extension sends it when SnapRef Model is *Moss PRE1 (MOSS Image)*. Each picture is fitted to at most 0.5 megapixels and
+encoded once at t = 0 through the blocks with the adapter's reading LoRA and role vector; the kept tokens' keys and
+values are stored, turned along the f axis to the prompt's length, and every block's image tokens attend to them with
+the drawing LoRA, a gain per head and Strength. Several pictures of different weights are attended to separately and
+merged by their log-sum-exp. Fidelity below 1 makes the negative read too, scaled by 1 - Fidelity.
+
+A picture with transparency (or a Load Image mask) is read where it is opaque. Otherwise the background is found by
+isnetis ([`src/isnetis.rs`](../src/isnetis.rs)), the anime segmentation model the adapter was trained with, read from
+`background_removal/isnetis.onnx` and run on the GPU: its ONNX graph is parsed and run in float32 as ONNX Runtime runs
+it. Against ONNX Runtime through the node's own code (`tools/isnetis_ref.py`, `--isnetis-check`), its output differs by
+at most 6e-6 and the mask by at most 1.2e-5, and the kept tokens are the same, on a 720x720 and a 1104x432 picture. It
+takes 0.3 s. `--snapref-background keep` reads the whole picture; `remove` refuses to when there is no mask or isnetis.
+
+```bash
+target/release/diffusion.exe --moss --dit diffusion_models/moss_image_base_bf16.safetensors --snapref Lora/snapref_moss_v1_pre1.safetensors --image robot.png -p "no humans, robot, standing on a beach at sunset, full body" --negative "blurry, low quality" --steps 20 --cfg 4
+```
+
+`--snapref-strength`, `--snapref-fidelity`, `--snapref-weights 1,0.5` (one per `--image`) and `--snapref-background`
+are the node's inputs. Anima's `--snapref-mode`, `--snapref-roles`, `--snapref-style-strength` and
+`--snapref-megapixels` are refused.
+
+Compared with ComfyUI's node (`tools/snapref_moss_ref.py`) on MOSS Image Base in bf16 (`--no-quant --attention flash`),
+a 720x720 picture with its background kept, seed 3, CFG 4, both engines starting from this engine's reference latent:
+
+| | Relative error |
+|---|---|
+| Reference keys / values, block 0 | 0.009% / 0.008% |
+| Reference keys / values, blocks 10, 20, 30 | 0.74% / 0.99%, 0.96% / 1.3%, 1.6% / 2.5% |
+| Reference keys and values, last block | 5.5% (this engine's int8 attention against its flash attention: 7.5%) |
+| First evaluation, positive's block 0 / block 41 | 0.42% / 2.4% |
+| Latent after one step | 2.9% |
+
+The error grows smoothly with depth, and this engine's two attention kernels are further apart than this engine and
+ComfyUI are, so it is rounding: the clean picture at t = 0 makes the encoding sensitive to it. After 20 steps the image
+is 24.3 dB from ComfyUI's, the same robot in the same pose.
+
+Speed on Base quantized to int8 as it loads (the default), 1024x1024, CFG 4, with one 720x720 picture: 618 ms per step
+against 552 ms without SnapRef, and 689 ms with Fidelity 0.75. Encoding the picture takes 277 ms once (455 ms for two),
+and loading the adapter 0.7 s. The int8 picture, two weighted pictures with `remove`, and the server's path for a picture
+with and without transparency were run for real output (the server through `comfy-server` over HTTP). It works in
+SwarmUI itself through the SwarmUI-SnapRef extension, per the maintainer, on the bf16 Base file.
+
+Upstream evaluated the adapter with skip-layer guidance: block 22 is left out of the negative prompt's pass on every
+step (ComfyUI's `SkipLayerGuidanceDiTSimple`, single layers `22`), which the SwarmUI-SnapRef extension now sends by
+default. `--skip-layers 22` does the same on the CLI, and the server runs the node natively for MOSS Image. Measured on
+Base in bf16 with flash attention, one picture with `keep`, CFG 4: after one step the skip moves the result 6.2% in
+ComfyUI and 6.4% here, and the two stay 2.9% apart with it as without it. After 20 steps the image is 19.5 dB from
+ComfyUI's, and this engine's own int8 and flash runs are 19.4 dB apart, the same robot in all three: guidance with a
+skipped block magnifies rounding. Its speed wasn't compared with a run without it.
+
+Refused: more than four pictures, a VAE other than MOSS Image's, the pixel-space VAE, more than one SnapRef Moss node on
+a model, and SnapRef Moss on any other model. The node with a picture picker (`SnapRefMoss`) isn't ported; the extension
+sends the Advanced one.
 
 ## Qwen Image 2.1
 

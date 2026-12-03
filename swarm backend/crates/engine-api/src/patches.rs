@@ -49,6 +49,11 @@ pub enum ModelPatch {
     CfgZeroStar,
     /// `TCFG` (Use TCFG): tangential damping of the unconditional prediction.
     Tcfg,
+    /// `SkipLayerGuidanceDiTSimple`: the negative prompt's evaluations leave out these blocks (each passes its input on),
+    /// numbered as the model's `double_block` and `single_block` patches number them, while the sampling is between
+    /// `start_percent` and `end_percent`. The positive's evaluations run every block. SnapRef Moss's workflows use
+    /// `single_layers` 22 on MOSS Image.
+    SkipLayerGuidance { double_layers: Vec<u32>, single_layers: Vec<u32>, start_percent: f64, end_percent: f64 },
     /// `NAGuidance` (Normalized Attention Guidance Scale / Alpha / Tau; Swarm defaults 0.5 / 1.5).
     /// SwarmUI only emits it when the scale is > 0.
     NormalizedAttentionGuidance { scale: f64, alpha: f64, tau: f64 },
@@ -65,9 +70,13 @@ pub enum ModelPatch {
     /// `AnimaLLLiteApply` (an Anima ControlNet-LLLite `MODEL_PATCH`). SwarmUI passes the
     /// generation's inpaint mask, if any.
     AnimaLLLite { patch: AddonHandle, image: ImageBatch, strength: f64, mask: Option<Mask>, start_percent: f64, end_percent: f64 },
-    /// `SnapRef` (ArcAnima's SnapRef node pack, which the SwarmUI-SnapRef extension emits): a reference adapter for
-    /// Anima that takes pictures of a character. See [`SnapRefPatch`].
+    /// `SnapRef` and `SnapRefMixSockets` (ArcAnima's SnapRef node pack, which the SwarmUI-SnapRef extension emits): a
+    /// reference adapter for Anima that takes pictures of a character or of an art style. See [`SnapRefPatch`].
     SnapRef(Box<SnapRefPatch>),
+    /// `SnapRefMossAdvanced` (SnapRef Moss (Advanced), from the SnapRef-Moss adapter's node, which the SwarmUI-SnapRef
+    /// extension emits): a reference adapter for MOSS Image that takes one to four pictures of a character. See
+    /// [`SnapRefMossPatch`].
+    SnapRefMoss(Box<SnapRefMossPatch>),
     /// `BrokeAnimaStyleReference` (Broke Anima Style Reference, the SwarmUI-BrokeAnimaStyleReference extension's node): a training-free art style from a picture,
     /// for Anima. See [`StyleRefPatch`].
     StyleReference(Box<StyleRefPatch>),
@@ -105,6 +114,9 @@ pub enum ModelPatch {
 
 /// The `SnapRef` node's inputs, resolved. The pictures are as the node takes them: one frame per input (every frame
 /// with `use_batch`), pictures of weight 0 dropped; the engine shrinks each to `ref_megapixels` and VAE-encodes it.
+///
+/// `SnapRefMixSockets` (SnapRef (Mix)) gives the same with `mix` set: every frame of its `character` and `style` inputs
+/// is a picture with its own mode and its side's strength as its weight, at 1 megapixel, no caption, `strength` 0.
 #[derive(Clone, Debug)]
 pub struct SnapRefPatch {
     /// The SnapRef weight file (`adapter`, from the LoRA folder).
@@ -113,10 +125,15 @@ pub struct SnapRefPatch {
     pub vae: VaeHandle,
     /// `ref_caption` encoded by the node's CLIP: the reference stream's prompt.
     pub caption: Conditioning,
-    /// Each picture (one frame) and its weight (`weight_1`..`weight_3`, a batch sharing its input's).
+    /// Each picture (one frame) and its weight (`weight_1`..`weight_5`, a batch sharing its input's; in Mix its side's
+    /// linear strength).
     pub references: Vec<(ImageBatch, f64)>,
-    /// `cs` (character and style) or `char` (character only).
-    pub mode: String,
+    /// Each picture's mode: `cs` (character and style), `char` (character only) or `style` (art style only). The same
+    /// for every picture, except in Mix.
+    pub modes: Vec<String>,
+    /// Mix (`SnapRefMixSockets`): every picture in its own mode, a style picture read only from 10/28 of the model's
+    /// depth on.
+    pub mix: bool,
     pub ref_in_uncond: bool,
     pub ref_megapixels: f64,
     /// `strength`: a log-scale bias on every reference key's attention logit (0 = as trained).
@@ -128,6 +145,28 @@ pub struct SnapRefPatch {
     pub stitch: bool,
     /// `ref_guidance_on`: `ref_guidance`, `correction` (`apg`, `rescale`, `none`) and `ref_end`. SwarmUI never sends it.
     pub ref_guidance: Option<(f64, String, f64)>,
+}
+
+/// The `SnapRefMossAdvanced` node's inputs, resolved: one to four pictures of one character, read as the adapter was
+/// trained. The engine fits each picture to at most 0.5 megapixels, finds its foreground and VAE-encodes it.
+#[derive(Clone, Debug)]
+pub struct SnapRefMossPatch {
+    /// The SnapRef Moss weight file (`adapter`, from the LoRA folder).
+    pub adapter: ModelFile,
+    /// The VAE that encodes the pictures (MOSS Image's Flux 2 VAE).
+    pub vae: VaeHandle,
+    /// Each picture (the first frame of `image_1` .. `image_4`), its `mask_` as Load Image gives it (1 = transparent),
+    /// and its `weight_` (linear, against the other pictures). Pictures of weight 0 are dropped.
+    pub references: Vec<(ImageBatch, Option<Mask>, f64)>,
+    /// How strongly the pictures are read, linear: 1 = as trained.
+    pub strength: f64,
+    /// Below 1 the negative prompt's evaluations read the pictures too, scaled by `1 - fidelity`.
+    pub fidelity: f64,
+    /// Which part of a picture is read: `auto` (its mask, else the matte's foreground, else every part), `remove` (the
+    /// same, refused when there is no mask or matte) or `keep` (every part).
+    pub background: String,
+    /// The background matte, isnetis (`isnetis.onnx` in `background_removal`), when it is there.
+    pub matte: Option<ModelFile>,
 }
 
 /// The `BrokeAnimaStyleReference` node's inputs, resolved. Each step the picture is noised to that step's sigma and run

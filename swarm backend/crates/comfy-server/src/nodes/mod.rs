@@ -163,6 +163,7 @@ impl NodeRegistry {
         beers::register(&mut r, env);
         wegen2::register(&mut r, env);
         snapref::register(&mut r, env);
+        snapref::register_moss(&mut r, env);
         broke_style_ref::register(&mut r, env);
         seedvr::register(&mut r, env);
         relayvsr::register(&mut r, env);

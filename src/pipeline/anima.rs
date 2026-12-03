@@ -37,14 +37,26 @@ pub struct SnapRefRequest {
     pub references: Vec<Reference>,
     /// The log bias on each reference's keys: `strength + ln(weight)`.
     pub biases: Vec<f32>,
-    /// `cs` (character and style) or `char`.
-    pub mode: String,
+    /// Each reference's mode: `cs` (character and style), `char` (character only) or `style` (art style only). One mode
+    /// for them all, except in Mix.
+    pub modes: Vec<String>,
+    /// Mix: a style reference is read only from [`snapref::STYLE_FROM`] of the depth on.
+    pub mix: bool,
     /// `ref_caption`, the reference stream's prompt.
     pub caption: Prompt,
     /// The negative prompt's evaluations read the references too, at the same biases.
     pub in_uncond: bool,
     /// Fidelity below 1: the negative's evaluations read the references, at this extra bias. Ignored with `in_uncond`.
     pub uncond_bias: Option<f32>,
+}
+
+impl SnapRefRequest {
+    /// The target's read of the references at `biases`, in a model of `blocks` blocks: Mix's style pictures from
+    /// [`snapref::first_block`] on, every other from the first block.
+    fn read(&self, biases: Vec<f32>, blocks: usize) -> snapref::RefRead {
+        let firsts = self.modes.iter().map(|m| if self.mix { snapref::first_block(m, blocks) } else { 0 }).collect();
+        snapref::RefRead { biases, firsts }
+    }
 }
 
 /// A training-free style reference: the picture is noised to each step's sigma with fixed noise and run through the
@@ -136,7 +148,7 @@ pub fn shuffle_tiles(latent: &[f32], ch: usize, h: usize, w: usize, tile: usize,
 fn ref_key(r: &SnapRefRequest, target: (usize, usize), int8_attn: bool) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     r.adapter.hash(&mut h);
-    r.mode.hash(&mut h);
+    r.modes.hash(&mut h);
     format!("{:?}", r.caption).hash(&mut h);
     (target, int8_attn).hash(&mut h);
     for x in &r.references {
@@ -334,18 +346,23 @@ impl Anima {
         let most = sizes.iter().copied().max().unwrap_or(0);
         let nb = m.dit.blocks.len();
         let adapter = self.snapref.as_ref().unwrap();
-        adapter.check_mode(&r.mode)?;
+        if r.modes.len() != r.references.len() {
+            bail!("SnapRef needs one mode per reference");
+        }
+        for mode in &r.modes {
+            adapter.check_mode(mode)?;
+        }
         let int8 = m.dit.is_int8();
         env.plan(&mut m.dit.blocks, &m.st, anima::reference_bytes(most, adapter.max_rank.max(256), int8) + anima::ref_kv_bytes(nb, sizes.iter().sum()))?;
         let kv = snapref::RefKv::alloc(nb, sizes.clone(), anima::REF_ROW_BYTES)?;
         let caption = &self.contexts.iter().find(|(p, _)| *p == r.caption).context("caption not encoded")?.1;
         let mut row0 = 0;
-        for (x, rows) in r.references.iter().zip(&sizes) {
+        for ((x, rows), mode) in r.references.iter().zip(&sizes).zip(&r.modes) {
             if x.latent.len() != dit::CH * x.height * x.width {
                 bail!("reference latent has {} values for {}x{}", x.latent.len(), x.height, x.width);
             }
             let d = super::upload(&x.latent, st)?;
-            m.dit.encode_reference(&d, x.height, x.width, target, caption, adapter, &r.mode, &kv, row0, st)?;
+            m.dit.encode_reference(&d, x.height, x.width, target, caption, adapter, mode, &kv, row0, st)?;
             row0 += rows;
         }
         st.sync()?;
@@ -518,8 +535,11 @@ impl Generator {
             }
             a.prepare_snapref(sr, (lh, lw), env)?;
             if let (Some(d), Some((_, kv))) = (dump.as_deref_mut(), &a.ref_kv) {
-                let x = &sr.references[0];
-                d.insert("ref_latent".into(), ("F32".into(), vec![dit::CH, x.height, x.width], st::f32_bytes(&x.latent)));
+                // the first reference's latent as ref_latent, the others' as ref_latent_<i>
+                for (i, x) in sr.references.iter().enumerate() {
+                    let name = if i == 0 { "ref_latent".to_string() } else { format!("ref_latent_{i}") };
+                    d.insert(name, ("F32".into(), vec![dit::CH, x.height, x.width], st::f32_bytes(&x.latent)));
+                }
                 let last = a.model.as_ref().map_or(0, |m| m.dit.blocks.len() - 1);
                 for (name, b) in [("ref_kv_block0", 0), ("ref_kv_last", last)] {
                     let mut bytes = vec![0u8; kv.rows * kv.row_bytes];
@@ -529,9 +549,10 @@ impl Generator {
             }
         }
         // SnapRef's extra activations per image: its LoRA scratch and the reference keys beside the image's
+        let blocks = a.model.as_ref().map_or(0, |m| m.dit.blocks.len());
         let snap_need = match (&r.snapref, &a.ref_kv, &a.snapref) {
             (Some(sr), Some((_, kv)), Some(adapter)) => {
-                let groups = snapref::RefRead { biases: sr.biases.clone() }.groups(&kv.sizes).len();
+                let groups = sr.read(sr.biases.clone(), blocks).most_groups(&kv.sizes, blocks);
                 anima::snapref_step_bytes((lh / 2) * (lw / 2), kv.rows, groups, adapter.max_rank.max(128))
             }
             _ => 0,
@@ -580,11 +601,11 @@ impl Generator {
             } else {
                 sr.uncond_bias.map(|u| sr.biases.iter().map(|b| b + u).collect())
             };
-            (snapref::RefRead { biases: sr.biases.clone() }, neg.map(|biases| snapref::RefRead { biases }))
+            (sr.read(sr.biases.clone(), blocks), neg.map(|biases| sr.read(biases, blocks)))
         });
         let (pos_pass, neg_pass) = match (&reads, a.snapref.as_ref(), a.ref_kv.as_ref()) {
             (Some((pr, nr)), Some(adapter), Some((_, kv))) => {
-                let mode = r.snapref.as_ref().map_or("cs", |sr| sr.mode.as_str());
+                let mode = r.snapref.as_ref().map_or("cs", |sr| snapref::branch_mode(&sr.modes));
                 (
                     anima::Pass::Target { adapter: Some((adapter, mode)), read: Some((kv, pr)) },
                     anima::Pass::Target { adapter: Some((adapter, mode)), read: nr.as_ref().map(|n| (kv, n)) },
@@ -610,7 +631,7 @@ impl Generator {
                 }
                 let noise = crate::sampling::torch_randn(s.seed, s.reference.latent.len());
                 let xref = DevBuf::alloc(s.reference.latent.len() * 4)?;
-                Some((kv, noise, xref, snapref::RefRead { biases: vec![s.bias] }))
+                Some((kv, noise, xref, snapref::RefRead::new(vec![s.bias])))
             }
             None => None,
         };

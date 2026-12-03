@@ -162,6 +162,8 @@ pub const SEEDVR2_VAE: &str = "VAE/SeedVR2/seedvr2_ema_vae_fp16.safetensors";
 pub const RELAYVSR_DIT: &str = "diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors";
 pub const RELAYVSR_VAE: &str = "VAE/relayvsr_flash_vae_x2_fp32.safetensors";
 pub const BIREFNET: &str = "background_removal/birefnet.safetensors";
+/// The anime segmentation model SnapRef Moss masks its pictures with.
+pub const ISNETIS: &str = "background_removal/isnetis.onnx";
 pub const NVIDIA_VSR: &str = "upscale_models/nvidia-vfx/nvngx_vsr.dll";
 pub const PIXAL3D_DIT: &str = "diffusion_models/Pixal3D/pixal3d_int8_convrot.safetensors";
 pub const PIXAL3D_DINO: &str = "clip_vision/dino_v3_L_naf_fp32.safetensors";

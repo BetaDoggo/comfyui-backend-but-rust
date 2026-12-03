@@ -13,6 +13,11 @@
 //! extra LoRAs of one stream that run only in the modes they list, added after that stream's LoRA. A reference-stream
 //! branch runs while the reference is encoded, a target-stream one only in target evaluations that read the reference.
 //! Style mode exists only through such a branch.
+//!
+//! Mix (the node's `mix.py`, its SnapRef (Mix) node and the Mix mode of its simple node) gives every picture its own
+//! mode: each is encoded in that mode, and the target reads them all, a style picture only from [`STYLE_FROM`] of the
+//! depth on. A target evaluation that reads a style picture runs the style branches. The node never trained this
+//! combination.
 
 use crate::cuda::{DevBuf, Stream};
 use crate::ffi::PM;
@@ -121,8 +126,32 @@ struct Branch {
 /// The modes that exist only through a branch: `cs` and `char` work with every adapter.
 const BRANCH_MODES: [&str; 1] = ["style"];
 
+/// A picture's modes.
+pub const MODES: [&str; 3] = ["cs", "char", "style"];
+
+/// Mix: the fraction of the model's depth from which a style picture is read (the node's `mix_rules.STYLE_FROM`, block
+/// 10 of 28).
+pub const STYLE_FROM: f64 = 10.0 / 28.0;
+
+/// Mix's most pictures (`mix_rules.MAX_PICTURES`).
+pub const MIX_PICTURES: usize = 8;
+
+/// Mix: the first block that reads a picture of `mode`, in a model of `blocks` blocks (`mix_rules.first_block`).
+pub fn first_block(mode: &str, blocks: usize) -> usize {
+    if mode != "style" {
+        return 0;
+    }
+    ((STYLE_FROM * blocks as f64 + 0.5).floor() as usize).min(blocks.saturating_sub(1))
+}
+
+/// The mode whose branches run in a target evaluation that reads pictures of `modes`: style when any is (Mix's
+/// `branches_for` of every mode read; only style has branches), else the first.
+pub fn branch_mode(modes: &[String]) -> &str {
+    modes.iter().find(|m| *m == "style").or(modes.first()).map_or("cs", String::as_str)
+}
+
 /// The JSON metadata of a safetensors file.
-fn metadata(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>> {
+pub(crate) fn metadata(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>> {
     use std::io::Read;
     let mut f = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut n = [0u8; 8];
@@ -149,7 +178,7 @@ fn e4m3(b: u8) -> f32 {
 
 /// A LoRA matrix, rounded to bf16 as the node holds it, and its rows and columns. FP8 files carry a float32 scale per
 /// row (`<key>_scale`), as the node dequantizes them.
-fn matrix(st: &SafeTensors, key: &str) -> Result<(Vec<f32>, usize, usize)> {
+pub(crate) fn matrix(st: &SafeTensors, key: &str) -> Result<(Vec<f32>, usize, usize)> {
     let i = st.info(key)?;
     let &[rows, cols] = i.shape.as_slice() else { bail!("{key}: expected a matrix, got shape {:?}", i.shape) };
     let scale_key = format!("{key}_scale");
@@ -478,21 +507,38 @@ impl RefKv {
 pub struct RefRead {
     /// One per reference, natural log.
     pub biases: Vec<f32>,
+    /// The first block that reads each reference (Mix's style pictures start late); the keys are left out before it.
+    pub firsts: Vec<usize>,
 }
 
 impl RefRead {
-    /// Consecutive references of equal bias, merged into one group of keys: (first row, rows, bias).
-    pub fn groups(&self, sizes: &[usize]) -> Vec<(usize, usize, f32)> {
+    /// Every reference read in every block.
+    pub fn new(biases: Vec<f32>) -> Self {
+        let firsts = vec![0; biases.len()];
+        RefRead { biases, firsts }
+    }
+
+    /// The references block `block` reads, neighbours of equal bias merged into one group of keys: (first row, rows,
+    /// bias). Empty when it reads none.
+    pub fn groups(&self, sizes: &[usize], block: usize) -> Vec<(usize, usize, f32)> {
         let mut out: Vec<(usize, usize, f32)> = Vec::new();
-        let mut start = 0;
-        for (&size, &bias) in sizes.iter().zip(&self.biases) {
+        let (mut start, mut joined) = (0, false);
+        for ((&size, &bias), &first) in sizes.iter().zip(&self.biases).zip(&self.firsts) {
+            let read = block >= first;
             match out.last_mut() {
-                Some(g) if g.2 == bias => g.1 += size,
-                _ => out.push((start, size, bias)),
+                Some(g) if read && joined && g.2 == bias => g.1 += size,
+                _ if read => out.push((start, size, bias)),
+                _ => {}
             }
+            joined = read;
             start += size;
         }
         out
+    }
+
+    /// The most groups any of `blocks` blocks reads.
+    pub fn most_groups(&self, sizes: &[usize], blocks: usize) -> usize {
+        (0..blocks).map(|b| self.groups(sizes, b).len()).max().unwrap_or(0)
     }
 
     /// No bias: the keys can simply be prepended.
@@ -655,9 +701,34 @@ mod tests {
 
     #[test]
     fn equal_neighbours_share_a_group() {
-        let r = RefRead { biases: vec![0.5, 0.5, -1.0, 0.5] };
-        assert_eq!(r.groups(&[10, 20, 30, 40]), vec![(0, 30, 0.5), (30, 30, -1.0), (60, 40, 0.5)]);
+        let r = RefRead::new(vec![0.5, 0.5, -1.0, 0.5]);
+        assert_eq!(r.groups(&[10, 20, 30, 40], 0), vec![(0, 30, 0.5), (30, 30, -1.0), (60, 40, 0.5)]);
         assert!(!r.plain());
-        assert!(RefRead { biases: vec![0.0, 0.0] }.plain());
+        assert!(RefRead::new(vec![0.0, 0.0]).plain());
+    }
+
+    #[test]
+    fn late_references_are_left_out_before_their_block() {
+        // a character, a style picture from block 10, another character: the characters can't share a group around it
+        let r = RefRead { biases: vec![0.0, 0.0, 0.0], firsts: vec![0, 10, 0] };
+        assert_eq!(r.groups(&[10, 20, 30], 9), vec![(0, 10, 0.0), (30, 30, 0.0)]);
+        assert_eq!(r.groups(&[10, 20, 30], 10), vec![(0, 60, 0.0)]);
+        assert_eq!(r.most_groups(&[10, 20, 30], 28), 2);
+        // a style picture alone: nothing to read before its block
+        let r = RefRead { biases: vec![0.0], firsts: vec![10] };
+        assert!(r.groups(&[10], 9).is_empty());
+        assert_eq!(r.groups(&[10], 27), vec![(0, 10, 0.0)]);
+    }
+
+    #[test]
+    fn mix_reads_style_like_the_node() {
+        // mix_rules.first_block: floor(10 / 28 * n + 0.5), so block 10 of Anima's 28 and 14 of Anima 2.9B's 40
+        assert_eq!(first_block("style", 28), 10);
+        assert_eq!(first_block("style", 40), 14);
+        assert_eq!(first_block("char", 28), 0);
+        assert_eq!(first_block("cs", 40), 0);
+        let modes = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(branch_mode(&modes(&["char", "style"])), "style");
+        assert_eq!(branch_mode(&modes(&["cs", "char"])), "cs");
     }
 }

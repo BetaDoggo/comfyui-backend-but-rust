@@ -1,11 +1,13 @@
 //! MOSS Image, and the Flux 2 VAE's encoder.
 
-use diffusion::pipeline::{Cond, MossRequest, Prompt};
+use diffusion::pipeline::{Cond, MossRequest, Prompt, SnapRefMossRequest};
+use diffusion::snapref_moss as srm;
 use diffusion::preview;
 use swarm_engine_api::*;
 
 use crate::conds::{check_text_encoder_loras, conds, DeferredCond};
-use crate::detect::Family;
+use crate::detect::{is_flux2_vae, Family};
+use crate::pixels::rgb_f32;
 use crate::sampling::{report, sampling, Plan};
 use crate::settings::ModelSettings;
 use crate::{internal, unsupported, HostLatent, NativeEngine};
@@ -37,6 +39,7 @@ impl NativeEngine {
         gen.set_int8_attention(settings.int8_attention);
         gen.set_loras(&settings.loras).map_err(internal)?;
         gen.set_text_encoder_loras(&cond.loras).map_err(internal)?;
+        let snapref = settings.snapref_moss.as_deref().map(|p| snapref_moss(&mut gen, p)).transpose()?;
         let r = MossRequest {
             positive,
             negative,
@@ -44,6 +47,12 @@ impl NativeEngine {
             height: lh * 16,
             sampling,
             noise: plan.noise(req, batch, (diffusion::moss::CH, lh, lw)),
+            snapref,
+            skip_layers: settings.skip_layers.as_ref().map(|(blocks, start, end)| diffusion::pipeline::SkipLayers {
+                blocks: blocks.clone(),
+                sigma_start: settings.model_sampling.percent_to_sigma(*start),
+                sigma_end: settings.model_sampling.percent_to_sigma(*end),
+            }),
         };
         let (latent, stats) = gen
             .sample_moss(&r, |step| report(mode, progress, batch, step, |x0| (preview::flux2(x0, lh, lw), lh * 2, lw * 2)), None)
@@ -76,4 +85,47 @@ impl NativeEngine {
         };
         Ok(Latent::single(tensor, PixelInfo::image(lw as u32 * 16, lh as u32 * 16, pixels.count)))
     }
+}
+
+/// The SnapRef Moss node's pictures, prepared as it prepares them (`_prepare`): each as Load Image's IMAGE and MASK
+/// make it, fitted to at most 0.5 megapixels, its foreground from the mask or isnetis, and VAE-encoded.
+fn snapref_moss(gen: &mut diffusion::pipeline::Generator, p: &SnapRefMossPatch) -> EngineResult<SnapRefMossRequest> {
+    let vae = p.vae.source.as_ref().ok_or_else(|| unsupported("SnapRef Moss with the pixel-space VAE"))?;
+    if !is_flux2_vae(vae) {
+        return Err(unsupported("SnapRef Moss with a VAE other than MOSS Image's (Flux 2)"));
+    }
+    if p.references.len() > srm::MAX_REFERENCES {
+        return Err(EngineError::InvalidInput(format!("SnapRef Moss takes at most {} pictures", srm::MAX_REFERENCES)));
+    }
+    if !(0.0..=1.0).contains(&p.fidelity) || p.strength < 0.0 {
+        return Err(EngineError::InvalidInput("SnapRef Moss: fidelity is 0 to 1 and strength at least 0".into()));
+    }
+    let background = srm::Background::parse(&p.background).map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+    gen.ensure_flux2_vae(&vae.path).map_err(internal)?;
+    let mut matte = diffusion::isnetis::Matte::new(p.matte.as_ref().map(|m| m.path.clone()));
+    let (mut references, mut keep, mut weights) = (Vec::new(), Vec::new(), Vec::new());
+    for (n, (img, mask, weight)) in p.references.iter().enumerate() {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let mut px = srm::image_to_u8(&rgb_f32(img));
+        let first = mask.as_ref().map(|m| (&m.data[..(m.width * m.height) as usize], m.width as usize, m.height as usize));
+        let (alpha, note) = srm::alpha_from_mask(first, w, h);
+        if let Some(note) = note {
+            tracing::warn!("SnapRef Moss: image_{}: {note}", n + 1);
+        }
+        if let Some(a) = &alpha {
+            srm::whiten_transparent(&mut px, a);
+        }
+        if alpha.is_none() && background == srm::Background::Remove && p.matte.is_none() {
+            return Err(EngineError::InvalidInput(format!("SnapRef Moss: background 'remove' needs a foreground mask: image_{} has no mask or                 transparency, and isnetis.onnx isn't in the models' background_removal folder", n + 1)));
+        }
+        let (latent, pic) = gen.snapref_moss_picture(&px, w, h, alpha.as_deref(), background, &mut matte).map_err(internal)?;
+        let total = (pic.width / 16) * (pic.height / 16);
+        tracing::info!("SnapRef Moss: picture {} {}x{}, keys {}/{total} ({}), weight {weight}", n + 1, pic.width, pic.height,
+            pic.keep.as_ref().map_or(total, |k| k.len()), pic.source);
+        references.push(latent);
+        keep.push(pic.keep);
+        weights.push(*weight as f32);
+    }
+    Ok(SnapRefMossRequest { adapter: p.adapter.path.clone(), references, keep, weights, strength: p.strength as f32,
+        uncond_share: (1.0 - p.fidelity) as f32 })
 }

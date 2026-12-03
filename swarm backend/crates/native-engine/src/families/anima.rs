@@ -66,8 +66,20 @@ impl NativeEngine {
         }
         check_text_encoder_loras(prompt, cc)?;
         // style needs an adapter with a style branch, which the engine checks when it loads the adapter
-        if !matches!(p.mode.as_str(), "cs" | "char" | "style") {
-            return Err(EngineError::InvalidInput(format!("SnapRef mode {}", p.mode)));
+        if let Some(m) = p.modes.iter().find(|m| !diffusion::snapref::MODES.contains(&m.as_str())) {
+            return Err(EngineError::InvalidInput(format!("SnapRef mode {m}")));
+        }
+        if p.modes.len() != p.references.len() {
+            return Err(EngineError::InvalidInput("SnapRef needs one mode per picture".into()));
+        }
+        if !p.mix && p.modes.windows(2).any(|w| w[0] != w[1]) {
+            return Err(EngineError::InvalidInput("SnapRef pictures of different modes outside Mix".into()));
+        }
+        if p.mix && (p.stitch || p.ref_in_uncond || p.ref_guidance.is_some()) {
+            return Err(unsupported("SnapRef Mix with stitch, ref_in_uncond or reference guidance"));
+        }
+        if p.mix && p.references.len() > diffusion::snapref::MIX_PICTURES {
+            return Err(EngineError::InvalidInput(format!("SnapRef Mix takes at most {} pictures", diffusion::snapref::MIX_PICTURES)));
         }
         if !(0.25..=2.0).contains(&p.ref_megapixels) {
             return Err(EngineError::InvalidInput(format!("ref_megapixels {} (0.25 to 2)", p.ref_megapixels)));
@@ -79,9 +91,11 @@ impl NativeEngine {
         let mut pictures: Vec<(Vec<f32>, usize, usize)> =
             p.references.iter().map(|(img, _)| (rgb_f32(img), img.width as usize, img.height as usize)).collect();
         let mut weights: Vec<f64> = p.references.iter().map(|(_, w)| *w).collect();
+        let mut modes = p.modes.clone();
         if p.stitch && pictures.len() > 1 {
             pictures = vec![diffusion::snapref::stitch(&pictures)];
             weights = vec![1.0];
+            modes.truncate(1);
         }
         let mut gen = self.gen();
         gen.ensure_vae(&vae.path).map_err(internal)?;
@@ -94,7 +108,8 @@ impl NativeEngine {
             adapter: p.adapter.path.clone(),
             references,
             biases: weights.iter().map(|w| (p.strength + w.ln()) as f32).collect(),
-            mode: p.mode.clone(),
+            modes,
+            mix: p.mix,
             caption,
             in_uncond: p.ref_in_uncond,
             uncond_bias: (p.fidelity < 1.0 && !p.ref_in_uncond).then(|| (1.0 - p.fidelity).max(1e-6).ln() as f32),

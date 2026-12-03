@@ -80,6 +80,36 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         env,
         |_| {
             model_node(
+                "SkipLayerGuidanceDiTSimple",
+                "advanced/guidance",
+                "MODEL",
+                vec![
+                    string("double_layers", "7, 8, 9", false).advanced(),
+                    string("single_layers", "7, 8, 9", false).advanced(),
+                    float("start_percent", 0.0, 0.0, 1.0, 0.001).advanced(),
+                    float("end_percent", 1.0, 0.0, 1.0, 0.001).advanced(),
+                ],
+            )
+            .describe("Simple version of the SkipLayerGuidanceDiT node that only modifies the uncond pass.")
+        },
+        |i, _| {
+            // every run of digits, as the node's re.findall(r'\d+')
+            let layers = |name: &str| -> Result<Vec<u32>, super::NodeError> {
+                let text = i.opt_string(name)?.unwrap_or("");
+                text.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty())
+                    .map(|t| t.parse::<u32>().map_err(|_| input_err(format!("{name}: layer {t} is out of range")))).collect()
+            };
+            let (double_layers, single_layers) = (layers("double_layers")?, layers("single_layers")?);
+            if double_layers.is_empty() && single_layers.is_empty() {
+                return Ok(NodeOutput::one(Value::Model(i.model("model")?.clone())));
+            }
+            patch_model(i, ModelPatch::SkipLayerGuidance { double_layers, single_layers, start_percent: i.float("start_percent")?, end_percent: i.float("end_percent")? })
+        },
+    );
+    r.add(
+        env,
+        |_| {
+            model_node(
                 "NAGuidance",
                 "advanced/guidance",
                 "MODEL",

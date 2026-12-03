@@ -758,30 +758,34 @@ impl Dit {
             }
             None => None,
         };
-        // the references' keys: prepended in a copy of each image's (plain), or a group of their own each (biased)
-        let ref_rows = read.map_or(0, |(kv, _)| kv.rows);
-        let groups = read.filter(|(_, r)| !r.plain()).map(|(kv, r)| r.groups(&kv.sizes));
+        // the references' keys: prepended in a copy of each image's (plain), or a group of their own each (biased); a
+        // block reads only the references it reaches (Mix's style pictures start late)
+        let nb = self.blocks.len();
         let cat = match read {
             Some((kv, r)) if r.plain() => Some(DevBuf::alloc_async(batch * (kv.rows + l) * KV * 2, st)?),
             _ => None,
         };
-        let merge = match &groups {
-            Some(g) => {
-                let n = g.len() + 1;
+        let merge = match read {
+            Some((kv, r)) if !r.plain() => {
+                let n = r.most_groups(&kv.sizes, nb) + 1;
                 if n > MERGE_GROUPS {
-                    bail!("SnapRef: {} references of different strengths (at most {})", g.len(), MERGE_GROUPS - 1);
+                    bail!("SnapRef: {} references of different strengths (at most {})", n - 1, MERGE_GROUPS - 1);
                 }
                 Some((DevBuf::alloc_async(n * rows * F * 2, st)?, DevBuf::alloc_async(n * batch * H * l * 4, st)?))
             }
-            None => None,
+            _ => None,
         };
 
         // flash attention only needs a softmax scratch; int8 attention quantizes q, k and v into it
-        let lk_self = l + if cat.is_some() { ref_rows } else { 0 };
+        // every key count a block's self-attention can see: its own, and its own after each block's references
+        let mut lk_self = vec![l];
+        if let (Some((kv, r)), Some(_)) = (read, &cat) {
+            lk_self.extend((0..nb).map(|b| l + r.groups(&kv.sizes, b).iter().map(|g| g.1).sum::<usize>()));
+        }
         let ws_bytes = if self.int8_attn {
             unsafe {
                 let b = batch as i32;
-                crate::ffi::gpu_int8_attn_workspace(b, H as i32, H as i32, l as i32, lk_self as i32)
+                lk_self.iter().map(|&lk| crate::ffi::gpu_int8_attn_workspace(b, H as i32, H as i32, l as i32, lk as i32)).max().unwrap_or(0)
                     .max(crate::ffi::gpu_int8_attn_workspace(b, H as i32, H as i32, l as i32, c.len as i32))
                     .max(self.concept.as_ref().map_or(0, |cc| crate::ffi::gpu_int8_attn_workspace(b, H as i32, H as i32, l as i32,
                         cc.concept.len.max(cc.null.len) as i32))) as usize
@@ -795,7 +799,6 @@ impl Dit {
         let (cpt, nul) = (DevBuf::alloc_async(concept_rows * F * 2, st)?, DevBuf::alloc_async(concept_rows * F * 2, st)?);
         let xp = x.ptr();
         let q = qkv.ptr();
-        let nb = self.blocks.len();
 
         // a bf16 projection of every image's rows: cuBLAS picks its algorithm by the rows, so each keeps its own GEMM
         let float_proj = |a: PM, w: PM, out: PM, n: usize, kk: usize| -> Result<()> {
@@ -897,7 +900,8 @@ impl Dit {
                 k!(gpu_add_gated_bf16(q, QKV as i64, dl, QKV as i64, null(), m, QKV as i32, s(st)))?;
             }
             self.prof.mark("gemm qkv", st)?;
-            let read_here = read.filter(|_| (self.ref_blocks.0..self.ref_blocks.1).contains(&b));
+            let read_here = read.filter(|_| (self.ref_blocks.0..self.ref_blocks.1).contains(&b))
+                .map(|(kv, r)| (kv, r.groups(&kv.sizes, b))).filter(|(_, g)| !g.is_empty());
             // plain int8 attention normalizes q and k in its quantizer; recording and reading references need them in memory
             let fused = self.int8_attn && read_here.is_none() && !matches!(pass, Pass::Reference { out: Some(_), .. });
             // the RoPE table is one image's
@@ -915,17 +919,22 @@ impl Dit {
                     break;
                 }
             }
-            match (read_here, &cat, &merge, &groups) {
-                (Some((kv, _)), Some(cat), _, _) => {
-                    let lk = kv.rows + l;
+            match (&read_here, &cat, &merge) {
+                (Some((kv, groups)), Some(cat), _) => {
+                    let read_rows: usize = groups.iter().map(|g| g.1).sum();
+                    let lk = read_rows + l;
                     for i in 0..batch {
                         let dst = off(cat.ptr(), i * lk * KV * 2);
-                        cuda::memcpy_d2d(dst, kv.block(b), kv.rows * KV * 2, st)?;
-                        cuda::memcpy_2d_d2d(off(dst, kv.rows * KV * 2), KV * 2, off(q, (i * l * QKV + F) * 2), QKV * 2, KV * 2, l, st)?;
+                        let mut at = 0;
+                        for &(start, size, _) in groups {
+                            cuda::memcpy_d2d(off(dst, at * KV * 2), off(kv.block(b), start * KV * 2), size * KV * 2, st)?;
+                            at += size;
+                        }
+                        cuda::memcpy_2d_d2d(off(dst, read_rows * KV * 2), KV * 2, off(q, (i * l * QKV + F) * 2), QKV * 2, KV * 2, l, st)?;
                     }
                     self.attention(q, cat.ptr(), off(cat.ptr(), F * 2), attn.ptr(), ws.ptr(), batch, l, lk, QKV, KV, false, st)?;
                 }
-                (Some((kv, _)), None, Some((outs, lses)), Some(groups)) => {
+                (Some((kv, groups)), None, Some((outs, lses))) => {
                     let (hi, hs, sc, bi) = (H as i32, HD as i64, 1.0 / (HD as f32).sqrt(), batch as i32);
                     let (qb, qr) = ((l * QKV) as i64, QKV as i64);
                     let (ob, or) = ((l * F) as i64, F as i64);

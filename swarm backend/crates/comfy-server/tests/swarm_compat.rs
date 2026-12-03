@@ -44,6 +44,7 @@ const MODEL_FILES: &[&str] = &[
     "Lora/anima/flat_color_style.safetensors",
     "Lora/qwen21_style.safetensors",
     "Lora/snapref_v2a.safetensors",
+    "Lora/snapref_moss_v1_pre1.safetensors",
     "Embeddings/bad_hands.safetensors",
     "gligen/gligen_test.safetensors",
     "upscale_models/4x_test.safetensors",
@@ -72,6 +73,7 @@ const MODEL_FILES: &[&str] = &[
     "VAE/Pixal3D/trellis_2_shape_vae_bf16.safetensors",
     "VAE/Pixal3D/trellis_2_texture_vae_bf16.safetensors",
     "background_removal/birefnet.safetensors",
+    "background_removal/isnetis.onnx",
     "diffusion_models/idol_fp16.safetensors",
     "clip_vision/dino_v3_vit_h_bf16.safetensors",
     "VAE/idol_decoder_fp16.safetensors",
@@ -282,9 +284,11 @@ async fn object_info_has_what_swarm_reads() {
     let unets: Vec<&str> = info["UNETLoader"]["input"]["required"]["unet_name"][0].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert!(unets.contains(&"krea2/krea2_fp8_scaled.safetensors") && unets.contains(&"minimax_h3_fp8.safetensors"), "{unets:?}");
     let loras = &info["LoraLoader"]["input"]["required"]["lora_name"][0];
-    assert_eq!(loras, &json!(["anima/flat_color_style.safetensors", "qwen21_style.safetensors", "sensenova_8step.safetensors", "snapref_v2a.safetensors"]));
+    assert_eq!(loras, &json!(["anima/flat_color_style.safetensors", "qwen21_style.safetensors", "sensenova_8step.safetensors", "snapref_moss_v1_pre1.safetensors", "snapref_v2a.safetensors"]));
     // SwarmUI-SnapRef enables its parameters when SnapRef is listed, and sends its weight file's name as `adapter`
-    assert_eq!(info["SnapRef"]["input"]["required"]["adapter"][0], json!(["snapref_v2a.safetensors"]));
+    assert_eq!(info["SnapRef"]["input"]["required"]["adapter"][0], json!(["snapref_moss_v1_pre1.safetensors", "snapref_v2a.safetensors"]));
+    // SnapRef Moss lists its files in the LoRA folder as the node does, as `loras/<name>`
+    assert_eq!(info["SnapRefMossAdvanced"]["input"]["required"]["adapter"][0], json!(["loras/snapref_moss_v1_pre1.safetensors"]));
     let samplers = &info["SwarmKSampler"]["input"]["required"]["sampler_name"][0];
     for s in ["euler", "er_sde", "res_multistep"] {
         assert!(samplers.as_array().unwrap().contains(&json!(s)));
@@ -1215,7 +1219,7 @@ async fn snapref_patches_the_model_like_the_swarm_extension() {
     let p = seen.model_patches.iter().find(|p| p.starts_with("SnapRef")).expect("SnapRef patch");
     // the LoRA comes first, as the extension's step runs after the model loader
     assert!(seen.model_patches[0].starts_with("Lora"), "{:?}", seen.model_patches);
-    for want in ["snapref_v2a.safetensors", "mode: \"char\"", "ImageBatch(300x200x3, 1 frame(s)", "ImageBatch(128x96x3, 1 frame(s)", "1.25)", "fidelity: 0.8",
+    for want in ["snapref_v2a.safetensors", "modes: [\"char\", \"char\"]", "mix: false", "ImageBatch(300x200x3, 1 frame(s)", "ImageBatch(128x96x3, 1 frame(s)", "1.25)", "fidelity: 0.8",
         "strength: 0.0", "ref_in_uncond: false", "stitch: false", "ref_guidance: None"] {
         assert!(p.contains(want), "{want} missing from {p}");
     }
@@ -1237,10 +1241,123 @@ async fn snapref_style_mode_takes_five_references() {
     assert_eq!(r.status(), "success", "{:#}", r.history);
     let seen = engine.seen.lock().unwrap();
     let p = seen.model_patches.iter().find(|p| p.starts_with("SnapRef")).expect("SnapRef patch");
-    for want in ["mode: \"style\"", "0.8)", "0.9)", "1.0)"] {
+    for want in ["modes: [\"style\", \"style\", \"style\", \"style\", \"style\"]", "0.8)", "0.9)", "1.0)"] {
         assert!(p.contains(want), "{want} missing from {p}");
     }
     assert_eq!(p.matches("ImageBatch(").count(), 5, "{p}");
+}
+
+/// MOSS Image with a SnapRef Moss (Advanced) node as the SwarmUI-SnapRef extension emits it: `inputs` on top of one
+/// picture with its Load Image mask.
+fn snapref_moss(inputs: serde_json::Value) -> serde_json::Value {
+    let mut w = fixture("moss_t2i.json");
+    w["103"] = with_test_media(json!({ "class_type": "SwarmLoadImageB64", "inputs": { "image_base64": "$IMAGE_B64" } }).to_string());
+    let mut n = json!({ "model": ["102", 0], "vae": ["101", 0], "adapter": "loras/snapref_moss_v1_pre1.safetensors", "image_1": ["103", 0],
+        "mask_1": ["103", 1], "weight_1": 1.0, "strength": 1.0, "fidelity": 1.0, "background": "auto" });
+    n.as_object_mut().unwrap().extend(inputs.as_object().unwrap().clone());
+    w["104"] = json!({ "class_type": "SnapRefMossAdvanced", "inputs": n });
+    w["10"]["inputs"]["model"] = json!(["104", 0]);
+    w
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapref_moss_patches_the_model_like_the_swarm_extension() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    let w = snapref_moss(json!({ "image_2": ["103", 0], "weight_2": 0.5, "image_3": ["103", 0], "weight_3": 0.0, "strength": 1.25, "fidelity": 0.75 }));
+    let r = run_like_swarm(&s, w, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    {
+        let seen = engine.seen.lock().unwrap();
+        let p = seen.model_patches.iter().find(|p| p.starts_with("SnapRefMoss")).expect("SnapRef Moss patch");
+        // the third picture has weight 0 and is dropped; only the first has its mask connected
+        for want in ["snapref_moss_v1_pre1.safetensors", "Some(Mask(300x200, 1 frame(s))), 1.0)", "None, 0.5)", "strength: 1.25", "fidelity: 0.75",
+            "background: \"auto\"", "name: \"isnetis.onnx\""] {
+            assert!(p.contains(want), "{want} missing from {p}");
+        }
+        assert_eq!(p.matches("ImageBatch(300x200").count(), 2, "{p}");
+    }
+    // strength 0: the model as it came
+    let r = run_like_swarm(&s, snapref_moss(json!({ "strength": 0.0 })), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    let seen = engine.seen.lock().unwrap();
+    assert!(!seen.model_patches.iter().any(|p| p.starts_with("SnapRefMoss")), "{:?}", seen.model_patches);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skip_layer_guidance_follows_snapref_moss() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    // SnapRef Moss's evaluated setting: block 22 left out of the negative, every step
+    let slg = |single: &str| {
+        let mut w = snapref_moss(json!({}));
+        w["105"] = json!({ "class_type": "SkipLayerGuidanceDiTSimple", "inputs": { "model": ["104", 0], "double_layers": "", "single_layers": single,
+            "start_percent": 0.0, "end_percent": 1.0 } });
+        w["10"]["inputs"]["model"] = json!(["105", 0]);
+        w
+    };
+    let r = run_like_swarm(&s, slg("22"), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    {
+        let seen = engine.seen.lock().unwrap();
+        let p = seen.model_patches.iter().find(|p| p.starts_with("SkipLayerGuidance")).expect("skip-layer patch");
+        assert_eq!(p, "SkipLayerGuidance { double_layers: [], single_layers: [22], start_percent: 0.0, end_percent: 1.0 }");
+        // after SnapRef Moss, as the extension chains them
+        let at = |name: &str| seen.model_patches.iter().position(|p| p.starts_with(name)).unwrap();
+        assert!(at("SnapRefMoss") < at("SkipLayerGuidance"), "{:?}", seen.model_patches);
+    }
+    // no layer: the model as it came
+    let r = run_like_swarm(&s, slg(" , "), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    let seen = engine.seen.lock().unwrap();
+    assert!(!seen.model_patches.iter().any(|p| p.starts_with("SkipLayerGuidance")), "{:?}", seen.model_patches);
+}
+
+/// The fixture with its SnapRef node replaced by SnapRef (Mix): `inputs` on top of the node's defaults.
+fn snapref_mix(inputs: serde_json::Value) -> serde_json::Value {
+    let mut w = fixture("anima_snapref.json");
+    let mut n = json!({ "model": ["2000", 0], "clip": ["2000", 1], "vae": ["101", 0], "adapter": "snapref_v2a.safetensors",
+        "character_mode": "Character", "character_strength": 1.0, "style_strength": 1.0, "fidelity": 1.0 });
+    n.as_object_mut().unwrap().extend(inputs.as_object().unwrap().clone());
+    w["104"] = json!({ "class_type": "SnapRefMixSockets", "inputs": n });
+    w
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapref_mix_gives_each_picture_its_mode() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    let w = snapref_mix(json!({ "character_mode": "Character & Style", "character_strength": 1.25, "style_strength": 0.5, "fidelity": 0.8,
+        "character": ["102", 0], "style": ["103", 0], "style_2": ["102", 0] }));
+    let r = run_like_swarm(&s, w, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    let seen = engine.seen.lock().unwrap();
+    let p = seen.model_patches.iter().find(|p| p.starts_with("SnapRef")).expect("SnapRef patch");
+    for want in ["snapref_v2a.safetensors", "modes: [\"cs\", \"style\", \"style\"]", "mix: true", "ImageBatch(300x200x3, 1 frame(s)",
+        "ImageBatch(128x96x3, 1 frame(s)", "1.25)", "0.5)", "fidelity: 0.8", "strength: 0.0", "ref_megapixels: 1.0", "stitch: false"] {
+        assert!(p.contains(want), "{want} missing from {p}");
+    }
+    assert_eq!(p.matches("ImageBatch(").count(), 3, "{p}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapref_mix_leaves_out_a_side_of_strength_zero() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    // style only: the character side is off, so the model reads one style picture
+    let w = snapref_mix(json!({ "character_strength": 0.0, "character": ["102", 0], "style": ["103", 0] }));
+    let r = run_like_swarm(&s, w, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    {
+        let seen = engine.seen.lock().unwrap();
+        let p = seen.model_patches.iter().find(|p| p.starts_with("SnapRef")).expect("SnapRef patch");
+        assert!(p.contains("modes: [\"style\"]") && p.matches("ImageBatch(").count() == 1, "{p}");
+    }
+    // nothing connected: the model as it came
+    let r = run_like_swarm(&s, snapref_mix(json!({})), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    let seen = engine.seen.lock().unwrap();
+    assert!(!seen.model_patches.iter().any(|p| p.starts_with("SnapRef")), "{:?}", seen.model_patches);
 }
 
 #[tokio::test(flavor = "multi_thread")]

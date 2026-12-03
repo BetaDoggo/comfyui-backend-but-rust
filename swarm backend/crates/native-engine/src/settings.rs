@@ -37,6 +37,10 @@ pub(crate) struct ModelSettings {
     pub(crate) windows: Option<h3window::ContextWindows>,
     /// `SnapRef`, on Anima.
     pub(crate) snapref: Option<Box<SnapRefPatch>>,
+    /// `SnapRefMossAdvanced`, on MOSS Image.
+    pub(crate) snapref_moss: Option<Box<SnapRefMossPatch>>,
+    /// `SkipLayerGuidanceDiTSimple`'s blocks, start and end percent, on MOSS Image.
+    pub(crate) skip_layers: Option<(Vec<usize>, f64, f64)>,
     /// `BrokeAnimaStyleReference`, on Anima and Krea 2.
     pub(crate) style: Option<Box<StyleRefPatch>>,
     /// SD: `ModelSamplingDiscrete`'s prediction type, in place of the checkpoint's.
@@ -62,7 +66,7 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
         Family::Sd => default_sampling(&diffusion::families::SD1),
         Family::SenseNova => ModelSampling::SenseNova { shift: diffusion::sensenova::SHIFT as f64 },
     };
-    let mut s = ModelSettings { model_sampling, int8_attention: true,loras: Vec::new(), audio_shift: h3::SHIFT_AUDIO, tweaks: CfgTweaks::default(), differential: None, sparse: None, windows: None, snapref: None, style: None, v_pred: None, attn_token_weights: None };
+    let mut s = ModelSettings { model_sampling, int8_attention: true,loras: Vec::new(), audio_shift: h3::SHIFT_AUDIO, tweaks: CfgTweaks::default(), differential: None, sparse: None, windows: None, snapref: None, snapref_moss: None, skip_layers: None, style: None, v_pred: None, attn_token_weights: None };
     let mut sparse = None;
     for p in &model.patches {
         match p {
@@ -143,6 +147,28 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
                     return Err(unsupported("SnapRef's ref_guidance_on (its extra model call per step)"));
                 }
                 s.snapref = Some(p.clone());
+            }
+            ModelPatch::SkipLayerGuidance { double_layers, single_layers, start_percent, end_percent } => {
+                if family != Family::Moss {
+                    return Err(unsupported("skip-layer guidance on this model (it runs on MOSS Image)"));
+                }
+                if !double_layers.is_empty() {
+                    return Err(unsupported("skip-layer guidance's double_layers on MOSS Image, which has only single blocks"));
+                }
+                // ComfyUI keeps one such function per model: a second node would replace the first
+                if s.skip_layers.is_some() {
+                    return Err(unsupported("more than one skip-layer guidance node on a model"));
+                }
+                s.skip_layers = Some((single_layers.iter().map(|b| *b as usize).collect(), *start_percent, *end_percent));
+            }
+            ModelPatch::SnapRefMoss(p) => {
+                if family != Family::Moss {
+                    return Err(unsupported("SnapRef Moss on this model (it is a MOSS Image adapter)"));
+                }
+                if s.snapref_moss.is_some() {
+                    return Err(unsupported("more than one SnapRef Moss node on a model"));
+                }
+                s.snapref_moss = Some(p.clone());
             }
             ModelPatch::StyleReference(p) => {
                 if !matches!(family, Family::Anima | Family::Krea2) {

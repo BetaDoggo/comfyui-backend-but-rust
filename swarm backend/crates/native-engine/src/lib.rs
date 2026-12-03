@@ -106,6 +106,8 @@ pub struct NativeEngine {
     sol3: Option<h3::SparseAttn>,
     /// The last RTX Video Super Resolution effect, kept while its mode and sizes repeat: loading takes most of a second.
     vsr: Mutex<Option<nvvfx::SuperRes>>,
+    /// MOSS Image and Anima bf16 files are quantized to int8 as they load (off with the server's `--no-quant`).
+    int8_weights: bool,
 }
 
 /// Sampled latents, `[B, 16, H/8, W/8]`, or `[B, 128, H/16, W/16]` for MOSS Image.
@@ -162,6 +164,7 @@ impl NativeEngine {
             threads: o.threads,
             sol3: o.sol3.map(|s| s.sparse()),
             vsr: Mutex::new(None),
+            int8_weights: o.int8_weights,
         })
     }
 
@@ -246,9 +249,10 @@ impl Engine for NativeEngine {
     }
 
     fn load_diffusion_model(&self, req: &LoadDiffusionModel) -> EngineResult<ModelHandle> {
-        // int8 files run as stored, but casting a bf16 file to fp8 isn't done here
-        if req.weight_dtype != WeightDtype::Default && has_bf16_blocks(&req.file, check_dit(&req.file)?)? {
-            return Err(unsupported(format!("{}: weight dtype {:?} on a bf16 file (choose default, which quantizes it to int8 unless the server has --no-quant)", req.file.name, req.weight_dtype)));
+        // int8 files run as stored. An fp8 weight dtype (SwarmUI's automatic choice for MOSS Image) asks for 8-bit
+        // weights: a bf16 file gets them as int8, quantized as it loads, but under --no-quant it would stay bf16
+        if req.weight_dtype != WeightDtype::Default && !self.int8_weights && has_bf16_blocks(&req.file, check_dit(&req.file)?)? {
+            return Err(unsupported(format!("{}: weight dtype {:?} on a bf16 file, which this server keeps in bf16 (--no-quant): choose default, or restart the server without --no-quant to load it as int8", req.file.name, req.weight_dtype)));
         }
         self.load_model(&req.file)
     }

@@ -1,8 +1,8 @@
-// Layout Boxes: draws SwarmUI's <bbox[x1,y1,x2,y2]:description> prompt tags straight over the Generate tab's image.
+// Yet Another Bounding Box Extension (YABBE): draws SwarmUI's <bbox[x1,y1,x2,y2]:description> prompt tags straight over the Generate tab's image.
 // The prompt is the only store: drawing writes tags into it, and typing tags into it moves the boxes.
 
 /** One box, in fractions of the image from its top left, and what goes in it. */
-class LayoutBox {
+class YabbeBox {
     constructor(x1, y1, x2, y2) {
         this.x1 = x1;
         this.y1 = y1;
@@ -18,12 +18,26 @@ class LayoutBox {
     }
 
     clone() {
-        return Object.assign(new LayoutBox(), this, { palette: [...this.palette] });
+        return Object.assign(new YabbeBox(), this, { palette: [...this.palette] });
+    }
+
+    contains(x, y) {
+        return x >= this.x1 && x <= this.x2 && y >= this.y1 && y <= this.y2;
+    }
+
+    /** Moves the box, as far as it can go without leaving the image. */
+    shift(dx, dy) {
+        dx = Math.max(-this.x1, Math.min(1 - this.x2, dx));
+        dy = Math.max(-this.y1, Math.min(1 - this.y2, dy));
+        this.x1 += dx;
+        this.x2 += dx;
+        this.y1 += dy;
+        this.y2 += dy;
     }
 }
 
 /** Reads and writes the tags in the prompt. */
-class LayoutBoxTags {
+class YabbeTags {
     /** Where a JSON string that opens at `start` ends, or -1. */
     static stringEnd(text, start) {
         for (let i = start + 1; i < text.length; i++) {
@@ -61,14 +75,14 @@ class LayoutBoxTags {
             if (nums.length != 4 || nums.some(v => !isFinite(v) || v < 0 || v > 1) || nums[0] >= nums[2] || nums[1] >= nums[3]) {
                 continue;
             }
-            let box = new LayoutBox(...nums);
+            let box = new YabbeBox(...nums);
             this.readMarks(prompt.substring(start + match[0].length, end - 1), box);
             found.push({ start: start, end: end, box: box });
         }
         return found;
     }
 
-    /** The same marks as LayoutBoxesExtension.Marks reads on the server. */
+    /** The same marks as YabbeExtension.Marks reads on the server. */
     static readMarks(description, box) {
         let rest = description.trimStart();
         while (rest.startsWith('[')) {
@@ -104,7 +118,11 @@ class LayoutBoxTags {
                 if (close == -1) {
                     break;
                 }
-                box.palette = rest.substring(9, close).split(' ').filter(c => /^#[0-9a-f]{6}$/i.test(c)).map(c => c.toLowerCase());
+                let colors = rest.substring(9, close).split(' ').filter(c => c);
+                if (colors.some(c => !/^#[0-9a-f]{6}$/i.test(c))) {
+                    break;
+                }
+                box.palette = colors.map(c => c.toLowerCase());
                 rest = rest.substring(close + 1);
             }
             else {
@@ -165,7 +183,7 @@ class LayoutBoxTags {
 }
 
 /** Small stroke icons, drawn in the text color. */
-const LayoutBoxIcons = (() => {
+const YabbeIcons = (() => {
     let svg = (body, size = 14) => `<svg viewBox="0 0 16 16" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
     return {
         undo: svg('<path d="M5.5 3.5 2.5 6.5l3 3"/><path d="M2.5 6.5h7a4 4 0 0 1 0 8h-2"/>'),
@@ -181,7 +199,7 @@ const LayoutBoxIcons = (() => {
 })();
 
 /** Black or white, whichever reads better on a #rrggbb color. */
-function layoutBoxInk(hex) {
+function yabbeInk(hex) {
     let n = parseInt(hex.slice(1), 16);
     let [r, g, b] = [n >> 16, (n >> 8) & 255, n & 255].map(c => {
         c /= 255;
@@ -191,7 +209,7 @@ function layoutBoxInk(hex) {
 }
 
 /** The overlay, its toolbar and the box editor. */
-class LayoutBoxes {
+class YabbeCanvas {
     static Colors = ['#4f9dff', '#ff6b6b', '#2fcf7a', '#f6c343', '#c46cf0', '#26c6c6', '#ff9f43', '#8e9aff'];
 
     static Handles = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
@@ -201,25 +219,40 @@ class LayoutBoxes {
         this.area = getRequiredElementById('current_image');
         /** Compat class ID to bounding box format ID, from the server. */
         this.formats = {};
+        /** Bounding box format ID to its name in the YABBE Box Format parameter. */
+        this.labels = {};
         this.active = false;
         this.boxes = [];
         this.slots = [];
         this.selected = -1;
         this.undoStack = [];
         this.redoStack = [];
+        /** The last change that made or joined an undo step, {group, time}, so that the next of its group can join it. */
+        this.lastChange = null;
+        /** The prompt as the canvas last wrote it. Any other prompt was typed or set elsewhere. */
+        this.ownPrompt = null;
         /** The pointer action under way, or null. */
         this.drag = null;
         /** The box under the pointer, outlined to show a click would pick it. */
         this.hovered = -1;
         this.frame = null;
+        /** Everything the overlay's placement depends on, to place it again only when that changes. */
+        this.placedKey = null;
         this.lastPrompt = null;
         this.build();
         this.readPrompt();
         this.promptBox.addEventListener('input', () => this.readPrompt());
         this.promptBox.addEventListener('change', () => this.readPrompt());
         document.addEventListener('keydown', e => this.onKey(e), true);
-        genericRequest('LayoutBoxesFormats', {}, data => {
+        // The parameter list is rebuilt now and then, so listen on the document.
+        document.addEventListener('change', e => {
+            if (e.target.id == 'input_yabbeboxformat') {
+                this.render(true);
+            }
+        });
+        genericRequest('YabbeFormats', {}, data => {
             this.formats = data.formats;
+            this.labels = data.labels;
             this.render();
         });
         let tick = () => {
@@ -230,15 +263,15 @@ class LayoutBoxes {
     }
 
     build() {
-        this.root = createDiv('layoutboxes_root', 'layoutboxes-root');
-        this.stage = createDiv(null, 'layoutboxes-stage');
-        this.canvas = createDiv(null, 'layoutboxes-canvas');
-        this.canvasLabel = createDiv(null, 'layoutboxes-canvas-label');
+        this.root = createDiv('yabbe_root', 'yabbe-root');
+        this.stage = createDiv(null, 'yabbe-stage');
+        this.canvas = createDiv(null, 'yabbe-canvas');
+        this.canvasLabel = createDiv(null, 'yabbe-canvas-label');
         this.canvas.append(this.canvasLabel);
-        this.boxLayer = createDiv(null, 'layoutboxes-boxes');
-        this.draft = createDiv(null, 'layoutboxes-draft');
-        this.guideX = createDiv(null, 'layoutboxes-guide layoutboxes-guide-x');
-        this.guideY = createDiv(null, 'layoutboxes-guide layoutboxes-guide-y');
+        this.boxLayer = createDiv(null, 'yabbe-boxes');
+        this.draft = createDiv(null, 'yabbe-draft');
+        this.guideX = createDiv(null, 'yabbe-guide yabbe-guide-x');
+        this.guideY = createDiv(null, 'yabbe-guide yabbe-guide-y');
         this.stage.append(this.canvas, this.boxLayer, this.draft, this.guideX, this.guideY);
         this.stage.addEventListener('pointerdown', e => this.onPointerDown(e));
         this.stage.addEventListener('pointermove', e => this.onPointerMove(e));
@@ -252,24 +285,24 @@ class LayoutBoxes {
         });
         this.stage.addEventListener('pointerleave', () => {
             if (!this.drag && this.hovered >= 0) {
-                this.boxLayer.children[this.hovered]?.classList.remove('layoutboxes-hovered');
+                this.boxLayer.children[this.hovered]?.classList.remove('yabbe-hovered');
                 this.hovered = -1;
             }
         });
 
-        this.toolbar = createDiv(null, 'layoutboxes-toolbar');
-        this.toggleButton = this.button('layoutboxes-toggle', '', 'Draw layout boxes over the image', () => this.setActive(!this.active));
-        this.toggleButton.addEventListener('mouseenter', () => this.root.classList.add('layoutboxes-peek'));
-        this.toggleButton.addEventListener('mouseleave', () => this.root.classList.remove('layoutboxes-peek'));
-        this.undoButton = this.button('layoutboxes-tool layoutboxes-icon-button', LayoutBoxIcons.undo, 'Undo (Ctrl+Z)', () => this.undo());
-        this.redoButton = this.button('layoutboxes-tool layoutboxes-icon-button', LayoutBoxIcons.redo, 'Redo (Ctrl+Shift+Z)', () => this.redo());
-        this.clearButton = this.button('layoutboxes-tool', 'Clear', 'Remove every box from the prompt', () => this.change(() => {
+        this.toolbar = createDiv(null, 'yabbe-toolbar');
+        this.toggleButton = this.button('yabbe-toggle', '', 'Draw bounding boxes over the image', () => this.setActive(!this.active));
+        this.toggleButton.addEventListener('mouseenter', () => this.root.classList.add('yabbe-peek'));
+        this.toggleButton.addEventListener('mouseleave', () => this.root.classList.remove('yabbe-peek'));
+        this.undoButton = this.button('yabbe-tool yabbe-icon-button', YabbeIcons.undo, 'Undo (Ctrl+Z)', () => this.undo());
+        this.redoButton = this.button('yabbe-tool yabbe-icon-button', YabbeIcons.redo, 'Redo (Ctrl+Shift+Z)', () => this.redo());
+        this.clearButton = this.button('yabbe-tool', 'Clear', 'Remove every box from the prompt', () => this.change(() => {
             this.boxes = [];
             this.selected = -1;
         }));
-        this.status = createDiv(null, 'layoutboxes-status');
+        this.status = createDiv(null, 'yabbe-status');
         this.toolbar.append(this.status, this.undoButton, this.redoButton, this.clearButton, this.toggleButton);
-        this.hint = createDiv(null, 'layoutboxes-hint');
+        this.hint = createDiv(null, 'yabbe-hint');
 
         this.editor = this.buildEditor();
         this.root.append(this.stage, this.toolbar, this.hint);
@@ -291,53 +324,54 @@ class LayoutBoxes {
     }
 
     buildEditor() {
-        let editor = createDiv(null, 'layoutboxes-editor');
+        let editor = createDiv(null, 'yabbe-editor');
         editor.innerHTML = `
-            <div class="layoutboxes-editor-head">
-                <span class="layoutboxes-editor-num"></span>
-                <div class="layoutboxes-kinds" role="radiogroup">
-                    <button type="button" data-kind="object" title="Anything that isn't a character or text">${LayoutBoxIcons.object}Object</button>
-                    <button type="button" data-kind="character" title="A person, creature or mascot">${LayoutBoxIcons.character}Character</button>
-                    <button type="button" data-kind="text" title="Words written in the image">${LayoutBoxIcons.text}Text</button>
+            <div class="yabbe-editor-head">
+                <span class="yabbe-editor-num"></span>
+                <div class="yabbe-kinds" role="radiogroup">
+                    <button type="button" data-kind="object" title="Anything that isn't a character or text">${YabbeIcons.object}Object</button>
+                    <button type="button" data-kind="character" title="A person, creature or mascot">${YabbeIcons.character}Character</button>
+                    <button type="button" data-kind="text" title="Words written in the image">${YabbeIcons.text}Text</button>
                 </div>
-                <button type="button" class="layoutboxes-close" title="Close (Esc)">&times;</button>
             </div>
-            <textarea class="layoutboxes-words" rows="1" placeholder="Words to write, exactly. Shift+Enter for a new line" spellcheck="false"></textarea>
-            <textarea class="layoutboxes-caption" rows="2" placeholder="What's in this box"></textarea>
-            <div class="layoutboxes-warn"></div>
-            <div class="layoutboxes-editor-foot">
-                <span class="layoutboxes-palette-label">Colors</span>
-                <div class="layoutboxes-palette" title="Colors for this box, up to 5. Click one to remove it."></div>
-                <span class="layoutboxes-spacer"></span>
-                <button type="button" data-act="back" title="Send back: earlier in the prompt, behind later boxes">${LayoutBoxIcons.back}</button>
-                <button type="button" data-act="front" title="Bring forward: later in the prompt, in front of earlier boxes">${LayoutBoxIcons.front}</button>
-                <button type="button" data-act="copy" title="Duplicate (Ctrl+D)">${LayoutBoxIcons.copy}</button>
-                <button type="button" data-act="delete" class="layoutboxes-delete" title="Delete (Del)">${LayoutBoxIcons.trash}</button>
+            <textarea class="yabbe-words" rows="1" placeholder="Words to write, exactly. Shift+Enter for a new line" spellcheck="false"></textarea>
+            <textarea class="yabbe-caption" rows="2" placeholder="What's in this box"></textarea>
+            <div class="yabbe-warn"></div>
+            <div class="yabbe-editor-foot">
+                <span class="yabbe-palette-label">Colors</span>
+                <div class="yabbe-palette" title="Colors for this box, up to 5. Click one to remove it."></div>
+                <span class="yabbe-spacer"></span>
             </div>`;
-        this.kinds = editor.querySelector('.layoutboxes-kinds');
-        this.wordsInput = editor.querySelector('.layoutboxes-words');
-        this.captionInput = editor.querySelector('.layoutboxes-caption');
-        this.warn = editor.querySelector('.layoutboxes-warn');
-        this.paletteRow = editor.querySelector('.layoutboxes-palette');
-        this.numLabel = editor.querySelector('.layoutboxes-editor-num');
+        this.kinds = editor.querySelector('.yabbe-kinds');
+        this.wordsInput = editor.querySelector('.yabbe-words');
+        this.captionInput = editor.querySelector('.yabbe-caption');
+        this.warn = editor.querySelector('.yabbe-warn');
+        this.paletteLabel = editor.querySelector('.yabbe-palette-label');
+        this.paletteRow = editor.querySelector('.yabbe-palette');
+        this.numLabel = editor.querySelector('.yabbe-editor-num');
+        editor.querySelector('.yabbe-editor-head').append(this.button('yabbe-close', '&times;', 'Close (Esc)', () => this.select(-1)));
+        this.backButton = this.button('', YabbeIcons.back, 'Send back: earlier in the prompt, behind later boxes', () => this.reorder(-1));
+        this.frontButton = this.button('', YabbeIcons.front, 'Bring forward: later in the prompt, in front of earlier boxes', () => this.reorder(1));
+        editor.querySelector('.yabbe-editor-foot').append(this.backButton, this.frontButton,
+            this.button('', YabbeIcons.copy, 'Duplicate (Ctrl+D)', () => this.duplicate()),
+            this.button('yabbe-delete', YabbeIcons.trash, 'Delete (Del)', () => this.remove()));
         editor.addEventListener('pointerdown', e => e.stopPropagation());
-        editor.querySelector('.layoutboxes-close').addEventListener('click', () => this.select(-1));
         for (let kind of this.kinds.querySelectorAll('button')) {
             kind.addEventListener('click', () => this.edit(box => {
                 box.label = kind.dataset.kind;
-            }, true));
+            }));
         }
         this.wordsInput.addEventListener('input', () => {
             this.autoGrow(this.wordsInput);
             this.edit(box => {
                 box.text = this.wordsInput.value;
-            });
+            }, `words ${this.selected}`);
         });
         this.captionInput.addEventListener('input', () => {
             this.autoGrow(this.captionInput);
             this.edit(box => {
                 box.caption = this.captionInput.value;
-            });
+            }, `caption ${this.selected}`);
         });
         for (let input of [this.wordsInput, this.captionInput]) {
             input.addEventListener('keydown', e => {
@@ -347,16 +381,18 @@ class LayoutBoxes {
                 }
             });
         }
-        editor.querySelector('[data-act="back"]').addEventListener('click', () => this.reorder(-1));
-        editor.querySelector('[data-act="front"]').addEventListener('click', () => this.reorder(1));
-        editor.querySelector('[data-act="copy"]').addEventListener('click', () => this.duplicate());
-        editor.querySelector('[data-act="delete"]').addEventListener('click', () => this.remove());
         return editor;
     }
 
-    /** The current model's box format, null if it reads none. */
+    /** The format the YABBE Box Format parameter chose, null for the model's own. */
+    chosenFormat() {
+        let value = document.getElementById('input_yabbeboxformat')?.value;
+        return value && value != 'default' ? value : null;
+    }
+
+    /** The format the boxes are written in, null if the model reads none and none was chosen. */
     format() {
-        return this.formats[currentModelHelper.curCompatClass] ?? null;
+        return this.chosenFormat() ?? this.formats[currentModelHelper.curCompatClass] ?? null;
     }
 
     isMoss() {
@@ -364,7 +400,7 @@ class LayoutBoxes {
     }
 
     colorOf(box, i) {
-        return box.palette[0] || LayoutBoxes.Colors[i % LayoutBoxes.Colors.length];
+        return box.palette[0] || YabbeCanvas.Colors[i % YabbeCanvas.Colors.length];
     }
 
     // ---- the prompt ----
@@ -378,9 +414,10 @@ class LayoutBoxes {
             // typed or set elsewhere: undoing to an older prompt would throw that away
             this.undoStack = [];
             this.redoStack = [];
+            this.lastChange = null;
             this.ownPrompt = null;
         }
-        this.slots = LayoutBoxTags.find(this.lastPrompt);
+        this.slots = YabbeTags.find(this.lastPrompt);
         this.boxes = this.slots.map(s => s.box);
         if (this.selected >= this.boxes.length) {
             this.selected = -1;
@@ -389,7 +426,7 @@ class LayoutBoxes {
     }
 
     writePrompt() {
-        let prompt = LayoutBoxTags.apply(this.promptBox.value, this.slots, this.boxes);
+        let prompt = YabbeTags.apply(this.promptBox.value, this.slots, this.boxes);
         if (prompt == this.promptBox.value) {
             return;
         }
@@ -399,33 +436,36 @@ class LayoutBoxes {
         triggerChangeFor(this.promptBox);
     }
 
-    /** Runs a change to the boxes as one undo step and writes it to the prompt. */
-    change(action) {
+    /** Runs a change to the boxes and writes it to the prompt, as an undo step. */
+    change(action, group = null, within = Infinity) {
         let before = this.promptBox.value;
         action();
         this.writePrompt();
-        if (this.promptBox.value != before) {
+        this.commit(before, group, within);
+        this.render();
+    }
+
+    /** Makes the step from `before` to the prompt now an undo step. A change of the same `group` as the one before it, within
+     * `within` ms, joins that one's step instead: typing in one field of one box, or arrow presses close together. */
+    commit(before, group = null, within = Infinity) {
+        if (this.promptBox.value == before) {
+            return;
+        }
+        let now = Date.now();
+        if (!group || this.lastChange?.group != group || now - this.lastChange.time >= within) {
             this.undoStack.push(before);
             this.undoStack = this.undoStack.slice(-100);
             this.redoStack = [];
         }
-        this.render();
+        this.lastChange = { group: group, time: now };
     }
 
-    /** Changes the selected box from the editor. Typing in one box is one undo step. */
-    edit(action, rebuild = false) {
+    /** Changes the selected box from the editor. */
+    edit(action, group = null) {
         let box = this.boxes[this.selected];
-        if (!box) {
-            return;
+        if (box) {
+            this.change(() => action(box), group);
         }
-        if (this.editSession != this.selected) {
-            this.editSession = this.selected;
-            this.undoStack.push(this.promptBox.value);
-            this.redoStack = [];
-        }
-        action(box);
-        this.writePrompt();
-        this.render(rebuild);
     }
 
     restore(from, to) {
@@ -436,9 +476,9 @@ class LayoutBoxes {
         this.promptBox.value = from.pop();
         this.lastPrompt = null;
         this.ownPrompt = this.promptBox.value;
-        this.editSession = null;
+        this.lastChange = null;
+        // reads the prompt back through the change listener
         triggerChangeFor(this.promptBox);
-        this.readPrompt();
     }
 
     undo() {
@@ -456,13 +496,13 @@ class LayoutBoxes {
         if (!active) {
             this.select(-1);
         }
-        this.root.classList.toggle('layoutboxes-active', active);
+        this.root.classList.toggle('yabbe-active', active);
         this.render();
     }
 
     select(i) {
         if (i != this.selected) {
-            this.editSession = null;
+            this.lastChange = null;
         }
         if (i < 0 && this.editor.contains(document.activeElement)) {
             document.activeElement.blur();
@@ -488,11 +528,7 @@ class LayoutBoxes {
             return;
         }
         let copy = box.clone();
-        let dx = Math.min(0.03, 1 - copy.x2), dy = Math.min(0.03, 1 - copy.y2);
-        copy.x1 += dx;
-        copy.x2 += dx;
-        copy.y1 += dy;
-        copy.y2 += dy;
+        copy.shift(0.03, 0.03);
         this.change(() => {
             this.boxes.splice(this.selected + 1, 0, copy);
             this.selected++;
@@ -512,24 +548,11 @@ class LayoutBoxes {
     /** Moves the selected box by arrow keys. Presses close together are one undo step. */
     nudge(dx, dy) {
         let box = this.boxes[this.selected];
-        dx = Math.max(-box.x1, Math.min(1 - box.x2, dx));
-        dy = Math.max(-box.y1, Math.min(1 - box.y2, dy));
-        let undoLength = this.undoStack.length;
-        let joined = this.lastNudge && Date.now() - this.lastNudge.time < 800 && this.lastNudge.box == this.selected && this.lastNudge.undoLength == undoLength;
-        this.change(() => {
-            box.x1 += dx;
-            box.x2 += dx;
-            box.y1 += dy;
-            box.y2 += dy;
-        });
-        if (joined && this.undoStack.length > undoLength) {
-            this.undoStack.pop();
-        }
-        this.lastNudge = { time: Date.now(), box: this.selected, undoLength: this.undoStack.length };
+        this.change(() => box.shift(dx, dy), `nudge ${this.selected}`, 800);
     }
 
     onKey(e) {
-        if (!this.active || !this.root.classList.contains('layoutboxes-shown')) {
+        if (!this.active || !this.root.classList.contains('yabbe-shown')) {
             return;
         }
         let typing = e.target.closest && e.target.closest('input, textarea, select, [contenteditable="true"]');
@@ -590,7 +613,7 @@ class LayoutBoxes {
         let best = -1, bestArea = Infinity;
         this.boxes.forEach((b, i) => {
             let area = (b.x2 - b.x1) * (b.y2 - b.y1);
-            if (x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2 && area < bestArea) {
+            if (b.contains(x, y) && area < bestArea) {
                 best = i;
                 bestArea = area;
             }
@@ -613,25 +636,24 @@ class LayoutBoxes {
         let [x, y] = this.point(e);
         let handle = e.target.dataset?.handle;
         let sel = this.boxes[this.selected];
-        if (handle || (sel && x >= sel.x1 && x <= sel.x2 && y >= sel.y1 && y <= sel.y2)) {
+        if (handle || sel?.contains(x, y)) {
             this.drag = { type: handle ? 'resize' : 'move', handle: handle, x: x, y: y, start: sel.clone(), before: this.promptBox.value, moved: false };
         }
         else {
-            this.drag = { type: 'draw', x: x, y: y, before: this.promptBox.value, moved: false, under: this.boxAt(x, y) };
+            this.drag = { type: 'draw', x: x, y: y, moved: false, under: this.boxAt(x, y) };
         }
-        this.root.classList.add('layoutboxes-dragging');
+        this.root.classList.add('yabbe-dragging');
     }
 
     /** Shows what a press would do: the box it would pick, and the cursor for moving, resizing or drawing. */
     hover(e) {
         let [x, y] = this.point(e);
-        let sel = this.boxes[this.selected];
-        let onSelected = sel && x >= sel.x1 && x <= sel.x2 && y >= sel.y1 && y <= sel.y2;
+        let onSelected = !!this.boxes[this.selected]?.contains(x, y);
         let under = onSelected ? -1 : this.boxAt(x, y);
         this.stage.style.cursor = e.target.dataset?.handle ? '' : onSelected ? 'move' : under >= 0 ? 'pointer' : 'crosshair';
         if (under != this.hovered) {
             this.hovered = under;
-            [...this.boxLayer.children].forEach((elem, i) => elem.classList.toggle('layoutboxes-hovered', i == under));
+            [...this.boxLayer.children].forEach((elem, i) => elem.classList.toggle('yabbe-hovered', i == under));
         }
     }
 
@@ -656,6 +678,17 @@ class LayoutBoxes {
             }
         });
         return best === null ? [value, null] : [best, best];
+    }
+
+    /** Snaps a span of the selected box that starts at `start`: whichever of its two edges is nearer something. Returns the
+     * new start and the guide to show. */
+    snapSpan(start, size, axis, e) {
+        let [a, guideA] = this.snap(start, axis, e, this.selected);
+        if (guideA !== null) {
+            return [a, guideA];
+        }
+        let [b, guideB] = this.snap(start + size, axis, e, this.selected);
+        return guideB !== null ? [b - size, guideB] : [start, null];
     }
 
     onPointerMove(e) {
@@ -691,26 +724,9 @@ class LayoutBoxes {
         }
         else if (d.type == 'move') {
             let s = d.start, w = s.x2 - s.x1, h = s.y2 - s.y1;
-            let nx = Math.max(0, Math.min(1 - w, s.x1 + x - d.x));
-            let ny = Math.max(0, Math.min(1 - h, s.y1 + y - d.y));
-            let [sx1, g1] = this.snap(nx, 'x', e, this.selected), [sx2, g2] = this.snap(nx + w, 'x', e, this.selected);
-            if (g1 !== null) {
-                nx = sx1;
-                gx = g1;
-            }
-            else if (g2 !== null) {
-                nx = sx2 - w;
-                gx = g2;
-            }
-            let [sy1, h1] = this.snap(ny, 'y', e, this.selected), [sy2, h2] = this.snap(ny + h, 'y', e, this.selected);
-            if (h1 !== null) {
-                ny = sy1;
-                gy = h1;
-            }
-            else if (h2 !== null) {
-                ny = sy2 - h;
-                gy = h2;
-            }
+            let nx, ny;
+            [nx, gx] = this.snapSpan(Math.max(0, Math.min(1 - w, s.x1 + x - d.x)), w, 'x', e);
+            [ny, gy] = this.snapSpan(Math.max(0, Math.min(1 - h, s.y1 + y - d.y)), h, 'y', e);
             Object.assign(this.boxes[this.selected], { x1: nx, y1: ny, x2: nx + w, y2: ny + h });
         }
         else {
@@ -746,17 +762,16 @@ class LayoutBoxes {
             return;
         }
         this.drag = null;
-        this.root.classList.remove('layoutboxes-dragging');
+        this.root.classList.remove('yabbe-dragging');
         this.showGuides(null, null);
         this.draft.style.display = 'none';
         if (d.type == 'draw') {
             let r = d.rect;
             if (d.moved && r && (r[2] - r[0]) * this.frame.width >= 8 && (r[3] - r[1]) * this.frame.height >= 8) {
                 this.change(() => {
-                    this.boxes.push(new LayoutBox(...r));
+                    this.boxes.push(new YabbeBox(...r));
                     this.selected = this.boxes.length - 1;
                 });
-                this.render(true);
                 this.captionInput.focus();
             }
             else if (!d.moved) {
@@ -767,13 +782,10 @@ class LayoutBoxes {
         }
         if (d.moved) {
             this.writePrompt();
-            if (this.promptBox.value != d.before) {
-                this.undoStack.push(d.before);
-                this.redoStack = [];
-            }
+            this.commit(d.before);
         }
         this.readPrompt();
-        this.render(true);
+        this.render();
     }
 
     showDraft(r) {
@@ -818,9 +830,9 @@ class LayoutBoxes {
     place() {
         let area = this.area.getBoundingClientRect();
         let shown = this.area.offsetParent !== null && area.width > 40 && area.height > 40 && !document.querySelector('.modal.show');
-        this.root.classList.toggle('layoutboxes-shown', shown);
+        this.root.classList.toggle('yabbe-shown', shown);
         if (!shown) {
-            this.editor.classList.remove('layoutboxes-editor-shown');
+            this.editor.classList.remove('yabbe-editor-shown');
             return;
         }
         let [tw, th] = this.targetSize();
@@ -849,9 +861,9 @@ class LayoutBoxes {
         Object.assign(this.root.style, { left: `${inner.left}px`, top: `${inner.top}px`, width: `${inner.width}px`, height: `${inner.height}px` });
         Object.assign(this.stage.style, { left: `${frame.left - inner.left}px`, top: `${frame.top - inner.top}px`, width: `${frame.width}px`, height: `${frame.height}px` });
         this.canvas.style.backgroundImage = backdrop ? `url("${backdrop.replaceAll('"', '%22')}")` : '';
-        this.canvas.classList.toggle('layoutboxes-canvas-empty', !backdrop && !(!this.active && img));
+        this.canvas.classList.toggle('yabbe-canvas-empty', !backdrop && !(!this.active && img));
         this.canvasLabel.textContent = `${tw} × ${th}`;
-        this.render(true);
+        this.render();
     }
 
     render(rebuildEditor = false) {
@@ -859,53 +871,54 @@ class LayoutBoxes {
             return;
         }
         let count = this.boxes.length;
-        let format = this.format();
-        this.toggleButton.innerHTML = this.active ? '&#x2713; Done' : `<span class="layoutboxes-icon"></span>Boxes${count ? ` <b>${count}</b>` : ''}`;
-        this.toggleButton.classList.toggle('layoutboxes-toggle-on', this.active);
-        this.toggleButton.classList.toggle('layoutboxes-toggle-has', count > 0);
-        this.toggleButton.classList.toggle('layoutboxes-toggle-warn', count > 0 && !format);
-        this.toggleButton.title = count > 0 && !format ? "The prompt has boxes, but this model doesn't read them. MOSS Image, Ideogram 4, FLUX 3, Fibo 2 and Ming Image do."
-            : this.active ? 'Stop drawing (Esc)' : 'Draw layout boxes over the image';
+        let format = this.format(), chosen = this.chosenFormat(), formatName = this.labels[format] ?? format;
+        let noFormat = "SwarmUI doesn't know this model reads boxes. If it does, choose a YABBE Box Format for it.";
+        this.toggleButton.innerHTML = this.active ? '&#x2713; Done' : `<span class="yabbe-icon"></span>Boxes${count ? ` <b>${count}</b>` : ''}`;
+        this.toggleButton.classList.toggle('yabbe-toggle-on', this.active);
+        this.toggleButton.classList.toggle('yabbe-toggle-has', count > 0);
+        this.toggleButton.classList.toggle('yabbe-toggle-warn', count > 0 && !format);
+        this.toggleButton.title = count > 0 && !format ? noFormat
+            : this.active ? 'Stop drawing (Esc)' : 'Draw bounding boxes over the image';
         this.undoButton.disabled = this.undoStack.length == 0;
         this.redoButton.disabled = this.redoStack.length == 0;
         this.clearButton.disabled = count == 0;
         let model = currentModelHelper.curArch ? (modelsHelpers.modelClasses[currentModelHelper.curArch]?.name ?? currentModelHelper.curArch) : 'No model';
         this.status.innerHTML = '';
-        this.status.append(Object.assign(document.createElement('b'), { textContent: 'Layout' }),
+        this.status.append(Object.assign(document.createElement('b'), { textContent: 'YABBE' }),
             ` ${count} box${count == 1 ? '' : 'es'} · ${this.targetSize().join(' × ')} · `,
-            Object.assign(document.createElement('span'), { textContent: format ? model : `${model} doesn't read boxes`, className: format ? '' : 'layoutboxes-warn-text' }));
-        this.status.title = format ? `${model} reads the boxes as ${format}.` : "This model doesn't read boxes. MOSS Image, Ideogram 4, FLUX 3, Fibo 2 and Ming Image do.";
+            Object.assign(document.createElement('span'), { textContent: !format ? `${model} doesn't read boxes` : chosen ? `${model} · ${formatName}` : model, className: format ? '' : 'yabbe-warn-text' }));
+        this.status.title = !format ? noFormat : chosen ? `The boxes are written as ${formatName}, the chosen YABBE Box Format.` : `${model} reads the boxes as ${formatName}.`;
         this.hint.textContent = count == 0 ? 'Drag on the image to draw a box. Put the background first, then what stands in front of it.'
             : this.selected >= 0 ? 'Drag the box to move it · Arrows nudge · Del removes · Ctrl+D duplicates · Esc deselects'
             : 'Drag to draw, even inside a box · Click a box to pick it · Shift: square · Alt: no snapping · Esc when done';
-        this.root.classList.toggle('layoutboxes-has', count > 0);
-        this.boxLayer.classList.toggle('layoutboxes-has-selection', this.selected >= 0 && this.active);
+        this.root.classList.toggle('yabbe-has', count > 0);
+        this.boxLayer.classList.toggle('yabbe-has-selection', this.selected >= 0 && this.active);
         while (this.boxLayer.children.length > count) {
             this.boxLayer.lastChild.remove();
         }
         while (this.boxLayer.children.length < count) {
-            let elem = createDiv(null, 'layoutboxes-box');
-            elem.innerHTML = `<div class="layoutboxes-chip"><span class="layoutboxes-num"></span><span class="layoutboxes-kind"></span><span class="layoutboxes-label"></span></div>`
-                + LayoutBoxes.Handles.map(h => `<div class="layoutboxes-handle layoutboxes-handle-${h}" data-handle="${h}"></div>`).join('');
+            let elem = createDiv(null, 'yabbe-box');
+            elem.innerHTML = `<div class="yabbe-chip"><span class="yabbe-num"></span><span class="yabbe-kind"></span><span class="yabbe-label"></span></div>`
+                + YabbeCanvas.Handles.map(h => `<div class="yabbe-handle yabbe-handle-${h}" data-handle="${h}"></div>`).join('');
             this.boxLayer.append(elem);
         }
         this.boxes.forEach((box, i) => {
             let elem = this.boxLayer.children[i];
             let color = this.colorOf(box, i);
             elem.dataset.index = i;
-            elem.classList.toggle('layoutboxes-selected', i == this.selected);
-            elem.classList.toggle('layoutboxes-empty', !box.caption.trim() && !(box.label == 'text' && box.text));
+            elem.classList.toggle('yabbe-selected', i == this.selected);
+            elem.classList.toggle('yabbe-empty', !box.caption.trim() && !(box.label == 'text' && box.text));
             Object.assign(elem.style, { left: `${box.x1 * 100}%`, top: `${box.y1 * 100}%`, width: `${(box.x2 - box.x1) * 100}%`, height: `${(box.y2 - box.y1) * 100}%` });
-            elem.style.setProperty('--lb-color', color);
-            elem.style.setProperty('--lb-ink', layoutBoxInk(color));
-            elem.querySelector('.layoutboxes-num').textContent = i + 1;
-            let kind = elem.querySelector('.layoutboxes-kind');
+            elem.style.setProperty('--yabbe-color', color);
+            elem.style.setProperty('--yabbe-ink', yabbeInk(color));
+            elem.querySelector('.yabbe-num').textContent = i + 1;
+            let kind = elem.querySelector('.yabbe-kind');
             if (kind.dataset.label != box.label) {
                 kind.dataset.label = box.label;
-                kind.innerHTML = box.label == 'object' ? '' : LayoutBoxIcons[box.label];
+                kind.innerHTML = box.label == 'object' ? '' : YabbeIcons[box.label];
             }
             let label = box.label == 'text' && box.text ? `\u201c${box.text.replaceAll('\n', ' ')}\u201d ${box.caption}` : box.caption;
-            elem.querySelector('.layoutboxes-label').textContent = label.trim() || 'no description';
+            elem.querySelector('.yabbe-label').textContent = label.trim() || 'no description';
         });
         this.renderEditor(rebuildEditor);
     }
@@ -913,17 +926,17 @@ class LayoutBoxes {
     renderEditor(rebuild) {
         let box = this.boxes[this.selected];
         let show = this.active && box && !this.drag;
-        this.editor.classList.toggle('layoutboxes-editor-shown', !!show);
+        this.editor.classList.toggle('yabbe-editor-shown', !!show);
         if (!show) {
             return;
         }
         let moss = this.isMoss();
         this.numLabel.textContent = this.selected + 1;
         this.numLabel.style.background = this.colorOf(box, this.selected);
-        this.numLabel.style.color = layoutBoxInk(this.colorOf(box, this.selected));
+        this.numLabel.style.color = yabbeInk(this.colorOf(box, this.selected));
         this.kinds.style.display = moss || box.label != 'object' ? '' : 'none';
         for (let kind of this.kinds.querySelectorAll('button')) {
-            kind.classList.toggle('layoutboxes-kind-on', kind.dataset.kind == box.label);
+            kind.classList.toggle('yabbe-kind-on', kind.dataset.kind == box.label);
         }
         this.wordsInput.style.display = box.label == 'text' ? '' : 'none';
         this.captionInput.placeholder = box.label == 'text' ? 'How the words look: lettering, color, surface' : box.label == 'character' ? 'Who this is and how they look' : "What's in this box";
@@ -940,38 +953,41 @@ class LayoutBoxes {
         if (/[<>]/.test(box.caption)) {
             warnings.push('< and > are left out of the prompt.');
         }
+        if (box.label == 'text' && !box.text) {
+            warnings.push('A text box needs the words to write.');
+        }
         if (!moss && (box.label != 'object' || box.palette.length > 0)) {
             warnings.push('Only MOSS Image reads characters, text and colors. Other models refuse them.');
         }
         this.warn.textContent = warnings.join(' ');
         this.warn.style.display = warnings.length ? '' : 'none';
         this.renderPalette(box, moss);
-        this.editor.querySelector('[data-act="back"]').disabled = this.selected == 0;
-        this.editor.querySelector('[data-act="front"]').disabled = this.selected == this.boxes.length - 1;
+        this.backButton.disabled = this.selected == 0;
+        this.frontButton.disabled = this.selected == this.boxes.length - 1;
         this.positionEditor(box);
     }
 
     renderPalette(box, moss) {
         this.paletteRow.style.display = moss || box.palette.length > 0 ? '' : 'none';
-        this.paletteRow.previousElementSibling.style.display = this.paletteRow.style.display;
+        this.paletteLabel.style.display = this.paletteRow.style.display;
         this.paletteRow.innerHTML = '';
         box.palette.forEach((color, i) => {
             let swatch = document.createElement('button');
             swatch.type = 'button';
-            swatch.className = 'layoutboxes-swatch';
+            swatch.className = 'yabbe-swatch';
             swatch.style.background = color;
             swatch.title = `${color}: click to remove`;
-            swatch.addEventListener('click', () => this.edit(b => b.palette.splice(i, 1), true));
+            swatch.addEventListener('click', () => this.edit(b => b.palette.splice(i, 1)));
             this.paletteRow.append(swatch);
         });
         if (box.palette.length < 5) {
             let add = document.createElement('label');
-            add.className = 'layoutboxes-swatch layoutboxes-swatch-add';
+            add.className = 'yabbe-swatch yabbe-swatch-add';
             add.title = 'Add a color';
             add.innerHTML = '+<input type="color">';
             let input = add.querySelector('input');
             input.value = box.palette.at(-1) || '#808080';
-            input.addEventListener('change', () => this.edit(b => b.palette.push(input.value.toLowerCase()), true));
+            input.addEventListener('change', () => this.edit(b => b.palette.push(input.value.toLowerCase())));
             this.paletteRow.append(add);
         }
     }
@@ -1003,7 +1019,7 @@ class LayoutBoxes {
     }
 }
 
-let layoutBoxes = null;
+let yabbe = null;
 sessionReadyCallbacks.push(() => {
-    layoutBoxes = new LayoutBoxes();
+    yabbe = new YabbeCanvas();
 });

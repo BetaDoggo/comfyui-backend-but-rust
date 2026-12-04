@@ -18,7 +18,7 @@ beers-extension/    Beers-CPT: SwarmUI extension that sends comfy-rust's own nod
 wegen2-extension/   WeGen2: SwarmUI extension that sends comfy-rust's own node for that model
 longvideo-extension/ the Long Video tab: SwarmUI extension that makes a video in sections with MiniMax H3
 promptexpand-extension/ Expand Prompt and the Text Chat tab: SwarmUI extension that uses this server's text generation
-layoutboxes-extension/ Layout Boxes: SwarmUI extension that draws bounding boxes over the Generate tab's image, for MOSS Image and other layout models
+yabbe-extension/       Yet Another Bounding Box Extension: SwarmUI extension that draws bounding boxes over the Generate tab's image, for MOSS Image and other layout models
 docs/
   INPUT_MAPPING.md   what SwarmUI sends for each native family, and what the engine receives
   COMPATIBILITY.md   every Swarm parameter probed live, and the node classes served through the generic custom_node route

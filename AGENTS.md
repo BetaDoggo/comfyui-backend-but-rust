@@ -47,7 +47,7 @@ models folder instead of downloading checkpoints.
 | `swarm backend/wegen2-extension` | WeGen2: SwarmUI extension that replaces the workflow for that model |
 | `swarm backend/longvideo-extension` | Long Video tab: SwarmUI extension that makes a video in sections with MiniMax H3 |
 | `swarm backend/promptexpand-extension` | Expand Prompt button and Text Chat tab: SwarmUI extension that uses the engine's text generation |
-| `swarm backend/layoutboxes-extension` | Layout Boxes: SwarmUI extension that draws `<bbox>` prompt tags over the Generate tab's image, and sends MOSS Image its layout prompt |
+| `swarm backend/yabbe-extension` | Yet Another Bounding Box Extension (YABBE): SwarmUI extension that draws `<bbox>` prompt tags over the Generate tab's image, and sends MOSS Image its layout prompt |
 | `swarm backend/docs/` | Server documentation: input mapping, compatibility, adding models |
 | `swarm backend/tools/` | Node catalog and COMPATIBILITY.md generators |
 | `ref/`, `refout/`, `prof/`, `data/`, `swarm backend/reference/`, `swarm backend/scratch/`, `swarm backend/data/` | Local and gitignored; may not exist |
@@ -165,7 +165,7 @@ dotnet src/bin/live_release/SwarmUI.dll --data_dir <tmp> --settings_file <tmp>/S
 | [WeGen2 extension](swarm%20backend/wegen2-extension/README.md) | WeGen2 in SwarmUI | The extension or its nodes change |
 | [Long Video extension](swarm%20backend/longvideo-extension/README.md) | The Long Video tab | The tab or its API calls change |
 | [Expand Prompt extension](swarm%20backend/promptexpand-extension/README.md) | The Expand Prompt button and Text Chat tab | The button, the tab or their API calls change |
-| [Layout Boxes extension](swarm%20backend/layoutboxes-extension/README.md) | Drawing boxes over the image, and MOSS Image's layout prompt | The canvas, the tag marks or the layout prompt change |
+| [YABBE extension](swarm%20backend/yabbe-extension/README.md) | Drawing boxes over the image, and MOSS Image's layout prompt | The canvas, the tag marks or the layout prompt change |
 | [assets/README.md](assets/README.md) | Tokenizer provenance and licenses | A tokenizer is added |
 
 * In STATUS, **Working** needs real output, tested end to end. Server plus mock is **Plumbing**.

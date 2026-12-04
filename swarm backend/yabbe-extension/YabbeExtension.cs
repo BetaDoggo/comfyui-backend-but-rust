@@ -11,20 +11,29 @@ using SwarmUI.Text2Image;
 using SwarmUI.Utils;
 using SwarmUI.WebAPI;
 
-namespace KreaRust.LayoutBoxes;
+namespace KreaRust.Yabbe;
 
 /// <summary>Draws bounding boxes over the Generate tab's image. The page writes them into the prompt as SwarmUI's own
 /// <c>&lt;bbox[x1,y1,x2,y2]:description&gt;</c> tags, which SwarmUI turns into each model's JSON elements. For MOSS Image this
 /// replaces SwarmUI's bare elements with the model's own layout prompt, the one MOSS-Image's <c>compile_prompt.py</c> and
 /// ComfyUI's <c>MOSSImageLayoutPrompt</c> write: the rest of the prompt as the summary caption, and items labelled object,
-/// character or text, with optional palettes.</summary>
-public class LayoutBoxesExtension : Extension
+/// character or text, with optional palettes. The <see cref="BoxFormat"/> parameter writes the boxes in another format than
+/// the model's own, for models SwarmUI doesn't know read boxes.</summary>
+public class YabbeExtension : Extension
 {
+    /// <summary><see cref="BoxFormat"/>'s value for the model's own format.</summary>
+    public const string ModelDefault = "default";
+
     /// <summary>First key of each MOSS item SwarmUI writes into the prompt, until <see cref="WrapLayouts"/> gathers them.</summary>
     const string ItemMarker = "{\"__layout_item__\":";
 
-    /// <summary>Leading marks a box's description may have, which only MOSS Image's layout has a place for.</summary>
-    static readonly Regex MossMarks = new(@"<bbox\[[^\]]*\]:\s*\[(character|text\s|palette\s)", RegexOptions.IgnoreCase);
+    /// <summary>A box whose description starts with a mark, which only MOSS Image's layout has a place for. Marks come first, so
+    /// the first one is enough.</summary>
+    static readonly Regex MossMarks = new(@"<bbox\[[^\]]*\]:\s*\[(character\]|object\]|text\s|palette\s)", RegexOptions.IgnoreCase);
+
+    public static T2IParamGroup Group;
+
+    public static T2IRegisteredParam<string> BoxFormat;
 
     /// <summary>MOSS Image items with centered pixel y1,x1,y2,x2 boxes, marked for <see cref="WrapLayouts"/>.</summary>
     public static T2IBoundingBoxFormat MossLayout = T2IBoundingBoxFormat.Register(new() { ID = "moss-image-layout", Format = (box, prompt, width, height, index) =>
@@ -49,52 +58,122 @@ public class LayoutBoxesExtension : Extension
         return item;
     }});
 
+    /// <summary>What each format is called in the parameter's list.</summary>
+    public static Dictionary<string, string> Labels = new()
+    {
+        ["generic"] = "Generic: x1,y1,x2,y2 as fractions",
+        ["ideogram-4"] = "Ideogram 4",
+        ["flux-3"] = "FLUX 3",
+        ["fibo-2"] = "Fibo 2",
+        ["ming-image"] = "Ming Image",
+        ["moss-image"] = "MOSS Image, SwarmUI's bare items",
+        ["moss-image-layout"] = "MOSS Image layout prompt"
+    };
+
+    /// <summary>Each model compat class's own format, by ID, before <see cref="OnPreLaunch"/> wrapped it. Null for none.</summary>
+    static readonly Dictionary<string, T2IBoundingBoxFormat> OwnFormats = [];
+
+    /// <summary>The format <see cref="BoxFormat"/> chose for the workflow being generated on this thread, or null for each
+    /// model's own. Set by <see cref="Choose"/> at the start of every workflow; the generator runs on one thread.</summary>
+    [ThreadStatic]
+    static T2IBoundingBoxFormat Chosen;
+
     public override void OnPreInit()
     {
-        ExtensionName = "Layout Boxes";
-        Description = "Draw bounding boxes for MOSS Image and other layout-prompt models straight over the Generate tab's image.";
+        ExtensionName = "Yet Another Bounding Box Extension";
+        Description = "YABBE: draw bounding boxes for MOSS Image and other models that read them straight over the Generate tab's image.";
         License = "GPL-3.0";
-        ScriptFiles.Add("Assets/layoutboxes.js");
-        StyleSheetFiles.Add("Assets/layoutboxes.css");
+        ScriptFiles.Add("Assets/yabbe.js");
+        StyleSheetFiles.Add("Assets/yabbe.css");
     }
 
     public override void OnInit()
     {
         T2IModelClassSorter.CompatMossImage.BoundingBoxFormat = MossLayout;
-        API.RegisterAPICall(LayoutBoxesFormats, false, Permissions.FundamentalGenerateTabAccess);
-        // before anything is encoded
-        WorkflowGenerator.AddStep(RefuseMarks, -14.5);
-        // after every stage has encoded its prompts
+        Group = new("YABBE", Toggles: false, Open: false, OrderPriority: -2.1, Description: "Yet Another Bounding Box Extension: how the prompt's bounding boxes, its <bbox[...]> tags, are written for the model.");
+        BoxFormat = T2IParamTypes.Register<string>(new("YABBE Box Format", "How the prompt's <bbox[...]> boxes are written for the model.\n'Model Default' uses the format SwarmUI has for the model's class, or 'Generic' for a class with none.\nChoose another for a model that reads boxes in a format SwarmUI doesn't know it uses. It needs a model SwarmUI has classed.",
+            ModelDefault, IgnoreIf: ModelDefault, Group: Group, OrderPriority: -10,
+            GetValues: _ => [$"{ModelDefault}///Model Default", .. T2IBoundingBoxFormat.Formats.Keys.Select(id => $"{id}///{Labels.GetValueOrDefault(id, id)}")]
+            ));
+
+        API.RegisterAPICall(YabbeFormats, false, Permissions.FundamentalGenerateTabAccess);
+        // Before anything else, so every prompt of this workflow is written in the chosen format.
+        WorkflowGenerator.AddStep(Choose, -100);
+        // After every stage has encoded its prompts.
         WorkflowGenerator.AddStep(WrapLayouts, 1000);
     }
 
-    [API.APIDescription("The bounding box format of each model class that has one, by compat class ID.", "\"formats\": {\"moss-image\": \"moss-image-layout\"}")]
-    public static async Task<JObject> LayoutBoxesFormats(Session session)
+    /// <summary>Wraps each compat class's format, so that <see cref="Chosen"/> can stand in for it. A class with no format of
+    /// its own keeps SwarmUI's generic one. After every extension's <see cref="OnInit"/>, so their classes are wrapped too.</summary>
+    public override void OnPreLaunch()
     {
-        JObject formats = [];
         foreach (T2IModelCompatClass compat in T2IModelClassSorter.CompatClasses.Values)
         {
-            if (compat.BoundingBoxFormat is not null)
-            {
-                formats[compat.ID] = compat.BoundingBoxFormat.ID;
-            }
+            T2IBoundingBoxFormat own = compat.BoundingBoxFormat;
+            OwnFormats[compat.ID] = own;
+            T2IBoundingBoxFormat format = own ?? T2IBoundingBoxFormat.Generic;
+            compat.BoundingBoxFormat = new() { ID = format.ID, Format = (box, prompt, width, height, index) => (Chosen ?? format).Format(box, prompt, width, height, index) };
         }
-        return new() { ["formats"] = formats };
     }
 
-    /// <summary>Labels, text and palettes are MOSS Image's alone. Another model would read the marks as words, so they're refused.</summary>
-    static void RefuseMarks(WorkflowGenerator g)
+    [API.APIDescription("The bounding box format of each model class that has one, by compat class ID, and what each format is called.",
+        "\"formats\": {\"moss-image\": \"moss-image-layout\"},\n\"labels\": {\"moss-image-layout\": \"MOSS Image layout prompt\"}")]
+    public static async Task<JObject> YabbeFormats(Session session)
     {
+        JObject formats = [];
+        foreach ((string compat, T2IBoundingBoxFormat format) in OwnFormats)
+        {
+            if (format is not null)
+            {
+                formats[compat] = format.ID;
+            }
+        }
+        JObject labels = [];
+        foreach (string id in T2IBoundingBoxFormat.Formats.Keys)
+        {
+            labels[id] = Labels.GetValueOrDefault(id, id);
+        }
+        return new() { ["formats"] = formats, ["labels"] = labels };
+    }
+
+    /// <summary>The format the boxes of a prompt for this model are written in.</summary>
+    static T2IBoundingBoxFormat FormatFor(T2IModel model)
+    {
+        string compat = model.ModelClass?.CompatClass?.ID;
+        return Chosen ?? (compat is null ? null : OwnFormats.GetValueOrDefault(compat)) ?? T2IBoundingBoxFormat.Generic;
+    }
+
+    /// <summary>Sets <see cref="Chosen"/> for this workflow, and refuses what a model can't take: a chosen format on a model
+    /// SwarmUI hasn't classed, whose boxes always get the generic format, and the marks of a format other than MOSS Image's
+    /// layout prompt, which would read them as words.</summary>
+    static void Choose(WorkflowGenerator g)
+    {
+        Chosen = null;
+        string id = g.UserInput.Get(BoxFormat, ModelDefault);
+        if (id != ModelDefault && !T2IBoundingBoxFormat.Formats.TryGetValue(id, out Chosen))
+        {
+            throw new SwarmUserErrorException($"YABBE Box Format '{id}' isn't a box format this SwarmUI knows. Choose another, or 'Model Default'.");
+        }
         string prompts = $"{g.UserInput.Get(T2IParamTypes.Prompt, "")}\n{g.UserInput.Get(T2IParamTypes.NegativePrompt, "")}";
-        if (!MossMarks.IsMatch(prompts))
+        bool marks = MossMarks.IsMatch(prompts);
+        if (Chosen is null && !marks || !prompts.Contains("<bbox", StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
         foreach (T2IModel model in new[] { g.UserInput.Get(T2IParamTypes.Model), g.UserInput.Get(T2IParamTypes.RefinerModel, null) })
         {
-            if (model is not null && model.ModelClass?.CompatClass?.BoundingBoxFormat != MossLayout)
+            if (model is null)
             {
-                throw new SwarmUserErrorException($"Character boxes, text boxes and box palettes only work with MOSS Image, not {model.ModelClass?.Name ?? model.Name}. Make them plain object boxes, or switch to a MOSS Image model.");
+                continue;
+            }
+            if (Chosen is not null && model.ModelClass?.CompatClass is null)
+            {
+                throw new SwarmUserErrorException($"SwarmUI doesn't know what kind of model {model.Name} is, so a YABBE Box Format can't be applied to it. Set its architecture in the model's metadata, or set the format to 'Model Default'.");
+            }
+            if (marks && FormatFor(model) != MossLayout)
+            {
+                string notThis = Chosen is null ? model.ModelClass?.Name ?? model.Name : $"the '{Labels.GetValueOrDefault(Chosen.ID, Chosen.ID)}' YABBE Box Format";
+                throw new SwarmUserErrorException($"Character boxes, text boxes, box palettes and [object] marks only work with MOSS Image's layout prompt, not {notThis}. Make them plain boxes, or use a MOSS Image model with the format at 'Model Default'.");
             }
         }
     }
@@ -186,7 +265,7 @@ public class LayoutBoxesExtension : Extension
                 return i + 1;
             }
         }
-        throw new SwarmReadableErrorException("Layout Boxes: a MOSS Image item was cut off in the prompt.");
+        throw new SwarmReadableErrorException("YABBE: a MOSS Image item was cut off in the prompt.");
     }
 
     /// <summary>The index just past the JSON string whose opening quote is at <paramref name="start"/>, or -1.</summary>

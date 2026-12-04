@@ -4,7 +4,8 @@ Run with SwarmUI's ComfyUI: python_embeded/python.exe pih3_ref.py <out_dir> [opt
 
 ComfyUI-piFlow (https://github.com/Lakonik/ComfyUI-piFlow) is read from PIFLOW_DIR, by default ref/ComfyUI-piFlow next
 to this folder. The adapter loads as `Load LakonLab Adapter` loads it, the sigmas come from `pi-Flow Scheduler`
-(max_raw_t 0.93 for 2 steps, 0.96 otherwise, final_step_size_scale 0.6), the sampler is plain euler at CFG 1, and the
+(pi-H3 1.0's: max_raw_t 0.93 for 2 steps, 0.96 otherwise, final_step_size_scale 0.6; pi-H3 1.5's, for an adapter named
+pi_h3_1_5_* or with --version 1.5: max_raw_t 1.0, final_step_size_scale 0.5), the sampler is plain euler at CFG 1, and the
 frames are `DWD Decode`'s.
 
 Prompts must be scenery with no people. Dumps ref.safetensors: noise (video, audio), sigmas, the first evaluation's input
@@ -30,6 +31,8 @@ ap.add_argument("--size", type=int, nargs=2, default=[512, 512])
 ap.add_argument("--length", type=int, default=5)
 ap.add_argument("--steps", type=int, default=2)
 ap.add_argument("--adapter", default="pi_h3_2step_dwd_adapter_int8_convrot.safetensors")
+ap.add_argument("--version", choices=["1.0", "1.5"], help="the pi-H3 release whose schedule to use; by default 1.5 for an adapter "
+                "named pi_h3_1_5_*, 1.0 otherwise")
 ap.add_argument("--no-audio", action="store_true")
 ap.add_argument("--weights", nargs="+", help="save these modules' weights after the adapter's patches, before requantization "
                 "(<module>.float, as `diffusion` writes them for a `$LORA_DUMP/<module>.want`), and stop")
@@ -165,8 +168,9 @@ noise = comfy.sample.prepare_noise(samples, args.seed)
 for i, t in enumerate(noise.unbind()):
     dump[f"noise{i}"] = t.detach().cpu()
 
-max_raw_t = 0.96 if args.steps > 2 else 0.93
-sigmas = get_piflow_schedule(model.get_model_object("model_sampling"), args.steps, 0.0, max_raw_t, 0.6)
+version = args.version or ("1.5" if os.path.basename(args.adapter).startswith("pi_h3_1_5_") else "1.0")
+max_raw_t, final_scale = (1.0, 0.5) if version == "1.5" else (0.96 if args.steps > 2 else 0.93, 0.6)
+sigmas = get_piflow_schedule(model.get_model_object("model_sampling"), args.steps, 0.0, max_raw_t, final_scale)
 print("sigmas", sigmas.tolist(), flush=True)
 dump["sigmas"] = sigmas.float()
 

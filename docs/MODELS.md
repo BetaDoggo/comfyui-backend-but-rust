@@ -13,7 +13,7 @@ PCIe 5.0 and 64 GB of RAM. The files each family reads are listed in the [README
 | SD 1.x and SDXL | Images | `euler`, `simple`, 20 steps, CFG 7 on the CLI | fp16 base checkpoints with their CLIP and VAE |
 | MiniMax H3 | Video with audio | `res_multistep`, `simple` | `w6a8` only |
 | HyperFlow H3 Flash | Video with audio, with reference pictures on `ref2va` | `euler` or `res_multistep`, `hyperflow`, 6 steps | int8 ConvRot, ComfyUI's single file of either task |
-| pi-H3 (2- and 4-step DWD adapters) | Video with audio, frames from the adapter's pixel head | `euler`, `piflow`, the adapter's steps, CFG 1 | the adapter on H3's `w6a8` checkpoint |
+| pi-H3 (2- and 4-step DWD adapters) | Video with audio, frames from the adapter's pixel head | `euler`, `piflow` (`piflow_1_5` for 1.5's adapters), the adapter's steps, CFG 1 | the adapter on H3's `w6a8` checkpoint |
 | MiniMax-H3-Image | Images | `euler`, `simple`, 6 steps | int8 ConvRot (`minimax_h3_image_pruned_int8_convrot`) only |
 | SenseNova U1.6 | Images in pixel space, and edits | `euler`, `normal`; 8 steps at CFG 1 with its LoRA | int8 ConvRot (`sensenova_u1.6_8b_mot_int8_convrot`) only |
 | Pixal3D | A 3D mesh from one image | the example workflow's four `euler` samplers | int8 ConvRot (`pixal3d_int8_convrot`) only |
@@ -956,7 +956,9 @@ low-rank pairs about 100 ms and attention about 90 ms.
 [pi-H3](https://huggingface.co/Lakonik/pi-H3) is LakonLab's pi-Flow distillation of H3, shipped as adapters for H3's
 own checkpoint. The int8 ConvRot DWD adapters, `pi_h3_2step_dwd_adapter_int8_convrot.safetensors` and
 `pi_h3_4step_dwd_adapter_int8_convrot.safetensors`, run here; the full-precision files, which use diffusers names, are
-refused. Put one in
+refused. pi-H3 1.5's, `pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` and
+`pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors`, have the same tensors (names, shapes and types) and metadata as
+1.0's and load the same way, but take their own schedule, `piflow_1_5`; they haven't been run here yet. Put one in
 `Lora/` and load it like a LoRA on `minimax_h3_fl2va_pruned_w6a8`: `--lora` on the CLI, a LoRA in SwarmUI, or
 `LoraLoaderModelOnly` or ComfyUI-piFlow's `Load LakonLab Adapter` in a workflow. A file is read as a LakonLab adapter by
 its `policy_config` metadata or its `dwd_` tensors, and the whole file applies, as `Load LakonLab Adapter` applies it:
@@ -968,15 +970,18 @@ its `policy_config` metadata or its `dwd_` tensors, and the whole file applies, 
   (int8 ConvRot, as in ComfyUI-piFlow) that writes the frames directly, so the video VAE never runs. Audio still decodes
   through the audio VAE.
 
-Run it with `euler`, the `piflow` scheduler, the adapter's steps (2 or 4) and CFG 1:
+Run it with `euler`, the `piflow` scheduler (`piflow_1_5` with a 1.5 adapter), the adapter's steps (2 or 4) and CFG 1:
 
 ```bash
 target/release/diffusion.exe --h3 --dit "$MODELS_ROOT/Stable-diffusion/minimax_h3_fl2va_pruned_w6a8.safetensors" --lora "$MODELS_ROOT/Lora/pi_h3_2step_dwd_adapter_int8_convrot.safetensors" --sampler euler --scheduler piflow --steps 2 --cfg 1 --width 512 --height 384 --frames 22 -p "a stone lighthouse on a sea cliff at dawn, waves crashing on the rocks, no people" -o clip.mp4
 ```
 
-`piflow` is ComfyUI-piFlow's `pi-Flow Scheduler` with its defaults: raw times from `max_raw_t` (0.93 for 2 steps, 0.96
-otherwise) down to 0, the last step 0.6 times as long, then H3's shift. At 2 steps it gives exactly ComfyUI-piFlow's
-sigmas, and at 4 steps the same ones to the five places ComfyUI-piFlow printed. In SwarmUI it's listed on `SwarmKSampler` with `hyperflow`; ComfyUI's KSampler doesn't list it, as there.
+`piflow` is ComfyUI-piFlow's `pi-Flow Scheduler` as its pi-H3 1.0 workflows set it: raw times from `max_raw_t` (0.93
+for 2 steps, 0.96 otherwise) down to 0, the last step 0.6 times as long, then H3's shift. `piflow_1_5` is the same
+scheduler as the 1.5 workflows set it, `max_raw_t` 1.0 and the last step 0.5 times as long at any step count. Both give
+exactly ComfyUI-piFlow's sigmas at 2 and 4 steps, with its float32 `linspace` matched. The engine can't tell a 1.5 adapter from a 1.0 one, so choose the
+scheduler that matches the file. In SwarmUI both are listed on `SwarmKSampler` with `hyperflow`; ComfyUI's KSampler
+doesn't list them, as there.
 
 On the server the head's frames travel with the sampled video latent, so SwarmUI's own workflow needs nothing
 special: its `VAEDecode` or `VAEDecodeTiled` of that latent returns them (tiling has nothing left to split), as

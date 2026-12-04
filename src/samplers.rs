@@ -21,6 +21,7 @@ pub const SAMPLERS: &[&str] = &[
 pub const SCHEDULERS: &[&str] = &[
     "simple", "sgm_uniform", "karras", "exponential", "ddim_uniform", "beta", "normal", "linear_quadratic", "kl_optimal", "turbo",
     "align_your_steps", "ltxv", "flux2", "ideogram4", "ideogram4turbo", "hyperflow", "piflow",
+    "piflow_1_5",
 ];
 
 /// HyperFlow H3 Flash's raw sigma grids by step count, before the model's shift.
@@ -38,23 +39,28 @@ pub fn hyperflow_sigmas(ms: ModelSampling, steps: usize) -> Result<V> {
     Ok(grid.iter().map(|&g| s * g / (1.0 + (s - 1.0) * g)).collect())
 }
 
-/// ComfyUI-piFlow's `pi-Flow Scheduler` as its pi-H3 workflow sets it: `max_raw_t` 0.93 for 2 steps and 0.96 for more,
-/// `final_step_size_scale` 0.6, `min_raw_t` 0. Raw times run linearly from `max_raw_t`, the last step `final_step_size_scale`
-/// times as long as the others, and the model's own shift maps each to a sigma.
-pub fn piflow_sigmas(ms: ModelSampling, steps: usize) -> Result<V> {
+/// ComfyUI-piFlow's `pi-Flow Scheduler` as its pi-H3 workflows set it, with `min_raw_t` 0. Raw times run linearly from
+/// `max_raw_t`, the last step `final_step_size_scale` times as long as the others, and the model's own shift maps each to
+/// a sigma. `piflow` is pi-H3 1.0's: `max_raw_t` 0.93 for 2 steps and 0.96 for more, `final_step_size_scale` 0.6.
+/// `piflow_1_5` is pi-H3 1.5's: `max_raw_t` 1.0 and `final_step_size_scale` 0.5 at any step count.
+pub fn piflow_sigmas(ms: ModelSampling, scheduler: &str, steps: usize) -> Result<V> {
     if !matches!(ms, ModelSampling::Flow { .. }) {
-        bail!("the piflow scheduler needs a flow model");
+        bail!("the {scheduler} scheduler needs a flow model");
     }
     if steps == 0 {
-        bail!("the piflow scheduler needs at least one step");
+        bail!("the {scheduler} scheduler needs at least one step");
     }
-    let (max, scale) = (if steps > 2 { 0.96f64 } else { 0.93 }, 0.6f64);
-    let end = max * scale / ((steps - 1) as f64 + scale);
-    // torch.linspace into float32: from the start for the first half, from the end for the rest
-    let step = if steps > 1 { (end - max) / (steps - 1) as f64 } else { 0.0 };
+    let (max, scale) = match scheduler {
+        "piflow" => (if steps > 2 { 0.96f64 } else { 0.93 }, 0.6f64),
+        "piflow_1_5" => (1.0, 0.5),
+        _ => bail!("no pi-Flow schedule named {scheduler}"),
+    };
+    let (max, end) = (max as f32, (max * scale / ((steps - 1) as f64 + scale)) as f32);
+    // torch.linspace in float32, its step too: from the start for the first half, from the end for the rest
+    let step = if steps > 1 { (end - max) / (steps - 1) as f32 } else { 0.0 };
     let mut s: V = (0..steps)
-        .map(|i| if i < steps / 2 { max + step * i as f64 } else { end - step * (steps - 1 - i) as f64 })
-        .map(|t| ms.percent_to_sigma(1.0 - (t as f32) as f64))
+        .map(|i| if i < steps / 2 { max + step * i as f32 } else { end - step * (steps - 1 - i) as f32 })
+        .map(|t| ms.percent_to_sigma(1.0 - t as f64))
         .collect();
     s.push(0.0);
     Ok(s)
@@ -610,7 +616,7 @@ pub fn sigmas(ms: ModelSampling, sampler: &str, scheduler: &str, steps: usize, (
         "ideogram4" => return Ok(ideogram4_sigmas(steps, w, h, 0.0, 1.75)),
         "ideogram4turbo" => return Ok(ideogram4_sigmas(steps, w, h, 0.5, 1.75)),
         "hyperflow" => return hyperflow_sigmas(ms, steps),
-        "piflow" => return piflow_sigmas(ms, steps),
+        "piflow" | "piflow_1_5" => return piflow_sigmas(ms, scheduler, steps),
         _ => {}
     }
     let scheduler = if scheduler == "ltxv" { "simple" } else { scheduler };
@@ -2381,13 +2387,17 @@ mod tests {
     #[test]
     fn piflow_matches_comfyui_piflow() {
         // pi-Flow Scheduler's sigmas for 2 steps on MiniMax H3 (shift 12), as ComfyUI-piFlow returns them
-        let s = super::piflow_sigmas(super::ModelSampling::Flow { shift: 12.0 }, 2).unwrap();
+        let flow = super::ModelSampling::Flow { shift: 12.0 };
+        let s = super::piflow_sigmas(flow, "piflow", 2).unwrap();
         assert_eq!(s, vec![0.993766725063324, 0.8653398752212524, 0.0]);
-        // and for 4, as ComfyUI-piFlow printed them to five places
-        let s = super::piflow_sigmas(super::ModelSampling::Flow { shift: 12.0 }, 4).unwrap();
-        for (got, want) in s.iter().zip([0.99654, 0.96445, 0.89930, 0.69565, 0.0]) {
-            assert!((got - want).abs() < 1e-5, "{s:?}");
-        }
+        // and for 4
+        let s = super::piflow_sigmas(flow, "piflow", 4).unwrap();
+        assert_eq!(s, vec![0.9965397715568542, 0.9644513130187988, 0.8992974162101746, 0.695652186870575, 0.0]);
+        // pi-H3 1.5's, max_raw_t 1.0 and final_step_size_scale 0.5, as get_piflow_schedule returns them
+        let s = super::piflow_sigmas(flow, "piflow_1_5", 2).unwrap();
+        assert_eq!(s, vec![1.0, 0.8571428656578064, 0.0]);
+        let s = super::piflow_sigmas(flow, "piflow_1_5", 4).unwrap();
+        assert_eq!(s, vec![1.0, 0.9677419662475586, 0.9000000357627869, 0.6666666865348816, 0.0]);
     }
 
     use super::*;

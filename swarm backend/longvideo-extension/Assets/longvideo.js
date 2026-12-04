@@ -434,7 +434,9 @@ class LongVideoProject {
         let names = this.settings.video_loras.map(l => l.name.toLowerCase());
         let pi = names.find(n => /pi[-_]?h3/.test(n));
         if (pi) {
-            return { steps: parseInt(pi.match(/(\d+)[-_]?step/)?.[1] ?? '4'), sampler: 'euler', scheduler: 'piflow', cfg: 1 };
+            // pi-H3 1.5's adapters are named pi_h3_1_5_..., and take their own schedule
+            let scheduler = /pi[-_]?h3[-_]1[-_.]5/.test(pi) ? 'piflow_1_5' : 'piflow';
+            return { steps: parseInt(pi.match(/(\d+)[-_]?step/)?.[1] ?? '4'), sampler: 'euler', scheduler, cfg: 1 };
         }
         if (this.settings.video_model.toLowerCase().includes('hyperflow')) {
             return { steps: 6, sampler: 'euler', scheduler: 'hyperflow', cfg: 1 };

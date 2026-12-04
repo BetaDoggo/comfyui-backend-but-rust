@@ -257,7 +257,7 @@ SwarmKSampler ─▶ LTXVSeparateAVLatent ─┬─[0]▶ VAEDecodeTiled(video V
 | Video End Image (from another model's image) | `BatchImagesNode(start, end)` → `SwarmTextEncodeAdvanced.images`, plus `last_frame` keyframe | server batches the images (resized to the first), the engine sees them as text-encoder images and a last-frame keyframe |
 | VAE tiling | `VAEDecodeTiled{256, 64, temporal_size 9999, 8}` | `VaeDecodeRequest.tiling` (9999 = don't tile temporally) |
 | 2-frame request | extra `ImageFromBatch(0,1)` after decode | handled server-side |
-| pi-H3 DWD adapter as a LoRA | SwarmUI's usual `VAEDecodeTiled` of the video latent; Scheduler `piflow` on `SwarmKSampler` | the adapter applies through `ModelPatch::Lora`; the head's frames travel with the sampled video latent, and `Engine::vae_decode` (or `Engine::dwd_decode`, for ComfyUI-piFlow's `DWD Decode`) returns them ([pi-H3](../../docs/MODELS.md#pi-h3)) |
+| pi-H3 DWD adapter as a LoRA | SwarmUI's usual `VAEDecodeTiled` of the video latent; Scheduler `piflow` (`piflow_1_5` for a pi-H3 1.5 adapter) on `SwarmKSampler` | the adapter applies through `ModelPatch::Lora`; the head's frames travel with the sampled video latent, and `Engine::vae_decode` (or `Engine::dwd_decode`, for ComfyUI-piFlow's `DWD Decode`) returns them ([pi-H3](../../docs/MODELS.md#pi-h3)) |
 
 **Engine-side work:** a joint audio+video DiT over a nested (video, audio) latent; separate video and
 audio flow shifts; Qwen3-VL 32B encoding with multimodal refs; keyframe conditioning; video VAE decode to

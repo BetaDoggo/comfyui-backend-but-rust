@@ -19,6 +19,7 @@ clip that gets the end of the section before it as a reference video. It runs on
 
 * **The cog** holds what every section shares: one video model and its LoRAs, and optionally an image model and its
   LoRAs. Choosing HyperFlow or a pi-H3 adapter sets the steps, sampler, scheduler and CFG of sections that have no takes.
+  A pi-H3 adapter whose name starts `pi_h3_1_5_` gets pi-H3 1.5's `piflow_1_5` scheduler, any other `piflow`.
 * **Sections** run left to right. Click one to open it, and **+** to add one at the end. Each has its own steps, sampler,
   scheduler, CFG, size, length, seed and prompt, and its **Run** runs that section alone. A new section copies the settings
   of the one before it.

@@ -144,7 +144,8 @@ Every ComfyUI sampler and scheduler runs on the image and video models, plus Swa
 `flux2`, `ideogram4`, `ideogram4turbo` and `ltxv` (`ltxv-image` is refused), its Sigma Min, Sigma Max and Rho overrides,
 and any CFG with a negative prompt, now including Krea 2. One more scheduler, `hyperflow`, is HyperFlow H3 Flash's
 4, 6 or 8-step grid and runs on that model only, with `euler` or `res_multistep` ([details](MODELS.md#hyperflow-h3-flash)).
-Another, `piflow`, is ComfyUI-piFlow's pi-Flow schedule for H3 with a pi-H3 adapter ([details](MODELS.md#pi-h3)):
+Another, `piflow`, is ComfyUI-piFlow's pi-Flow schedule for H3 with a pi-H3 1.0 adapter, and `piflow_1_5` is the one
+for pi-H3 1.5's adapters ([details](MODELS.md#pi-h3)):
 
 ```bash
 target/release/diffusion.exe --anima --sampler dpmpp_2m_sde_gpu --scheduler karras --steps 12 --cfg 4 --negative "lowres" -p "no humans, scenery, mountain lake"

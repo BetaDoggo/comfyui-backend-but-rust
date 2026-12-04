@@ -5,6 +5,7 @@
         <button class="basic-button" id="longvideo_save" title="Download the project as a JSON file">Save project</button>
         <button class="basic-button" id="longvideo_load" title="Open a saved project">Load project</button>
         <input type="file" id="longvideo_load_file" accept=".json,application/json" style="display:none" />
+        <button class="basic-button" id="longvideo_paste" title="Open a project an LLM wrote, or copy instructions for one">Paste project</button>
         <button class="basic-button" id="longvideo_run_all" title="Run every section in order, each as a new take, and join them">Run all</button>
         <button class="basic-button" id="longvideo_run_remaining" title="Run the sections that haven't been run or are out of date, in order, and join them all">Run remaining</button>
         <span class="longvideo-status" id="longvideo_status" role="status"></span>
@@ -26,6 +27,19 @@
             <div class="longvideo-dialog-buttons">
                 <button class="basic-button" id="longvideo_settings_refresh">Refresh lists</button>
                 <button class="basic-button" id="longvideo_settings_close">Done</button>
+            </div>
+        </div>
+    </div>
+    <div class="longvideo-overlay" id="longvideo_paste_overlay" hidden>
+        <div class="longvideo-dialog" id="longvideo_paste_panel" role="dialog" aria-label="Paste a project" tabindex="-1">
+            <div class="longvideo-dialog-title">Paste a project</div>
+            <div class="longvideo-hint longvideo-paste-hint">Give an LLM the instructions, which hold the project's format and the current project, and tell it what video you want. Paste its reply here. It replaces the current project, as Load project does. The cog's models and settings stay.</div>
+            <textarea id="longvideo_paste_text" class="longvideo-paste-text" spellcheck="false" placeholder="The LLM's reply: a project as JSON" aria-label="Project JSON"></textarea>
+            <div class="longvideo-dialog-buttons">
+                <button class="basic-button" id="longvideo_paste_copy" title="Copy the instructions and the current project, to give to an LLM">Copy instructions for an LLM</button>
+                <span class="longvideo-hint" id="longvideo_paste_status" role="status"></span>
+                <button class="basic-button" id="longvideo_paste_cancel">Cancel</button>
+                <button class="basic-button" id="longvideo_paste_open">Open</button>
             </div>
         </div>
     </div>

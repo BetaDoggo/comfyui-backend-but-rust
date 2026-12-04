@@ -132,6 +132,10 @@ class LongVideoProject {
             let found = LongVideoProject.aspectOf(result.width, result.height);
             result.aspect = v.aspect == 'Custom' || Object.hasOwn(LongVideoProject.Aspects, text(v.aspect)) ? v.aspect : found.aspect;
             result.side = Math.round(number(v.side, found.side, 64, LongVideoProject.MaxSide));
+            // a project written by hand or by an LLM may give only the aspect ratio and side length
+            if (result.aspect != 'Custom' && (typeof v.width != 'number' || typeof v.height != 'number')) {
+                [result.width, result.height] = LongVideoProject.size(result.aspect, result.side, LongVideoProject.VideoPrecision);
+            }
             if (or.frames) {
                 result.frames = LongVideoProject.alignDown(number(v.frames, or.frames, LongVideoProject.MinFrames, LongVideoProject.MaxFrames));
             }
@@ -197,6 +201,95 @@ class LongVideoProject {
             focused: sections.some(s => s.id == data.focused) ? data.focused : sections[0].id,
             outputs: list(data.outputs).filter(o => isPath(o.path)).map(o => ({ path: o.path, key: text(o.key), width: number(o.width, 0, 0, 1e6), height: number(o.height, 0, 0, 1e6), frames: number(o.frames, 0, 0, 1e9) }))
         };
+    }
+
+    /** A project an LLM wrote, from its reply: the JSON object in it. The current project's settings stay where it gives none,
+     * and sections without their own steps, sampler, scheduler or CFG get the video model's. Throws when there is none. */
+    static fromText(text, current) {
+        let start = text.indexOf('{'), end = text.lastIndexOf('}');
+        if (start < 0 || end < start) {
+            throw new Error('There is no project in that text. It needs a JSON object.');
+        }
+        let data;
+        try {
+            data = JSON.parse(text.slice(start, end + 1));
+        }
+        catch (e) {
+            throw new Error(`That isn't valid JSON: ${e.message}`);
+        }
+        if (typeof data != 'object' || data == null || !Array.isArray(data.sections) || !data.sections.some(s => typeof s == 'object' && s != null)) {
+            throw new Error('That project has no sections.');
+        }
+        let given = typeof data.settings == 'object' && data.settings != null ? data.settings : {};
+        let project = new LongVideoProject({ ...data, settings: { ...current.settings, ...given } });
+        let family = project.family();
+        data.sections.filter(s => typeof s == 'object' && s != null).forEach((s, i) => {
+            for (let key of Object.keys(family)) {
+                if (typeof s.video?.[key] != (key == 'cfg' || key == 'steps' ? 'number' : 'string')) {
+                    project.sections[i].video[key] = family[key];
+                }
+            }
+        });
+        return project;
+    }
+
+    /** What an LLM needs to write a project: the format, then the current project. */
+    instructions() {
+        let lengths = LongVideoProject.lengths().map(f => `${f} (${(f / 24).toFixed(1)} s)`).join(', ');
+        return `Write a project for SwarmUI's Long Video tab, as one JSON object in a code block. The tab makes a long video in sections with MiniMax H3, a model that makes video with sound from a prompt. Each section is a clip, and each continues the one before it. The clips are joined in order.
+
+The shape, with every field a section can have:
+
+{
+  "format": "longvideo",
+  "version": 1,
+  "name": "Lighthouse",
+  "sections": [
+    { "mode": "video", "prompt": "...", "video": { "frames": 124, "aspect": "16:9", "side": 640 } },
+    { "prompt": "...", "video": { "frames": 124, "aspect": "16:9", "side": 640 }, "overlap": 22, "start_frame": true }
+  ]
+}
+
+- frames: the clip's length, at 24 frames a second. H3 makes only these: ${lengths}. Others are rounded down to one of them.
+- overlap, for every section but the first: how many frames of the end of the previous clip the section gets as a reference video, from the same list, or 0. A longer one follows the motion better but runs slower. 22 is usual.
+- start_frame, for every section but the first: true makes the section start on the previous clip's last frame, so there is no cut. Use it unless a cut is wanted.
+- aspect is one of ${Object.keys(LongVideoProject.Aspects).join(', ')}. side is the side length in pixels: 512 to 960 suits video. Give every section the same size: the joined video takes the first clip's.
+- mode "image" on the first section makes a still picture with an image model instead of a clip, sized by "image": { "aspect": "16:9", "side": 1024 }. It isn't in the joined video: it sets the look of the sections after it, which get it as <Picture 1>. Only use it if asked, since it needs an image model chosen in the tab.
+- Leave out "settings", "steps", "sampler", "scheduler", "cfg" and "seed": the tab's models set them. If you change the project below, keep each section's "id", "takes" and "selected" as they are, and the project's "outputs".
+
+Writing the prompts
+
+They follow MiniMax's own guides for H3, which you can read for more: https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md for a clip made from text alone, and https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md for one made with references. A prompt is one JSON string, with a blank line (\\n\\n) between its parts. Write in English, apart from speech and text seen on screen, which stay in their own language.
+
+A section made from its prompt alone (the first, or one with overlap 0) has three parts, each starting with its name:
+
+integrated_multimodal_description: [Shot 1] then the style and the opening composition (live-action, cinematic, 2D-animated, 3D CG, claymation, watercolor, vintage film...), then everything seen and heard, in time order: the people and things, what they do, the camera, and any speech or singing.
+overall_soundscape: one to four sentences of ambience, the sounds of actions, and non-verbal sounds such as breathing or laughter. No speech or music.
+non_diegetic_music: one to three sentences on the score only the audience hears: instruments, tempo and dynamics, not mood words. N/A if there is none. Music the people in the scene can hear goes in the description.
+
+A section that continues another has the end of the previous clip as <Video 1> and six parts:
+
+subject_definitions: one line for each person, animal, thing or place that has to stay the same, as "<Subject 1> is the lighthouse keeper from <Video 1>, an older man with a grey beard and a yellow raincoat." In the description, call it <Subject 1> again rather than describing it anew.
+summary: starts with the task, [video continuation], then a sentence on what happens in the new clip.
+retention_analysis: what is kept from each reference, as "<Video 1>: partially_preserved - the keeper, the lighthouse and the stormy dusk carry on from its end." The markers are fully_preserved, partially_preserved, attribute_transfer and weak_reference.
+detailed_description: one or two sentences of style, then [Shot 1] and the clip in the same detail as above, starting from where <Video 1> ends. MiniMax's guide asks for 350 to 500 words here.
+overall_soundscape and non_diegetic_music: as above.
+${this.settings.pass_sound ? `
+This project passes each overlap's sound on as well, as <Audio 1>: make the task [video continuation + audio reference], and add "<Audio 1>: reference - ..." to retention_analysis, saying what the new sound takes from it.
+` : ''}
+After a first-section picture, section 2 has the picture as <Picture 1> and no <Video 1>. With start_frame its task is [keyframe completion], and it says "<Picture 1> is the first frame of [Shot 1]". Without, its task is [reference generation], and the picture is named in a subject line. ${this.settings.anchor ? 'Every later section also gets that picture as <Picture 1>, before its <Video 1>: name it in a subject line, as "<Subject 1> is the keeper in <Picture 1>, ...".' : 'Later sections don\'t get the picture.'}
+
+In every prompt:
+- Speech: give each speaker an ID, (S1), (S2), and on their first line describe them and their voice: age, gender, on or off screen, pitch, timbre, pace, accent. The words go in <d>, with their language: The old keeper with a low, rough voice (S1) says: <d>[English] Hold the light steady.</d> Two speaking together are (S1,S2). For a voice over, write "says in an off-screen voiceover:" and after the <d> block that the person's lips stay closed. Keep a speaker's ID and voice the same in every section.
+- Camera: say the move in a sentence, with its size and speed only where they matter: "The camera pushes in with small amplitude at slow speed toward the lamp." Moves: zoom in or out, push in, pull out, pan, truck, tilt, pedestal, arc shot, tracking shot, static shot, slight or strong shake, POV, roll.
+- Cuts: a later shot starts "[Shot 2] At 00:03.500, the camera cuts to ...", at a time within the clip's length. Only cut to show something new; otherwise move the camera. Joins between sections aren't cuts: the end of one section carries on into the next.
+- Text on screen goes in double quotes, exactly as it appears.
+- Describe only what can be seen or heard. Each clip knows nothing but its prompt and its references, so keep each subject's look, clothes and colours the same from section to section.
+
+The current project:
+
+${this.toJson()}
+`;
     }
 
     /** Whether sections play and join with their sound. Passing it from section to section needs it on. */
@@ -627,6 +720,7 @@ class LongVideoTab {
             }
             e.target.value = '';
         });
+        this.setupPaste();
         // SwarmUI opens every dropdown as a popover in the body, which a modal <dialog> would cover and make unclickable.
         // So the settings are an overlay of the body's, under the popovers
         let overlay = this.el('settings_overlay');
@@ -757,6 +851,71 @@ class LongVideoTab {
         catch (e) {
             this.status(e instanceof SyntaxError ? 'That file isn\'t a Long Video project.' : e.message, true);
         }
+    }
+
+    /** The Paste project dialog, an overlay of the body's like the settings. */
+    setupPaste() {
+        let overlay = this.el('paste_overlay'), text = this.el('paste_text');
+        document.body.append(overlay);
+        let say = (message, error = false) => {
+            this.el('paste_status').textContent = message;
+            this.el('paste_status').classList.toggle('longvideo-paste-error', error);
+        };
+        let close = () => {
+            overlay.hidden = true;
+        };
+        this.el('paste').addEventListener('click', () => {
+            say('');
+            overlay.hidden = false;
+            text.focus();
+        });
+        this.el('paste_cancel').addEventListener('click', close);
+        overlay.addEventListener('mousedown', e => {
+            if (e.target == overlay) {
+                close();
+            }
+        });
+        overlay.addEventListener('keydown', e => {
+            if (e.key == 'Escape') {
+                close();
+            }
+        });
+        this.el('paste_copy').addEventListener('click', async () => {
+            let brief = this.project.instructions();
+            try {
+                await navigator.clipboard.writeText(brief);
+            }
+            catch {
+                // the clipboard API needs a secure page, which SwarmUI over plain http on another machine isn't
+                let area = this.make('textarea', { value: brief });
+                document.body.append(area);
+                area.select();
+                let copied = document.execCommand('copy');
+                area.remove();
+                if (!copied) {
+                    say('The browser didn\'t allow copying.', true);
+                    return;
+                }
+            }
+            say('Copied.');
+        });
+        this.el('paste_open').addEventListener('click', () => {
+            if (this.busy) {
+                say('Wait for the current run to finish, or stop it.', true);
+                return;
+            }
+            try {
+                this.project = LongVideoProject.fromText(text.value, this.project);
+            }
+            catch (e) {
+                say(e.message, true);
+                return;
+            }
+            close();
+            text.value = '';
+            this.status(`Opened ${this.project.name}, ${this.project.sections.length} section${this.project.sections.length == 1 ? '' : 's'}.`);
+            this.render();
+        });
     }
 
     // ---- running ----

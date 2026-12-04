@@ -458,6 +458,22 @@
 .longvideo-dialog-buttons .longvideo-hint {
     flex: 1;
 }
+.longvideo-paste-hint {
+    width: min(44rem, 84vw);
+    margin-bottom: 0.5rem;
+}
+.longvideo-paste-text {
+    display: block;
+    width: min(44rem, 84vw);
+    height: min(24rem, 50vh);
+    font-family: monospace;
+    font-size: 0.85rem;
+    resize: vertical;
+}
+.longvideo-paste-error {
+    color: var(--red, #f66);
+    opacity: 1;
+}
 .longvideo-group {
     margin-bottom: 0.9rem;
     width: min(34rem, 84vw);

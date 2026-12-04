@@ -77,6 +77,13 @@ clip that gets the end of the section before it as a reference video. It runs on
   carrying the same sound on, so a join can still be heard. A longer overlap gives it more to follow. It needs a
   comfy-server with reference audio; older ones refuse it with an error.
 * Clips of one size are joined without encoding the video again. Others are scaled to fit the first clip's size.
+* **Paste project** opens a project an LLM wrote. **Copy instructions for an LLM** in it copies what the LLM needs: the
+  project's format, how to write H3's prompts (from MiniMax's prompt guides: the plain format for a section made from its
+  prompt alone, and the reference format, as a video continuation, for one that continues another), and the current project, so it can write a new one or change this one. Give it
+  those and say what video you want, then paste its reply and **Open** it. The JSON is taken from the reply, so text around it
+  is fine. Sections may give only a prompt, a length, an aspect ratio and side length, an overlap and **Start from the last
+  frame**; the rest comes from the cog's models, as for a new section. The cog's settings stay unless the pasted project has
+  its own. The format is the one **Save project** writes, described under [Project files](#project-files).
 * **Save project** downloads a JSON file of the settings, prompts, takes and outputs. It names the clips' files but
   doesn't hold them, so **Load project** needs those files to still be there. The browser also keeps the
   current project for the next time the page opens.
@@ -88,6 +95,38 @@ files of both kinds. **Clear cached videos** in the cog deletes what is in that 
 deletes only picture and video files (`mp4`, `webm`, `mov`, `png`, `jpg`, `jpeg`, `webp`, `gif`): other files and the folders
 stay, links aren't followed, and your output folder isn't touched. Removing a take, a section or an output only removes it
 from the project.
+
+## Project files
+
+**Save project** writes, and **Load project** and **Paste project** read, one JSON object. Anything left out takes its
+default, and values out of range are brought into it.
+
+| Field | What it is |
+|---|---|
+| `format`, `version` | `"longvideo"` and `1` |
+| `name` | The project's name, and its folder |
+| `settings` | The cog: `video_model`, `video_loras` and `image_model`, `image_loras` (lists of `{ "name", "weight" }`), and `anchor`, `match_brightness`, `sound`, `pass_sound`, `blend_sound` (true or false) |
+| `sections` | The sections, in order |
+| `focused` | The `id` of the section that is open |
+| `outputs` | The joined videos: `path`, `width`, `height`, `frames`, and `key`, which says what they were joined from |
+
+A section:
+
+| Field | What it is |
+|---|---|
+| `id` | Any text that names it within the project |
+| `mode` | `"video"`, or `"image"` for a picture in section 1 |
+| `prompt` | The prompt. `<Video 1>` is the overlap, and `<Picture n>` the pictures, as the tab's buttons insert them |
+| `video` | `frames` (5, 22, 39 and so on: 17 more each time, up to 362), `aspect` (`1:1`, `4:3`, `3:2`, `8:5`, `16:9`, `21:9`, `3:4`, `2:3`, `5:8`, `9:16`, `9:21` or `Custom`), `side`, `width`, `height`, `steps`, `sampler`, `scheduler`, `cfg` and `seed` (-1 for a new one each run) |
+| `image` | The same for section 1's picture, without `frames` |
+| `overlap` | Frames of the previous clip it gets as `<Video 1>`, from the lengths above, or 0 |
+| `start_frame` | Start from the previous section's last frame |
+| `include` | Whether a first section of your own video is in the joined video |
+| `images` | Its own pictures, as `{ "path" }` |
+| `takes`, `selected` | Its takes, and the `id` of the chosen one. A take is a file the tab made or saved |
+
+With an aspect ratio, a size given only by `side` is worked out as SwarmUI does, rounded to multiples of 32. Paths must be
+SwarmUI's (`View/...`, `Output/...`) or the tab's own store (`LongVideoFile/...`); others are dropped.
 
 ## Files
 

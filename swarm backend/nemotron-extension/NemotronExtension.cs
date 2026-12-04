@@ -46,7 +46,7 @@ public class NemotronExtension : Extension
         ComfyUIBackendExtension.NodeToFeatureMap["NemotronImageGenerate"] = FeatureID;
         Group = new("Nemotron-Labs-Image", Toggles: false, Open: false, OrderPriority: -2.3, Description: "Settings for Nemotron-Labs-Image models. Steps, CFG, sampler and scheduler don't apply to them.");
         Temperature = T2IParamTypes.Register<double>(new("Nemotron Temperature", "Softmax temperature of the image tokens, for Nemotron-Labs-Image models only.\nThe model card uses 0.9. 0 always takes the likeliest token.",
-            "0.9", Min: 0, Max: 2, Step: 0.01, ViewType: ParamViewType.SLIDER, FeatureFlag: FeatureID, Group: Group, OrderPriority: -10
+            "0.9", IgnoreIf: "0.9", Min: 0, Max: 2, Step: 0.01, ViewType: ParamViewType.SLIDER, FeatureFlag: FeatureID, Group: Group, OrderPriority: -10
             ));
 
         // Before the model loader (-15): the rest of the normal workflow doesn't apply, so this ends it.

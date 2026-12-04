@@ -49,7 +49,7 @@ public class WeGen2Extension : Extension
         ComfyUIBackendExtension.NodeToFeatureMap["WeGen2ImageGenerate"] = FeatureID;
         Group = new("WeGen2", Toggles: false, Open: false, OrderPriority: -2.2, Description: "Settings for WeGen2 models. Steps and CFG Scale apply to them too; the sampler, scheduler and schedule are the model's own.");
         ImageCFG = T2IParamTypes.Register<double>(new("WeGen2 Image CFG", "For WeGen2 edits (prompt images): guidance by the pictures, on top of the text's CFG Scale.\nThe model's default is 1, off. Above 1 it adds a third pass to every step.",
-            "1", Min: 1, Max: 10, Step: 0.05, ViewType: ParamViewType.SLIDER, FeatureFlag: FeatureID, Group: Group, OrderPriority: -10
+            "1", IgnoreIf: "1", Min: 1, Max: 10, Step: 0.05, ViewType: ParamViewType.SLIDER, FeatureFlag: FeatureID, Group: Group, OrderPriority: -10
             ));
 
         // Before the model loader (-15): the rest of the normal workflow doesn't apply, so this ends it.

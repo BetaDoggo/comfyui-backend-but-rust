@@ -50,10 +50,10 @@ public class BeersExtension : Extension
         ComfyUIBackendExtension.NodeToFeatureMap["BeersImageGenerate"] = FeatureID;
         Group = new("Beers-CPT", Toggles: false, Open: false, OrderPriority: -2.2, Description: "Settings for Beers-CPT models. Steps, CFG Scale, Negative Prompt and Sigma Shift apply to them too; the sampler and scheduler are the model's own.");
         ImageCFG = T2IParamTypes.Register<double>(new("Beers Image CFG", "For Beers-CPT edits (prompt images): guidance by the pictures, on top of the text's CFG Scale.\nThe model uses 1.25. 1 drops the branch without the pictures, which saves a third of the time.",
-            "1.25", Min: 1, Max: 10, Step: 0.05, ViewType: ParamViewType.SLIDER, FeatureFlag: FeatureID, Group: Group, OrderPriority: -10
+            "1.25", IgnoreIf: "1.25", Min: 1, Max: 10, Step: 0.05, ViewType: ParamViewType.SLIDER, FeatureFlag: FeatureID, Group: Group, OrderPriority: -10
             ));
         Kappa = T2IParamTypes.Register<double>(new("Beers Kappa", "How much Beers-CPT's two-end-dense schedule gathers its steps at both ends. The model uses 0.35.",
-            "0.35", Min: 0, Max: 1, Step: 0.01, ViewType: ParamViewType.SLIDER, FeatureFlag: FeatureID, Group: Group, OrderPriority: -9, IsAdvanced: true
+            "0.35", IgnoreIf: "0.35", Min: 0, Max: 1, Step: 0.01, ViewType: ParamViewType.SLIDER, FeatureFlag: FeatureID, Group: Group, OrderPriority: -9, IsAdvanced: true
             ));
 
         // Before the model loader (-15): the rest of the normal workflow doesn't apply, so this ends it.

@@ -3,6 +3,7 @@
 // Where ComfyUI materializes an intermediate tensor in the activation dtype (bf16 for the DiT),
 // the kernels round to that dtype at the same point (rnd<T>) so results track ComfyUI closely.
 #include "common.cuh"
+#include <cuda_fp8.h>
 
 // ---------------------------------------------------------------------------------------------
 // Row prologue -> optional ConvRot rotation -> per-row int8 quantization.
@@ -35,7 +36,17 @@ struct QuantParams {
     float* out_f;        // if set: write the (rotated) fp32 row here instead of quantizing
     const float* norm_b; // LN_AFFINE bias
     const int* idx;      // PLAIN, quantizing: the row of x each output row reads; null = in order
+    uint8_t* sf;         // if set: q is NVFP4 for gemm_fp4.cu, [M, K/2] e2m1 with these e4m3 scales per 16 of k,
+    int sf_rows;         //   stored [K/128][sf_rows][8]
 };
+
+// |x| as an e2m1 code (0, 0.5, 1, 1.5, 2, 3, 4, 6), rounded to nearest even and saturated, with x's sign in bit 3: the
+// same bits as cvt.rn.satfinite.e2m1x2, which only sm_120a has.
+__device__ __forceinline__ uint32_t e2m1_code(float x) {
+    const float a = fabsf(x);
+    const uint32_t c = (a > 0.25f) + (a >= 0.75f) + (a > 1.25f) + (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.f);
+    return c | (x < 0.f && c ? 8u : 0u);
+}
 
 // One normalized element after the prologue's norm, for the LayerNorm variants.
 template <typename T, int PRO>
@@ -239,6 +250,35 @@ __global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p) {
     }
 
     amax = block_max(amax, red);
+    if (p.sf) {
+        // NVFP4: the row's scale is its abs-max / (6 * 448), so the largest block's e4m3 scale is 448
+        const float rs = fmaxf(fminf(amax, finite_max<T>()) * (1.f / 2688.f), 1.0e-30f);
+        if (threadIdx.x == 0) p.scales[m] = rs;
+        uint8_t* q = (uint8_t*)p.q + m * (int64_t)(K / 2);
+#pragma unroll
+        for (int gi = 0; gi < G; ++gi) {
+            const int g = warp + gi * nwarps;
+            if (g >= ngroups) break;
+            const int c = (g << 8) + lane * 8;
+            float t[8], bm = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                t[j] = rnd<T>(v[gi][j]);
+                bm = fmaxf(bm, fabsf(t[j]));
+            }
+            // a block of 16 is this lane's 8 and its neighbour's
+            bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 1));
+            const __nv_fp8_storage_t s8 = __nv_cvt_float_to_fp8(bm / (6.f * rs), __NV_SATFINITE, __NV_E4M3);
+            const float sv = __half2float(__half(__nv_cvt_fp8_to_halfraw(s8, __NV_E4M3)));
+            const float inv = sv > 0.f ? 1.f / (sv * rs) : 0.f;
+            uint32_t o = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) o |= e2m1_code(t[j] * inv) << (4 * j);
+            *reinterpret_cast<uint32_t*>(q + c / 2) = o;
+            if (!(lane & 1)) p.sf[((int64_t)(c >> 7) * p.sf_rows + m) * 8 + ((c & 127) >> 4)] = s8;
+        }
+        return;
+    }
     const float scale = fmaxf(fminf(amax, finite_max<T>()) * (1.f / 127.f), 1.0e-30f);
     if (threadIdx.x == 0) p.scales[m] = scale;
     const float scale_t = rnd<T>(scale);
@@ -296,6 +336,24 @@ GPU_API int gpu_quant_rows(int dtype, int prologue, const void* x, int64_t x_str
     if (dtype == DT_F32) { QDISPATCH(float) }
 #undef QDISPATCH
     return -4;
+}
+
+// gpu_quant_rows writing NVFP4 for gemm_fp4.cu: q [M, K/2] e2m1, its e4m3 block scales sf [K/128][sf_rows][8] (sf_rows
+// at least M; gpu_fp4_gemm reads M rounded up to 128 of them), scales [M] f32.
+GPU_API int gpu_quant_rows_fp4(int dtype, int prologue, const void* x, int64_t x_stride, const float* norm_w, float eps,
+                                 const void* mod_scale, const void* mod_shift, void* q, void* sf, float* scales, int M, int K,
+                                 int sf_rows, int rotate, void* stream) {
+    if ((K % 256) != 0 || sf_rows < M) return -1;
+    QuantParams p{x, x_stride, nullptr, 0, 0, norm_w, eps, mod_scale, mod_shift, (int8_t*)q, scales, K, rotate, nullptr,
+                  nullptr, nullptr, (uint8_t*)sf, sf_rows};
+    cudaStream_t st = (cudaStream_t)stream;
+    switch (dtype * 100 + prologue) {
+        case DT_BF16 * 100 + PRO_PLAIN: return launch_quant<bf16, PRO_PLAIN>(p, M, st);
+        case DT_BF16 * 100 + PRO_LAYERNORM: return launch_quant<bf16, PRO_LAYERNORM>(p, M, st);
+        case DT_BF16 * 100 + PRO_GELU: return launch_quant<bf16, PRO_GELU>(p, M, st);
+        case DT_F32 * 100 + PRO_PLAIN: return launch_quant<float, PRO_PLAIN>(p, M, st);
+        default: return -3;
+    }
 }
 
 // gpu_quant_rows with PRO_PLAIN of the bf16 rows x[idx[m]].

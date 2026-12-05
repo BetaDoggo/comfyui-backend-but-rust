@@ -41,8 +41,8 @@ use prompts::encode_request;
 use sampling::{check_sample, schedule, Plan};
 use settings::model_settings;
 
-/// Attention backends, default first. SwarmUI's "pytorch attention" maps to the first entry.
-const ATTENTION: [&str; 2] = ["int8", "flash"];
+/// Attention backends, default first. SwarmUI's "pytorch attention" maps to the first entry. `fp4` is Anima's alone.
+const ATTENTION: [&str; 3] = ["int8", "flash", "fp4"];
 
 /// The VRAM ComfyUI keeps free without `--reserve-vram`.
 pub const COMFY_HEADROOM_MB: usize = diffusion::comfy_memory::DEFAULT_HEADROOM_MB;
@@ -66,6 +66,9 @@ pub struct NativeOptions {
     pub lossy: bool,
     /// Sol³ sparse attention on every MiniMax H3 generation (`--sol3`).
     pub sol3: Option<Sol3Options>,
+    /// `--fp4-yolo`: Anima's bf16 blocks load with NVFP4 projections, and its attention is FP4 unless a generation picks
+    /// a backend.
+    pub fp4_yolo: bool,
 }
 
 /// MagoNodes' `MagoSol3Attention` inputs, applied to every MiniMax H3 model.
@@ -94,7 +97,7 @@ impl Sol3Options {
 
 impl Default for NativeOptions {
     fn default() -> Self {
-        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, lossy: false, sol3: None }
+        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, lossy: false, sol3: None, fp4_yolo: false }
     }
 }
 
@@ -108,6 +111,8 @@ pub struct NativeEngine {
     vsr: Mutex<Option<nvvfx::SuperRes>>,
     /// MOSS Image and Anima bf16 files are quantized to int8 as they load (off with the server's `--no-quant`).
     int8_weights: bool,
+    /// `--fp4-yolo`
+    fp4_yolo: bool,
 }
 
 /// Sampled latents, `[B, 16, H/8, W/8]`, or `[B, 128, H/16, W/16]` for MOSS Image.
@@ -158,13 +163,16 @@ impl NativeEngine {
             lossy: o.lossy,
             comfy_memory: o.comfy_memory,
         };
+        let mut gen = Generator::new(&load)?;
+        gen.set_anima_fp4_weights(o.fp4_yolo);
         Ok(Self {
-            gen: Mutex::new(Generator::new(&load)?),
+            gen: Mutex::new(gen),
             live_previews: o.live_previews,
             threads: o.threads,
             sol3: o.sol3.map(|s| s.sparse()),
             vsr: Mutex::new(None),
             int8_weights: o.int8_weights,
+            fp4_yolo: o.fp4_yolo,
         })
     }
 

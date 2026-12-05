@@ -46,8 +46,13 @@ pub struct Dit {
     pub blocks: WeightSet,
     /// int8 ConvRot block weights; bf16 otherwise.
     int8: bool,
+    /// The projections over the image's tokens in NVFP4 ([`quantize_blocks_fp4`]), a test option; the rest int8.
+    fp4: bool,
     pub attn_variant: i32,
     pub int8_attn: bool,
+    /// FP4 attention (`--attention fp4`), a test option: NVFP4 q, k, P and v on the FP4 tensor cores. Takes precedence
+    /// over `int8_attn`.
+    pub fp4_attn: bool,
     /// `--lossy`: int8 cross-attention reads only the prompt's own rows and counts the zero padding in the softmax
     /// denominator. Exact in the math, but the image isn't byte-identical to attending over the padding.
     pub lossy: bool,
@@ -165,6 +170,8 @@ fn prefix(st: &SafeTensors) -> Result<&'static str> {
 pub enum Format {
     /// int8 ConvRot with row scales
     Int8,
+    /// [`FP4_PROJ`] in NVFP4 and the rest int8 ConvRot, as [`quantize_blocks_fp4`] leaves a bf16 file
+    Fp4,
     /// Run as stored, or quantized at load ([`quantize_blocks`])
     Bf16,
 }
@@ -175,15 +182,22 @@ const PROJ: [&str; 16] = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_p
     "adaln_modulation_cross_attn.1", "adaln_modulation_cross_attn.2", "adaln_modulation_mlp.1", "adaln_modulation_mlp.2", "mlp.layer1",
     "mlp.layer2"];
 
+/// The block projections an FP4 load holds in NVFP4: every one over the image's tokens. The cross-attention k and v run
+/// on the prompt's few rows, and the modulations on one row, so they stay int8.
+const FP4_PROJ: [&str; 8] = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.output_proj", "cross_attn.q_proj",
+    "cross_attn.output_proj", "mlp.layer1", "mlp.layer2"];
+
 /// The format every block projection has; `None` for another one or a mix.
 pub fn format(st: &SafeTensors) -> Result<Option<Format>> {
     let p = prefix(st)?;
     let nb = n_blocks(st)?;
-    let all = |dt: Dt, scaled: bool| {
+    let is = |name: &str, dt: Dt, scaled: bool| st.info(name).is_ok_and(|t| t.dtype == dt) && st.has(&format!("{name}_scale")) == scaled;
+    let all = |dt: Dt, scaled: bool| (0..nb).all(|i| PROJ.iter().all(|m| is(&format!("{p}blocks.{i}.{m}.weight"), dt, scaled)));
+    let fp4 = || {
         (0..nb).all(|i| {
             PROJ.iter().all(|m| {
                 let name = format!("{p}blocks.{i}.{m}.weight");
-                st.info(&name).is_ok_and(|t| t.dtype == dt) && st.has(&format!("{name}_scale")) == scaled
+                if FP4_PROJ.contains(m) { is(&name, Dt::U8, true) && st.has(&format!("{name}_block_scale")) } else { is(&name, Dt::I8, true) }
             })
         })
     };
@@ -191,6 +205,8 @@ pub fn format(st: &SafeTensors) -> Result<Option<Format>> {
         None
     } else if all(Dt::I8, true) {
         Some(Format::Int8)
+    } else if fp4() {
+        Some(Format::Fp4)
     } else {
         all(Dt::BF16, false).then_some(Format::Bf16)
     })
@@ -203,14 +219,36 @@ pub fn quantize_blocks(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
     crate::quantize::to_int8(st, "anima", &names, s0)
 }
 
+/// Quantize the block projections of a bf16 file in RAM: [`FP4_PROJ`] to NVFP4 ([`crate::quantize::to_fp4`]), the rest
+/// to int8 ConvRot.
+pub fn quantize_blocks_fp4(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
+    let p = prefix(st)?;
+    let nb = n_blocks(st)?;
+    let names = |fp4: bool| -> Vec<String> {
+        (0..nb).flat_map(|i| PROJ.iter().filter(|m| FP4_PROJ.contains(m) == fp4).map(move |m| format!("{p}blocks.{i}.{m}")).collect::<Vec<_>>())
+            .collect()
+    };
+    let (fp4, int8) = (names(true), names(false));
+    crate::quantize::to_int8(st, "anima", &int8, s0)?;
+    crate::quantize::to_fp4(st, "anima", &fp4, s0)
+}
+
 pub fn block_layout(st: &SafeTensors, i: usize, int8: bool) -> Result<Layout> {
     let p = prefix(st)?;
     let n = |x: &str| format!("{p}blocks.{i}.{x}");
     let mut l = Layout::new();
-    // these modules' weights one after another, and their row scales in int8
+    // these modules' weights one after another, and their row scales in int8; in NVFP4 each module's own, as `{w}#{j}`,
+    // `{w}#{j}_sf` (block scales) and `{sc}#{j}`, since the block scales are stored by tiles of k
     let put = |l: &mut Layout, w: &str, sc: &str, modules: &[String]| -> Result<()> {
         let names = |what: &str| modules.iter().map(|m| format!("{m}.{what}")).collect::<Vec<_>>();
-        if int8 {
+        if st.has(&format!("{}.weight_block_scale", modules[0])) {
+            for (j, m) in modules.iter().enumerate() {
+                l.raw(st, &format!("{w}#{j}"), &[format!("{m}.weight")])?;
+                l.raw(st, &format!("{w}#{j}_sf"), &[format!("{m}.weight_block_scale")])?;
+                l.raw(st, &format!("{sc}#{j}"), &[format!("{m}.weight_scale")])?;
+            }
+            Ok(())
+        } else if int8 {
             l.raw(st, w, &names("weight"))?;
             l.raw(st, sc, &names("weight_scale"))
         } else {
@@ -353,14 +391,14 @@ impl Dit {
         let globals = DevBuf::alloc(gl.size)?;
         globals.upload(0, &host, s0)?;
         s0.sync()?;
-        let int8 = match format(st)? {
-            Some(f) => f == Format::Int8,
+        let (int8, fp4) = match format(st)? {
+            Some(f) => (f != Format::Bf16, f == Format::Fp4),
             None => bail!("Anima blocks that are neither int8 ConvRot nor bf16"),
         };
         let layouts = (0..n_blocks(st)?).map(|i| block_layout(st, i, int8)).collect::<Result<Vec<_>>>()?;
         let p = plan(&layouts, block_budget, slots);
         let blocks = WeightSet::load("anima blocks", st, layouts, p, threads)?;
-        Ok(Dit { prefix: prefix(st)?.to_string(), globals, gl, blocks, int8, attn_variant: 0, int8_attn: true, lossy: false, mods: HashMap::new(), prof: crate::prof::Prof::new(),
+        Ok(Dit { prefix: prefix(st)?.to_string(), globals, gl, blocks, int8, fp4, attn_variant: 0, int8_attn: true, fp4_attn: false, lossy: false, mods: HashMap::new(), prof: crate::prof::Prof::new(),
             step: None, negative: false, recorder: None, sampler: None, steer: Vec::new(), concept: None, ref_blocks: (0, usize::MAX), adain: None })
     }
 
@@ -378,9 +416,14 @@ impl Dit {
         self.prefix.clone()
     }
 
-    /// Whether the blocks hold int8 weights.
+    /// Whether the blocks hold int8 weights (FP4 ones too: their small projections are int8).
     pub fn is_int8(&self) -> bool {
         self.int8
+    }
+
+    /// Whether the blocks' projections over the image's tokens are NVFP4.
+    pub fn is_fp4(&self) -> bool {
+        self.fp4
     }
 
     /// Forget what was derived from the weights.
@@ -512,12 +555,18 @@ impl Dit {
     }
 
     /// Cross-attention of `batch` images of `lq` rows each over block `b`'s keys and values of `c`. A non-null `qn`
-    /// normalizes q inside int8 attention (q in memory is left as it is); null takes q as normalized already.
+    /// normalizes q inside int8 or FP4 attention (q in memory is left as it is); null takes q as normalized already.
     #[allow(clippy::too_many_arguments)]
     fn cross_attention(&self, q: PM, c: &Context, b: usize, out: PM, ws: PM, batch: usize, lq: usize, qn: P, st: &Stream)
         -> Result<()> {
         let kv = off(c.kv.ptr(), b * c.len * KV * 2);
-        let sink = self.lossy && self.int8_attn && c.real > 0 && c.real < c.len;
+        if self.fp4_attn {
+            // every image at once: the FP4 quantizers take k and v's zero batch stride
+            let (hi, hs, sc, ib, fi, kr) = (H as i32, HD as i64, 1.0 / (HD as f32).sqrt(), (lq * F) as i64, F as i64, KV as i64);
+            return k!(gpu_fp4_attn_norm_rope(q, kv, off(kv, F * 2), out, ws, batch as i32, lq as i32, c.len as i32, hi, hi, ib, fi, hs,
+                0, kr, hs, 0, kr, hs, ib, fi, hs, sc, qn, null(), EPS, null(), s(st)));
+        }
+        let sink = self.lossy && self.int8() && c.real > 0 && c.real < c.len;
         if !sink && qn.is_null() {
             return self.attention(q, kv, off(kv, F * 2), out, ws, batch, lq, c.len, F, KV, true, st);
         }
@@ -536,6 +585,11 @@ impl Dit {
         Ok(())
     }
 
+    /// Int8 attention, and not FP4.
+    fn int8(&self) -> bool {
+        self.int8_attn && !self.fp4_attn
+    }
+
     /// Attention of `batch` images of `lq` rows each. `shared_kv`: every image reads the same keys and values.
     #[allow(clippy::too_many_arguments)]
     fn attention(&self, q: PM, kp: PM, vp: PM, out: PM, ws: PM, batch: usize, lq: usize, lk: usize, q_row: usize, kv_row: usize,
@@ -544,14 +598,17 @@ impl Dit {
         let (qb, qr, kr) = ((lq * q_row) as i64, q_row as i64, kv_row as i64);
         let kb = if shared_kv { 0 } else { (lk * kv_row) as i64 };
         let (ob, or) = ((lq * F) as i64, F as i64);
-        if self.int8_attn && shared_kv && batch > 1 {
+        if self.int8() && shared_kv && batch > 1 {
             // its quantizer takes no zero stride; the prompt's keys are few, so each image goes alone
             for i in 0..batch {
                 self.attention(off(q, i * lq * q_row * 2), kp, vp, off(out, i * lq * F * 2), ws, 1, lq, lk, q_row, kv_row, true, st)?;
             }
             return Ok(());
         }
-        if self.int8_attn {
+        if self.fp4_attn {
+            k!(gpu_fp4_attn(q, kp, vp, out, ws, b, lq as i32, lk as i32, hi, hi, qb, qr, hs, kb, kr, hs, kb, kr, hs, ob, or, hs,
+                sc, s(st)))
+        } else if self.int8_attn {
             k!(gpu_int8_attn(q, kp, vp, out, ws, b, lq as i32, lk as i32, hi, hi, qb, qr, hs, kb, kr, hs, kb, kr, hs, ob, or, hs,
                 sc, s(st)))
         } else {
@@ -726,9 +783,15 @@ impl Dit {
             _ => None,
         };
 
-        // int8 blocks quantize each projection's input to a8; bf16 ones write it to a8 in bf16 and project into y
-        let int8 = self.int8;
+        // int8 blocks quantize each projection's input to a8; bf16 ones write it to a8 in bf16 and project into y; FP4 ones
+        // write its e2m1 values to a8 and their block scales to sf, by tiles of 128 rows
+        let (int8, fp4) = (self.int8, self.fp4);
+        if fp4 && lora.is_some() {
+            return Err(crate::lora::Unsupported("SnapRef's LoRAs on Anima's FP4 weights".into()).into());
+        }
+        let rpad = rows.div_ceil(128) * 128;
         let a8 = DevBuf::alloc_async(rows * MLP * if int8 { 1 } else { 2 }, st)?;
+        let sf = DevBuf::alloc_async(if fp4 { rpad * MLP / 16 } else { 0 }, st)?;
         let y = DevBuf::alloc_async(if int8 { 0 } else { rows * F * 2 }, st)?;
         let asc = DevBuf::alloc_async(rows * 4, st)?;
         let qkv = DevBuf::alloc_async(rows * QKV * 2, st)?;
@@ -776,13 +839,17 @@ impl Dit {
             _ => None,
         };
 
-        // flash attention only needs a softmax scratch; int8 attention quantizes q, k and v into it
+        // flash attention only needs a softmax scratch; int8 and FP4 attention quantize q, k and v into it
         // every key count a block's self-attention can see: its own, and its own after each block's references
         let mut lk_self = vec![l];
         if let (Some((kv, r)), Some(_)) = (read, &cat) {
             lk_self.extend((0..nb).map(|b| l + r.groups(&kv.sizes, b).iter().map(|g| g.1).sum::<usize>()));
         }
-        let ws_bytes = if self.int8_attn {
+        let ws_bytes = if self.fp4_attn {
+            let need = |lk: usize| unsafe { crate::ffi::gpu_fp4_attn_workspace(batch as i32, H as i32, H as i32, l as i32, lk as i32) } as usize;
+            lk_self.iter().map(|&lk| need(lk)).max().unwrap_or(0).max(need(c.len))
+                .max(self.concept.as_ref().map_or(0, |cc| need(cc.concept.len.max(cc.null.len))))
+        } else if self.int8_attn {
             unsafe {
                 let b = batch as i32;
                 lk_self.iter().map(|&lk| crate::ffi::gpu_int8_attn_workspace(b, H as i32, H as i32, l as i32, lk as i32)).max().unwrap_or(0)
@@ -846,12 +913,26 @@ impl Dit {
                 if !int8 {
                     return normed(j, a8.ptr());
                 }
+                if fp4 {
+                    return k!(gpu_quant_rows_fp4(DT_BF16, PRO_LAYERNORM, xp, fi, null(), EPS, scale(j), shift(j), a8.ptr(), sf.ptr(),
+                        asc.ptr(), m, F as i32, rpad as i32, 1, s(st)));
+                }
                 k!(gpu_quant_rows(DT_BF16, PRO_LAYERNORM, xp, fi, null(), 0, 0, null(), EPS, scale(j), shift(j), a8.ptr(), asc.ptr(), m,
                     F as i32, 1, s(st)))
             };
             let in_proj = |w: &str, sc: &str, out: PM, n: usize| -> Result<()> {
                 if !int8 {
                     return float_proj(a8.ptr(), wp(w), out, n, F);
+                }
+                if fp4 {
+                    // each module its own GEMM into its columns: q, k and v are F wide each
+                    let parts = if w == "w_self" { 3 } else { 1 };
+                    for j in 0..parts {
+                        let (wj, sj) = (format!("{w}#{j}"), format!("{sc}#{j}"));
+                        k!(gpu_fp4_gemm(a8.ptr(), sf.ptr(), asc.ptr(), wp(&wj), wp(&format!("{wj}_sf")), wp(&sj), null(), null(), null(),
+                            off(out, j * (n / parts) * 2), n as i64, rows as i64, (n / parts) as i64, fi, s(st)))?;
+                    }
+                    return Ok(());
                 }
                 k!(gpu_int8_gemm(a8.ptr(), wp(w), asc.ptr(), wp(sc), null(), out, rows as i64, n as i64, fi, DT_BF16, s(st)))
             };
@@ -867,6 +948,13 @@ impl Dit {
                     Ok(to)
                 };
                 let lora = mat(module).zip(lb);
+                if fp4 {
+                    k!(gpu_quant_rows_fp4(DT_BF16, pro, input, wi, null(), 0.0, null(), null(), a8.ptr(), sf.ptr(), asc.ptr(), m,
+                        width as i32, rpad as i32, 1, s(st)))?;
+                    let (w0, s0) = (format!("{w}#0"), format!("{sc}#0"));
+                    return k!(gpu_fp4_gemm(a8.ptr(), sf.ptr(), asc.ptr(), wp(&w0), wp(&format!("{w0}_sf")), wp(&s0), null(), gate(j), xp,
+                        xp, fi, rows as i64, fi, wi, s(st)));
+                }
                 if int8 {
                     k!(gpu_quant_rows(DT_BF16, pro, input, wi, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), m,
                         width as i32, 1, s(st)))?;
@@ -902,8 +990,9 @@ impl Dit {
             self.prof.mark("gemm qkv", st)?;
             let read_here = read.filter(|_| (self.ref_blocks.0..self.ref_blocks.1).contains(&b))
                 .map(|(kv, r)| (kv, r.groups(&kv.sizes, b))).filter(|(_, g)| !g.is_empty());
-            // plain int8 attention normalizes q and k in its quantizer; recording and reading references need them in memory
-            let fused = self.int8_attn && read_here.is_none() && !matches!(pass, Pass::Reference { out: Some(_), .. });
+            // plain int8 and FP4 attention normalize q and k in their quantizers; recording and reading references need them
+            // in memory
+            let fused = (self.int8() || self.fp4_attn) && read_here.is_none() && !matches!(pass, Pass::Reference { out: Some(_), .. });
             // the RoPE table is one image's
             for i in 0..if fused { 0 } else { batch } {
                 k!(gpu_qk_norm_rope(DT_BF16, HD as i32, off(q, i * l * QKV * 2), QKV as i64, 0, F as i32, H as i32, H as i32, wp("qn_self"),
@@ -957,8 +1046,13 @@ impl Dit {
                 _ if fused => {
                     let (hi, hs, sc, bi) = (H as i32, HD as i64, 1.0 / (HD as f32).sqrt(), batch as i32);
                     let (qb, qr, ob, or) = ((l * QKV) as i64, QKV as i64, (l * F) as i64, F as i64);
-                    k!(gpu_int8_attn_norm_rope(q, off(q, F * 2), off(q, KV * 2), attn.ptr(), ws.ptr(), bi, l as i32, l as i32, hi, hi, qb, qr, hs,
-                        qb, qr, hs, qb, qr, hs, ob, or, hs, sc, wp("qn_self"), wp("kn_self"), EPS, rope, 2, s(st)))?;
+                    if self.fp4_attn {
+                        k!(gpu_fp4_attn_norm_rope(q, off(q, F * 2), off(q, KV * 2), attn.ptr(), ws.ptr(), bi, l as i32, l as i32, hi, hi, qb,
+                            qr, hs, qb, qr, hs, qb, qr, hs, ob, or, hs, sc, wp("qn_self"), wp("kn_self"), EPS, rope, s(st)))?;
+                    } else {
+                        k!(gpu_int8_attn_norm_rope(q, off(q, F * 2), off(q, KV * 2), attn.ptr(), ws.ptr(), bi, l as i32, l as i32, hi, hi, qb,
+                            qr, hs, qb, qr, hs, qb, qr, hs, ob, or, hs, sc, wp("qn_self"), wp("kn_self"), EPS, rope, 2, s(st)))?;
+                    }
                 }
                 _ => self.attention(q, off(q, F * 2), off(q, KV * 2), attn.ptr(), ws.ptr(), batch, l, l, QKV, QKV, false, st)?,
             }
@@ -981,12 +1075,12 @@ impl Dit {
                 lora_delta(a, mm, xn, F, rows, lt, dl, F, st)?;
                 k!(gpu_add_gated_bf16(q, fi, dl, fi, null(), m, F as i32, s(st)))?;
             }
-            // concept steering reads the normalized q again; otherwise int8 attention normalizes it in its quantizer
+            // concept steering reads the normalized q again; otherwise int8 and FP4 attention normalize it in their quantizers
             let steer = match (&self.concept, self.step, sigma, matches!(pass, Pass::Reference { .. })) {
                 (Some(cc), Some(step), Some(_), false) => (cc.steps.0..cc.steps.1).contains(&step) && (cc.blocks.0..cc.blocks.1).contains(&b),
                 _ => false,
             };
-            if self.int8_attn && !steer {
+            if (self.int8() || self.fp4_attn) && !steer {
                 self.prof.mark("rope", st)?;
                 self.cross_attention(q, c, b, attn.ptr(), ws.ptr(), batch, l, wp("qn_cross"), st)?;
             } else {

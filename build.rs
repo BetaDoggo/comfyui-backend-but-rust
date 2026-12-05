@@ -94,41 +94,45 @@ fn main() {
         src: PathBuf,
         fast_math: bool,
         quiet: bool,
+        /// Built for the arch-specific target (sm_120a), whose block-scaled FP4 MMA it needs, when CUDA_ARCH has one
+        arch_specific: bool,
     }
     let units = vec![
-        Unit { src: csrc.join("kernels.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("gemm.cu"), fast_math: false, quiet: true },
-        Unit { src: csrc.join("h3.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("trellis.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("triposplat.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("birefnet.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("qwen21.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("sensenova.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("nemotron.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("beers.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("wegen2.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("textgen.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("ming.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("seedvr.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("relayvsr.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("snapref_moss.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("isnetis.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("sd.cu"), fast_math: false, quiet: true },
-        Unit { src: csrc.join("vendor/w6a8_requant.cu"), fast_math: false, quiet: true },
-        Unit { src: csrc.join("attn.cu"), fast_math: true, quiet: true },
-        Unit { src: csrc.join("vendor/cutlass_gemm_int8.cu"), fast_math: false, quiet: true },
-        Unit { src: csrc.join("attn_int8.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("wddm.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("vendor/sage/sage_attn_launcher.cu"), fast_math: true, quiet: true },
-        Unit { src: csrc.join("vendor/sage/quant_qk_int8.cu"), fast_math: true, quiet: true },
-        Unit { src: csrc.join("vendor/sage/quant_v_int8.cu"), fast_math: true, quiet: true },
-        Unit { src: csrc.join("sparse_attn.cu"), fast_math: false, quiet: false },
-        Unit { src: csrc.join("sol3_attn.cu"), fast_math: false, quiet: false },
+        Unit { src: csrc.join("kernels.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("gemm.cu"), fast_math: false, quiet: true, arch_specific: false },
+        Unit { src: csrc.join("h3.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("trellis.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("triposplat.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("birefnet.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("qwen21.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("sensenova.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("nemotron.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("beers.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("wegen2.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("textgen.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("ming.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("seedvr.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("relayvsr.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("snapref_moss.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("isnetis.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("sd.cu"), fast_math: false, quiet: true, arch_specific: false },
+        Unit { src: csrc.join("vendor/w6a8_requant.cu"), fast_math: false, quiet: true, arch_specific: false },
+        Unit { src: csrc.join("attn.cu"), fast_math: true, quiet: true, arch_specific: false },
+        Unit { src: csrc.join("vendor/cutlass_gemm_int8.cu"), fast_math: false, quiet: true, arch_specific: false },
+        Unit { src: csrc.join("attn_int8.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("wddm.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("vendor/sage/sage_attn_launcher.cu"), fast_math: true, quiet: true, arch_specific: false },
+        Unit { src: csrc.join("vendor/sage/quant_qk_int8.cu"), fast_math: true, quiet: true, arch_specific: false },
+        Unit { src: csrc.join("vendor/sage/quant_v_int8.cu"), fast_math: true, quiet: true, arch_specific: false },
+        Unit { src: csrc.join("sparse_attn.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("sol3_attn.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("attn_fp4.cu"), fast_math: true, quiet: false, arch_specific: true },
+        Unit { src: csrc.join("gemm_fp4.cu"), fast_math: false, quiet: false, arch_specific: true },
     ];
     // comfy-kitchen's Sol-Attn kernels, built with its flags
     let mut units = units;
     for f in ["sol_attn", "sol_attn_exact", "sol_attn_preprocess", "sol_attn_producer", "sol_attn_route", "sol_attn_token", "sol_attn_vtranspose"] {
-        units.push(Unit { src: csrc.join(format!("vendor/sage/{f}.cu")), fast_math: true, quiet: true });
+        units.push(Unit { src: csrc.join(format!("vendor/sage/{f}.cu")), fast_math: true, quiet: true, arch_specific: false });
     }
 
     let includes = [
@@ -151,6 +155,10 @@ fn main() {
             hash_file_tree(&mut h, u.src.parent().unwrap(), false);
         }
         u.fast_math.hash(&mut h);
+        // only when set, so the other units keep their cached objects
+        if u.arch_specific {
+            "arch_specific".hash(&mut h);
+        }
         let key = h.finish();
         let stem = u.src.file_stem().unwrap().to_string_lossy().to_string();
         let obj = cache.join(format!("{stem}-{key:016x}.obj"));
@@ -175,7 +183,12 @@ fn main() {
         }
         cmd.arg("-c").arg(&u.src).arg("-o").arg(&tmp);
         cmd.args(["-O3", "-std=c++17", "--expt-relaxed-constexpr", "--expt-extended-lambda", "-DNDEBUG", "-D_USE_MATH_DEFINES"]);
-        cmd.arg(format!("-gencode=arch=compute_{arch},code=sm_{arch}"));
+        // only sm_120 and sm_121 have the FP4 MMA attn_fp4.cu and gemm_fp4.cu use; for any other arch it builds without it
+        if u.arch_specific && (arch == "120" || arch == "121") {
+            cmd.arg(format!("-gencode=arch=compute_{arch}a,code=sm_{arch}a")).arg("-DFP4_ATTN");
+        } else {
+            cmd.arg(format!("-gencode=arch=compute_{arch},code=sm_{arch}"));
+        }
         cmd.arg("-Xcompiler=/MD,/O2,/Zc:__cplusplus,/Zc:preprocessor,/EHsc,/bigobj");
         cmd.args(["-DCOMFY_HAVE_CUTLASS", "-U__CUDA_NO_HALF_OPERATORS__", "-U__CUDA_NO_HALF_CONVERSIONS__",
             "-U__CUDA_NO_HALF2_OPERATORS__", "-U__CUDA_NO_BFLOAT16_CONVERSIONS__"]);

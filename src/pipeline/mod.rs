@@ -555,6 +555,8 @@ struct Env {
     attn_variant: i32,
     int8_attn: bool,
     int8_weights: bool,
+    /// Anima's bf16 blocks to NVFP4 as they load, a test option ([`Generator::set_anima_fp4_weights`])
+    fp4_weights: bool,
     override_attn: bool,
     lossy: bool,
     /// Re-plan DiT block residency from live free VRAM (--legacy-offload, unless --resident-blocks is forced).
@@ -876,6 +878,7 @@ impl Generator {
             attn_variant: o.attn_variant,
             int8_attn: o.int8_attn,
             int8_weights: o.int8_weights,
+            fp4_weights: false,
             override_attn: o.override_attention,
             lossy: o.lossy,
             dynamic: o.resident_blocks.is_none() && o.comfy_memory.is_none(),

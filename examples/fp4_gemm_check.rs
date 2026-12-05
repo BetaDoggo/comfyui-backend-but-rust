@@ -1,0 +1,209 @@
+//! The NVFP4 GEMM (`gpu_fp4_gemm`, w4a4 with ConvRot) against bf16 cuBLAS and the int8 ConvRot GEMM, on random rows with
+//! a few large channels, at Anima's block projection shapes: error relative to bf16, and time per call with its
+//! activation quantizer. First it checks the kernel against an exact product of the same FP4 values, decoded on the CPU.
+//! Needs a GPU the FP4 kernel runs on (CUDA_ARCH 120 or 121).
+//! Usage: fp4_gemm_check [m] [iters]
+use diffusion::cuda::{DevBuf, Stream};
+use diffusion::ffi::{self, P};
+use half::bf16;
+use std::time::Instant;
+
+const DT_F32: i32 = 0;
+const DT_BF16: i32 = 2;
+const PRO_PLAIN: i32 = 0;
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+    }
+    fn normal(&mut self) -> f32 {
+        let (a, b) = (self.next(), self.next());
+        (-2.0 * a.ln()).sqrt() * (std::f32::consts::TAU * b).cos()
+    }
+}
+
+fn p(d: &DevBuf) -> P {
+    d.ptr() as P
+}
+
+fn upload(v: &[f32], s: &Stream) -> DevBuf {
+    let d = DevBuf::alloc(v.len() * 2).unwrap();
+    d.upload(0, &v.iter().flat_map(|x| bf16::from_f32(*x).to_le_bytes()).collect::<Vec<u8>>(), s).unwrap();
+    d
+}
+
+fn bytes(d: &DevBuf, n: usize, s: &Stream) -> Vec<u8> {
+    let mut b = vec![0u8; n];
+    d.download(0, &mut b, s).unwrap();
+    s.sync().unwrap();
+    b
+}
+
+fn download(d: &DevBuf, n: usize, s: &Stream) -> Vec<f32> {
+    bytes(d, n * 2, s).chunks(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect()
+}
+
+fn compare(a: &[f32], r: &[f32]) -> f64 {
+    let (mut e, mut n) = (0f64, 0f64);
+    for (&x, &y) in a.iter().zip(r) {
+        e += ((x - y) as f64).powi(2);
+        n += (y as f64).powi(2);
+    }
+    (e / n).sqrt()
+}
+
+fn e4m3_value(b: u8) -> f32 {
+    let (e, m) = ((b >> 3) & 15, b & 7);
+    if e == 0 { m as f32 / 8.0 * (-6f32).exp2() } else { (1.0 + m as f32 / 8.0) * (e as f32 - 7.0).exp2() }
+}
+
+fn e2m1_value(c: u8) -> f32 {
+    const V: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    if c & 8 != 0 { -V[(c & 7) as usize] } else { V[(c & 7) as usize] }
+}
+
+/// The first `rows` rows of an NVFP4 matrix decoded: q [rows, k/2], sf [k/128][sf_rows][8], scale [rows].
+fn decode(q: &[u8], sf: &[u8], sf_rows: usize, sc: &[f32], rows: usize, k: usize) -> Vec<f32> {
+    let mut out = vec![0f32; rows * k];
+    for r in 0..rows {
+        for c in 0..k {
+            let byte = q[r * k / 2 + c / 2];
+            let code = if c % 2 == 0 { byte & 15 } else { byte >> 4 };
+            out[r * k + c] = e2m1_value(code) * e4m3_value(sf[((c / 128) * sf_rows + r) * 8 + (c % 128) / 16]) * sc[r];
+        }
+    }
+    out
+}
+
+struct Fp4 {
+    q: DevBuf,
+    sf: DevBuf,
+    sc: DevBuf,
+}
+
+impl Fp4 {
+    fn alloc(rows: usize, k: usize) -> Fp4 {
+        Fp4 { q: DevBuf::alloc(rows * k / 2).unwrap(), sf: DevBuf::alloc(rows.div_ceil(128) * 128 * k / 16).unwrap(), sc: DevBuf::alloc(rows * 4).unwrap() }
+    }
+    fn quant(&self, dt: i32, x: P, rows: usize, k: usize, s: &Stream) {
+        let r = unsafe {
+            ffi::gpu_quant_rows_fp4(dt, PRO_PLAIN, x, k as i64, std::ptr::null(), 0.0, std::ptr::null(), std::ptr::null(),
+                self.q.ptr(), self.sf.ptr(), self.sc.ptr(), rows as i32, k as i32, rows.div_ceil(128) as i32 * 128, 1, s.raw())
+        };
+        assert_eq!(r, 0, "gpu_quant_rows_fp4");
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let m: usize = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(4096);
+    let iters: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(20);
+    diffusion::cuda::init(0).unwrap();
+    assert_eq!(unsafe { ffi::gpu_blas_init(64 << 20) }, 0);
+    let s = Stream::new().unwrap();
+    assert_eq!(unsafe { ffi::gpu_fp4_gemm_supported() }, 1, "no FP4 GEMM in this build or on this GPU");
+    let null = std::ptr::null();
+    // (n, k): q/k/v, an output projection, the MLP's two layers
+    for (name, n, k) in [("qkv", 6144, 2048), ("out", 2048, 2048), ("mlp1", 8192, 2048), ("mlp2", 2048, 8192)] {
+        let mut rng = Rng(0x1234_5678 + n as u64 * 31 + k as u64);
+        // activations with a few channels 20x the rest, weights with small per-row spread
+        let big: Vec<bool> = (0..k).map(|_| rng.next() < 0.01).collect();
+        let a: Vec<f32> = (0..m * k).map(|i| rng.normal() * if big[i % k] { 20.0 } else { 1.0 }).collect();
+        let w: Vec<f32> = (0..n * k).map(|_| rng.normal() * 0.02).collect();
+        let (da, dw) = (upload(&a, &s), upload(&w, &s));
+        let wf = DevBuf::alloc(n * k * 4).unwrap();
+        unsafe { ffi::gpu_bf16_to_f32(p(&dw), wf.ptr(), (n * k) as i64, s.raw()) };
+
+        // bf16 reference
+        let refo = DevBuf::alloc(m * n * 2).unwrap();
+        let r = unsafe { ffi::gpu_gemm(p(&da), k as i64, p(&dw), k as i64, refo.ptr(), n as i64, null, m as i64, n as i64, k as i64, 1, DT_BF16, DT_BF16, 1.0, 0.0, s.raw()) };
+        assert_eq!(r, 0);
+        let want = download(&refo, m * n, &s);
+
+        // int8 ConvRot
+        let (a8, as8, w8, ws8, o8) = (DevBuf::alloc(m * k).unwrap(), DevBuf::alloc(m * 4).unwrap(), DevBuf::alloc(n * k).unwrap(),
+            DevBuf::alloc(n * 4).unwrap(), DevBuf::alloc(m * n * 2).unwrap());
+        unsafe { ffi::gpu_convrot_requant(DT_F32, p(&wf), w8.ptr(), ws8.ptr(), n as i64, k as i32, 0, s.raw()) };
+        let int8 = || unsafe {
+            assert_eq!(ffi::gpu_quant_rows(DT_BF16, PRO_PLAIN, p(&da), k as i64, null, 0, 0, null, 0.0, null, null, a8.ptr(), as8.ptr(),
+                m as i32, k as i32, 1, s.raw()), 0);
+            assert_eq!(ffi::gpu_int8_gemm(p(&a8), p(&w8), p(&as8), p(&ws8), null, o8.ptr(), m as i64, n as i64, k as i64, DT_BF16, s.raw()), 0);
+        };
+        int8();
+        let got8 = download(&o8, m * n, &s);
+
+        // NVFP4
+        let (fa, fw, o4) = (Fp4::alloc(m, k), Fp4::alloc(n, k), DevBuf::alloc(m * n * 2).unwrap());
+        fw.quant(DT_F32, p(&wf), n, k, &s);
+        let fp4 = || unsafe {
+            fa.quant(DT_BF16, p(&da), m, k, &s);
+            let r = ffi::gpu_fp4_gemm(p(&fa.q), p(&fa.sf), p(&fa.sc), p(&fw.q), p(&fw.sf), p(&fw.sc), null, null, null, o4.ptr(),
+                n as i64, m as i64, n as i64, k as i64, s.raw());
+            assert_eq!(r, 0, "gpu_fp4_gemm");
+        };
+        fp4();
+        let got4 = download(&o4, m * n, &s);
+
+        // the kernel against an exact product of the same FP4 values, on the first 64 rows and every column
+        let rows = 64.min(m);
+        let fsc = |d: &DevBuf, r: usize| bytes(d, r * 4, &s).chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<_>>();
+        let mp = m.div_ceil(128) * 128;
+        let ad = decode(&bytes(&fa.q, rows * k / 2, &s), &bytes(&fa.sf, mp * k / 16, &s), mp, &fsc(&fa.sc, rows), rows, k);
+        let wd = decode(&bytes(&fw.q, n * k / 2, &s), &bytes(&fw.sf, n * k / 16, &s), n, &fsc(&fw.sc, n), n, k);
+        let mut exact = vec![0f32; rows * n];
+        for r in 0..rows {
+            for c in 0..n {
+                let (x, y) = (&ad[r * k..(r + 1) * k], &wd[c * k..(c + 1) * k]);
+                exact[r * n + c] = x.iter().zip(y).map(|(a, b)| *a as f64 * *b as f64).sum::<f64>() as f32;
+            }
+        }
+        // the decoded operands are rotated, so compare their product with the kernel's, then the rest with bf16
+        let kernel_err = compare(&got4[..rows * n], &exact);
+
+        let time = |f: &dyn Fn()| {
+            for _ in 0..3 {
+                f();
+            }
+            s.sync().unwrap();
+            let t = Instant::now();
+            for _ in 0..iters {
+                f();
+            }
+            s.sync().unwrap();
+            t.elapsed().as_secs_f64() * 1e6 / iters as f64
+        };
+        let gemm_only = |f: &dyn Fn()| time(f);
+        let t8 = time(&int8);
+        let t4 = time(&fp4);
+        let g8 = gemm_only(&|| unsafe {
+            ffi::gpu_int8_gemm(p(&a8), p(&w8), p(&as8), p(&ws8), null, o8.ptr(), m as i64, n as i64, k as i64, DT_BF16, s.raw());
+        });
+        let g4 = gemm_only(&|| unsafe {
+            ffi::gpu_fp4_gemm(p(&fa.q), p(&fa.sf), p(&fa.sc), p(&fw.q), p(&fw.sf), p(&fw.sc), null, null, null, o4.ptr(), n as i64,
+                m as i64, n as i64, k as i64, s.raw());
+        });
+        // the residual form, in place: d = resid + gate[n] * y, against the plain y
+        let gate: Vec<f32> = (0..n).map(|_| rng.normal()).collect();
+        let res: Vec<f32> = (0..m * n).map(|_| rng.normal()).collect();
+        let (dg, dr) = (upload(&gate, &s), upload(&res, &s));
+        let resid = || unsafe {
+            ffi::gpu_fp4_gemm(p(&fa.q), p(&fa.sf), p(&fa.sc), p(&fw.q), p(&fw.sf), p(&fw.sc), null, p(&dg), p(&dr), dr.ptr(), n as i64,
+                m as i64, n as i64, k as i64, s.raw());
+        };
+        resid();
+        let gotr = download(&dr, m * n, &s);
+        let q = |x: f32| bf16::from_f32(x).to_f32();
+        let want_r: Vec<f32> = (0..m * n).map(|i| q(q(res[i]) + q(gate[i % n]) * got4[i])).collect();
+        let resid_err = compare(&gotr, &want_r);
+        let tr = time(&resid);
+        let tops = |us: f64| 2.0 * m as f64 * n as f64 * k as f64 / us / 1e6;
+        println!("{name} {m}x{n}x{k}: kernel vs exact FP4 product {:.5} | vs bf16: int8 {:.4}, fp4 {:.4}", kernel_err,
+            compare(&got8, &want), compare(&got4, &want));
+        println!("    int8 {t8:.0} us ({g8:.0} GEMM, {:.0} TOPS) | fp4 {t4:.0} us ({g4:.0} GEMM, {:.0} TOPS) | fp4 residual GEMM {tr:.0} us, {:.1e} from plain + gate * y",
+            tops(g8), tops(g4), resid_err);
+    }
+}

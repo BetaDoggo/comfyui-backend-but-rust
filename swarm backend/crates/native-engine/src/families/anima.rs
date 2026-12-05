@@ -47,6 +47,8 @@ impl NativeEngine {
         gen.ensure_anima(&file.path).map_err(internal)?;
         gen.ensure_qwen3(text_encoder).map_err(internal)?;
         gen.set_int8_attention(settings.int8_attention);
+        // --fp4-yolo's FP4 attention, unless the generation picked a backend
+        gen.set_anima_fp4_attention(settings.fp4_attention || (self.fp4_yolo && !settings.attention_chosen)).map_err(internal)?;
         gen.set_loras(&settings.loras).map_err(internal)?;
         gen.set_text_encoder_loras(&cond.loras).map_err(internal)?;
         let r = AnimaRequest { positive, negative, width: lw * 8, height: lh * 8, sampling, noise: plan.noise(req, batch, (16, lh, lw)), snapref, style };

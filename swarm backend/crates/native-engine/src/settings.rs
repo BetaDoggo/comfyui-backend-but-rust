@@ -25,6 +25,10 @@ fn flux_shift(max_shift: f64, base_shift: f64, width: u32, height: u32) -> f64 {
 pub(crate) struct ModelSettings {
     pub(crate) model_sampling: ModelSampling,
     pub(crate) int8_attention: bool,
+    /// The `fp4` attention backend: Anima's test of FP4 attention, refused on every other model.
+    pub(crate) fp4_attention: bool,
+    /// Whether a patch picked the attention backend, which `--fp4-yolo` leaves as it is.
+    pub(crate) attention_chosen: bool,
     pub(crate) loras: Vec<Lora>,
     /// MiniMax H3's audio flow shift.
     pub(crate) audio_shift: f64,
@@ -66,7 +70,7 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
         Family::Sd => default_sampling(&diffusion::families::SD1),
         Family::SenseNova => ModelSampling::SenseNova { shift: diffusion::sensenova::SHIFT as f64 },
     };
-    let mut s = ModelSettings { model_sampling, int8_attention: true,loras: Vec::new(), audio_shift: h3::SHIFT_AUDIO, tweaks: CfgTweaks::default(), differential: None, sparse: None, windows: None, snapref: None, snapref_moss: None, skip_layers: None, style: None, v_pred: None, attn_token_weights: None };
+    let mut s = ModelSettings { model_sampling, int8_attention: true, fp4_attention: false, attention_chosen: false, loras: Vec::new(), audio_shift: h3::SHIFT_AUDIO, tweaks: CfgTweaks::default(), differential: None, sparse: None, windows: None, snapref: None, snapref_moss: None, skip_layers: None, style: None, v_pred: None, attn_token_weights: None };
     let mut sparse = None;
     for p in &model.patches {
         match p {
@@ -114,9 +118,12 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
                 sparse = Some(sp.clone());
             }
             ModelPatch::AttentionBackend { backend } => {
-                s.int8_attention = match backend.as_str() {
-                    "int8" => true,
-                    "flash" => false,
+                s.attention_chosen = true;
+                (s.int8_attention, s.fp4_attention) = match backend.as_str() {
+                    "int8" => (true, false),
+                    "flash" => (false, false),
+                    "fp4" if family == Family::Anima => (true, true),
+                    "fp4" => return Err(unsupported("the fp4 attention backend on this model (only Anima takes it, as a test)")),
                     b => return Err(unsupported(format!("attention backend {b}"))),
                 }
             }

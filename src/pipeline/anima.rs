@@ -145,12 +145,12 @@ pub fn shuffle_tiles(latent: &[f32], ch: usize, h: usize, w: usize, tile: usize,
 }
 
 /// What the cached reference keys depend on, hashed.
-fn ref_key(r: &SnapRefRequest, target: (usize, usize), int8_attn: bool) -> u64 {
+fn ref_key(r: &SnapRefRequest, target: (usize, usize), attn: (bool, bool)) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     r.adapter.hash(&mut h);
     r.modes.hash(&mut h);
     format!("{:?}", r.caption).hash(&mut h);
-    (target, int8_attn).hash(&mut h);
+    (target, attn).hash(&mut h);
     for x in &r.references {
         (x.height, x.width).hash(&mut h);
         x.latent.iter().for_each(|v| v.to_bits().hash(&mut h));
@@ -182,6 +182,9 @@ pub(super) struct Anima {
 
 impl FamilyState for Anima {
     fn set_loras(&mut self, loras: &[lora::Lora], st: &Stream) -> Result<()> {
+        if !loras.is_empty() && self.model.as_ref().is_some_and(|m| m.dit.is_fp4()) {
+            return Err(lora::Unsupported("LoRAs on Anima's FP4 weights".into()).into());
+        }
         let Some(m) = &mut self.model else { return nothing_for(loras, "diffusion model") };
         let prefix = m.dit.prefix();
         if lora::apply(lora::Arch::Anima, &m.st, &prefix, m.dit.stores(), &mut m.lora, loras, st)? {
@@ -336,7 +339,7 @@ impl Anima {
             self.snapref = Some(snapref::Adapter::load(&r.adapter, m.dit.blocks.len(), anima::WIDTH, st)?);
             eprintln!("SnapRef adapter ready in {:.1}s", t0.elapsed().as_secs_f64());
         }
-        let key = ref_key(r, target, m.dit.int8_attn);
+        let key = ref_key(r, target, (m.dit.int8_attn, m.dit.fp4_attn));
         if self.ref_kv.as_ref().is_some_and(|(k, _)| *k == key) {
             return Ok(());
         }
@@ -387,7 +390,7 @@ impl Generator {
         self.enter(Kind::Anima)?;
         let env = &self.env;
         let a = self.family.anima().context("Anima not entered")?;
-        if a.model.as_ref().is_some_and(|m| m.path == path) {
+        if a.model.as_ref().is_some_and(|m| m.path == path && m.dit.is_fp4() == env.fp4_weights) {
             return Ok(());
         }
         env.st.sync()?;
@@ -396,7 +399,18 @@ impl Generator {
         let t0 = Instant::now();
         let mut dst = st::SafeTensors::open(path)?;
         let int8 = match anima::format(&dst)? {
-            Some(anima::Format::Int8) => true,
+            Some(anima::Format::Int8 | anima::Format::Fp4) if env.fp4_weights => {
+                return Err(lora::Unsupported(format!("{}: FP4 weights (--fp4-weights, or the server's --fp4-yolo) are quantized from a bf16 Anima file: load a bf16 one, or turn FP4 off", path.display())).into());
+            }
+            Some(anima::Format::Int8 | anima::Format::Fp4) => true,
+            Some(anima::Format::Bf16) if env.fp4_weights => {
+                if unsafe { crate::ffi::gpu_fp4_gemm_supported() } == 0 {
+                    return Err(lora::Unsupported("FP4 weights: they need an RTX 50-series GPU and a build for it (CUDA_ARCH 120 or 121)".into())
+                        .into());
+                }
+                anima::quantize_blocks_fp4(&mut dst, &env.st)?;
+                true
+            }
             Some(anima::Format::Bf16) => {
                 if env.int8_weights {
                     anima::quantize_blocks(&mut dst, &env.st)?;
@@ -414,6 +428,24 @@ impl Generator {
         dit.lossy = env.lossy;
         eprintln!("Anima ready in {:.1}s", t0.elapsed().as_secs_f64());
         a.model = Some(Model { path: path.to_path_buf(), dit, st: dst, lora: lora::State::default() });
+        Ok(())
+    }
+
+    /// Load Anima's bf16 blocks with NVFP4 projections (a test option): [`anima::quantize_blocks_fp4`]. Takes effect at the
+    /// next [`Self::ensure_anima`], which reloads a model loaded the other way; an int8 file is refused there.
+    pub fn set_anima_fp4_weights(&mut self, on: bool) {
+        self.env.fp4_weights = on;
+    }
+
+    /// FP4 attention in Anima's blocks (a test option), in place of int8 or flash; takes effect on the next step. Refused
+    /// where the build or GPU has no FP4 tensor cores (CUDA_ARCH other than 120 or 121).
+    pub fn set_anima_fp4_attention(&mut self, on: bool) -> Result<()> {
+        if on && unsafe { crate::ffi::gpu_fp4_attn_supported() } == 0 {
+            return Err(lora::Unsupported("FP4 attention: it needs an RTX 50-series GPU and a build for it (CUDA_ARCH 120 or 121)".into()).into());
+        }
+        let a = self.family.anima().context("Anima not entered")?;
+        let m = a.model.as_mut().context("no diffusion model loaded")?;
+        m.dit.fp4_attn = on;
         Ok(())
     }
 

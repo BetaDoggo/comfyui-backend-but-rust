@@ -64,7 +64,10 @@ On Windows, [`start-backend.bat`](start-backend.bat) does this for the folder in
 in SwarmUI. Extra arguments go to the server, so `--models-root` can add a second folder.
 
 Extra flags: `--reserve-vram MB` (left for the desktop and other apps), `--max-side 2048`, `--live-previews` (off by default), `--no-quant` (runs bf16 Anima and MOSS Image checkpoints in bf16 instead of quantizing them to int8 as they load, and keeps SD 1.x and SDXL's transformer linears in fp16), `--lossy` (faster Anima cross-attention and MOSS Image activation, and WeGen2's attention and shared experts in int8,
-with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--override-attention` (int8 attention on every block of
+with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--fp4-yolo` (Anima's FP4 test,
+untested in SwarmUI: bf16 Anima checkpoints load with NVFP4 projections, and attention is FP4 unless a generation picks a
+backend; int8 Anima checkpoints, LoRAs and SnapRef on Anima are refused while it is on; see
+[FP4 weights](../docs/MODELS.md#fp4-weights-test)), `--override-attention` (int8 attention on every block of
 Ming-Image, not only those its checkpoint marks; see [Ming-Image](../docs/MODELS.md#ming-image)), `--sol3` (Sol³ sparse attention on
 every MiniMax H3 generation, with `--sol3-dense-steps 1`, `--sol3-dense-blocks 1` and `--sol3-min-tokens 4096`; a workflow
 with Use Sparse Attention is refused while it is on, and its exact tokens use int8 unless Model Attention Backend is
@@ -85,7 +88,7 @@ about 3 s to MOSS Image with the files cached.
 | Seed, Sigma Shift, cancelling, Free VRAM | Yes | Yes | Yes | Yes |
 | Batch Size | Yes | Yes | Yes | Not tested |
 | Variation Seed | Yes | Yes | Not tested | Yes |
-| Model Attention Backend | `int8`, `flash` | `int8`, `flash` | `int8`, `flash` | Not tested |
+| Model Attention Backend | `int8`, `flash` | `int8`, `flash`; `fp4` (a test) not tried in SwarmUI | `int8`, `flash` | Not tested |
 | `<weight>` | Refused | Yes | Yes | Yes |
 | `(word:1.2)` | Plain text | Yes | Plain text | Plain text |
 | `<break>` | Yes, not with Prompt Images | Refused | Yes | Refused |

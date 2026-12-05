@@ -73,6 +73,13 @@ pub struct Config {
     #[arg(long, default_value_t = false)]
     pub lossy: bool,
 
+    /// native engine: Anima's FP4 test, both halves. bf16 Anima checkpoints load with their projections over the image's
+    /// tokens in NVFP4 (the rest int8), and attention is FP4 unless a generation picks another backend. Int8 Anima
+    /// checkpoints, and LoRAs or SnapRef on Anima, are refused while it is on; other models are unaffected. Needs an RTX
+    /// 50-series GPU. Faster, and further from the bf16 model than int8
+    #[arg(long, default_value_t = false)]
+    pub fp4_yolo: bool,
+
     /// native engine: int8 attention on every block of a checkpoint that marks which blocks take it (Ming-Image). By
     /// default the blocks it leaves out use flash attention, as in ComfyUI
     #[arg(long)]
@@ -135,6 +142,7 @@ impl Config {
             live_previews: false,
             no_quant: false,
             lossy: false,
+            fp4_yolo: false,
             override_attention: false,
             sol3: false,
             sol3_dense_steps: None,

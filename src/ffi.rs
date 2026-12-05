@@ -62,6 +62,29 @@ extern "C" {
     pub fn gpu_sol3_attn(q: P, k: P, v: P, out: PM, ws: PM, t: i32, h: i32, hc: i32, rs: i64, hs: i64, ors: i64, prefix: i32,
         int8: i32, s: PM) -> i32;
 
+    /// 1 when this build (CUDA_ARCH 120 or 121) and GPU run `gpu_fp4_attn`.
+    pub fn gpu_fp4_attn_supported() -> i32;
+    pub fn gpu_fp4_gemm_supported() -> i32;
+    /// d [m, n] (row stride ldd, bf16) = bf16(A . W^T * xs[m] * ws[n] + bias[n]) from NVFP4 A [m, k] and W [n, k] with
+    /// their e4m3 block scales sfa and sfw (from `gpu_quant_rows_fp4`); with rscale, d = resid + rscale[n] * that, as
+    /// `gpu_int8_gemm_residual`. n and k multiples of 128.
+    pub fn gpu_fp4_gemm(a: P, sfa: P, xs: P, w: P, sfw: P, ws: P, bias: P, rscale: P, resid: P, d: PM, ldd: i64, m: i64,
+        n: i64, k: i64, s: PM) -> i32;
+    /// `gpu_quant_rows` (PLAIN, LAYERNORM or GELU on bf16; PLAIN on f32) writing NVFP4 for `gpu_fp4_gemm`: q [m, k/2],
+    /// its block scales sf [k/128][sf_rows][8], scales [m]. `gpu_fp4_gemm` reads m rounded up to 128 rows of sf.
+    pub fn gpu_quant_rows_fp4(dtype: i32, prologue: i32, x: P, x_stride: i64, norm_w: P, eps: f32, mod_scale: P,
+        mod_shift: P, q: PM, sf: PM, scales: PM, m: i32, k: i32, sf_rows: i32, rotate: i32, s: PM) -> i32;
+    pub fn gpu_fp4_attn_workspace(b: i32, h: i32, hk: i32, lq: i32, lk: i32) -> i64;
+    /// `gpu_int8_attn` in NVFP4 (q, k, P and v), on sm_120a's FP4 tensor cores: a test option. bf16, head dim 128, rows
+    /// and heads on 16 bytes.
+    pub fn gpu_fp4_attn(q: P, k: P, v: P, o: PM, ws: PM, b: i32, lq: i32, lk: i32, h: i32, hk: i32, q_bs: i64,
+        q_rs: i64, q_hs: i64, k_bs: i64, k_rs: i64, k_hs: i64, v_bs: i64, v_rs: i64, v_hs: i64, o_bs: i64, o_rs: i64,
+        o_hs: i64, scale: f32, s: PM) -> i32;
+    /// `gpu_fp4_attn` with q and k taken through `gpu_qk_norm_rope(qw, kw, eps, rope, rope_mode 2)` in its quantizers;
+    /// q and k in memory are left as they are. A null qw, kw or rope skips that part.
+    pub fn gpu_fp4_attn_norm_rope(q: P, k: P, v: P, o: PM, ws: PM, b: i32, lq: i32, lk: i32, h: i32, hk: i32, q_bs: i64,
+        q_rs: i64, q_hs: i64, k_bs: i64, k_rs: i64, k_hs: i64, v_bs: i64, v_rs: i64, v_hs: i64, o_bs: i64, o_rs: i64,
+        o_hs: i64, scale: f32, qw: P, kw: P, eps: f32, rope: P, s: PM) -> i32;
     pub fn gpu_int8_attn_workspace(b: i32, h: i32, hk: i32, lq: i32, lk: i32) -> i64;
     pub fn gpu_int8_attn(q: P, k: P, v: P, o: PM, ws: PM, b: i32, lq: i32, lk: i32, h: i32, hk: i32, q_bs: i64,
         q_rs: i64, q_hs: i64, k_bs: i64, k_rs: i64, k_hs: i64, v_bs: i64, v_rs: i64, v_hs: i64, o_bs: i64, o_rs: i64,

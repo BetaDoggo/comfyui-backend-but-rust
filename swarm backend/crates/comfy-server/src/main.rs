@@ -13,6 +13,12 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
     if cfg.sol3 && cfg.engine != "native" {
         anyhow::bail!("--sol3 needs --engine native");
     }
+    if cfg.fp4_yolo && cfg.engine != "native" {
+        anyhow::bail!("--fp4-yolo needs --engine native");
+    }
+    if cfg.fp4_yolo && cfg.no_quant {
+        anyhow::bail!("--fp4-yolo and --no-quant contradict each other");
+    }
     match cfg.engine.as_str() {
         "mock" => Ok(Arc::new(if cfg.mock_native_only { MockEngine::native_only(cfg.mock_step_ms) } else { MockEngine::new(cfg.mock_step_ms) })),
         #[cfg(feature = "native")]
@@ -25,6 +31,7 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
                 live_previews: cfg.live_previews,
                 int8_weights: !cfg.no_quant,
                 lossy: cfg.lossy,
+                fp4_yolo: cfg.fp4_yolo,
                 override_attention: cfg.override_attention,
                 sol3: cfg.sol3.then(|| native_engine::Sol3Options {
                     dense_steps: cfg.sol3_dense_steps.unwrap_or(1),

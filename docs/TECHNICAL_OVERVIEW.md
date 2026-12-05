@@ -78,6 +78,25 @@ the delta-rule recursion for Qwen3.5, GroupNorm, the VAE helpers, and the exact 
 towers and DINOv3: one block per query row for short prompts, and 64-row tiles with an online softmax from 64 queries up. `csrc/gemm.cu` and `csrc/attn*.cu` wrap the libraries above
 behind a C ABI, and instantiate only the variants the pipelines need.
 
+`csrc/attn_fp4.cu` is Anima's FP4 attention test, written here in the manner of SageAttention3. Its quantizers write q,
+k and v as NVFP4 in the exact fragment order of the block-scaled `mma ... kind::mxf4nvf4` instruction, so the attention
+kernel loads whole tiles and the softmax's probabilities go from the S accumulators straight into an A fragment. The
+quantizers also apply Anima's q/k RMSNorm and RoPE, and k takes one scale per head after its mean is taken off, so the
+softmax folds its shift, the row and block scales into one multiply-add before each `ex2`. The row sums come from one more
+MMA against a fragment of ones, so they sum the rounded probabilities that PV multiplies.
+
+`csrc/gemm_fp4.cu` is the GEMM of Anima's FP4 weights test: NVFP4 activations times NVFP4 weights, both rotated as
+ConvRot rotates them. Both are plain row-major e2m1, because `ldmatrix`'s b16 layout already is the FP4 MMA's fragment
+layout. Their e4m3 block scales are stored by tiles of 128 of k, so a stage's scales are one contiguous copy. 128x128
+tiles of eight warps, four `cp.async` stages, fragments double-buffered in registers. The epilogue applies the row and
+column scales, and for output projections adds into x as the int8 residual GEMM does, with the residuals read before
+the main loop. `gpu_quant_rows_fp4` in `kernels.cu` writes the activations through the same prologues as the int8
+quantizer, rounding to e2m1 in plain code, and the weights at load.
+
+The block-scaled MMA only exists for the arch-specific target, so `build.rs` compiles these two units for `sm_120a` (or
+`sm_121a`) and the others for plain `sm_120`. Built for any other CUDA_ARCH, they compile without their kernels and
+both options are refused.
+
 LoRAs ([`src/lora.rs`](../src/lora.rs)) follow ComfyUI's own path for quantized weights: dequantize, patch in bf16, then
 requantize with stochastic rounding. Three kernels at the end of `kernels.cu` do this with comfy-kitchen's arithmetic, so
 the baked weights match ComfyUI's bit for bit. Sampling then runs the normal int8 kernels.
@@ -476,6 +495,8 @@ csrc/kernels.cu     fused prologue+ConvRot+int8-quantize, QK-norm+RoPE, small at
 csrc/gemm.cu        cuBLASLt bf16/fp32 GEMM, CUTLASS conv2d, int8 GEMM wrappers
 csrc/attn.cu        FlashAttention-2 forward wrapper (only the needed variants instantiated), for --attention flash
 csrc/attn_int8.cu   INT8 attention wrapper, the default
+csrc/attn_fp4.cu    NVFP4 attention on sm_120a's FP4 tensor cores, Anima's --attention fp4 test
+csrc/gemm_fp4.cu    NVFP4 w4a4 GEMM on sm_120a's FP4 tensor cores, Anima's --fp4-weights test
 csrc/h3.cu          MiniMax H3 kernels
 csrc/qwen21.cu      Qwen Image 2.1: VAE shortcuts, prefix attention for text and reference tokens
 csrc/ming.cu        Ming-Image: the text encoder's grouped router and int8 experts, the DiT's patches and sandwich norms

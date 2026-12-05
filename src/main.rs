@@ -84,7 +84,8 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     attn_variant: i32,
     /// Attention for the DiT blocks: "int8" (SageAttention-style INT8 attention from comfy-kitchen,
-    /// fastest) or "flash" (bf16 FlashAttention-2, matches ComfyUI's default numerics most closely).
+    /// fastest) or "flash" (bf16 FlashAttention-2, matches ComfyUI's default numerics most closely). Anima also takes
+    /// "fp4", a test of NVFP4 attention on RTX 50-series FP4 tensor cores.
     /// Default int8 for every model but WeGen2, which takes flash; on Ming-Image, for the blocks its checkpoint marks for
     /// it
     #[arg(long)]
@@ -209,6 +210,10 @@ struct Args {
     /// speed (in RAM; the file is only read)
     #[arg(long)]
     no_quant: bool,
+    /// Anima only, a test: quantize a bf16 checkpoint's projections over the image's tokens to NVFP4 as it loads (w4a4 on
+    /// RTX 50-series FP4 tensor cores, with ConvRot's rotation), the rest to int8 ConvRot. LoRAs and SnapRef are refused
+    #[arg(long)]
+    fp4_weights: bool,
     /// Faster paths whose images aren't byte-identical to the default: Anima's int8 cross-attention skips the prompt's
     /// zero padding (exact in the math), MOSS Image's int8 blocks use a fast SiTU activation, and WeGen2's attention and
     /// shared experts are quantized to int8
@@ -537,13 +542,31 @@ fn apply_loras(gen: &mut pipeline::Generator, args: &Args) -> Result<()> {
 
 
 impl Args {
-    /// `--attention`: INT8 unless flash is asked for.
+    /// `--attention`: INT8 unless flash is asked for. FP4 is Anima's alone, and set apart (`fp4_attention`).
     fn int8_attention(&self) -> Result<bool> {
         match self.attention.as_deref().unwrap_or("int8") {
             "flash" => Ok(false),
             "int8" | "sage" => Ok(true),
-            a => bail!("unknown --attention {a} (flash | int8)"),
+            "fp4" if self.anima => Ok(true),
+            "fp4" => bail!("--attention fp4 is only for Anima (--anima)"),
+            a => bail!("unknown --attention {a} (flash | int8 | fp4)"),
         }
+    }
+
+    /// `--fp4-weights`, Anima's test of NVFP4 block weights.
+    fn fp4_weights(&self) -> Result<bool> {
+        if self.fp4_weights && !self.anima {
+            bail!("--fp4-weights is only for Anima (--anima)");
+        }
+        if self.fp4_weights && self.no_quant {
+            bail!("--fp4-weights and --no-quant contradict each other");
+        }
+        Ok(self.fp4_weights)
+    }
+
+    /// `--attention fp4`, Anima's test of FP4 attention.
+    fn fp4_attention(&self) -> bool {
+        self.attention.as_deref() == Some("fp4")
     }
 
     /// The family the model flags pick, Krea 2 when none does.
@@ -644,7 +667,9 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     let ms = args.model_sampling(fam)?;
     let mut gen = pipeline::Generator::new(&load)?;
     gen.ensure_vae(&args.vae_of(fam))?;
+    gen.set_anima_fp4_weights(args.fp4_weights()?);
     gen.ensure_anima(&dit)?;
+    gen.set_anima_fp4_attention(args.fp4_attention())?;
     gen.ensure_qwen3(&te)?;
     apply_loras(&mut gen, args)?;
     let snapref = match &args.snapref {
@@ -1976,6 +2001,8 @@ fn main() -> Result<()> {
         bail!("--skip-layers is for MOSS Image (--moss)");
     }
     let int8_attn = args.int8_attention()?;
+    // refused here for every family but Anima
+    args.fp4_weights()?;
     let load = pipeline::LoadOptions {
         dit: args.model(&args.dit, families::KREA2.dit),
         te: args.te_of(&families::KREA2),

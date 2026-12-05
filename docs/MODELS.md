@@ -162,9 +162,10 @@ target/release/diffusion.exe --anima -p "no humans, scenery, mountain lake at su
 bf16 checkpoints (such as `anima-turbo-v1.2`) load too. By default their blocks are quantized to int8 ConvRot as they load,
 in RAM, with the arithmetic described under [MOSS Image](#moss-image); the file is only read. Pass the file as `--dit`.
 `--no-quant` on the CLI or the server, or No Quant in the SwarmUI backend's settings, runs them in bf16 instead. Files whose
-blocks mix formats are refused. LoRAs bake on the quantized weights as on an int8 file, or in bf16 like ComfyUI. **bf16 files
-are untested**: the code is written and compiles, but nothing has been run, timed or compared with ComfyUI. The numbers below
-are from an int8 file.
+blocks mix formats are refused. LoRAs bake on the quantized weights as on an int8 file, or in bf16 like ComfyUI. bf16 files
+have only run from the CLI, with `anima-turbo-v1.2`: at 1024x1024 and 8 steps, three scenery images a run, int8 from it
+took 108 to 110 ms per evaluation and bf16 (`--no-quant`) about 267 ms, with clean pictures 24.8 to 29.0 dB apart. Not
+tested: ComfyUI comparison, SwarmUI, LoRAs on a bf16 file. The numbers below are from an int8 file.
 
 Measured at 1024x1024 with 8 steps, CFG 1 and `er_sde`, after warm-up:
 
@@ -224,6 +225,74 @@ images were not reliably closer to ComfyUI's: on three scenery and still-life pr
 ComfyUI changed by +1.9, -4.1 and +2.0 dB with flash attention and +1.7, +0.3 and +1.4 dB with int8.
 
 Anima drifts towards explicit images even on neutral prompts, so choose prompts with care.
+
+### FP4 attention (test)
+
+`--attention fp4` on the CLI, or `fp4` in SwarmUI's Model Attention Backend, runs Anima's self- and cross-attention
+in NVFP4 on the RTX 50-series FP4 tensor cores ([`csrc/attn_fp4.cu`](../csrc/attn_fp4.cu)), in the manner of
+SageAttention3: q, k, the softmax probabilities and v are each e2m1 values with an e4m3 scale per 16 and an f32 scale
+per row or channel, and k's mean over the keys is taken off first. It is a test option, and Anima's alone: other models
+refuse it, as do builds for a CUDA_ARCH other than 120 or 121.
+
+Measured at 1024x1024, 8 steps, `er_sde`, CFG 1, scenery prompt, three images a run. Step times are from three runs of
+each backend, alternated so the GPU's clocks drift alike:
+
+| | `flash` | `int8` | `fp4` |
+|---|---|---|---|
+| Warm step | 161 ms (one earlier run) | 109 to 110 ms | 105 to 106 ms |
+| Self-attention per step, q/k norm and RoPE included | 68 ms | 25 to 26 ms | 24 ms |
+| Cross-attention per step | | 6 ms | 3 ms |
+| PSNR from `flash`, seeds 42 and 43 | | 19.3 and 15.9 dB | 11.2 and 10.7 dB |
+
+FP4 fuses Anima's q/k RMSNorm and RoPE into its quantizers, as int8 does, and runs cross-attention for the whole batch
+in one call. At locked clocks (Nsight Compute) one 4096-token, 16-head self-attention call takes 630 µs in the FP4
+kernel against 857 µs in int8's, plus about 165 µs of quantizing and k statistics in FP4 against 154 in int8. Without locked
+clocks, on random inputs, the call takes 0.66 ms in FP4, 0.85 ms in int8 and 2.3 ms in flash. The FP4
+kernel is limited by issuing instructions, not by the tensor cores: the softmax between its two multiplies is the cost.
+
+The FP4 images are clean, but their composition moves further from flash than int8's does: different cloud shapes and
+dock placement, with seed 42 showing heavier, more saturated clouds. Whether that holds across prompts isn't known.
+
+Tried and dropped, all slower: a polynomial in place of `ex2` for half the scores, overlapping the next tile's QK with
+the softmax (it needs 168 registers), and 128-query tiles with eight warps.
+
+The kernel matches a CPU emulation of the same rounding to 1.0 to 1.3% relative, and the emulation is 20% from
+exact attention on random inputs (`examples/fp4_attn_check.rs`). On those inputs int8 is 0.5 to 3% from flash and FP4 5 to
+32%, depending on how peaked the softmax is. Rounding q and k to FP4 costs the most: with exact q and k the emulation
+is 8% from exact, while exact probabilities or exact v leave it at about 20%. Not tested: SwarmUI, LoRAs, concept steering
+and style transfer, SnapRef (whose merged reference reads stay flash), and `--lossy`, which only changes int8.
+
+### FP4 weights (test)
+
+`--fp4-weights` on the CLI quantizes a bf16 checkpoint's block projections over the image's tokens (self-attention q,
+k, v and output, cross-attention q and output, both MLP layers) to NVFP4 as it loads, and runs them as w4a4 GEMMs on the
+RTX 50-series FP4 tensor cores ([`csrc/gemm_fp4.cu`](../csrc/gemm_fp4.cu)). Weights and activations are rotated as
+ConvRot rotates them, then stored as e2m1 values with an e4m3 scale per 16 and an f32 scale per row. The cross-attention
+k and v (the prompt's few rows) and the modulations stay int8 ConvRot. It needs a bf16 file: an int8 one is refused, as
+are LoRAs, SnapRef and builds for a CUDA_ARCH other than 120 or 121. Other models refuse the flag.
+
+On the server, `--fp4-yolo` (in the SwarmUI backend's ExtraArgs) turns on both FP4 tests for Anima: FP4 weights for
+bf16 files, and FP4 attention unless a generation sets Model Attention Backend. While it is on, int8 Anima files, LoRAs
+and SnapRef on Anima are refused; other models run as without it. It needs `--engine native` and contradicts
+`--no-quant`. The maintainer has generated with it in SwarmUI: it runs, and the pictures look clearly worse than int8's.
+
+Measured with `anima-turbo-v1.2` (bf16) at 1024x1024, 8 steps, `er_sde`, CFG 1, three scenery images a run, two runs
+of each alternated:
+
+| | `int8` weights | `--fp4-weights` | `--fp4-weights --attention fp4` |
+|---|---|---|---|
+| Evaluation, warm | 108 to 110 ms | 87 to 89 ms | 83 to 85 ms |
+| GEMMs per step (profiler) | 64 ms | 42 ms | |
+| PSNR from bf16 weights, three seeds | 24.8 to 29.0 dB | 17.2 to 18.3 dB | 12.9 to 14.7 dB |
+
+The FP4 images are clean but move further from bf16 than int8's do: different composition, softer and less contrasted.
+With FP4 attention as well, clouds and the dock smear visibly. On random rows with a few large channels, an FP4 product
+is 13.7% from bf16, against 1.3% for int8 ConvRot. The kernel matches an exact product of the same FP4 values to 0.17%,
+which is its bf16 output (`examples/fp4_gemm_check.rs`).
+
+With the profiler at Anima's shapes (4096 rows), the GEMMs run at 340 to 430 TOPS against int8's 210 to 260: about
+100 µs for a 2048-wide projection, 370 µs for the first MLP layer and 320 µs for the second. The quantizers cost about
+2 ms per step more than int8's. Not tested: SwarmUI, batches, other resolutions, ComfyUI comparison.
 
 ### SnapRef
 

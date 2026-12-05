@@ -1,0 +1,7 @@
+Spark-H3
+
+Copyright the Spark-H3 authors (github.com/zechengtang/Spark-H3). Licensed under the Apache License, Version 2.0; the
+license text is in LICENSE.comfy-kitchen.
+
+The files in sage/ whose headers say so carry Spark-H3's patch to comfy-kitchen's Sol-Attn kernels
+(comfyui/patches/comfy-kitchen-spark-v0.2.39.patch at commit 916ee61), with the changes those headers list.

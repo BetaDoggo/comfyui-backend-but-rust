@@ -143,6 +143,12 @@ text encoder for its 1049 tokens, down from 2.0 s before the text encoders' atte
 512x512, 2 steps). Against the build before, the conditioning moved by 1.7e-4 and the image by 33.7 dB, from rounding
 that the int8 blocks magnify. Works in SwarmUI itself; not timed there.
 
+**`--lossy`** runs the vision tower's attention in bf16 flash attention, with the 8B and 32B towers' heads of 72 padded
+with zeros to 128, instead of ComfyUI's f32. On a synthetic 1024x1024 landscape (`examples/vision_flash_check.rs`, warm,
+2026-12-04) the 4B tower took 429 ms in f32 and 251 ms with `--lossy`, the 8B tower 648 ms and 359 ms. The merged tokens
+moved by 1.7% (4B) and 2.3% (8B) relative to their norm, cosine 0.9999 and 0.9997, and the DeepStack features by 0.1-1.1%.
+Its effect on generated images hasn't been measured, nor has it been run in SwarmUI.
+
 Differences to know about:
 
 * `input_image_N` in a prompt stays plain text. SwarmUI's code means to replace it, but ComfyUI's tokens keep the text, so these do as well.
@@ -858,6 +864,41 @@ output keeps the boat, the bay and the shore. `--ref-audio` adds reference audio
 `--ref-video-sound` passes each `--ref-video`'s soundtrack with it. Refused with an error: references or keyframes with context windows or sparse attention, pictures on the negative prompt,
 and SwarmUI Prompt Images together with references.
 
+`--prune-refs TAU` (a server flag too) drops the tokens of a reference video that barely move: the first latent frame
+stays whole, and after it a token (its 24 latent channels over 2x2 positions) is left out while its mean absolute change
+from the last copy of it that was kept is under TAU standard deviations of the video's latent. The kept tokens keep their
+positions and the noise they would have had, and the rest of the sequence gets shorter, so every block and the attention
+run on fewer rows. Each run prints how many tokens it kept. Added 2026-12-04 and only unit-tested: no clip has been made
+with it, so there is no measured speed, no quality comparison and no recommended TAU yet. It isn't byte-identical to a
+run without it.
+
+`--ref-kv-refresh N` (a server flag too) computes the keyframes' and references' rows every N evaluations of each prompt
+side and reuses their keys and values in between. On an evaluation that computes them, each block's keys and values of
+those rows, after RoPE, go to page-locked RAM (28.7 KB a row a block, so about 1.4 MB a row over the 50 blocks, for each
+prompt side with conditions). On the evaluations between, those rows are left out of every block, and attention reads
+their stored keys and values after the computed rows' own. It is an approximation: the conditioning rows also attend to
+the noisy video, so their real keys and values drift from step to step. 0 or 1, the default, computes them every time.
+It is refused with sparse attention (and on the server with `--sol3`). Each run prints the RAM it takes. Added
+2026-12-04 and only unit-tested: a GPU test checks that the reordered keys and the split RoPE attend as the whole layout
+does (0.3% of the output's range with flash attention, 2% with int8). No clip has been made with it, so there is no
+measured speed, no quality comparison and no recommended N yet.
+
+tela's NVFP4 release (`minimax-h3-fl2va-nvfp4.safetensors` from `sfumato-ai/MiniMax-H3-NVFP4`) loads as well, from the
+CLI and the server. Its block linears are SVDQuant NVFP4. Each is run as tela runs it in W4A4:
+- the input is divided by its `smooth_scale` and quantized to NVFP4;
+- it is multiplied on the FP4 tensor cores by the same GEMM as Anima's `--fp4-weights` test;
+- the rank-32 bf16 pair is added, with `1/smooth_scale` folded into `lora_down` when the file loads.
+
+The file is only read. Its block scales are rearranged into the GEMM's tile order in RAM (about 1.2 GB). The refiner is
+bf16 and the video head float32, as in HyperFlow's file. It needs an RTX 50-series GPU. LoRAs on the block linears run
+beside them as bf16 pairs in VRAM, as tela's `:branch` does; only plain LoRA pairs can, and others are refused. LoRAs
+on any other tensor bake as usual. A LakonLab adapter such as pi-H3's DWD adapter works too:
+- its small tensors and head replace the file's;
+- its LoRA pairs run as branches;
+- its int8 ConvRot replacements of four blocks' linears run in place of the NVFP4 ones, W8A8, from page-locked RAM.
+
+W4A8 isn't built. Added 2026-12-05 and untested: no clip has been made with it, so there is no speed or quality number.
+
 Not done: the audio encoder.
 
 ### Sparse attention
@@ -932,6 +973,64 @@ cliff is wider. They are 27.6 dB (int8) and 27.7 dB (bf16) luma PSNR from dense,
 shift comes from Sol³'s approximation, not from int8. Neither shows blocky texture; only the frames at 60 and 300 were
 looked at. It works in SwarmUI with `--sol3`, per the maintainer. Nothing longer or wider was tried, and
 HyperFlow and plain H3 with the turbo LoRA weren't run with it.
+
+### Spark
+
+Spark-H3 ([arXiv 2611.24256](https://arxiv.org/abs/2611.24256), [code](https://github.com/zechengtang/Spark-H3)) is a
+training-free block-sparse attention for H3 on comfy-kitchen's Sol-Attn kernels. Each head's video rows are reordered so
+that rows with similar keys share a 64-row block (the reblock), the video's key blocks are routed top-k by their int8
+centroid scores, and each query attends the blocks it didn't route through one summary each: the block's keys and values
+weighted by their softmax against the mean video query, and the block's log-mass. Queries use the keys' order. Every row
+before the video (text, keyframes, reference pictures and videos, audio) and the video's last partial block are exact
+for every query and attend everything, as Spark's "target-video" scope keeps them.
+
+The kernels are Spark-H3's patch to comfy-kitchen 0.2.39 (`comfyui/patches/comfy-kitchen-spark-v0.2.39.patch` at
+916ee61), applied to the vendored Sol-Attn files in `csrc/vendor/sage/`, with two changes: the video may follow the
+prefix rows instead of coming first, and the summaries read keys and values with the engine's fused QKV row stride.
+`csrc/spark_attn.cu` ports the reblock from Spark-H3's PyTorch reference to CUDA, on the ComfyUI node's defaults:
+"q_reuse_k", fanout 16 in powers of two, 32 midpoint landmarks, cosine, two centre updates, parent order. The keys are
+projected by the Cholesky factor of the queries' second moment, sampled once per 64 rows along the video's 3-D Hilbert
+order with a 1e-3 ridge. The video's rows past a multiple of 64 with the largest projected norm stay outside the tree. The
+reblock's scratch lives in the attention's workspace, a few heads at a time when it doesn't fit.
+
+It runs on H3, HyperFlow H3 Flash and pi-H3, from `--sparse spark` on the CLI or `--spark` on the server, which applies it
+to every H3 generation. Its settings are the node's: `keep` (`--sparse-keep` or `--spark-keep`, default 20%) is its
+`topk_ratio`, `warmup` (`--spark-warmup`, default 20%) its `warmup_ratio` of the schedule's steps, rounded up, and
+sequences under 12,288 tokens stay dense. The dense steps use the engine's usual attention, int8 by default. The node's
+fixed `topk_blocks` mode, its `block` tail granularity, `dense_layers`, the bf16 anchor and "joint-video" scope (reference
+videos in the sparse set) aren't offered; reference videos stay exact.
+
+The reblock matches Spark-H3's own reference. `tools/spark_reblock_ref.py` runs Spark-H3's reblock on the same keys and
+queries as the engine's `spark_reblock_dump` test. Given the engine's features, Spark-H3's PyTorch reference tree
+(`recursive_landmark_tree_v2_reference`) gives the engine's order exactly. This held for every head at 5,760 rows and at
+4,255 rows, where 31 rows fall outside the tree. Spark-H3's production path (`optimized_means`) can differ from its own
+reference by rounding. On some heads 75 to 96% of rows land in the same place, and 84 to 99.6% in the same block. The
+engine's features and Cholesky factor are one bf16 or f32 step from Spark-H3's on a few percent of values. Spark-H3's
+Hilbert samples match exactly. With the patch applied, `--sparse sol` and `sla` still match comfy-kitchen's
+`sol_attn` in `tests/sparse_attn_match_comfy.rs`.
+
+On the CLI, pi-H3 1.5's 4-step DWD adapter at 768x512, seed 7, `--sparse spark` at its defaults: step 1 dense, then
+three sparse steps.
+
+| Clip | Tokens | Attention | Attention per sparse step | Sparse step | Sampling |
+|---|---|---|---|---|---|
+| 124 frames | 14,647 | int8 dense | 1.75 s | 4.75 s | 19.2 s of steps |
+| | | Spark | 1.18 s | 4.13 s | 17.3 s of steps |
+| 362 frames | 42,319 | int8 dense | 14.0 s | 22.6 s | 94.6 s |
+| | | Spark | 6.4 s | 14.7 s | 70.9 s |
+
+At 124 frames, a sparse call took about 23 ms against 35 ms for int8 dense, measured in Nsight. Of that, the reblock is
+7.3 ms (56 heads, 14,208 video rows), the Sol exact kernel 11.3 ms, and the routing, quantization and summaries about
+4 ms. The reblock runs on every layer of every sparse step, as in Spark-H3. Its share falls as clips get longer, because
+it grows with the rows and attention grows with their square.
+
+The Spark clips are 33.1 dB (124 frames) and 32.9 dB (362 frames) luma PSNR from dense. They keep dense's framing and
+composition. Sol³ moved the framing at 362 frames and was 27.6 dB. The water's spray is slightly softer. In the
+362-frame clip a lit window in the keeper's house goes dark. Only frames 20, 60 and 110, and 60 and 300, were looked at.
+Neither shows blocky texture.
+
+The maintainer reports that `--spark` works in SwarmUI, with a modest gain; the numbers above are from the CLI. Untested: plain
+H3 and HyperFlow, reference videos and keyframes with it, and the ablation flags.
 
 ### Context windows
 

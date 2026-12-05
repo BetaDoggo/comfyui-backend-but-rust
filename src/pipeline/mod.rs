@@ -73,9 +73,16 @@ pub struct LoadOptions {
     /// Int8 attention on every block of a checkpoint that marks which blocks take it (Ming-Image), not only on those.
     pub override_attention: bool,
     /// Faster paths whose images aren't byte-identical to the default ones (`--lossy`): Anima's int8 cross-attention
-    /// skips the prompt's zero padding, MOSS Image's int8 blocks take a fast SiTU activation, and WeGen2's attention and
-    /// shared experts are int8.
+    /// skips the prompt's zero padding, MOSS Image's int8 blocks take a fast SiTU activation, WeGen2's attention and
+    /// shared experts are int8, and the Qwen3-VL vision tower's attention runs in bf16 flash attention.
     pub lossy: bool,
+    /// `--prune-refs`: MiniMax H3 drops a reference video's tokens that change by less than this many standard
+    /// deviations of its latent from their last kept copy (0 keeps every token; see [`crate::h3::prune_mask`]).
+    pub prune_refs: f32,
+    /// `--ref-kv-refresh`: MiniMax H3 computes the keyframes' and references' keys and values every this many
+    /// evaluations of a prompt side and reuses them in between (0 or 1 computes them every time; see
+    /// [`crate::h3::Dit::begin_ref_kv`]).
+    pub ref_kv_refresh: usize,
     /// `Some(headroom MB)`: ComfyUI's DynamicVRAM memory management ([`crate::comfy_memory`]), the default, keeping
     /// that much VRAM free (ComfyUI's `--reserve-vram`, 256 MB by default). `slots` is then its cast buffer count, and
     /// `resident_blocks` is refused. `None` is the legacy planner (`--legacy-offload`).
@@ -559,6 +566,8 @@ struct Env {
     fp4_weights: bool,
     override_attn: bool,
     lossy: bool,
+    prune_refs: f32,
+    ref_kv_refresh: usize,
     /// Re-plan DiT block residency from live free VRAM (--legacy-offload, unless --resident-blocks is forced).
     dynamic: bool,
     /// ComfyUI's memory management decides residency as it runs (the default; off with `--legacy-offload`).
@@ -698,6 +707,7 @@ impl SharedTe {
             if self.vision.is_none() {
                 let t0 = Instant::now();
                 self.vision = Some(vision::Vision::load(st::SafeTensors::open(&self.path)?, env.threads, st)?);
+                self.vision.as_mut().unwrap().flash = env.lossy;
                 eprintln!("vision tower ready in {:.1}s", t0.elapsed().as_secs_f64());
             }
             let t0 = Instant::now();
@@ -881,6 +891,8 @@ impl Generator {
             fp4_weights: false,
             override_attn: o.override_attention,
             lossy: o.lossy,
+            prune_refs: o.prune_refs,
+            ref_kv_refresh: o.ref_kv_refresh,
             dynamic: o.resident_blocks.is_none() && o.comfy_memory.is_none(),
             comfy: o.comfy_memory.is_some(),
         };

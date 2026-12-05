@@ -2,6 +2,10 @@
  * SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
+ * Modified by comfy-rust: Spark-H3's patch (github.com/zechengtang/Spark-H3, comfyui/patches/comfy-kitchen-
+ * spark-v0.2.39.patch at 916ee61) applied, then the video may follow `video_start` prefix rows on input and the
+ * summaries read K/V with a row stride.
+ *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -39,6 +43,24 @@ using namespace sol;
 
 constexpr int HD = HEAD_DIM, BLK = BLOCK;
 
+__device__ __forceinline__ int source_token(
+    int t, const void* __restrict__ permutation, int index64, int video_tokens,
+    int bh, int H, int video_start) {
+    int s = t;
+    if (permutation && t < video_tokens) {
+        const int64_t off = (int64_t)bh * video_tokens + t;
+        s = index64 ? (int)((const int64_t*)permutation)[off]
+                    : ((const int32_t*)permutation)[off];
+    }
+    // comfy-rust: the video's rows can follow `video_start` prefix rows, which then come after the video in the
+    // packed order, as sol_exact's output scatter places them
+    if (video_start) {
+        if (s < video_tokens) s += video_start;
+        else if (s < video_tokens + video_start) s -= video_tokens;
+    }
+    return s;
+}
+
 // Scratch: pooled K block means (sums in the producer path), kmean, kcvar.
 struct Scratch { float* kc; float* kmean; float* kcvar; };
 inline Scratch carve_scratch(void* scratch, int B, int H, int NPAD) {
@@ -63,7 +85,9 @@ __global__ void prep_reduce_kv(const E* __restrict__ k,
                                float* __restrict__ vamax, const int32_t* __restrict__ blen,
                                int T, int H, int NTB, int NPAD,
                                int64_t sb, int64_t st, int64_t sh,
-                               int64_t vb, int64_t vt, int64_t vh) {
+                               int64_t vb, int64_t vt, int64_t vh,
+                               const void* __restrict__ permutation,
+                               int index64, int video_tokens, int video_start) {
     const int n = blockIdx.x, bh = blockIdx.y;
     const int batch = bh / H, head = bh % H, d = threadIdx.x;
     const size_t o = ((size_t)bh * NPAD + n) * HD + d;
@@ -76,8 +100,9 @@ __global__ void prep_reduce_kv(const E* __restrict__ k,
     const int t0 = n * BLK, len = block_len_of(blen, n, T);
     float sk = 0.f, sv = 0.f, av = 0.f;
     for (int i = 0; i < len; ++i) {
-        const int64_t voff = batch * vb + (int64_t)(t0 + i) * vt + head * vh + d;
-        const float kk = to_f32(k[batch * sb + (int64_t)(t0 + i) * st + head * sh + d]);
+        const int src_t = source_token(t0 + i, permutation, index64, video_tokens, bh, H, video_start);
+        const int64_t voff = batch * vb + (int64_t)src_t * vt + head * vh + d;
+        const float kk = to_f32(k[batch * sb + (int64_t)src_t * st + head * sh + d]);
         const float vv = to_f32(v[voff]);
         sk += kk; sv += vv; av = fmaxf(av, fabsf(vv));
     }
@@ -122,6 +147,43 @@ __global__ void prep_pooled_quant(const float* __restrict__ kc,
     kciP[((size_t)bh * NPAD + n) * HD + perm_d(d)] = live ? q8(x, 1.f / sc) : (int8_t)0;
 }
 
+// Adapt existing pooled carriers for per-query consumption in sol_exact.
+// K is already centered/INT8-quantized; retain its scale and only change layout.
+// V was stored as a BF16 block sum. A mean plus log2(length) score bias gives
+// the same block multiplicity in numerator and denominator (including tails).
+__global__ void prep_query_tail_tokens(
+    const int8_t* kci, const float* kcs, const __nv_bfloat16* vc,
+    const float* vsc, const int32_t* blen,
+    int8_t* outk, float2* outsb, int8_t* outv,
+    const float* pooled_k, const float* exact_kmean,
+    int T, int NTB, int NPAD) {
+    __shared__ float reduction[HD];
+    const int kb = blockIdx.x, bh = blockIdx.y, d = threadIdx.x;
+    const bool live = kb < NTB;
+    const int len = live ? block_len_of(blen, kb, T) : 1;
+    const int physical = (kb / BLK) * BLK + perm_key_inv(kb % BLK);
+    float ks = live ? kcs[(int64_t)bh * NPAD + kb] : 0.f;
+    if (exact_kmean) {
+        // Chunked exact K used the supplied (possibly stale) centering vector.
+        // The route may use current centroids, but the tail must share exact's
+        // centering so their combined softmax is mathematically consistent.
+        const float x = live ? pooled_k[((int64_t)bh * NPAD + kb) * HD + d]
+                               - exact_kmean[(int64_t)bh * HD + d] : 0.f;
+        ks = fmaxf(block_max128(fabsf(x), reduction) / 127.f, 1e-12f);
+        outk[((int64_t)bh * NPAD + physical) * HD + perm_d(d)] = live ? q8(x, 1.f / ks) : 0;
+    } else {
+        outk[((int64_t)bh * NPAD + physical) * HD + d] =
+            live ? kci[((int64_t)bh * NPAD + kb) * HD + d] : 0;
+    }
+    const int vp = (kb / BLK) * BLK + perm_d(kb % BLK);
+    outv[((int64_t)bh * HD + d) * NPAD + vp] = live
+        ? q8(__bfloat162float(vc[((int64_t)bh * HD + d) * NPAD + kb]) / len,
+             1.f / vsc[(int64_t)bh * HD + d]) : 0;
+    if (d == 0) outsb[(int64_t)bh * NPAD + physical] =
+        make_float2(live ? ks : 0.f,
+                    live ? log2f((float)len) : NEG);
+}
+
 // ---- pass 4: quantize Q, centroid, routing threshold from one staged tile ----
 template <typename E>
 __global__ void prep_q(const E* __restrict__ q, const float* __restrict__ kcvar,
@@ -131,14 +193,25 @@ __global__ void prep_q(const E* __restrict__ q, const float* __restrict__ kcvar,
                        float* __restrict__ qmean,   // [B*H, NPAD, HD] f32 block means
                        const int32_t* __restrict__ blen,
                        int T, int H, int NQ, int NPAD, float tau, float log2s,
-                       int64_t sb, int64_t st, int64_t sh) {
+                       int64_t sb, int64_t st, int64_t sh,
+                       const void* __restrict__ permutation,
+                       int index64, int video_tokens, int video_start) {
     __shared__ __align__(16) E sQ[BLK * LD_TILE];
     __shared__ __align__(16) float sred[HD];
     const int qb = blockIdx.x, bh = blockIdx.y;
     const int batch = bh / H, head = bh % H;
     const int t0 = qb * BLK, len = block_len_of(blen, qb, T), nrows = min(BLK, T - t0);
 
-    stage_tile64(sQ, q + batch * sb + (int64_t)t0 * st + head * sh, st, len);
+    for (int idx = threadIdx.x; idx < BLK * (HD / 8); idx += HD) {
+        const int t = idx / (HD / 8), c8 = (idx % (HD / 8)) * 8;
+        uint4 val = make_uint4(0u, 0u, 0u, 0u);
+        if (t < len) {
+            const int src_t = source_token(t0 + t, permutation, index64, video_tokens, bh, H, video_start);
+            val = *reinterpret_cast<const uint4*>(
+                q + batch * sb + (int64_t)src_t * st + head * sh + c8);
+        }
+        *reinterpret_cast<uint4*>(sQ + t * LD_TILE + c8) = val;
+    }
     __syncthreads();
     const size_t tok0 = (size_t)batch * T + t0;
     quant_q_rows(sQ, len, nrows, qiP + (tok0 * H + head) * HD, qs + tok0 * H + head, H);
@@ -158,13 +231,24 @@ __global__ void prep_k(const E* __restrict__ k, const float* __restrict__ kmean,
                        const float* __restrict__ kbias,   // [B, T] log2 units, or null
                        const int32_t* __restrict__ blen,
                        int T, int Tp, int H,
-                       int64_t sb, int64_t st, int64_t sh) {
+                       int64_t sb, int64_t st, int64_t sh,
+                       const void* __restrict__ permutation,
+                       int index64, int video_tokens, int video_start) {
     __shared__ __align__(16) E sK[BLK * LD_TILE];
     const int n = blockIdx.x, bh = blockIdx.y;
     const int batch = bh / H, head = bh % H;
     const int t0 = n * BLK, len = block_len_of(blen, n, T);
 
-    stage_tile64(sK, k + batch * sb + (int64_t)t0 * st + head * sh, st, len);
+    for (int idx = threadIdx.x; idx < BLK * (HD / 8); idx += HD) {
+        const int t = idx / (HD / 8), c8 = (idx % (HD / 8)) * 8;
+        uint4 val = make_uint4(0u, 0u, 0u, 0u);
+        if (t < len) {
+            const int src_t = source_token(t0 + t, permutation, index64, video_tokens, bh, H, video_start);
+            val = *reinterpret_cast<const uint4*>(
+                k + batch * sb + (int64_t)src_t * st + head * sh + c8);
+        }
+        *reinterpret_cast<uint4*>(sK + t * LD_TILE + c8) = val;
+    }
     __syncthreads();
     const size_t dst0 = (size_t)bh * Tp + n * BLK;
     quant_k_rows(sK, len, kmean + (size_t)bh * HD,
@@ -239,7 +323,9 @@ static void preprocess_launch(
     int64_t qs_b, int64_t qs_t, int64_t qs_h,
     int64_t ks_b, int64_t ks_t, int64_t ks_h,
     int64_t vs_b, int64_t vs_t, int64_t vs_h,
-    float tau, float scale_log2, cudaStream_t stream)
+    float tau, float scale_log2,
+    const void* query_permutation, const void* key_permutation,
+    int permutation_index64, int video_tokens, int video_start, cudaStream_t stream)
 {
     const Scratch s = carve_scratch(scratch, B, H, NPAD);
 
@@ -247,7 +333,8 @@ static void preprocess_launch(
     cudaMemsetAsync(vsc, 0, (size_t)B * H * HD * sizeof(float), stream);
     prep_reduce_kv<E><<<dim3(NPAD, B * H), HD, 0, stream>>>(
         (const E*)k, (const E*)v, s.kc, (__nv_bfloat16*)vcT,
-        (float*)vsc, (const int32_t*)blen, T, H, NTB, NPAD, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h);
+        (float*)vsc, (const int32_t*)blen, T, H, NTB, NPAD, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h,
+        key_permutation, permutation_index64, video_tokens, video_start);
     prep_pooled_stats<<<B * H, HD, 0, stream>>>(
         s.kc, s.kmean, (const float*)vsc, (float*)vsc, s.kcvar, NTB, NPAD);
     prep_pooled_quant<<<dim3(NPAD, B * H), HD, 0, stream>>>(
@@ -255,10 +342,12 @@ static void preprocess_launch(
     prep_q<E><<<dim3(NQ, B * H), HD, 0, stream>>>(
         (const E*)q, s.kcvar, (int8_t*)qiP, (float*)qs, (float*)threshold,
         (int8_t*)cen8, (float*)cens, (float*)qmean, (const int32_t*)blen,
-        T, H, NQ, NPAD, tau, scale_log2, qs_b, qs_t, qs_h);
+        T, H, NQ, NPAD, tau, scale_log2, qs_b, qs_t, qs_h,
+        query_permutation, permutation_index64, video_tokens, video_start);
     prep_k<E><<<dim3(NTB, B * H), HD, 0, stream>>>(
         (const E*)k, s.kmean, (int8_t*)kiP, (float2*)ksb,
-        (const float*)key_bias, (const int32_t*)blen, T, Tp, H, ks_b, ks_t, ks_h);
+        (const float*)key_bias, (const int32_t*)blen, T, Tp, H, ks_b, ks_t, ks_h,
+        key_permutation, permutation_index64, video_tokens, video_start);
 }
 
 void launch_sol_preprocess(
@@ -270,14 +359,30 @@ void launch_sol_preprocess(
     int64_t qs_b, int64_t qs_t, int64_t qs_h,
     int64_t ks_b, int64_t ks_t, int64_t ks_h,
     int64_t vs_b, int64_t vs_t, int64_t vs_h,
-    float tau, float scale_log2, int elem, cudaStream_t stream)
+    float tau, float scale_log2, int elem,
+    const void* query_permutation, const void* key_permutation,
+    int permutation_index64, int video_tokens, int video_start, cudaStream_t stream)
 {
     auto fn = elem == sol::SOL_FP16 ? preprocess_launch<__half> : preprocess_launch<__nv_bfloat16>;
     fn(q, k, v, qiP, qs, kiP, ksb, kciP, kcs, vcT, threshold, cen8, cens, vsc, qmean,
        scratch, key_bias, blen, B, T, Tp, H, NTB, NPAD, NQ,
-       qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h, tau, scale_log2, stream);
+       qs_b, qs_t, qs_h, ks_b, ks_t, ks_h, vs_b, vs_t, vs_h, tau, scale_log2,
+       query_permutation, key_permutation, permutation_index64, video_tokens, video_start, stream);
 }
 
 size_t sol_preprocess_scratch_bytes(int B, int H, int NPAD) {
     return ((size_t)B * H * NPAD * HEAD_DIM + (size_t)2 * B * H * HEAD_DIM) * sizeof(float);
+}
+
+void launch_sol_pooled_tokens(const void* kci, const void* kcs, const void* vc,
+                              const void* vsc, const void* blen,
+                              void* outk, void* outsb, void* outv,
+                              const void* pooled_k, const void* exact_kmean,
+                              int B, int T, int H, int NTB, int NPAD,
+                              cudaStream_t stream) {
+    prep_query_tail_tokens<<<dim3(NPAD, B * H), HEAD_DIM, 0, stream>>>(
+        (const int8_t*)kci, (const float*)kcs, (const __nv_bfloat16*)vc,
+        (const float*)vsc, (const int32_t*)blen,
+        (int8_t*)outk, (float2*)outsb, (int8_t*)outv,
+        (const float*)pooled_k, (const float*)exact_kmean, T, NTB, NPAD);
 }

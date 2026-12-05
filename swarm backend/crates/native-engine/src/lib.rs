@@ -64,8 +64,15 @@ pub struct NativeOptions {
     pub override_attention: bool,
     /// Faster paths whose images aren't byte-identical to the default ones (`--lossy`, see `LoadOptions::lossy`).
     pub lossy: bool,
+    /// `--prune-refs`: MiniMax H3 drops a reference video's tokens that barely change (`LoadOptions::prune_refs`; 0 off).
+    pub prune_refs: f32,
+    /// `--ref-kv-refresh`: MiniMax H3 reuses the keyframes' and references' keys and values between refreshes every this
+    /// many evaluations (`LoadOptions::ref_kv_refresh`; 0 or 1 off).
+    pub ref_kv_refresh: usize,
     /// Sol³ sparse attention on every MiniMax H3 generation (`--sol3`).
     pub sol3: Option<Sol3Options>,
+    /// Spark-H3 sparse attention on every MiniMax H3 generation (`--spark`), when `sol3` isn't set.
+    pub spark: Option<SparkOptions>,
     /// `--fp4-yolo`: Anima's bf16 blocks load with NVFP4 projections, and its attention is FP4 unless a generation picks
     /// a backend.
     pub fp4_yolo: bool,
@@ -95,9 +102,36 @@ impl Sol3Options {
     }
 }
 
+/// Spark-H3's `MiniMax H3 Spark Attention` node inputs, applied to every MiniMax H3 model: `keep` is its topk_ratio,
+/// `warmup` its warmup_ratio; `reblock` and `reweight` off are its ablation modes.
+#[derive(Clone, Copy, Debug)]
+pub struct SparkOptions {
+    pub keep: f64,
+    pub warmup: f64,
+    pub min_tokens: usize,
+    pub reblock: bool,
+    pub reweight: bool,
+}
+
+impl SparkOptions {
+    fn sparse(&self) -> h3::SparseAttn {
+        h3::SparseAttn {
+            method: h3::SparseMethod::Spark { keep: self.keep, warmup: self.warmup, reblock: self.reblock, reweight: self.reweight },
+            // set from the schedule by `SparseAttn::for_schedule`
+            sigma_start: f32::INFINITY,
+            sigma_end: f32::NEG_INFINITY,
+            min_tokens: self.min_tokens,
+            dense_blocks: Vec::new(),
+            sinks: h3::SparseSinks::ExactKvAndRows,
+            extra_tokens: 0,
+            verbose: true,
+        }
+    }
+}
+
 impl Default for NativeOptions {
     fn default() -> Self {
-        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, lossy: false, sol3: None, fp4_yolo: false }
+        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, lossy: false, prune_refs: 0.0, ref_kv_refresh: 0, sol3: None, spark: None, fp4_yolo: false }
     }
 }
 
@@ -105,8 +139,8 @@ pub struct NativeEngine {
     gen: Mutex<Generator>,
     live_previews: bool,
     threads: usize,
-    /// `--sol3`: the sparse attention every MiniMax H3 generation runs.
-    sol3: Option<h3::SparseAttn>,
+    /// `--sol3` or `--spark`: the sparse attention every MiniMax H3 generation runs, and its name for messages.
+    always_sparse: Option<(h3::SparseAttn, &'static str)>,
     /// The last RTX Video Super Resolution effect, kept while its mode and sizes repeat: loading takes most of a second.
     vsr: Mutex<Option<nvvfx::SuperRes>>,
     /// MOSS Image and Anima bf16 files are quantized to int8 as they load (off with the server's `--no-quant`).
@@ -161,6 +195,8 @@ impl NativeEngine {
             int8_weights: o.int8_weights,
             override_attention: o.override_attention,
             lossy: o.lossy,
+            prune_refs: o.prune_refs,
+            ref_kv_refresh: o.ref_kv_refresh,
             comfy_memory: o.comfy_memory,
         };
         let mut gen = Generator::new(&load)?;
@@ -169,7 +205,7 @@ impl NativeEngine {
             gen: Mutex::new(gen),
             live_previews: o.live_previews,
             threads: o.threads,
-            sol3: o.sol3.map(|s| s.sparse()),
+            always_sparse: o.sol3.map(|s| (s.sparse(), "Sol³ (--sol3)")).or(o.spark.map(|s| (s.sparse(), "Spark (--spark)"))),
             vsr: Mutex::new(None),
             int8_weights: o.int8_weights,
             fp4_yolo: o.fp4_yolo,
@@ -431,13 +467,13 @@ impl Engine for NativeEngine {
         let family = check_dit(file)?;
         check_sample(req)?;
         let mut settings = model_settings(&req.model, family)?;
-        if let (Family::H3, Some(sol3)) = (family, &self.sol3) {
+        if let (Family::H3, Some((sparse, name))) = (family, &self.always_sparse) {
             if settings.sparse.is_some() {
-                return Err(unsupported(
-                    "a sparse attention node while this backend runs Sol³ on every MiniMax H3 generation (--sol3); turn off Use Sparse Attention",
-                ));
+                return Err(unsupported(format!(
+                    "a sparse attention node while this backend runs {name} on every MiniMax H3 generation; turn off Use Sparse Attention"
+                )));
             }
-            settings.sparse = Some(sol3.clone());
+            settings.sparse = Some(sparse.clone());
         }
         if req.scheduler == "hyperflow" && h3::hyperflow_config(&file.path).is_none() {
             return Err(unsupported("the hyperflow scheduler on a model other than HyperFlow H3 Flash"));

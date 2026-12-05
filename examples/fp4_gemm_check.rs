@@ -201,8 +201,10 @@ fn main() {
         let resid_err = compare(&gotr, &want_r);
         let tr = time(&resid);
         let tops = |us: f64| 2.0 * m as f64 * n as f64 * k as f64 / us / 1e6;
-        println!("{name} {m}x{n}x{k}: kernel vs exact FP4 product {:.5} | vs bf16: int8 {:.4}, fp4 {:.4}", kernel_err,
-            compare(&got8, &want), compare(&got4, &want));
+        // a hash of the plain and residual outputs, to check a kernel change is bit-identical
+        let hash = |v: &[f32]| v.iter().fold(0xcbf29ce484222325u64, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3));
+        println!("{name} {m}x{n}x{k}: kernel vs exact FP4 product {:.5} | vs bf16: int8 {:.4}, fp4 {:.4} | outputs {:016x} {:016x}", kernel_err,
+            compare(&got8, &want), compare(&got4, &want), hash(&got4), hash(&gotr));
         println!("    int8 {t8:.0} us ({g8:.0} GEMM, {:.0} TOPS) | fp4 {t4:.0} us ({g4:.0} GEMM, {:.0} TOPS) | fp4 residual GEMM {tr:.0} us, {:.1e} from plain + gate * y",
             tops(g8), tops(g4), resid_err);
     }

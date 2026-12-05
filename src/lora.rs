@@ -744,9 +744,73 @@ pub fn matched_modules(arch: Arch, model: &SafeTensors, prefix: &str, lora: &Pat
     Ok(module_names(&file).into_iter().filter(|x| map.get(*x).is_some_and(|t| tensors.contains_key(&t.tensor))).count())
 }
 
+/// A LoRA pair run beside a weight rather than baked into it, as tela's `:branch` runs it: `scale * up . down` added to
+/// rows `rows` of `tensor` (all of them when `None`). `up` is `[rows, rank]` and `down` `[rank, cols]`, float32.
+pub struct BranchPair {
+    pub tensor: String,
+    pub rows: Option<(usize, usize)>,
+    pub rank: usize,
+    pub up: Vec<f32>,
+    pub down: Vec<f32>,
+    pub scale: f32,
+}
+
+/// A LakonLab adapter's int8 ConvRot weight that replaces `tensor`: `weight` and its row scales `scale` in `file`.
+pub struct Replacement {
+    pub tensor: String,
+    pub file: PathBuf,
+    pub weight: String,
+    pub scale: String,
+}
+
+/// `loras`' patches on the tensors `branch` picks, as pairs to run beside them, and a LakonLab adapter's replacements of
+/// them. Only plain LoRA pairs run beside: any other adapter on such a tensor is refused.
+pub fn branch_pairs(arch: Arch, st: &SafeTensors, prefix: &str, loras: &[Lora], branch: &dyn Fn(&str) -> bool) -> Result<(Vec<BranchPair>, Vec<Replacement>)> {
+    let (tensors, map) = model_keys(arch, st, prefix);
+    let (mut out, mut replaced) = (Vec::new(), Vec::new());
+    for (i, l) in loras.iter().enumerate() {
+        let f = SafeTensors::open(&l.path)?;
+        let name = file_label(&l.path);
+        let (patches, _) = load_patches(&f, i, &name, l.strength, arch, &map, &tensors).with_context(|| format!("reading {name}"))?;
+        for (tensor, p) in patches.into_iter().filter(|(t, _)| branch(t)) {
+            if let Op::SetQuant(weight, scale) = &p.op {
+                if p.rows.is_some() {
+                    return Err(Unsupported(format!("{name}: a replacement of part of {tensor}")).into());
+                }
+                replaced.push(Replacement { tensor, file: l.path.clone(), weight: weight.clone(), scale: scale.clone() });
+                continue;
+            }
+            let Op::Lora { up, down, mid: None, alpha, dora: None } = &p.op else {
+                let what = match &p.op {
+                    Op::Lora { mid: Some(_), .. } => "a LoCon mid weight",
+                    Op::Lora { .. } => "DoRA",
+                    Op::Loha { .. } => "LoHa",
+                    Op::Lokr { .. } => "LoKr",
+                    Op::Glora { .. } => "GLoRA",
+                    Op::Oft { .. } | Op::Boft { .. } => "OFT",
+                    _ => "a whole-weight patch",
+                };
+                return Err(Unsupported(format!("{name}: {what} on {tensor}; beside NVFP4 weights only plain LoRA pairs run")).into());
+            };
+            let (u, d) = (tensor_of(&f, up, DT_F32)?.flat(), tensor_of(&f, down, DT_F32)?.flat());
+            let rank = d.rows();
+            let scale = p.strength * alpha.map_or(1.0, |a| a / rank as f32);
+            out.push(BranchPair { tensor, rows: p.rows, rank, up: u.data, down: d.data, scale });
+        }
+    }
+    Ok((out, replaced))
+}
+
 /// Make the model's weights hold `loras`, in order. Only tensors whose patches changed are touched.
 /// Returns true if any weight changed, so whatever was derived from the weights must be dropped.
-pub fn apply(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<Store>, state: &mut State, loras: &[Lora], s0: &Stream) -> Result<bool> {
+pub fn apply(arch: Arch, st: &SafeTensors, prefix: &str, stores: Vec<Store>, state: &mut State, loras: &[Lora], s0: &Stream) -> Result<bool> {
+    apply_except(arch, st, prefix, stores, state, loras, &|_| false, s0)
+}
+
+/// [`apply`], leaving the tensors `skip` picks as the file holds them: their patches run some other way.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_except(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<Store>, state: &mut State, loras: &[Lora], skip: &dyn Fn(&str) -> bool,
+    s0: &Stream) -> Result<bool> {
     if state.stack == loras {
         return Ok(false);
     }
@@ -761,7 +825,7 @@ pub fn apply(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<Store>,
         if ignored > 0 && !matches!(arch, Arch::TextEncoder { .. }) {
             eprintln!("[lora] {name}: {ignored} modules not loaded (no such key in this model)");
         }
-        for (t, p) in patches {
+        for (t, p) in patches.into_iter().filter(|(t, _)| !skip(t)) {
             want.entry(t).or_default().push(p);
         }
     }

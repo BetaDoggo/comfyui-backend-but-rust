@@ -12,10 +12,10 @@
 extern "C" int sol_attn_plan(int batch, int seq_len, int num_heads, int n_tok, int64_t* out, int cap);
 extern "C" void launch_sol_attn(const void* q, const void* k, const void* v, void* out, void* workspace, int batch, int seq_len,
                                 int num_heads, int head_dim, int elem, float tau, float scale, const void* key_bias,
-                                const void* ext_threshold, const void* blen, int tail, int sink_start, int sink_end,
-                                int sink_q_start, int sink_q_end, int64_t qs_b, int64_t qs_t, int64_t qs_h, int64_t ks_b,
-                                int64_t ks_t, int64_t ks_h, int64_t vs_b, int64_t vs_t, int64_t vs_h, int n_tok,
-                                cudaStream_t stream);
+                                const void* ext_threshold, const void* blen, int topk_count, int tail, int sink_start,
+                                int sink_end, int sink_q_start, int sink_q_end, int64_t qs_b, int64_t qs_t, int64_t qs_h,
+                                int64_t ks_b, int64_t ks_t, int64_t ks_h, int64_t vs_b, int64_t vs_t, int64_t vs_h, int n_tok,
+                                cudaStream_t stream, void* query_tail_workspace);
 
 namespace {
 
@@ -190,8 +190,9 @@ GPU_API int gpu_sol_attn(const void* q, const void* k, const void* v, void* out,
                          int n_tok, void* stream) {
     if (!valid_shape(t, h, n_tok) || rs % 8 || hs % 8 || (uintptr_t)q % 16 || (uintptr_t)k % 16 || (uintptr_t)v % 16) return -1;
     try {
-        launch_sol_attn(q, k, v, out, ws, 1, t, h, HD, 0, tau, scale, nullptr, threshold, nullptr, 1, s0, s1, q0, q1,
-                        rs * t, rs, hs, rs * t, rs, hs, rs * t, rs, hs, n_tok, (cudaStream_t)stream);
+        // topk_count -1: the threshold routes, as before Spark-H3's patch
+        launch_sol_attn(q, k, v, out, ws, 1, t, h, HD, 0, tau, scale, nullptr, threshold, nullptr, -1, 1, s0, s1, q0, q1,
+                        rs * t, rs, hs, rs * t, rs, hs, rs * t, rs, hs, n_tok, (cudaStream_t)stream, nullptr);
     } catch (const std::exception&) {
         return -2;
     }

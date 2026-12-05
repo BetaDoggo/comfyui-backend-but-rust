@@ -61,6 +61,14 @@ extern "C" {
     pub fn gpu_sol3_route_offsets(t: i32, h: i32, hc: i32, int8: i32, out: *mut i64) -> i32;
     pub fn gpu_sol3_attn(q: P, k: P, v: P, out: PM, ws: PM, t: i32, h: i32, hc: i32, rs: i64, hs: i64, ors: i64, prefix: i32,
         int8: i32, s: PM) -> i32;
+    // Spark-H3 sparse attention (csrc/spark_attn.cu over the vendored Sol-Attn kernels with Spark-H3's patch)
+    pub fn gpu_spark_aux_bytes(t: i32, h: i32) -> i64;
+    pub fn gpu_spark_reblock_bytes(video: i32, hc: i32) -> i64;
+    /// `level_at` is host memory, `n_levels + 1` entries; `samples` and `levels` are device memory.
+    pub fn gpu_spark_reblock(q: P, k: P, rs: i64, hs: i64, video_start: i32, video: i32, h0: i32, hc: i32, samples: *const i32,
+        n: i32, levels: *const i32, level_at: *const i32, n_levels: i32, eps: f32, scratch: PM, perm: *mut i32, s: PM) -> i32;
+    pub fn gpu_spark_attn(q: P, k: P, v: P, out: PM, ws: PM, aux: PM, t: i32, h: i32, rs: i64, hs: i64, video_start: i32,
+        video: i32, topk: i32, perm: *const i32, reweight: i32, s: PM) -> i32;
 
     /// 1 when this build (CUDA_ARCH 120 or 121) and GPU run `gpu_fp4_attn`.
     pub fn gpu_fp4_attn_supported() -> i32;
@@ -74,6 +82,9 @@ extern "C" {
     /// its block scales sf [k/128][sf_rows][8], scales [m]. `gpu_fp4_gemm` reads m rounded up to 128 rows of sf.
     pub fn gpu_quant_rows_fp4(dtype: i32, prologue: i32, x: P, x_stride: i64, norm_w: P, eps: f32, mod_scale: P,
         mod_shift: P, q: PM, sf: PM, scales: PM, m: i32, k: i32, sf_rows: i32, rotate: i32, s: PM) -> i32;
+    /// `gpu_quant_rows_fp4` of plain bf16 rows each divided by `smooth` (bf16 [k]) column by column, unrotated: the
+    /// activations of an SVDQuant NVFP4 linear.
+    pub fn gpu_quant_rows_fp4_smooth(x: P, x_stride: i64, smooth: P, q: PM, sf: PM, scales: PM, m: i32, k: i32, sf_rows: i32, s: PM) -> i32;
     pub fn gpu_fp4_attn_workspace(b: i32, h: i32, hk: i32, lq: i32, lk: i32) -> i64;
     /// `gpu_int8_attn` in NVFP4 (q, k, P and v), on sm_120a's FP4 tensor cores: a test option. bf16, head dim 128, rows
     /// and heads on 16 bytes.
@@ -136,6 +147,11 @@ extern "C" {
     pub fn gpu_steer_axpy(x: PM, xs: i64, a: P, b: P, ys: i64, rows: i32, cols: i32, alpha: f32, s: PM) -> i32;
     pub fn gpu_f32_to_bf16(inp: P, out: PM, n: i64, s: PM) -> i32;
     pub fn gpu_bf16_to_f32(inp: P, out: PM, n: i64, s: PM) -> i32;
+    /// f32 rows of stride `rs` holding h heads of d -> bf16 [n, h, dp], zero past d (flash attention at a head size it
+    /// has no kernel for)
+    pub fn gpu_pad_heads_bf16(inp: P, rs: i64, out: PM, n: i64, h: i32, d: i32, dp: i32, s: PM) -> i32;
+    /// The inverse of `gpu_pad_heads_bf16`: bf16 [n, h, dp] -> the first d of each head as f32 rows of stride `rs`
+    pub fn gpu_unpad_heads_bf16(inp: P, out: PM, rs: i64, n: i64, h: i32, d: i32, dp: i32, s: PM) -> i32;
     pub fn gpu_randn_threads() -> i32;
     pub fn gpu_lincomb(out: PM, n: i64, nx: i32, x: *const P, c: *const f32, s: PM) -> i32;
     pub fn gpu_unpatch_denoised(tok: P, tok_stride: i64, lat: P, den: PM, c: i32, h: i32, w: i32, p: i32, sigma: f32,

@@ -349,6 +349,15 @@ pub unsafe fn memcpy_2d_d2h(dst: *mut u8, dpitch: usize, src: *const c_void, spi
     ck!(cudaMemcpy2DAsync(dst as *mut c_void, dpitch, src, spitch, width, height, D2H, s.0))
 }
 
+/// Rows of page-locked host memory to device memory, issued on `s`.
+///
+/// # Safety
+/// `src` must point to `height` rows of `spitch` readable bytes that stay alive and unchanged until `s` has run the copy.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub unsafe fn memcpy_2d_h2d(dst: *mut c_void, dpitch: usize, src: *const u8, spitch: usize, width: usize, height: usize, s: &Stream) -> Result<()> {
+    ck!(cudaMemcpy2DAsync(dst, dpitch, src as *const c_void, spitch, width, height, H2D, s.0))
+}
+
 /// Page-locked host memory (DMA source for weight streaming).
 pub struct PinnedBuf {
     ptr: *mut u8,

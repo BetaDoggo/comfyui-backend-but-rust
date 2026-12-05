@@ -635,7 +635,7 @@ __global__ void __launch_bounds__(256) quant_kv_kernel(const bf16* k, const bf16
 // ---------------------------------------------------------------------------------------------
 // K tiles are double-buffered and V single-buffered, so two CTAs fit an SM: each step waits for its K tile, takes
 // the scores and P while V lands, then multiplies by V and starts the next V load.
-constexpr int ATTN_SMEM = 3 * BLK * D * 2 + 2 * BLK * 4 + 4 * 4 + 2 * BLK;
+constexpr int ATTN_SMEM = 3 * BLK * D * 2 + 3 * BLK * 4 + 4 * 4;
 
 // INT8: the exact rows run as int8 Q.K^T and u8 P . int8 V (Sage's scheme, through comfy-kitchen's Sol-Attn tile
 // code), from k8/ks/v8 and the V scales. K is centred there, so the representatives' scores take the same per-row
@@ -649,9 +649,9 @@ __global__ void __launch_bounds__(128, 2) attn_kernel(const bf16* q, const bf16*
     extern __shared__ __align__(16) unsigned char raw[];
     bf16* sk = reinterpret_cast<bf16*>(raw);               // [2][64][128]
     bf16* sv = sk + 2 * BLK * D;                           // [64][128]
-    int* sids = reinterpret_cast<int*>(sv + BLK * D);      // [2][64]
-    int* sn = sids + 2 * BLK;                              // [2] (+2 pad)
-    int8_t* sft = reinterpret_cast<int8_t*>(sn + 4);       // [2][64]: a representative tile's flags
+    int* sids = reinterpret_cast<int*>(sv + BLK * D);      // [3][64]: the int8 branch builds two chunks ahead
+    int* sn = sids + 3 * BLK;                              // [3] (+1 pad)
+    float* sbias = reinterpret_cast<float*>(sids);         // [2][64]: a representative tile's log2(rows), before the exact rows
     const int qi = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
     if ((qi + 1) * BLK <= prefix) return;
     const int warp = tid >> 5, lane = tid & 31, qd = lane & 3;
@@ -726,7 +726,11 @@ __global__ void __launch_bounds__(128, 2) attn_kernel(const bf16* q, const bf16*
             const int row = i / (D / 8), c = i % (D / 8), j = t * BLK + row;
             cp16(sk + buf * BLK * D + swz(row, c), kch + (int64_t)(j < N ? j : 0) * D + c * 8, j < N);
         }
-        if (tid < BLK) sft[buf * BLK + tid] = t * BLK + tid < N ? frow[t * BLK + tid] : (int8_t)-1;
+        if (tid < BLK) {
+            const int j = t * BLK + tid, f = j < N ? frow[j] : -1;
+            const int rem = f != -1 ? min(BLK, T - j * BLK) - max(f, 0) : 0;
+            sbias[buf * BLK + tid] = rem > 0 ? log2f((float)rem) : -INFINITY;
+        }
     };
     auto rep_v = [&](int t) {
         for (int i = tid; i < BLK * (D / 8); i += blockDim.x) {
@@ -745,15 +749,13 @@ __global__ void __launch_bounds__(128, 2) attn_kernel(const bf16* q, const bf16*
         cp_wait<2>();
         __syncthreads();
         tile_qk(sk + (t & 1) * BLK * D, qa, lane, s);
-        const int8_t* ft = sft + (t & 1) * BLK;
+        const float* bt = sbias + (t & 1) * BLK;
 #pragma unroll
         for (int nt = 0; nt < BLK / 8; ++nt)
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                const int col = nt * 8 + qd * 2 + (e & 1), j = t * BLK + col;
-                const int f = ft[col];
-                const int rem = j < N && f != -1 ? min(BLK, T - j * BLK) - max(f, 0) : 0;
-                s[nt][e] = rem > 0 ? s[nt][e] * scale_log2 - (INT8 ? qkm[e >> 1] : 0.f) + log2f((float)rem) : -INFINITY;
+                // -inf for a column with no rows left, as the scores are finite
+                s[nt][e] = s[nt][e] * scale_log2 - (INT8 ? qkm[e >> 1] : 0.f) + bt[nt * 8 + qd * 2 + (e & 1)];
             }
         softmax_p(s, m, l, acc, pa);
         cp_wait<1>();
@@ -807,6 +809,10 @@ __global__ void __launch_bounds__(128, 2) attn_kernel(const bf16* q, const bf16*
     const int* orow = off + ((int64_t)h * N + qi) * N;
     const int total = tot[(int64_t)h * N + qi];
     int chunk = 0;
+    // the row's offsets, flags and token bits: global, or the int8 branch's smem copies
+    const int* bo = orow;
+    const int8_t* bfl = frow;
+    const uint64_t* bbits = brow;
     auto build = [&](int buf) {
         const int base = chunk++ * BLK, n = max(0, min(BLK, total - base));
         const int r = warp * 16 + lane;
@@ -815,11 +821,11 @@ __global__ void __launch_bounds__(128, 2) attn_kernel(const bf16* q, const bf16*
             int lo = 0, hi = N - 1;
             while (lo < hi) {
                 const int mid = (lo + hi + 1) >> 1;
-                if (orow[mid] <= p) lo = mid;
+                if (bo[mid] <= p) lo = mid;
                 else hi = mid - 1;
             }
-            const int rank = p - orow[lo];
-            sids[buf * BLK + r] = lo * BLK + (frow[lo] == -1 ? rank : select64(brow[lo], rank));
+            const int rank = p - bo[lo];
+            sids[buf * BLK + r] = lo * BLK + (bfl[lo] == -1 ? rank : select64(bbits[lo], rank));
         }
         if (tid == 0) sn[buf] = n;
     };
@@ -843,6 +849,25 @@ __global__ void __launch_bounds__(128, 2) attn_kernel(const bf16* q, const bf16*
         // the representatives' state in the int8 branch's units: P scaled by 255, o by 1 / (V scale), l the whole row's
         const int g = lane >> 2;
         const unsigned* vah = vamax + h * D;
+        // past the tiles below (K, gathered V, V^T, k scales): the V scales, then the row's token bits, offsets and
+        // flags when they fit before sids
+        constexpr int EX8 = 2 * BLK * D + BLK * D + D * BLK + 2 * BLK * 8;
+        float* svs = reinterpret_cast<float*>(raw + EX8);
+        uint64_t* tb = reinterpret_cast<uint64_t*>(svs + D);
+        int* to = reinterpret_cast<int*>(tb + N);
+        int8_t* tf = reinterpret_cast<int8_t*>(to + N);
+        if (tid < D) svs[tid] = v_scale(vah, tid);
+        if (EX8 + D * 4 + 13 * N <= 3 * BLK * D * 2) {
+            for (int j = tid; j < N; j += blockDim.x) {
+                tb[j] = brow[j];
+                to[j] = orow[j];
+                tf[j] = frow[j];
+            }
+            bo = to;
+            bfl = tf;
+            bbits = tb;
+        }
+        __syncthreads();
         float lrow[2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -855,7 +880,7 @@ __global__ void __launch_bounds__(128, 2) attn_kernel(const bf16* q, const bf16*
 #pragma unroll
         for (int dn = 0; dn < D / 8; ++dn)
 #pragma unroll
-            for (int e = 0; e < 4; ++e) acc[dn][e] *= 255.f / v_scale(vah, dn * 8 + qd * 2 + (e & 1));
+            for (int e = 0; e < 4; ++e) acc[dn][e] *= 255.f / svs[dn * 8 + qd * 2 + (e & 1)];
 
         int8_t* sk8 = reinterpret_cast<int8_t*>(raw);     // [2][64][128], rows in sol::perm_key order
         int8_t* svr = sk8 + 2 * BLK * D;                    // [64][128] gathered V rows, 16-byte chunks XOR (row / 4)
@@ -864,24 +889,27 @@ __global__ void __launch_bounds__(128, 2) attn_kernel(const bf16* q, const bf16*
         const int8_t* k8h = k8 + (int64_t)h * T * D;
         const int8_t* v8h = v8 + (int64_t)h * T * D;
         const float* ksh = ks + (int64_t)h * T;
-        auto ex_k8 = [&](int buf) {
-            const int n = sn[buf];
+        // chunk c's rows: its ids in slot c % 3, its K tile and scales in slot c % 2
+        auto ex_k8 = [&](int c) {
+            const int* ids = sids + (c % 3) * BLK;
+            const int n = sn[c % 3], buf = c & 1;
             for (int i = tid; i < BLK * (D / 16); i += blockDim.x) {
                 const int p = i / (D / 16), c16 = i % (D / 16), j = sol::perm_key(p);
                 const bool ok = j < n;
-                cp16(sk8 + buf * BLK * D + p * D + ((c16 ^ sol::swz_k(p)) << 4), k8h + (int64_t)(ok ? sids[buf * BLK + j] : 0) * D + c16 * 16, ok);
+                cp16(sk8 + buf * BLK * D + p * D + ((c16 ^ sol::swz_k(p)) << 4), k8h + (int64_t)(ok ? ids[j] : 0) * D + c16 * 16, ok);
             }
             if (tid < BLK) {
                 const int j = sol::perm_key(tid);
-                sksb[buf * BLK + tid] = j < n ? make_float2(ksh[sids[buf * BLK + j]], 0.f) : make_float2(0.f, sol::NEG);
+                sksb[buf * BLK + tid] = j < n ? make_float2(ksh[ids[j]], 0.f) : make_float2(0.f, sol::NEG);
             }
         };
-        auto ex_v8 = [&](int buf) {
-            const int n = sn[buf];
+        auto ex_v8 = [&](int c) {
+            const int* ids = sids + (c % 3) * BLK;
+            const int n = sn[c % 3];
             for (int i = tid; i < BLK * (D / 16); i += blockDim.x) {
                 const int j = i / (D / 16), c16 = i % (D / 16);
                 const bool ok = j < n;
-                cp16(svr + j * D + ((c16 ^ ((j >> 2) & 7)) << 4), v8h + (int64_t)(ok ? sids[buf * BLK + j] : 0) * D + c16 * 16, ok);
+                cp16(svr + j * D + ((c16 ^ ((j >> 2) & 7)) << 4), v8h + (int64_t)(ok ? ids[j] : 0) * D + c16 * 16, ok);
             }
         };
         // V rows to V^T, 4 keys x 4 channels per step through byte permutes
@@ -907,24 +935,26 @@ __global__ void __launch_bounds__(128, 2) attn_kernel(const bf16* q, const bf16*
                 }
             }
         };
+        // the ids of chunk t + 2 are found while chunk t + 1's keys load
         build(0);
+        build(1);
         __syncthreads();
         ex_k8(0);
         cp_commit();
         ex_v8(0);
         cp_commit();
         for (int t = 0;; ++t) {
-            const int n = sn[t & 1];
+            const int n = sn[t % 3];
             if (n == 0) break;
-            build((t + 1) & 1);
             __syncthreads();
-            ex_k8((t + 1) & 1);
+            ex_k8(t + 1);
             cp_commit();
+            build((t + 2) % 3);
             cp_wait<1>();
             __syncthreads();
             transpose();
             __syncthreads();
-            ex_v8((t + 1) & 1);
+            ex_v8(t + 1);
             cp_commit();
             int32_t s_acc[sol::TILE_NKT][4];
             sol::tile_qk(sk8 + (t & 1) * BLK * D, qa8, g, qd, s_acc);
@@ -978,12 +1008,12 @@ __global__ void __launch_bounds__(128, 2) attn_kernel(const bf16* q, const bf16*
         if constexpr (INT8) {
             // the int8 branch keeps l as the whole row's sum, in its P units
             const float inv = 1.f / l[rr];
-            const unsigned* vah = vamax + h * D;
+            const float* svs = reinterpret_cast<const float*>(raw + 2 * BLK * D + BLK * D + D * BLK + 2 * BLK * 8);
 #pragma unroll
             for (int dn = 0; dn < D / 8; ++dn) {
                 const int c = dn * 8 + qd * 2;
                 *reinterpret_cast<__nv_bfloat162*>(o + dn * 8) =
-                    __floats2bfloat162_rn(acc[dn][rr * 2] * inv * v_scale(vah, c), acc[dn][rr * 2 + 1] * inv * v_scale(vah, c + 1));
+                    __floats2bfloat162_rn(acc[dn][rr * 2] * inv * svs[c], acc[dn][rr * 2 + 1] * inv * svs[c + 1]);
             }
         } else {
             const float inv = 1.f / lr;

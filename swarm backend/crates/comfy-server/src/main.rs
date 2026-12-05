@@ -10,8 +10,18 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
     if (cfg.legacy_offload || cfg.comfy_memory_mode) && cfg.engine != "native" {
         anyhow::bail!("--legacy-offload and --comfy-memory-mode need --engine native");
     }
-    if cfg.sol3 && cfg.engine != "native" {
-        anyhow::bail!("--sol3 needs --engine native");
+    if !(cfg.prune_refs >= 0.0 && cfg.prune_refs.is_finite()) {
+        anyhow::bail!("--prune-refs takes a threshold of 0 or more, not {}", cfg.prune_refs);
+    }
+    if cfg.ref_kv_refresh > 1 && (cfg.sol3 || cfg.spark) {
+        anyhow::bail!("--ref-kv-refresh with --sol3 or --spark: the reused keys and values don't take sparse attention");
+    }
+    if (cfg.sol3 || cfg.spark) && cfg.engine != "native" {
+        anyhow::bail!("--sol3 and --spark need --engine native");
+    }
+    let (keep, warmup) = (cfg.spark_keep.unwrap_or(20.0), cfg.spark_warmup.unwrap_or(20.0));
+    if !(keep > 0.0 && keep <= 100.0) || !(0.0..=100.0).contains(&warmup) {
+        anyhow::bail!("--spark-keep takes a percent above 0 up to 100, and --spark-warmup one from 0 to 100");
     }
     if cfg.fp4_yolo && cfg.engine != "native" {
         anyhow::bail!("--fp4-yolo needs --engine native");
@@ -31,12 +41,21 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
                 live_previews: cfg.live_previews,
                 int8_weights: !cfg.no_quant,
                 lossy: cfg.lossy,
+                prune_refs: cfg.prune_refs,
+                ref_kv_refresh: cfg.ref_kv_refresh,
                 fp4_yolo: cfg.fp4_yolo,
                 override_attention: cfg.override_attention,
                 sol3: cfg.sol3.then(|| native_engine::Sol3Options {
                     dense_steps: cfg.sol3_dense_steps.unwrap_or(1),
                     dense_first_blocks: cfg.sol3_dense_blocks.unwrap_or(1),
                     min_tokens: cfg.sol3_min_tokens.unwrap_or(4096),
+                }),
+                spark: cfg.spark.then(|| native_engine::SparkOptions {
+                    keep: keep / 100.0,
+                    warmup: warmup / 100.0,
+                    min_tokens: cfg.spark_min_tokens.unwrap_or(12288),
+                    reblock: !cfg.spark_no_reblock,
+                    reweight: !cfg.spark_no_reweight,
                 }),
                 ..Default::default()
             };

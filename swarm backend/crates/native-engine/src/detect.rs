@@ -183,6 +183,9 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         }
         return Ok(Family::H3Image);
     }
+    if h3::is_nvfp4(|k| h.get(k).is_some()) {
+        return Ok(Family::H3);
+    }
     if h3::is_h3(|k| h.get(k).is_some()) {
         if h.get("blocks.0.attn.qkv_proj.weight_s_rel").is_none() {
             return Err(unsupported(format!("{}: this backend only runs w6a8 MiniMax H3 checkpoints", file.name)));

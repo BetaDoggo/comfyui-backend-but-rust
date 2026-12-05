@@ -219,6 +219,8 @@ pub struct Vision {
     ws: WeightSet,
     pos: Vec<f32>,
     zeros: DevBuf,
+    /// Attention in bf16 through flash attention (`--lossy`), heads padded to 64 or 128, instead of ComfyUI's f32
+    pub flash: bool,
 }
 
 /// fc1 + fc2 of a merger, and its norm.
@@ -312,7 +314,7 @@ impl Vision {
         let zeros = DevBuf::alloc(spec.merged() * 4)?;
         zeros.upload(0, &vec![0u8; spec.merged() * 4], s0)?;
         s0.sync()?;
-        Ok(Vision { spec, pre, st, ws, pos, zeros })
+        Ok(Vision { spec, pre, st, ws, pos, zeros, flash: false })
     }
 
     /// The tokens of one image.
@@ -360,6 +362,12 @@ impl Vision {
         let attn = DevBuf::alloc_async(n * dm * 4, st)?;
         let y = DevBuf::alloc_async(n * dm * 4, st)?;
         let ff = DevBuf::alloc_async(n * ff_w * 4, st)?;
+        // with `flash`, q, k, v and the output as bf16 heads padded to the kernel's width, and its lse
+        let dp = if hd <= 64 { 64 } else { 128 };
+        let padded = match self.flash {
+            true => Some((DevBuf::alloc_async(4 * n * HEADS * dp * 2, st)?, DevBuf::alloc_async(HEADS * n * 4, st)?)),
+            false => None,
+        };
         let x = xb.ptr();
         // y = x @ w^T + b, from a bf16 weight
         let lin = |a: PM, wq: PM, b: PM, rows: i64, out_w: usize, in_w: usize, out: PM| -> Result<()> {
@@ -411,10 +419,24 @@ impl Vision {
             let (kp, vp) = (off(q, dm * 4), off(q, 2 * dm * 4));
             k!(gpu_rope_rows(q, (3 * dm) as i64, rope.ptr(), n as i32, HEADS as i32, hd as i32, s(st)))?;
             k!(gpu_rope_rows(kp, (3 * dm) as i64, rope.ptr(), n as i32, HEADS as i32, hd as i32, s(st)))?;
-            // every patch sees every other, through the tiled f32 attention
+            // every patch sees every other, through the tiled f32 attention or bf16 flash attention
             let row = (3 * dm) as i64;
-            k!(gpu_attn_small(DT_F32, q, row, kp, vp, row, HEADS as i32, HEADS as i32, hd as i32, n as i32, n as i32, attn.ptr(), dm as i64,
-                1.0 / (hd as f32).sqrt(), 0, s(st)))?;
+            let scale = 1.0 / (hd as f32).sqrt();
+            if let Some((pb, lse)) = &padded {
+                let part = n * HEADS * dp * 2;
+                let (h, d, dpi) = (HEADS as i32, hd as i32, dp as i32);
+                for (j, src) in [q, kp, vp].into_iter().enumerate() {
+                    k!(gpu_pad_heads_bf16(src, row, off(pb.ptr(), j * part), n as i64, h, d, dpi, s(st)))?;
+                }
+                let (rs, hs) = ((HEADS * dp) as i64, dp as i64);
+                let (bs, o) = (n as i64 * rs, off(pb.ptr(), 3 * part));
+                k!(gpu_flash_attn_d(pb.ptr(), off(pb.ptr(), part), off(pb.ptr(), 2 * part), o, lse.ptr(), 1, n as i32, n as i32, h, h, dpi, bs, rs, hs,
+                    bs, rs, hs, bs, rs, hs, bs, rs, hs, scale, 0, s(st)))?;
+                k!(gpu_unpad_heads_bf16(o, attn.ptr(), dm as i64, n as i64, h, d, dpi, s(st)))?;
+            } else {
+                k!(gpu_attn_small(DT_F32, q, row, kp, vp, row, HEADS as i32, HEADS as i32, hd as i32, n as i32, n as i32, attn.ptr(), dm as i64,
+                    scale, 0, s(st)))?;
+            }
             lin(attn.ptr(), w("proj"), w("projb"), nf, dm, dm, y.ptr())?;
             add(x, y.ptr(), n * dm)?;
             norm(x, w("n2w"), w("n2b"), dm, n, normed.ptr())?;
@@ -480,6 +502,75 @@ mod tests {
     fn bilinear_keeps_a_constant_image() {
         let img = PromptImage { width: 3, height: 2, rgb: vec![0.25; 18] };
         assert!(bilinear(&img, 5, 7).iter().all(|v| (v - 0.25).abs() < 1e-6));
+    }
+
+    /// `--lossy`'s bf16 flash attention (heads padded to 64 or 128) against the f32 attention, at the towers' head sizes
+    /// on a 1024x1024 picture's 4096 patches: error relative to the largest output, and time per layer. Needs a GPU.
+    #[test]
+    #[ignore]
+    fn flash_attention_near_f32() {
+        crate::cuda::init(0).unwrap();
+        let st = Stream::new().unwrap();
+        let mut seed = 11u64;
+        let n = 4096usize;
+        for hd in [64usize, 72] {
+            let (dm, dp) = (HEADS * hd, if hd <= 64 { 64 } else { 128 });
+            let row = 3 * dm;
+            let x: Vec<f32> = (0..n * row)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((seed >> 33) as f32 / (1u64 << 31) as f32 - 0.5) * 4.0
+                })
+                .collect();
+            let buf = DevBuf::alloc(x.len() * 4).unwrap();
+            buf.upload(0, &f32_bytes(&x), &st).unwrap();
+            let (q, kp, vp) = (buf.ptr(), off(buf.ptr(), dm * 4), off(buf.ptr(), 2 * dm * 4));
+            let (o32, o16) = (DevBuf::alloc(n * dm * 4).unwrap(), DevBuf::alloc(n * dm * 4).unwrap());
+            let pb = DevBuf::alloc(4 * n * HEADS * dp * 2).unwrap();
+            let lse = DevBuf::alloc(HEADS * n * 4).unwrap();
+            let scale = 1.0 / (hd as f32).sqrt();
+            let f32_path = || {
+                k!(gpu_attn_small(DT_F32, q, row as i64, kp, vp, row as i64, HEADS as i32, HEADS as i32, hd as i32, n as i32, n as i32, o32.ptr(),
+                    dm as i64, scale, 0, s(&st)))
+                .unwrap();
+            };
+            let flash_path = || {
+                let part = n * HEADS * dp * 2;
+                let (h, d, dpi) = (HEADS as i32, hd as i32, dp as i32);
+                for (j, src) in [q, kp, vp].into_iter().enumerate() {
+                    k!(gpu_pad_heads_bf16(src, row as i64, off(pb.ptr(), j * part), n as i64, h, d, dpi, s(&st))).unwrap();
+                }
+                let (rs, hs) = ((HEADS * dp) as i64, dp as i64);
+                let (bs, o) = (n as i64 * rs, off(pb.ptr(), 3 * part));
+                k!(gpu_flash_attn_d(pb.ptr(), off(pb.ptr(), part), off(pb.ptr(), 2 * part), o, lse.ptr(), 1, n as i32, n as i32, h, h, dpi, bs, rs, hs,
+                    bs, rs, hs, bs, rs, hs, bs, rs, hs, scale, 0, s(&st)))
+                .unwrap();
+                k!(gpu_unpad_heads_bf16(o, o16.ptr(), dm as i64, n as i64, h, d, dpi, s(&st))).unwrap();
+            };
+            let time = |f: &dyn Fn()| {
+                f();
+                st.sync().unwrap();
+                let t = std::time::Instant::now();
+                for _ in 0..10 {
+                    f();
+                }
+                st.sync().unwrap();
+                t.elapsed().as_secs_f64() * 1e3 / 10.0
+            };
+            let (t32, t16) = (time(&f32_path), time(&flash_path));
+            let get = |b: &DevBuf| -> Vec<f32> {
+                let mut raw = vec![0u8; n * dm * 4];
+                b.download(0, &mut raw, &st).unwrap();
+                st.sync().unwrap();
+                raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+            };
+            let (a, b) = (get(&o32), get(&o16));
+            let err = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            let mag = a.iter().map(|x| x.abs()).fold(0f32, f32::max);
+            let rms = (a.iter().zip(&b).map(|(x, y)| ((x - y) as f64).powi(2)).sum::<f64>() / a.len() as f64).sqrt();
+            eprintln!("head size {hd}: f32 {t32:.2} ms, bf16 flash {t16:.2} ms per layer; max error {err:e} of {mag}, rms {rms:e}");
+            assert!(b.iter().all(|v| v.is_finite()) && err <= 0.02 * mag, "max error {err}");
+        }
     }
 
     /// The tiled f32 attention against the one-block-per-row kernel, on packed q, k and v rows as the text encoders and

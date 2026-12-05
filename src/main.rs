@@ -215,10 +215,21 @@ struct Args {
     #[arg(long)]
     fp4_weights: bool,
     /// Faster paths whose images aren't byte-identical to the default: Anima's int8 cross-attention skips the prompt's
-    /// zero padding (exact in the math), MOSS Image's int8 blocks use a fast SiTU activation, and WeGen2's attention and
-    /// shared experts are quantized to int8
+    /// zero padding (exact in the math), MOSS Image's int8 blocks use a fast SiTU activation, WeGen2's attention and
+    /// shared experts are quantized to int8, and the vision tower that reads prompt pictures (Krea 2, Qwen Image 2.1,
+    /// MiniMax H3) runs its attention in bf16 flash attention instead of f32
     #[arg(long)]
     lossy: bool,
+    /// MiniMax H3: drop a reference video's tokens that change by less than this many standard deviations of its latent
+    /// from their last kept copy, so still parts are read once (the first latent frame stays whole). Not byte-identical
+    /// to the default; 0, the default, keeps every token
+    #[arg(long, value_name = "TAU")]
+    prune_refs: Option<f32>,
+    /// MiniMax H3: compute the keyframes' and references' keys and values every N evaluations of each prompt side and
+    /// reuse them in between, leaving those rows out of the blocks; the cache sits in page-locked RAM. Not
+    /// byte-identical to the default; 0 or 1, the default, computes them every time. Not with sparse attention
+    #[arg(long, value_name = "N")]
+    ref_kv_refresh: Option<usize>,
     /// Run MiniMax H3 (text to video with audio); --dit and --te then default to its files
     #[arg(long, group = "mode")]
     h3: bool,
@@ -284,13 +295,14 @@ struct Args {
     #[arg(long)]
     presence_penalty: Option<f32>,
     /// MiniMax H3: block-sparse attention, "sol" (Sol-Attn's adaptive threshold) or "sla" (top-k), as ComfyUI's
-    /// BlockSparseAttention node, or "sol3" (Sol³, as MagoNodes' Sol³ Sparse Attention node)
+    /// BlockSparseAttention node, "sol3" (Sol³, as MagoNodes' Sol³ Sparse Attention node) or "spark" (Spark-H3, as its
+    /// MiniMax H3 Spark Attention node on the fidelity preset)
     #[arg(long)]
     sparse: Option<String>,
     /// Sol-Attn's threshold: higher is sparser [default: 1.3]
     #[arg(long)]
     sparse_tau: Option<f32>,
-    /// Top-k: percent of key blocks each query block keeps [default: 10]
+    /// Top-k and Spark: percent of key blocks each query block keeps [default: 10, or 20 with spark]
     #[arg(long)]
     sparse_keep: Option<f64>,
     /// Sol-Attn and top-k start this far into the schedule [default: 0.2]
@@ -308,6 +320,15 @@ struct Args {
     /// Sol³: the leading blocks that stay dense on every step [default: 1]
     #[arg(long)]
     sol3_dense_blocks: Option<usize>,
+    /// Spark: percent of the schedule's steps, rounded up, that stay dense first [default: 20]
+    #[arg(long)]
+    spark_warmup: Option<f64>,
+    /// Spark: keep the video's own row order instead of reordering each head's rows by its landmark tree
+    #[arg(long)]
+    spark_no_reblock: bool,
+    /// Spark: summarise the blocks a query doesn't route by their plain means instead of around the mean video query
+    #[arg(long)]
+    spark_no_reweight: bool,
     /// MiniMax H3: sample in context windows of LENGTH,OVERLAP frames (pyramid blend, FreeNoise),
     /// as SwarmUI's Video Context Window, e.g. 124,39
     #[arg(long)]
@@ -1541,12 +1562,29 @@ fn run_h3(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
             }
             Some(h3::SparseMethod::Sol3 { dense_steps: args.sol3_dense_steps.unwrap_or(1), dense_first_blocks: args.sol3_dense_blocks.unwrap_or(1) })
         }
-        Some(m) => bail!("--sparse takes sol, sla or sol3, not {m}"),
+        Some("spark") => {
+            let sol_only = [("--sparse-tau", args.sparse_tau.is_some()), ("--sparse-start", args.sparse_start.is_some()),
+                ("--sparse-extra-tokens", args.sparse_extra_tokens.is_some())];
+            if let Some((flag, _)) = sol_only.iter().find(|(_, set)| *set) {
+                bail!("{flag} doesn't apply to --sparse spark; its window is --spark-warmup");
+            }
+            let keep = args.sparse_keep.unwrap_or(20.0);
+            let warmup = args.spark_warmup.unwrap_or(20.0);
+            if !(keep > 0.0 && keep <= 100.0) || !(0.0..=100.0).contains(&warmup) {
+                bail!("--sparse-keep takes a percent above 0 up to 100, and --spark-warmup one from 0 to 100");
+            }
+            Some(h3::SparseMethod::Spark { keep: keep / 100.0, warmup: warmup / 100.0, reblock: !args.spark_no_reblock, reweight: !args.spark_no_reweight })
+        }
+        Some(m) => bail!("--sparse takes sol, sla, sol3 or spark, not {m}"),
     };
     if !matches!(method, Some(h3::SparseMethod::Sol3 { .. })) && (args.sol3_dense_steps.is_some() || args.sol3_dense_blocks.is_some()) {
         bail!("--sol3-dense-steps and --sol3-dense-blocks need --sparse sol3");
     }
+    if !matches!(method, Some(h3::SparseMethod::Spark { .. })) && (args.spark_warmup.is_some() || args.spark_no_reblock || args.spark_no_reweight) {
+        bail!("--spark-warmup, --spark-no-reblock and --spark-no-reweight need --sparse spark");
+    }
     let sol3 = matches!(method, Some(h3::SparseMethod::Sol3 { .. }));
+    let own_prefix = matches!(method, Some(h3::SparseMethod::Sol3 { .. } | h3::SparseMethod::Spark { .. }));
     let sparse = method.map(|method| h3::SparseAttn {
         method,
         sigma_start: ms.percent_to_sigma(args.sparse_start.unwrap_or(0.2)),
@@ -1554,7 +1592,7 @@ fn run_h3(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         min_tokens: args.sparse_min_tokens.unwrap_or(if sol3 { 4096 } else { 12288 }),
         dense_blocks: Vec::new(),
         sinks: h3::SparseSinks::ExactKvAndRows,
-        extra_tokens: if sol3 { 0 } else { args.sparse_extra_tokens.unwrap_or(256) },
+        extra_tokens: if own_prefix { 0 } else { args.sparse_extra_tokens.unwrap_or(256) },
         verbose: true,
     });
     // reference pictures as MiniMaxH3ReferenceToVideo's "match" sizes them, and keyframes as SwarmUI's node stretches
@@ -2001,6 +2039,14 @@ fn main() -> Result<()> {
         bail!("--skip-layers is for MOSS Image (--moss)");
     }
     let int8_attn = args.int8_attention()?;
+    match args.prune_refs {
+        Some(_) if !args.h3 => bail!("--prune-refs is for MiniMax H3's reference videos (--h3)"),
+        Some(t) if !(t >= 0.0 && t.is_finite()) => bail!("--prune-refs takes a threshold of 0 or more, not {t}"),
+        _ => {}
+    }
+    if args.ref_kv_refresh.is_some() && !args.h3 {
+        bail!("--ref-kv-refresh is for MiniMax H3's keyframes and references (--h3)");
+    }
     // refused here for every family but Anima
     args.fp4_weights()?;
     let load = pipeline::LoadOptions {
@@ -2020,6 +2066,8 @@ fn main() -> Result<()> {
         int8_weights: !args.no_quant,
         override_attention: args.override_attention,
         lossy: args.lossy,
+        prune_refs: args.prune_refs.unwrap_or(0.0),
+        ref_kv_refresh: args.ref_kv_refresh.unwrap_or(0),
         comfy_memory: (!args.legacy_offload).then(|| args.reserve_vram.unwrap_or(diffusion::comfy_memory::DEFAULT_HEADROOM_MB)),
     };
     if args.h3 || args.h3_image {

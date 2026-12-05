@@ -63,7 +63,8 @@ cargo run --release -p comfy-server --features native -- --engine native --model
 On Windows, [`start-backend.bat`](start-backend.bat) does this for the folder in `MODELS_ROOT`, and prints what to enter
 in SwarmUI. Extra arguments go to the server, so `--models-root` can add a second folder.
 
-Extra flags: `--reserve-vram MB` (left for the desktop and other apps), `--max-side 2048`, `--live-previews` (off by default), `--no-quant` (runs bf16 Anima and MOSS Image checkpoints in bf16 instead of quantizing them to int8 as they load, and keeps SD 1.x and SDXL's transformer linears in fp16), `--lossy` (faster Anima cross-attention and MOSS Image activation, and WeGen2's attention and shared experts in int8,
+Extra flags: `--reserve-vram MB` (left for the desktop and other apps), `--max-side 2048`, `--live-previews` (off by default), `--no-quant` (runs bf16 Anima and MOSS Image checkpoints in bf16 instead of quantizing them to int8 as they load, and keeps SD 1.x and SDXL's transformer linears in fp16), `--lossy` (faster Anima cross-attention and MOSS Image activation, WeGen2's attention and shared experts in int8, and the
+prompt pictures' vision tower in bf16 flash attention,
 with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--fp4-yolo` (Anima's FP4 test,
 untested in SwarmUI: bf16 Anima checkpoints load with NVFP4 projections, and attention is FP4 unless a generation picks a
 backend; int8 Anima checkpoints, LoRAs and SnapRef on Anima are refused while it is on; see
@@ -71,7 +72,13 @@ backend; int8 Anima checkpoints, LoRAs and SnapRef on Anima are refused while it
 Ming-Image, not only those its checkpoint marks; see [Ming-Image](../docs/MODELS.md#ming-image)), `--sol3` (Sol³ sparse attention on
 every MiniMax H3 generation, with `--sol3-dense-steps 1`, `--sol3-dense-blocks 1` and `--sol3-min-tokens 4096`; a workflow
 with Use Sparse Attention is refused while it is on, and its exact tokens use int8 unless Model Attention Backend is
-`flash`; see [Sol³](../docs/MODELS.md#sol³))
+`flash`; see [Sol³](../docs/MODELS.md#sol³)), `--spark` (Spark-H3 sparse attention on every MiniMax H3 generation, with
+`--spark-keep 20`, `--spark-warmup 20` and `--spark-min-tokens 12288`, and `--spark-no-reblock` and `--spark-no-reweight`
+as its ablations; a workflow with Use Sparse Attention is refused while it is on; works in SwarmUI per the maintainer, see
+[Spark](../docs/MODELS.md#spark)), `--prune-refs TAU` (MiniMax H3 leaves out a reference video's tokens that
+barely change; untested on real clips, see [MiniMax H3](../docs/MODELS.md#minimax-h3)), `--ref-kv-refresh N` (MiniMax H3
+computes the keyframes' and references' rows every N evaluations and reuses their keys and values in between; refused
+with `--sol3` and `--spark`; untested on real clips)
 and `--extra-model-paths-config <file>` (a ComfyUI `extra_model_paths` YAML, repeatable, searched before `--models-root`).
 VRAM is managed as ComfyUI's DynamicVRAM does (see
 [ComfyUI memory management](../docs/TECHNICAL_OVERVIEW.md#comfyui-memory-management)), and `--reserve-vram` defaults to

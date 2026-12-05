@@ -2,6 +2,10 @@
  * SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
+ * Modified by comfy-rust: Spark-H3's patch (github.com/zechengtang/Spark-H3, comfyui/patches/comfy-kitchen-
+ * spark-v0.2.39.patch at 916ee61) applied, then the video may follow `video_start` prefix rows on input and the
+ * summaries read K/V with a row stride.
+ *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -37,7 +41,9 @@ __global__ void vquant_transpose(const E* __restrict__ v,
                                  const float* __restrict__ vsc,
                                  int8_t* __restrict__ vT, int8_t* __restrict__ vRow,
                                  int T, int Tp, int H,
-                                 int64_t sb, int64_t st, int64_t sh) {
+                                 int64_t sb, int64_t st, int64_t sh,
+                                 const void* __restrict__ permutation,
+                                 int index64, int video_tokens, int video_start) {
     __shared__ __align__(16) int8_t sV[TT * LDS_PAD];
     const int bh = blockIdx.y, head = bh % H, batch = bh / H;
     const int t0 = blockIdx.x * TT;
@@ -47,8 +53,19 @@ __global__ void vquant_transpose(const E* __restrict__ v,
         const int t = idx / (HD / 16), c16 = (idx % (HD / 16)) * 16;
         __align__(16) int8_t out[16];
         if (t0 + t < T) {
+            int src_t = t0 + t;
+            if (permutation && src_t < video_tokens) {
+                const int64_t off = (int64_t)bh * video_tokens + src_t;
+                src_t = index64 ? (int)((const int64_t*)permutation)[off]
+                                : ((const int32_t*)permutation)[off];
+            }
+            // comfy-rust: a video after `video_start` prefix rows, as sol_preprocess reads it
+            if (video_start) {
+                if (src_t < video_tokens) src_t += video_start;
+                else if (src_t < video_tokens + video_start) src_t -= video_tokens;
+            }
             const E* src =
-                v + batch * sb + (int64_t)(t0 + t) * st + head * sh + c16;
+                v + batch * sb + (int64_t)src_t * st + head * sh + c16;
             #pragma unroll
             for (int j = 0; j < 16; ++j)
                 out[j] = q8(to_f32(src[j]), 1.f / vsc[bh * HD + c16 + j]);
@@ -93,13 +110,15 @@ __global__ void vquant_transpose(const E* __restrict__ v,
 void launch_sol_vtranspose(const void* v, const void* vsc, void* vT, void* vRow,
                            int B, int T, int Tp, int H,
                            int64_t sb, int64_t st, int64_t sh,
-                           int elem, cudaStream_t stream) {
+                           int elem, const void* permutation, int index64,
+                           int video_tokens, int video_start, cudaStream_t stream) {
     dim3 grid((T + 255) / 256, B * H);
     if (elem == sol::SOL_FP16)
         vquant_transpose<256, __half><<<grid, NTHREADS, 0, stream>>>(
-            (const __half*)v, (const float*)vsc, (int8_t*)vT, (int8_t*)vRow, T, Tp, H, sb, st, sh);
+            (const __half*)v, (const float*)vsc, (int8_t*)vT, (int8_t*)vRow,
+            T, Tp, H, sb, st, sh, permutation, index64, video_tokens, video_start);
     else
         vquant_transpose<256, __nv_bfloat16><<<grid, NTHREADS, 0, stream>>>(
-            (const __nv_bfloat16*)v, (const float*)vsc, (int8_t*)vT, (int8_t*)vRow, T, Tp, H, sb, st, sh);
+            (const __nv_bfloat16*)v, (const float*)vsc, (int8_t*)vT, (int8_t*)vRow,
+            T, Tp, H, sb, st, sh, permutation, index64, video_tokens, video_start);
 }
-

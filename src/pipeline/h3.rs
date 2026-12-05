@@ -93,9 +93,10 @@ impl H3Conds {
 }
 
 /// What a condition's latent is: latent frames, height and width of a picture or video, or the latents of audio.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Packed {
-    Video(usize, usize, usize),
+    /// frames, height, width, and the tokens kept of a pruned reference video
+    Video(usize, usize, usize, Option<Arc<Vec<bool>>>),
     Audio(usize),
 }
 
@@ -252,6 +253,8 @@ pub(super) struct H3 {
     audio: Option<(PathBuf, h3vae::AudioDecoder)>,
     /// The text encoder file's vision tower, loaded by the first picture.
     vision: Option<(PathBuf, vision::Vision)>,
+    /// The tower's attention in bf16 flash attention (`--lossy`)
+    vision_flash: bool,
     /// Latest pictures and frame pairs through the tower, most recent last.
     vision_cache: Vec<(Vec<PromptImage>, Arc<vision::Embeds>)>,
     /// Latest reference latents by VAE and picture, most recent last.
@@ -295,6 +298,16 @@ impl FamilyState for H3 {
             m.adapter = adapter.map(|(p, f)| (p, Arc::new(f)));
             self.dwd = None;
             self.dwd_pixels = None;
+        }
+        if m.dit.is_nvfp4() {
+            // the NVFP4 block linears take their LoRAs as branches beside them; anything else bakes as usual
+            let linear = |t: &str| t.starts_with("blocks.") && ["attn.qkv_proj.weight", "attn.out_proj.weight", "mlp.fc1.weight", "mlp.fc2.weight"].iter().any(|x| t.ends_with(x));
+            let (pairs, replaced) = lora::branch_pairs(lora::Arch::H3, &m.st, "", loras, &linear)?;
+            m.dit.set_branches(&pairs, &replaced, st)?;
+            if lora::apply_except(lora::Arch::H3, &m.st, "", m.dit.stores(), &mut m.lora, loras, &linear, st)? || !pairs.is_empty() || !replaced.is_empty() {
+                self.clear_prompts();
+            }
+            return Ok(());
         }
         if lora::apply(lora::Arch::H3, &m.st, "", m.dit.stores(), &mut m.lora, loras, st)? {
             self.clear_prompts();
@@ -428,6 +441,7 @@ impl H3 {
             }
             let t0 = Instant::now();
             let tower = &mut self.vision.as_mut().unwrap().1;
+            tower.flash = self.vision_flash;
             let e = Arc::new(match &img[..] {
                 [a] => tower.encode(a, st, None)?,
                 [a, b] => tower.encode_pair(a, b, st)?,
@@ -611,7 +625,9 @@ impl Generator {
         if h3::is_hyperflow_diffusers(path) {
             bail!("{}", h3::HYPERFLOW_DIFFUSERS);
         }
-        let dst = Arc::new(st::SafeTensors::open(path)?);
+        let mut file = st::SafeTensors::open(path)?;
+        h3::prepare(&mut file)?;
+        let dst = Arc::new(file);
         let mut dit = h3::Dit::load(&dst, env.threads, &env.st)?;
         dit.attn_variant = env.attn_variant;
         dit.int8_attn = env.int8_attn;
@@ -627,6 +643,7 @@ impl Generator {
         self.enter(Kind::H3)?;
         let env = &self.env;
         let f = self.family.h3().context("MiniMax H3 not entered")?;
+        f.vision_flash = env.lossy;
         if f.te.as_ref().is_some_and(|(p, _)| p == path) {
             return Ok(());
         }
@@ -709,6 +726,7 @@ impl Generator {
         let env = &self.env;
         let st = &env.st;
         let f = self.family.h3().context("no H3 model")?;
+        let prune_refs = env.prune_refs;
         let shifts = (r.shifts.0 as f32, r.shifts.1 as f32);
         let dit = &mut f.model.as_mut().context("no H3 model")?.dit;
         if dit.is_hyperflow() && !h3::hyperflow_sampler_ok(&r.sampling.sampler) {
@@ -716,6 +734,10 @@ impl Generator {
         }
         dit.shifts = shifts;
         dit.sparse = r.sparse.clone().map(|sp| sp.for_schedule(&r.sampling.sigmas));
+        if env.ref_kv_refresh > 1 && r.sparse.is_some() && r.conds.iter().any(H3Conds::packs) {
+            return Err(lora::Unsupported("--ref-kv-refresh with sparse attention".into()).into());
+        }
+        dit.begin_ref_kv(env.ref_kv_refresh, st)?;
         if r.conds.len() != r.positive.len() {
             bail!("{} sets of pictures and keyframes for {} positive entries", r.conds.len(), r.positive.len());
         }
@@ -773,14 +795,14 @@ impl Generator {
                     bail!("a keyframe latent of {} values for a {}x{} clip", z.len(), r.shape.w * 16, r.shape.h * 16);
                 }
                 extra.keyframes.push((*index, 1));
-                latents.push((Arc::new(z.clone()), Packed::Video(1, r.shape.h, r.shape.w)));
+                latents.push((Arc::new(z.clone()), Packed::Video(1, r.shape.h, r.shape.w, None)));
             }
             let to_encode: Vec<&PromptImage> = c.pictures.iter().filter_map(|p| p.latent.as_ref()).collect();
             if !to_encode.is_empty() {
                 let vae = c.vae.as_ref().context("reference pictures to encode without a VAE")?;
                 for (z, img) in f.ref_latents(vae, &to_encode, st, stage)?.into_iter().zip(&to_encode) {
                     extra.refs.push((img.height / 16, img.width / 16));
-                    latents.push((z, Packed::Video(1, img.height / 16, img.width / 16)));
+                    latents.push((z, Packed::Video(1, img.height / 16, img.width / 16, None)));
                 }
             }
             for v in &c.videos {
@@ -795,8 +817,14 @@ impl Generator {
                 let z = f.video_latent(vae, frames, st, stage)?;
                 let (h, w) = (frames.height / 16, frames.width / 16);
                 let t = z.len() / (24 * h * w);
-                extra.videos.push(h3::RefVideo { t, h, w, audio_t });
-                latents.push((z, Packed::Video(t, h, w)));
+                // --prune-refs: the tokens that change; the first frame's all stay
+                let keep = (prune_refs > 0.0 && t > 1).then(|| Arc::new(h3::prune_mask(&z, t, h, w, prune_refs)));
+                if let Some(k) = &keep {
+                    let kept = k.iter().filter(|&&b| b).count();
+                    eprintln!("reference video {}x{}x{} (latent): {kept} of {} tokens kept by --prune-refs {prune_refs}", t, h, w, k.len());
+                }
+                extra.videos.push(h3::RefVideo { t, h, w, audio_t, keep: keep.clone() });
+                latents.push((z, Packed::Video(t, h, w, keep)));
             }
             if let Some(vae) = &c.audio_vae {
                 for a in &c.audios {
@@ -814,9 +842,9 @@ impl Generator {
             let rows = if extra.is_empty() {
                 None
             } else {
-                let views: Vec<h3::CondLatent> = latents.iter().map(|(z, p)| match *p {
-                    Packed::Video(t, h, w) => h3::CondLatent::Video { z, t, h, w },
-                    Packed::Audio(t) => h3::CondLatent::Audio { z, t },
+                let views: Vec<h3::CondLatent> = latents.iter().map(|(z, p)| match p {
+                    Packed::Video(t, h, w, keep) => h3::CondLatent::Video { z, t: *t, h: *h, w: *w, keep: keep.as_ref().map(|k| k.as_slice()) },
+                    Packed::Audio(t) => h3::CondLatent::Audio { z, t: *t },
                 }).collect();
                 Some(m.dit.cond_rows(&views, r.seed, st)?)
             };
@@ -956,6 +984,8 @@ impl Generator {
         let pos_regions = regions(&r.positive);
         let neg_regions = if r.sampling.uses_negative() { regions(&r.negative) } else { PLAIN.to_vec() };
         let mut out = run_sampler(&r.sampling, &r.noise, [&pos_regions, &neg_regions], st, &mut stats, &mut model, &mut progress)?;
+        // --ref-kv-refresh's page-locked caches go back
+        dit.begin_ref_kv(0, st)?;
         if let Some((features, grid)) = dwd_features {
             if let Some(d) = first.as_mut() {
                 let mut v = vec![0u8; features.size()];

@@ -2,6 +2,9 @@
  * SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
+ * Modified by comfy-rust: Spark-H3's patch (github.com/zechengtang/Spark-H3, comfyui/patches/comfy-kitchen-
+ * spark-v0.2.39.patch at 916ee61) applied.
+ *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -24,7 +27,9 @@
 
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cstdint>
+#include <stdexcept>
 
 #include "sol_layout.cuh"
 
@@ -47,7 +52,8 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
     float* __restrict__ l_part,
     float* __restrict__ tok_ref,       // token routing: best unrouted pooled score per query block, or null
     uint32_t* __restrict__ cand_bits,  // token routing: [B*H, NQ, ceil(NTB/32)] unrouted-block bitmap, or null
-    const int32_t* __restrict__ blen, int tail,
+    uint32_t* __restrict__ reweight_bits, // Spark: independently unrouted blocks per query block, or null
+    const int32_t* __restrict__ blen, int topk_count, int tail, int force_local,
     int T, int NTB, int NPAD, int NQ,
     int sink_s, int sink_e, int sink_qs, int sink_qe, float scale_log2) {
 #if SOL_SM80
@@ -79,8 +85,8 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
         }
         qsc[0] = live[0] ? cens[(size_t)bh * NQ + r0] * scale_log2 : 0.f;
         qsc[1] = live[1] ? cens[(size_t)bh * NQ + r1] * scale_log2 : 0.f;
-        thr[0] = live[0] ? threshold[(size_t)bh * NQ + r0] : 0.f;
-        thr[1] = live[1] ? threshold[(size_t)bh * NQ + r1] : 0.f;
+        thr[0] = live[0] && topk_count < 0 ? threshold[(size_t)bh * NQ + r0] : 0.f;
+        thr[1] = live[1] && topk_count < 0 ? threshold[(size_t)bh * NQ + r1] : 0.f;
         q_in_sink[0] = live[0] && qr[0] >= sink_qs && qr[0] < sink_qe;
         q_in_sink[1] = live[1] && qr[1] >= sink_qs && qr[1] < sink_qe;
     }
@@ -107,18 +113,22 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
 
     for (int gs = 0; gs < NTB; gs += BN) {
         uint32_t cbits[2][2] = {{0u, 0u}, {0u, 0u}};   // this thread's candidate flags in the 64-block group
+        uint32_t rbits[2][2] = {{0u, 0u}, {0u, 0u}};
         __syncthreads();
         for (int idx = tid; idx < BN * (HD / 16); idx += NTHREADS) {
             const int p = idx / (HD / 16), c16 = idx % (HD / 16);
             cp_async16_ca(sKc + p * LDK + ((c16 ^ swz_k(p)) << 4),
                           kciP + ((int64_t)bh * NPAD + gs + p) * HD + c16 * 16);
         }
-        for (int idx = tid; idx < HD * (BN / 8); idx += NTHREADS) {
-            const int c = idx / (BN / 8), part = idx % (BN / 8);
-            cp_async16_ca(sVcT + c * LDV + part * 8,
-                          vcT + ((int64_t)bh * HD + c) * NPAD + gs + part * 8);
+        if (topk_count < 0) {
+            for (int idx = tid; idx < HD * (BN / 8); idx += NTHREADS) {
+                const int c = idx / (BN / 8), part = idx % (BN / 8);
+                cp_async16_ca(sVcT + c * LDV + part * 8,
+                              vcT + ((int64_t)bh * HD + c) * NPAD + gs + part * 8);
+            }
+            if (tid < BN)
+                sLen[tid] = (gs + tid < NTB) ? (float)block_len_of(blen, gs + tid, T) : 0.f;
         }
-        if (tid < BN) sLen[tid] = (gs + tid < NTB) ? (float)block_len_of(blen, gs + tid, T) : 0.f;
         cp_commit();
         cp_wait<0>();
         __syncthreads();
@@ -140,6 +150,32 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
             }
         }
 
+        // Spark fixed-budget routing reuses blk_idx as a temporary fp16 score
+        // matrix.  Selection below consumes every score before overwriting the
+        // row prefix with block ids, so this adds no second T^2 allocation.
+        if (topk_count >= 0) {
+            #pragma unroll
+            for (int nt = 0; nt < NKT; ++nt) {
+                const int c0 = nt * 8 + qd * 2;
+                const float ks0 = kcs[(int64_t)bh * NPAD + gs + c0];
+                const float ks1 = kcs[(int64_t)bh * NPAD + gs + c0 + 1];
+                #pragma unroll
+                for (int rr = 0; rr < 2; ++rr) {
+                    if (!live[rr]) continue;
+                    __half* row = reinterpret_cast<__half*>(
+                        blk_idx + ((size_t)bh * NQ + qr[rr]) * NTB);
+                    const int b0 = gs + c0;
+                    if (b0 < NTB)
+                        row[b0] = __float2half_rn(
+                            (float)s_acc[nt][rr * 2] * qsc[rr] * ks0);
+                    if (b0 + 1 < NTB)
+                        row[b0 + 1] = __float2half_rn(
+                            (float)s_acc[nt][rr * 2 + 1] * qsc[rr] * ks1);
+                }
+            }
+            continue;
+        }
+
         float pv[NKT][4];
         #pragma unroll
         for (int nt = 0; nt < NKT; ++nt) {
@@ -159,7 +195,7 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
                         ? (float)s_acc[nt][rr * 2 + cc] * qsc[rr] * (cc ? ks1 : ks0)
                         : NEG;
                     const bool routed = valid[cc] &&
-                        ((score[cc] >= thr[rr]) || abs(qr[rr] - b) <= 1);
+                        ((score[cc] >= thr[rr]) || (force_local && abs(qr[rr] - b) <= 1));
                     cand[cc] = !pre[cc] && (q_in_sink[rr] ? valid[cc] : routed);
                 }
 
@@ -178,6 +214,14 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
                     if (cand[1]) row[slot1] = (uint16_t)(gs + c0 + 1);
                 }
                 cnt[rr] += total;
+                if (reweight_bits) {
+                    #pragma unroll
+                    for (int cc = 0; cc < 2; ++cc) {
+                        const int bit = c0 + cc;
+                        if (valid[cc] && !pre[cc] && !cand[cc])
+                            rbits[rr][bit >> 5] |= 1u << (bit & 31);
+                    }
+                }
                 // token routing: a block unrouted by this row AND by its TOK_GROUP partner
                 // (row q ^ 1, four lanes over) goes to the token passes instead of the
                 // pooled tail; a block the partner routed stays pooled here
@@ -213,6 +257,20 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
                     const int word = (gs >> 5) + wd;
                     if (qd == 0 && live[rr] && word < W)
                         cand_bits[((size_t)bh * NQ + qr[rr]) * W + word] = b;
+                }
+            }
+        }
+        if (reweight_bits) {
+            #pragma unroll
+            for (int rr = 0; rr < 2; ++rr) {
+                #pragma unroll
+                for (int wd = 0; wd < 2; ++wd) {
+                    uint32_t b = rbits[rr][wd];
+                    b |= __shfl_xor_sync(0xffffffffu, b, 1);
+                    b |= __shfl_xor_sync(0xffffffffu, b, 2);
+                    const int word = (gs >> 5) + wd;
+                    if (qd == 0 && live[rr] && word < W)
+                        reweight_bits[((size_t)bh * NQ + qr[rr]) * W + word] = b;
                 }
             }
         }
@@ -276,6 +334,8 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
         }
     }
 
+    if (topk_count >= 0) return;
+
     #pragma unroll
     for (int off = 1; off <= 2; off <<= 1) {
         refm[0] = fmaxf(refm[0], __shfl_xor_sync(0xffffffffu, refm[0], off));
@@ -303,15 +363,123 @@ __global__ void __launch_bounds__(NTHREADS) sol_route_kernel(
 #endif
 }
 
+// Numeric ordering for finite IEEE fp16 values.  The route scores are finite;
+// transforming the sign bit this way makes unsigned comparisons follow float
+// ordering and lets two 256-bin histograms find the exact kth score.
+__device__ __forceinline__ uint16_t ordered_half(__half x) {
+    const uint16_t u = __half_as_ushort(x);
+    return (u & 0x8000u) ? (uint16_t)~u : (uint16_t)(u ^ 0x8000u);
+}
+
+__device__ __forceinline__ __half half_from_ordered(uint16_t code) {
+    const uint16_t bits = (code & 0x8000u) ? (uint16_t)(code ^ 0x8000u)
+                                                : (uint16_t)~code;
+    return __ushort_as_half(bits);
+}
+
+__global__ void sol_topk_select_kernel(
+    uint16_t* __restrict__ score_and_idx, int32_t* __restrict__ blk_cnt,
+    __nv_bfloat16* __restrict__ o_part, float* __restrict__ m_part,
+    float* __restrict__ l_part, uint32_t* __restrict__ reweight_bits,
+    float* __restrict__ threshold_out,
+    int NTB, int NQ, int topk_count,
+    int sink_s, int sink_e, int sink_qs, int sink_qe) {
+#if SOL_SM80
+    __shared__ uint32_t hist[256];
+    __shared__ int selected_hi, greater_hi, threshold_code;
+    const int qb = blockIdx.x, bh = blockIdx.y, tid = threadIdx.x;
+    const size_t qs = (size_t)bh * NQ + qb;
+    __half* scores = reinterpret_cast<__half*>(score_and_idx + qs * NTB);
+    uint16_t* out = score_and_idx + qs * NTB;
+    const bool dense = qb >= sink_qs && qb < sink_qe;
+
+    // Spark disables Sol's pooled tail; exact + virtual reweight tokens start
+    // from an explicitly empty online-softmax state.
+    if (tid < HD) o_part[qs * HD + tid] = __float2bfloat16(0.f);
+    if (tid == 0) { m_part[qs] = NEG; l_part[qs] = 0.f; }
+
+    if (!dense) {
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int kb = tid; kb < NTB; kb += blockDim.x) {
+            if (kb < sink_s || kb >= sink_e)
+                atomicAdd(&hist[ordered_half(scores[kb]) >> 8], 1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int above = 0, hi = 0;
+            for (int b = 255; b >= 0; --b) {
+                const int n = (int)hist[b];
+                if (above + n >= topk_count) { hi = b; break; }
+                above += n;
+            }
+            selected_hi = hi;
+            greater_hi = above;
+        }
+        __syncthreads();
+        for (int i = tid; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        for (int kb = tid; kb < NTB; kb += blockDim.x) {
+            if (kb < sink_s || kb >= sink_e) {
+                const uint16_t code = ordered_half(scores[kb]);
+                if ((code >> 8) == selected_hi) atomicAdd(&hist[code & 255], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int above = greater_hi, lo = 0;
+            for (int b = 255; b >= 0; --b) {
+                const int n = (int)hist[b];
+                if (above + n >= topk_count) { lo = b; break; }
+                above += n;
+            }
+            threshold_code = (selected_hi << 8) | lo;
+            greater_hi = above;  // now the exact number strictly above threshold
+            if (threshold_out)
+                threshold_out[qs] = __half2float(half_from_ordered((uint16_t)threshold_code));
+        }
+        __syncthreads();
+    }
+
+    // One lane makes the stable, ascending list and resolves fp16 ties to the
+    // exact requested budget.  Rows execute independently, and this linear
+    // pass is small beside the 128-D centroid dot products it replaces.
+    if (tid == 0) {
+        const int W = (NTB + 31) >> 5;
+        if (reweight_bits)
+            for (int w = 0; w < W; ++w) reweight_bits[qs * W + w] = 0u;
+        int n = 0;
+        int ties_left = dense ? 0 : max(0, topk_count - greater_hi);
+        for (int kb = 0; kb < NTB; ++kb) {
+            const bool sink = kb >= sink_s && kb < sink_e;
+            bool exact = dense || sink;
+            if (!exact) {
+                const int code = (int)ordered_half(scores[kb]);
+                exact = code > threshold_code;
+                if (!exact && code == threshold_code && ties_left > 0) {
+                    exact = true;
+                    --ties_left;
+                }
+            }
+            if (exact) out[n++] = (uint16_t)kb;
+            else if (reweight_bits)
+                reweight_bits[qs * W + (kb >> 5)] |= 1u << (kb & 31);
+        }
+        blk_cnt[qs] = n;
+    }
+#endif
+}
+
 }  // namespace
 
 void launch_sol_route(
     const void* cen8, const void* cens, const void* kciP, const void* kcs,
     const void* vcT, const void* vsc, const void* threshold,
     void* blk_idx, void* blk_cnt, void* o_part, void* m_part, void* l_part, void* tok_ref, void* cand_bits,
+    void* reweight_bits,
     // NQ (query blocks) and NTB (key blocks) coincide today; kept separate so
     // a query prefix (LTX-2 guide attention) needs no kernel change
-    const void* blen, int tail,
+    const void* blen, int topk_count, int tail, int force_local,
     int B, int T, int H, int NTB, int NPAD, int NQ,
     int sink_s, int sink_e, int sink_qs, int sink_qe, float scale_log2,
     cudaStream_t stream)
@@ -322,7 +490,15 @@ void launch_sol_route(
         (const float*)kcs, (const __nv_bfloat16*)vcT, (const float*)vsc,
         (const float*)threshold,
         (uint16_t*)blk_idx, (int32_t*)blk_cnt, (__nv_bfloat16*)o_part,
-        (float*)m_part, (float*)l_part, (float*)tok_ref, (uint32_t*)cand_bits, (const int32_t*)blen, tail,
+        (float*)m_part, (float*)l_part, (float*)tok_ref, (uint32_t*)cand_bits,
+        (uint32_t*)reweight_bits, (const int32_t*)blen, topk_count, tail, force_local,
         T, NTB, NPAD, NQ, sink_s, sink_e, sink_qs, sink_qe,
         scale_log2);
+    if (topk_count >= 0) {
+        sol_topk_select_kernel<<<dim3(NQ, B * H), 256, 0, stream>>>(
+            (uint16_t*)blk_idx, (int32_t*)blk_cnt, (__nv_bfloat16*)o_part,
+            (float*)m_part, (float*)l_part, (uint32_t*)reweight_bits,
+            (float*)threshold,
+            NTB, NQ, topk_count, sink_s, sink_e, sink_qs, sink_qe);
+    }
 }

@@ -96,7 +96,7 @@ the ones on `ref/ComfyUI` with `ref/venv/Scripts/python.exe`.
 
 `pih3_ref` also needs [ComfyUI-piFlow](https://github.com/Lakonik/ComfyUI-piFlow), cloned to `ref/ComfyUI-piFlow` or
 wherever `PIFLOW_DIR` points; it imports the nodes itself, so they needn't be installed in SwarmUI's ComfyUI. Compare its
-output with `tools/h3_cmp.py`. `h3_ref --ref-image`, `--ref-video`, `--ref-video-sound` and `--ref-audio` add references through `MiniMaxH3ReferenceToVideo`, and need `ffmpeg` and `ffprobe` on `PATH` for a video. `qwen21_cmp` imports SwarmUI's ComfyUI. `sparse_attn_ref` and `te_q` need `comfy_kitchen`, which SwarmUI's Python has. `sol3_ref` needs a CUDA PyTorch with Triton (`triton-windows` on Windows) and [sol3_attn](https://github.com/FofGofx/sol3) at the commit its docstring names, which SwarmUI's Python doesn't have.
+output with `tools/h3_cmp.py`. `h3_ref --ref-image`, `--ref-video`, `--ref-video-sound` and `--ref-audio` add references through `MiniMaxH3ReferenceToVideo`, and need `ffmpeg` and `ffprobe` on `PATH` for a video. `qwen21_cmp` imports SwarmUI's ComfyUI. `sparse_attn_ref` and `te_q` need `comfy_kitchen`, which SwarmUI's Python has. `sol3_ref` needs a CUDA PyTorch with Triton (`triton-windows` on Windows) and [sol3_attn](https://github.com/FofGofx/sol3) at the commit its docstring names, which SwarmUI's Python doesn't have. `spark_reblock_ref` needs a CUDA PyTorch with Triton and a checkout of [Spark-H3](https://github.com/zechengtang/Spark-H3) in `SPARK_H3`; its docstring gives the steps.
 `comfy_bench.py` benchmarks a running ComfyUI over HTTP.
 
 ## Golden files

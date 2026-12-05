@@ -79,6 +79,13 @@ fn main() {
     hash_file_tree(&mut base_hash, &csrc.join("compat"), true);
     arch.hash(&mut base_hash);
     cuda.hash(&mut base_hash);
+    // KERNEL_LINEINFO=1 keeps source lines in the kernels, for Nsight Compute's source view; hashed only when set, so a
+    // normal build keeps its cached objects
+    let lineinfo = std::env::var_os("KERNEL_LINEINFO").is_some();
+    println!("cargo:rerun-if-env-changed=KERNEL_LINEINFO");
+    if lineinfo {
+        "lineinfo".hash(&mut base_hash);
+    }
     // A different CUTLASS or flash-attention means different headers, so it rebuilds every unit; and anything but the
     // tested commits gets a warning.
     for (name, dir, want) in [("CUTLASS", &cutlass, CUTLASS_COMMIT), ("flash-attention", &flash, FLASH_ATTN_COMMIT)] {
@@ -126,12 +133,16 @@ fn main() {
         Unit { src: csrc.join("vendor/sage/quant_v_int8.cu"), fast_math: true, quiet: true, arch_specific: false },
         Unit { src: csrc.join("sparse_attn.cu"), fast_math: false, quiet: false, arch_specific: false },
         Unit { src: csrc.join("sol3_attn.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("spark_attn.cu"), fast_math: false, quiet: false, arch_specific: false },
         Unit { src: csrc.join("attn_fp4.cu"), fast_math: true, quiet: false, arch_specific: true },
         Unit { src: csrc.join("gemm_fp4.cu"), fast_math: false, quiet: false, arch_specific: true },
     ];
-    // comfy-kitchen's Sol-Attn kernels, built with its flags
+    // comfy-kitchen's Sol-Attn kernels with Spark-H3's patch, built with its flags
     let mut units = units;
-    for f in ["sol_attn", "sol_attn_exact", "sol_attn_preprocess", "sol_attn_producer", "sol_attn_route", "sol_attn_token", "sol_attn_vtranspose"] {
+    for f in [
+        "sol_attn", "sol_attn_exact", "sol_attn_preprocess", "sol_attn_producer", "sol_attn_route", "sol_attn_token", "sol_attn_vtranspose",
+        "spark_block_tail", "spark_carrier_reblock", "spark_reweight",
+    ] {
         units.push(Unit { src: csrc.join(format!("vendor/sage/{f}.cu")), fast_math: true, quiet: true, arch_specific: false });
     }
 
@@ -194,6 +205,9 @@ fn main() {
             "-U__CUDA_NO_HALF2_OPERATORS__", "-U__CUDA_NO_BFLOAT16_CONVERSIONS__"]);
         if u.fast_math {
             cmd.arg("--use_fast_math");
+        }
+        if lineinfo {
+            cmd.arg("-lineinfo");
         }
         if u.quiet {
             cmd.arg("-w");

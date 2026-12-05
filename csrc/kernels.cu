@@ -38,6 +38,8 @@ struct QuantParams {
     const int* idx;      // PLAIN, quantizing: the row of x each output row reads; null = in order
     uint8_t* sf;         // if set: q is NVFP4 for gemm_fp4.cu, [M, K/2] e2m1 with these e4m3 scales per 16 of k,
     int sf_rows;         //   stored [K/128][sf_rows][8]
+    const bf16* smooth;  // NVFP4: SmoothQuant's per-column divisor, applied after the prologue; the quotient isn't
+                         //   rounded again, as tela quantizes it
 };
 
 // |x| as an e2m1 code (0, 0.5, 1, 1.5, 2, 3, 4, 6), rounded to nearest even and saturated, with x's sign in bit 3: the
@@ -193,6 +195,18 @@ __global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p) {
         }
     }
 
+    if (p.smooth) {
+#pragma unroll
+        for (int gi = 0; gi < G; ++gi) {
+            const int g = warp + gi * nwarps;
+            if (g >= ngroups) break;
+            float sv[8];
+            load8(p.smooth + (g << 8) + lane * 8, sv);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) v[gi][j] /= sv[j];
+        }
+    }
+
     // ConvRot: 4 radix-4 stages (strides 1, 4, 16, 64) per group, same op order as comfy-kitchen. Element i sits at
     // i + i / 8 in the warp's buffer: unpadded, each lane's 8-wide stride put 8 lanes on one bank.
     float amax = 0.f;
@@ -263,7 +277,7 @@ __global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p) {
             float t[8], bm = 0.f;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                t[j] = rnd<T>(v[gi][j]);
+                t[j] = p.smooth ? v[gi][j] : rnd<T>(v[gi][j]);
                 bm = fmaxf(bm, fabsf(t[j]));
             }
             // a block of 16 is this lane's 8 and its neighbour's
@@ -354,6 +368,16 @@ GPU_API int gpu_quant_rows_fp4(int dtype, int prologue, const void* x, int64_t x
         case DT_F32 * 100 + PRO_PLAIN: return launch_quant<float, PRO_PLAIN>(p, M, st);
         default: return -3;
     }
+}
+
+// gpu_quant_rows_fp4 with PRO_PLAIN of bf16 rows divided column by column by `smooth` (bf16 [K]), SmoothQuant's
+// scales, without a rotation: the activations of an SVDQuant NVFP4 checkpoint's linears (MiniMax H3's from tela).
+GPU_API int gpu_quant_rows_fp4_smooth(const void* x, int64_t x_stride, const void* smooth, void* q, void* sf, float* scales, int M, int K,
+                                        int sf_rows, void* stream) {
+    if ((K % 256) != 0 || sf_rows < M || !smooth) return -1;
+    QuantParams p{x, x_stride, nullptr, 0, 0, nullptr, 0.f, nullptr, nullptr, (int8_t*)q, scales, K, 0, nullptr,
+                  nullptr, nullptr, (uint8_t*)sf, sf_rows, (const bf16*)smooth};
+    return launch_quant<bf16, PRO_PLAIN>(p, M, (cudaStream_t)stream);
 }
 
 // gpu_quant_rows with PRO_PLAIN of the bf16 rows x[idx[m]].
@@ -931,6 +955,41 @@ __global__ void f32_to_bf16_kernel(const float* in, bf16* out, int64_t n) {
 }
 GPU_API int gpu_f32_to_bf16(const float* in, void* out, int64_t n, void* stream) {
     f32_to_bf16_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(in, (bf16*)out, n);
+    KCHECK();
+    return 0;
+}
+
+// Heads of f32 rows to bf16 heads `dp` wide, zero past `d`: in [n] rows of stride `rs`, h heads of d at the row's
+// start -> out [n, h, dp]. For flash attention at a head size it has no kernel for: zero columns of q and k add nothing
+// to the scores, and zero columns of v give zero columns of output.
+__global__ void pad_heads_kernel(const float* in, int64_t rs, bf16* out, int64_t n, int h, int d, int dp) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * h * dp) return;
+    const int c = (int)(i % dp);
+    const int64_t r = i / dp / h;
+    const int hh = (int)(i / dp % h);
+    out[i] = c < d ? __float2bfloat16_rn(in[r * rs + hh * d + c]) : __float2bfloat16_rn(0.f);
+}
+GPU_API int gpu_pad_heads_bf16(const float* in, int64_t rs, void* out, int64_t n, int h, int d, int dp, void* stream) {
+    if (d > dp) return -1;
+    const int64_t total = n * h * dp;
+    pad_heads_kernel<<<(unsigned)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(in, rs, (bf16*)out, n, h, d, dp);
+    KCHECK();
+    return 0;
+}
+// The inverse: bf16 [n, h, dp] -> the first d of each head as f32, rows of stride `rs`.
+__global__ void unpad_heads_kernel(const bf16* in, float* out, int64_t rs, int64_t n, int h, int d, int dp) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * h * d) return;
+    const int c = (int)(i % d);
+    const int64_t r = i / d / h;
+    const int hh = (int)(i / d % h);
+    out[r * rs + hh * d + c] = __bfloat162float(in[(r * h + hh) * dp + c]);
+}
+GPU_API int gpu_unpad_heads_bf16(const void* in, float* out, int64_t rs, int64_t n, int h, int d, int dp, void* stream) {
+    if (d > dp) return -1;
+    const int64_t total = n * h * d;
+    unpad_heads_kernel<<<(unsigned)((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>((const bf16*)in, out, rs, n, h, d, dp);
     KCHECK();
     return 0;
 }

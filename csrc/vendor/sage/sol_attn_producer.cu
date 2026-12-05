@@ -2,6 +2,9 @@
  * SPDX-FileCopyrightText: Copyright (c) 2025 Comfy Org. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
+ * Modified by comfy-rust: Spark-H3's patch (github.com/zechengtang/Spark-H3, comfyui/patches/comfy-kitchen-
+ * spark-v0.2.39.patch at 916ee61) applied.
+ *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
  * You may obtain a copy of the License at
@@ -35,12 +38,29 @@ using namespace sol;
 
 constexpr int HD = HEAD_DIM, BLK = BLOCK;
 
+__device__ __forceinline__ void materialize_tile(
+    const __nv_bfloat16* tile, __nv_bfloat16* out,
+    int tb0, int len, int H, int h)
+{
+    if (!out) return;
+    for (int idx = threadIdx.x; idx < BLK * (HD / 8); idx += HD) {
+        const int t = idx / (HD / 8), c8 = (idx % (HD / 8)) * 8;
+        if (t < len) {
+            const uint4 value = *reinterpret_cast<const uint4*>(tile + t * LD_TILE + c8);
+            *reinterpret_cast<uint4*>(out + ((int64_t)(tb0 + t) * H + h) * HD + c8) = value;
+        }
+    }
+}
+
 // One CTA per (64-token block, head); q, k, v pass through one staged tile.
 // qkv row = [q | k | v], each H*HD wide.
 __global__ void sol_producer_kernel(
     const __nv_bfloat16* __restrict__ qkv,   // [M, 3*H*HD], chunk at token t0
     const float* __restrict__ fab,           // [T, rot, 2] packed rope coeffs
     const __nv_bfloat16* __restrict__ qw, const __nv_bfloat16* __restrict__ kw,
+    __nv_bfloat16* __restrict__ qbf,
+    __nv_bfloat16* __restrict__ kbf,
+    __nv_bfloat16* __restrict__ vbf,
     const float* __restrict__ kmean,         // [H, HD] stale (may be zeros)
     const float* __restrict__ vscale,        // [H, HD] stale V scale (may be ~0 -> margin)
     int8_t* __restrict__ qiP, float* __restrict__ qs,
@@ -52,7 +72,7 @@ __global__ void sol_producer_kernel(
     float* __restrict__ vamax_next,          // [H, HD] atomicMax accumulator
     const int32_t* __restrict__ blen,        // [NTB] valid tokens per block, or null
     float rope_eps, int rot,
-    int t0, int M, int T, int Tp, int H, int NPAD, int NQ)
+    int t0, int M, int T, int Tp, int H, int NPAD, int NQ, int fab_start)
 {
     __shared__ __align__(16) __nv_bfloat16 sT[BLK * LD_TILE];
     __shared__ __align__(16) float sred[HD];
@@ -65,13 +85,14 @@ __global__ void sol_producer_kernel(
     if (len <= 0) return;
     const int64_t row_stride = (int64_t)3 * H * HD;
     const __nv_bfloat16* rows = qkv + (int64_t)(blk_local * BLK) * row_stride;
-    const float* fab_t0 = fab + (int64_t)tb0 * (rot * 2);
+    const float* fab_t0 = fab + (int64_t)(tb0 - fab_start) * (rot * 2);
 
     // ---------------- Q phase ----------------
     stage_tile64(sT, rows + (int64_t)h * HD, row_stride, len);
     __syncthreads();
     norm_rope_rows(sT, LD_TILE, len, fab_t0, qw, rope_eps, rot);
     __syncthreads();
+    materialize_tile(sT, qbf, tb0, len, H, h);
     quant_q_rows(sT, len, nrows, qiP + ((size_t)tb0 * H + h) * HD, qs + (size_t)tb0 * H + h, H);
     __syncthreads();
     const size_t qrow = (size_t)h * NQ + nblk;
@@ -84,6 +105,7 @@ __global__ void sol_producer_kernel(
     __syncthreads();
     norm_rope_rows(sT, LD_TILE, len, fab_t0, kw, rope_eps, rot);
     __syncthreads();
+    materialize_tile(sT, kbf, tb0, len, H, h);
     {
         // block K sums (post-rope, uncentered) for the pooled tensors
         float sk = 0.f;
@@ -97,6 +119,7 @@ __global__ void sol_producer_kernel(
     // ---------------- V phase ----------------
     stage_tile64(sT, rows + (int64_t)(2 * H + h) * HD, row_stride, len);
     __syncthreads();
+    materialize_tile(sT, vbf, tb0, len, H, h);
     {
         const int d = tid;
         const float inv = 1.f / vscale[(size_t)h * HD + d];
@@ -119,24 +142,82 @@ __global__ void sol_producer_kernel(
     }
 }
 
+// Experimental Spark handoff: reuse the official BSA 64-row tile load and
+// RMSNorm/RoPE implementation, but retain full BF16 Q/K/V for Spark's dynamic
+// reblock plan and current-step reweight statistics. No stale statistics or
+// BSA route/exact carriers are consumed by this entry.
+__global__ void bsa_materialize_qkv_kernel(
+    const __nv_bfloat16* __restrict__ qkv,
+    const float* __restrict__ fab,
+    const __nv_bfloat16* __restrict__ qw,
+    const __nv_bfloat16* __restrict__ kw,
+    __nv_bfloat16* __restrict__ qout,
+    __nv_bfloat16* __restrict__ kout,
+    __nv_bfloat16* __restrict__ vout,
+    float rope_eps, int rot, int t0, int M, int H)
+{
+    __shared__ __align__(16) __nv_bfloat16 tile[BLK * LD_TILE];
+    const int local_block = blockIdx.x, h = blockIdx.y;
+    const int local_t0 = local_block * BLK;
+    const int len = min(BLK, M - local_t0);
+    if (len <= 0) return;
+    const int64_t stride = (int64_t)3 * H * HD;
+    const __nv_bfloat16* rows = qkv + (int64_t)local_t0 * stride;
+    const float* fab_block = fab + (int64_t)local_t0 * rot * 2;
+
+    for (int part = 0; part < 3; ++part) {
+        stage_tile64(tile, rows + (int64_t)(part * H + h) * HD, stride, len);
+        __syncthreads();
+        if (part < 2) {
+            norm_rope_rows(tile, LD_TILE, len, fab_block,
+                           part == 0 ? qw : kw, rope_eps, rot);
+            __syncthreads();
+        }
+        __nv_bfloat16* dst = part == 0 ? qout : (part == 1 ? kout : vout);
+        for (int idx = threadIdx.x; idx < BLK * (HD / 8); idx += HD) {
+            const int t = idx / (HD / 8), c8 = (idx % (HD / 8)) * 8;
+            if (t < len) {
+                const uint4 value = *reinterpret_cast<const uint4*>(tile + t * LD_TILE + c8);
+                *reinterpret_cast<uint4*>(dst + ((int64_t)(t0 + local_t0 + t) * H + h) * HD + c8) = value;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 }  // namespace
+
+extern "C" void bsa_materialize_qkv_chunk(
+    const void* qkv, const void* fab, const void* qw, const void* kw,
+    void* qout, void* kout, void* vout,
+    float rope_eps, int rot, int t0, int M, int H, cudaStream_t stream)
+{
+    if (M <= 0) return;
+    bsa_materialize_qkv_kernel<<<dim3((M + BLK - 1) / BLK, H), HD, 0, stream>>>(
+        (const __nv_bfloat16*)qkv, (const float*)fab,
+        (const __nv_bfloat16*)qw, (const __nv_bfloat16*)kw,
+        (__nv_bfloat16*)qout, (__nv_bfloat16*)kout, (__nv_bfloat16*)vout,
+        rope_eps, rot, t0, M, H);
+}
 
 void launch_sol_producer(
     const void* qkv, const void* fab, const void* qw, const void* kw,
+    void* qbf, void* kbf, void* vbf,
     const void* kmean, const void* vscale,
     void* qiP, void* qs, void* kiP, void* ksb, void* vTi, void* vRow, void* vcT,
     void* ksumP, void* cen8, void* cens, void* qmean, void* vamax_next,
     const void* blen, float rope_eps, int rot,
-    int t0, int M, int T, int Tp, int H, int NPAD, int NQ,
+    int t0, int M, int T, int Tp, int H, int NPAD, int NQ, int fab_start,
     cudaStream_t stream)
 {
     const int nblocks = (M + BLK - 1) / BLK;
     sol_producer_kernel<<<dim3(nblocks, H), HD, 0, stream>>>(
         (const __nv_bfloat16*)qkv, (const float*)fab,
         (const __nv_bfloat16*)qw, (const __nv_bfloat16*)kw,
+        (__nv_bfloat16*)qbf, (__nv_bfloat16*)kbf, (__nv_bfloat16*)vbf,
         (const float*)kmean, (const float*)vscale,
         (int8_t*)qiP, (float*)qs, (int8_t*)kiP, (float2*)ksb,
         (int8_t*)vTi, (int8_t*)vRow, (__nv_bfloat16*)vcT, (float*)ksumP,
         (int8_t*)cen8, (float*)cens, (float*)qmean, (float*)vamax_next,
-        (const int32_t*)blen, rope_eps, rot, t0, M, T, Tp, H, NPAD, NQ);
+        (const int32_t*)blen, rope_eps, rot, t0, M, T, Tp, H, NPAD, NQ, fab_start);
 }

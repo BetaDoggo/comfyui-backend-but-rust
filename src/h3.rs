@@ -42,6 +42,84 @@ pub fn is_h3(has: impl Fn(&str) -> bool) -> bool {
     has("video_patch_proj.weight") && has("audio_patch_proj.weight")
 }
 
+/// The prefix of a MiniMax H3 file's keys: none, or the `model.diffusion_model.` of a single-file checkpoint such as
+/// tela's NVFP4 release.
+pub fn key_prefix(has: impl Fn(&str) -> bool) -> Option<&'static str> {
+    ["", "model.diffusion_model."].into_iter().find(|p| has(&format!("{p}video_patch_proj.weight")) && has(&format!("{p}audio_patch_proj.weight")))
+}
+
+/// True for tela's SVDQuant NVFP4 MiniMax H3 (`sfumato-ai/MiniMax-H3-NVFP4`): NVFP4 block linears with SmoothQuant
+/// scales and rank-32 bf16 pairs.
+pub fn is_nvfp4(has: impl Fn(&str) -> bool) -> bool {
+    key_prefix(&has).is_some_and(|p| has(&format!("{p}blocks.0.attn.qkv_proj.smooth_scale")))
+}
+
+/// Ready a MiniMax H3 file for [`Dit::load`]: drop a single-file prefix from its keys, and for tela's NVFP4 release add
+/// in RAM what the kernels read in another arrangement than the file's (the file itself is only read): each linear's
+/// block scales by tiles of 128 columns, its global scale once per row, and `lora_down` with SmoothQuant's scales folded
+/// in, as tela folds them as it loads, so the pair reads the unsmoothed input.
+pub fn prepare(st: &mut SafeTensors) -> Result<()> {
+    if let Some(p) = key_prefix(|k| st.has(k)).filter(|p| !p.is_empty()) {
+        st.tensors = std::mem::take(&mut st.tensors).into_iter().map(|(k, v)| (k.strip_prefix(p).map_or_else(|| k.clone(), str::to_string), v)).collect();
+    }
+    if !st.has("blocks.0.attn.qkv_proj.smooth_scale") {
+        return Ok(());
+    }
+    for (k, v) in [("format", "nvfp4"), ("block_size", "16"), ("scale_dtype", "F8_E4M3"), ("hadamard", "none"), ("self_contained", "true")] {
+        if st.metadata.get(k).map(String::as_str) != Some(v) {
+            bail!("NVFP4 MiniMax H3: metadata {k} is {:?}; this reads tela's release, with {v}", st.metadata.get(k));
+        }
+    }
+    let mut add = Vec::new();
+    for i in 0..n_blocks(st) {
+        for (_, module) in MODULES {
+            let x = format!("blocks.{i}.{module}");
+            let shape = |sfx: &str, dt: Dt| -> Result<Vec<usize>> {
+                let t = st.info(&format!("{x}.{sfx}"))?;
+                if t.dtype != dt {
+                    bail!("{x}.{sfx}: {:?}, not {dt:?}", t.dtype);
+                }
+                Ok(t.shape.clone())
+            };
+            let w = shape("weight", Dt::U8)?;
+            let (n, k) = (w[0], w[1] * 2);
+            let r = shape("lora_up", Dt::BF16)?[1];
+            let ok = shape("weight_scale", Dt::F8)? == [n, k / 16]
+                && shape("weight_scale_2", Dt::F32)? == [1]
+                && shape("smooth_scale", Dt::BF16)? == [k]
+                && shape("lora_up", Dt::BF16)? == [n, r]
+                && shape("lora_down", Dt::BF16)? == [r, k];
+            if !ok || n % 128 != 0 || k % 256 != 0 || r % RANK_ALIGN != 0 {
+                bail!("{x}: an NVFP4 linear of {n}x{k} with rank {r} in shapes these kernels don't take");
+            }
+            add.push((format!("{x}.weight_scale_tiles"), Dt::F8, vec![k / 128, n, 8]));
+            add.push((format!("{x}.weight_scale_rows"), Dt::F32, vec![n]));
+            add.push((format!("{x}.lora_down_folded"), Dt::BF16, vec![r, k]));
+        }
+    }
+    st.add_memory(add, |st, name, out| {
+        if let Some(x) = name.strip_suffix(".weight_scale_tiles") {
+            // [n][k/16] -> [k/128][n][8]: a tile's eight scales stay together
+            let (src, shape) = (st.bytes(&format!("{x}.weight_scale"))?, &st.info(&format!("{x}.weight_scale"))?.shape);
+            let (n, kb) = (shape[0], shape[1]);
+            for row in 0..n {
+                for t in 0..kb / 8 {
+                    out[(t * n + row) * 8..][..8].copy_from_slice(&src[row * kb + t * 8..][..8]);
+                }
+            }
+        } else if let Some(x) = name.strip_suffix(".weight_scale_rows") {
+            let s2 = st.f32_vec(&format!("{x}.weight_scale_2"), false)?[0];
+            out.chunks_exact_mut(4).for_each(|c| c.copy_from_slice(&s2.to_le_bytes()));
+        } else if let Some(x) = name.strip_suffix(".lora_down_folded") {
+            let (sm, dn) = (st.f32_vec(&format!("{x}.smooth_scale"), false)?, st.f32_vec(&format!("{x}.lora_down"), false)?);
+            for (j, (o, d)) in out.chunks_exact_mut(2).zip(&dn).enumerate() {
+                o.copy_from_slice(&bf16::from_f32(d / sm[j % sm.len()]).to_le_bytes());
+            }
+        }
+        Ok(())
+    })
+}
+
 /// True for MiniMax-H3-Image: the H3 transformer without its audio stream, denoising one latent frame.
 pub fn is_h3_image(has: impl Fn(&str) -> bool) -> bool {
     has("video_patch_proj.weight") && has("condition_proj.weight") && !has("audio_patch_proj.weight")
@@ -133,16 +211,26 @@ pub struct Extra {
 }
 
 /// A reference video's latent frames, height and width, and the audio latents of its soundtrack (0 without one), which
-/// pack before it at the same time.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// pack before it at the same time; with `keep` (`--prune-refs`), only the tokens it marks, of `t * h/2 * w/2` in
+/// frame order.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RefVideo {
     pub t: usize,
     pub h: usize,
     pub w: usize,
     pub audio_t: usize,
+    pub keep: Option<Arc<Vec<bool>>>,
 }
 
 impl RefVideo {
+    /// Its video tokens in the sequence.
+    fn tokens(&self) -> usize {
+        match &self.keep {
+            Some(k) => k.iter().filter(|&&b| b).count(),
+            None => self.t * self.h.div_ceil(2) * self.w.div_ceil(2),
+        }
+    }
+
     /// `_ref_t_span`: the time it takes, its soundtrack's if that is longer.
     fn span(&self) -> f64 {
         video_span(self.t).max(self.audio_t as f64)
@@ -151,8 +239,8 @@ impl RefVideo {
 
 /// A keyframe's or reference's latent, for [`Dit::cond_rows`].
 pub enum CondLatent<'a> {
-    /// `[24, t, h, w]`
-    Video { z: &'a [f32], t: usize, h: usize, w: usize },
+    /// `[24, t, h, w]`, with only the tokens `keep` marks where it is given (a pruned reference video)
+    Video { z: &'a [f32], t: usize, h: usize, w: usize, keep: Option<&'a [bool]> },
     /// `[32, 2, t]`
     Audio { z: &'a [f32], t: usize },
 }
@@ -168,7 +256,7 @@ impl Extra {
         let frame = sh.h.div_ceil(2) * sh.w.div_ceil(2);
         self.keyframes.iter().map(|k| k.1 * frame).sum::<usize>()
             + self.refs.iter().map(|(h, w)| h.div_ceil(2) * w.div_ceil(2)).sum::<usize>()
-            + self.videos.iter().map(|v| 2 * v.audio_t + v.t * v.h.div_ceil(2) * v.w.div_ceil(2)).sum::<usize>()
+            + self.videos.iter().map(|v| 2 * v.audio_t + v.tokens()).sum::<usize>()
             + self.audios.iter().map(|t| 2 * t).sum::<usize>()
     }
 
@@ -180,7 +268,7 @@ impl Extra {
     fn runs(&self, sh: &Shape) -> Vec<(usize, bool)> {
         let frame = sh.h.div_ceil(2) * sh.w.div_ceil(2);
         let pictures = self.keyframes.iter().map(|k| k.1 * frame).chain(self.refs.iter().map(|(h, w)| h.div_ceil(2) * w.div_ceil(2))).map(|n| (n, false));
-        let videos = self.videos.iter().flat_map(|v| [(2 * v.audio_t, true), (v.t * v.h.div_ceil(2) * v.w.div_ceil(2), false)]);
+        let videos = self.videos.iter().flat_map(|v| [(2 * v.audio_t, true), (v.tokens(), false)]);
         let mut runs: Vec<(usize, bool)> = Vec::new();
         for (n, audio) in pictures.chain(videos).chain(self.audios.iter().map(|t| (2 * t, true))).filter(|r| r.0 > 0) {
             match runs.last_mut() {
@@ -228,8 +316,9 @@ pub fn positions(text: usize, sh: &Shape, extra: &Extra) -> Vec<[f64; 3]> {
     for v in &extra.videos {
         let grid = frame_grid(v.h, v.w);
         p.extend(audio_rows(origin, v.audio_t, &grid));
-        for at in frame_times(v.t, origin) {
-            p.extend(grid.iter().map(|[y, x]| [at, *y, *x]));
+        for (f, at) in frame_times(v.t, origin).enumerate() {
+            let kept = |j: usize| v.keep.as_ref().is_none_or(|k| k[f * grid.len() + j]);
+            p.extend(grid.iter().enumerate().filter(|(j, _)| kept(*j)).map(|(_, [y, x])| [at, *y, *x]));
         }
         origin += v.span();
     }
@@ -242,6 +331,34 @@ pub fn positions(text: usize, sh: &Shape, extra: &Extra) -> Vec<[f64; 3]> {
         p.extend(frame.iter().map(|[y, x]| [at, *y, *x]));
     }
     p
+}
+
+/// `--prune-refs`: which tokens of a reference video's latent `[24, t, h, w]` (h, w even) to keep. Every token of the
+/// first latent frame stays; after that a token (its 24 x 2 x 2 values) is dropped while its mean absolute change from
+/// the last kept copy of it is under `tau` times the latent's standard deviation, so still parts of the video are read
+/// once. In frame order, as the tokens pack.
+pub fn prune_mask(z: &[f32], t: usize, h: usize, w: usize, tau: f32) -> Vec<bool> {
+    let rows = patchify(z, t, h, w);
+    let n = (h / 2) * (w / 2);
+    let mean = z.iter().map(|&v| v as f64).sum::<f64>() / z.len().max(1) as f64;
+    let sd = (z.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / z.len().max(1) as f64).sqrt() as f32;
+    let limit = tau * sd;
+    let mut keep = vec![true; t * n];
+    // the token's last kept row
+    let mut last: Vec<usize> = (0..n).collect();
+    for f in 1..t {
+        for (j, at) in last.iter_mut().enumerate() {
+            let i = f * n + j;
+            let (a, b) = (&rows[i * PATCH..][..PATCH], &rows[*at * PATCH..][..PATCH]);
+            let change = a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / PATCH as f32;
+            if change < limit {
+                keep[i] = false;
+            } else {
+                *at = i;
+            }
+        }
+    }
+    keep
 }
 
 /// Rows of a latent `[24, t, h, w]` (h, w even), as `patchify_video` makes them: `[t * h/2 * w/2, (c, 2, 2)]`.
@@ -387,6 +504,8 @@ enum Lin {
     Int8,
     /// HyperFlow's factorized `up(down(x))`, both bf16
     LowRank,
+    /// tela's SVDQuant NVFP4: `fp4(x / smooth) . fp4(w) + (x . down') . up`, the rank-32 pair bf16, W4A4
+    Nvfp4,
 }
 
 /// Where each linear's low-rank pairs start among a block's six (q, k, v, o, up, d).
@@ -433,6 +552,29 @@ const HFC_LOW_RANK: [&[&str]; 4] = [&["attn.q_proj", "attn.k_proj", "attn.v_proj
 
 /// A block of HyperFlow's ComfyUI file: each linear int8 ConvRot under ComfyUI's names (q, k and v joined, the SwiGLU
 /// input already `[gate; value]`), or low-rank pairs.
+/// A block of tela's NVFP4 file, after [`prepare`]: each linear's codes, block scales by tiles, global scale per row,
+/// SmoothQuant scales, and its rank-32 pair with the smoothing folded into `down`.
+fn nvfp4_block_layout(st: &SafeTensors, i: usize) -> Result<(Layout, Unit)> {
+    let n = |x: &str| format!("blocks.{i}.{x}");
+    let mut l = Layout::new();
+    let mut u = Unit { lins: [Lin::Nvfp4; 4], ranks: [0; 6] };
+    for (m, (key, module)) in MODULES.iter().enumerate() {
+        let x = n(module);
+        let slot = RANK_SLOT[m];
+        u.ranks[slot] = st.info(&format!("{x}.lora_up"))?.shape[1];
+        for (to, from) in [(format!("w_{key}"), "weight"), (format!("sf_{key}"), "weight_scale_tiles"), (format!("ws_{key}"), "weight_scale_rows"),
+            (format!("sm_{key}"), "smooth_scale"), (format!("dn{slot}"), "lora_down_folded"), (format!("up{slot}"), "lora_up")]
+        {
+            l.raw(st, &to, &[format!("{x}.{from}")])?;
+        }
+    }
+    l.bf16(st, "n1", &[n("norm1.weight")])?;
+    l.bf16(st, "n2", &[n("norm2.weight")])?;
+    l.f32(st, "qn", &n("attn.q_norm.weight"), 0.0)?;
+    l.f32(st, "kn", &n("attn.k_norm.weight"), 0.0)?;
+    Ok((l, u))
+}
+
 fn hfc_block_layout(st: &SafeTensors, i: usize) -> Result<(Layout, Unit)> {
     let n = |x: &str| format!("blocks.{i}.{x}");
     let mut l = Layout::new();
@@ -560,6 +702,8 @@ struct Up {
     rows: usize,
     out: PM,
     ldo: usize,
+    /// add to `out` rather than write it
+    acc: bool,
 }
 
 /// `x · downᵀ` into `width` middle columns, then each up projection: diffusers' two bf16 linears.
@@ -569,7 +713,7 @@ fn low_rank(x: PM, ldx: usize, k: usize, down: PM, width: usize, ups: &[Up], mid
     k!(gpu_gemm(x, ldx as i64, down, k as i64, mid, wd, null(), l as i64, wd, k as i64, 1, DT_BF16, DT_BF16, 1.0, 0.0, s(st)))?;
     for u in ups {
         k!(gpu_gemm(off(mid, u.col * 2), wd, off(u.w, u.first * u.rank * 2), u.rank as i64, u.out, u.ldo as i64, null(), l as i64, u.rows as i64, u.rank as i64, 1, DT_BF16,
-            DT_BF16, 1.0, 0.0, s(st)))?;
+            DT_BF16, 1.0, if u.acc { 1.0 } else { 0.0 }, s(st)))?;
     }
     Ok(())
 }
@@ -715,10 +859,11 @@ impl Pdd {
 
 /// The small tensors of the w6a8 checkpoint, with those a LakonLab adapter replaces taken from `ad`. A replaced video
 /// head is float32, like HyperFlow's; returns whether it is.
-fn globals_layout(st: &SafeTensors, blocks: usize, ad: Option<&SafeTensors>) -> Result<(Layout, bool)> {
+/// `float_base`: the checkpoint's own head is float32 (tela's NVFP4 file).
+fn globals_layout(st: &SafeTensors, blocks: usize, ad: Option<&SafeTensors>, float_base: bool) -> Result<(Layout, bool)> {
     let mut g = Layout::new();
     let from = |name: &str| ad.filter(|a| a.has(name));
-    let float = from("final_layer.video_out.weight").is_some();
+    let float = float_base || from("final_layer.video_out.weight").is_some();
     let video: &[(&str, &str)] = if float {
         &[("vo_b", "final_layer.video_out.bias"), ("vo_w", "final_layer.video_out.weight")]
     } else {
@@ -814,6 +959,104 @@ pub enum SparseMethod {
     /// the schedule and in the first `dense_first_blocks` blocks, by position. Every row before the video is its
     /// protected prefix, so `sinks` and `extra_tokens` don't apply.
     Sol3 { dense_steps: usize, dense_first_blocks: usize },
+    /// Spark-H3 (csrc/spark_attn.cu), as its ComfyUI node runs it on the "fidelity" preset: dense for the first `warmup`
+    /// share of the schedule's steps, rounded up; then each head's video rows reordered by Spark's landmark tree
+    /// (`reblock`) and the video's 64-row key blocks routed top-k, `keep` of them for each query block, each query
+    /// attending the rest through their summaries around the mean video query (`reweight`, else their plain means). Every
+    /// row before the video, and the video's last partial block, is exact, so `sinks` and `extra_tokens` don't apply.
+    Spark { keep: f64, warmup: f64, reblock: bool, reweight: bool },
+}
+
+/// Spark-H3's ridge on the queries' second moment, its `rope_sol_key_ridge_epsilon`.
+const SPARK_RIDGE: f32 = 1e-3;
+
+/// Spark-H3's `power_of_two_child_budgets` at fanout 16: a node of `blocks` 64-row blocks splits into the largest
+/// power of two up to 16 children, the budgets halved with the larger half first. csrc/spark_attn.cu's level kernel
+/// splits the same way.
+fn spark_child_budgets(blocks: usize) -> Vec<usize> {
+    let mut count = 1;
+    while count * 2 <= blocks.min(16) {
+        count *= 2;
+    }
+    let mut b = vec![blocks];
+    while b.len() < count {
+        b = b.iter().flat_map(|&x| [x.div_ceil(2), x / 2]).collect();
+    }
+    b
+}
+
+/// The reblock tree's levels over `leaves` blocks: every level's nodes as (first block, blocks) pairs, and where each
+/// level starts among them, as Spark-H3's `tree_frontiers` makes them. A tree of one block has no level.
+fn spark_levels(leaves: usize) -> (Vec<i32>, Vec<i32>) {
+    let (mut pairs, mut at) = (Vec::new(), vec![0i32]);
+    let mut frontier = vec![(0usize, leaves)];
+    while frontier.iter().any(|&(_, b)| b > 1) {
+        for &(first, blocks) in &frontier {
+            pairs.extend([first as i32, blocks as i32]);
+        }
+        at.push((pairs.len() / 2) as i32);
+        frontier = frontier
+            .iter()
+            .flat_map(|&(first, blocks)| {
+                let budgets = if blocks > 1 { spark_child_budgets(blocks) } else { vec![1] };
+                let mut o = first;
+                budgets.into_iter().map(move |b| {
+                    o += b;
+                    (o - b, b)
+                })
+            })
+            .collect();
+    }
+    (pairs, at)
+}
+
+/// Skilling's 3-D Hilbert distance of a cell of a cube `bits` wide, as Spark-H3's `hilbert_distances_3d`.
+fn hilbert_distance(c: [usize; 3], bits: u32) -> u64 {
+    let mut v = c.map(|x| x as u64);
+    let mut q = 1u64 << (bits - 1);
+    while q > 1 {
+        let mask = q - 1;
+        for axis in 0..3 {
+            if v[axis] & q != 0 {
+                v[0] ^= mask;
+            } else {
+                let e = (v[0] ^ v[axis]) & mask;
+                v[0] ^= e;
+                v[axis] ^= e;
+            }
+        }
+        q >>= 1;
+    }
+    v[1] ^= v[0];
+    v[2] ^= v[1];
+    let mut e = 0;
+    q = 1 << (bits - 1);
+    while q > 1 {
+        if v[2] & q != 0 {
+            e ^= q - 1;
+        }
+        q >>= 1;
+    }
+    let v = v.map(|x| x ^ e);
+    let mut d = 0u64;
+    for bit in (0..bits).rev() {
+        for x in v {
+            d = (d << 1) | ((x >> bit) & 1);
+        }
+    }
+    d
+}
+
+/// Spark-H3's `hilbert_midpoint_sample_indices`: `count` of the video's rows (frames, then height, then width), evenly
+/// spaced along its 3-D Hilbert order.
+fn hilbert_midpoints((frames, height, width): (usize, usize, usize), count: usize) -> Vec<i32> {
+    let n = frames * height * width;
+    let bits = (usize::BITS - (frames.max(height).max(width) - 1).leading_zeros()).max(1);
+    let mut order: Vec<(u64, usize)> =
+        (0..n).map(|i| (hilbert_distance([i / (height * width), i / width % height, i % width], bits), i)).collect();
+    order.sort_unstable();
+    let count = count.clamp(1, n);
+    (0..count).map(|c| order[((((c as f64 + 0.5) * n as f64) / count as f64).floor() as usize).min(n - 1)].1 as i32).collect()
 }
 
 /// The heads one Sol³ call routes at a time: as many as keep its scratch near 512 MB.
@@ -852,6 +1095,11 @@ impl SparseAttn {
         if let SparseMethod::Sol3 { .. } = self.method {
             return sol3_bytes(l, int8).max(0) as usize;
         }
+        if let SparseMethod::Spark { .. } = self.method {
+            // the Sol workspace, which the reblock's scratch fits in, the attention's own buffers and the order
+            let ws = unsafe { crate::ffi::gpu_sol_attn_workspace(l as i32, H as i32, 0) }.max(0) as usize;
+            return ws + unsafe { crate::ffi::gpu_spark_aux_bytes(l as i32, H as i32) }.max(0) as usize + H * l * 4;
+        }
         let ws = unsafe { crate::ffi::gpu_sol_attn_workspace(l as i32, H as i32, self.extra_tokens as i32) }.max(0) as usize;
         ws + match self.method {
             SparseMethod::TopK { .. } => (unsafe { crate::ffi::gpu_sol_topk_workspace(l as i32, H as i32) }) as usize + H * l.div_ceil(64) * 4,
@@ -859,15 +1107,22 @@ impl SparseAttn {
         }
     }
 
-    /// Whether keyframes and reference pictures can run with it: Sol³ keeps them in its protected prefix.
+    /// Whether keyframes and reference pictures can run with it: Sol³ keeps them in its protected prefix, Spark in the
+    /// exact rows before the video, as its "target-video" scope does.
     pub fn takes_conditions(&self) -> bool {
-        matches!(self.method, SparseMethod::Sol3 { .. })
+        matches!(self.method, SparseMethod::Sol3 { .. } | SparseMethod::Spark { .. })
     }
 
     /// Sol³'s `dense_steps` as the window over this schedule. MagoNodes' patch runs sparse once the timestep is at or
     /// below `sigmas[dense_steps]`, and never when `dense_steps` reaches the last step.
+    /// Spark's `warmup` is the share of the schedule's steps that stays dense, rounded up, as its node counts it.
     pub fn for_schedule(mut self, sigmas: &[f32]) -> Self {
-        if let SparseMethod::Sol3 { dense_steps, .. } = self.method {
+        let dense = match self.method {
+            SparseMethod::Sol3 { dense_steps, .. } => Some(dense_steps),
+            SparseMethod::Spark { warmup, .. } => Some((sigmas.len().saturating_sub(1) as f64 * warmup).ceil() as usize),
+            _ => None,
+        };
+        if let Some(dense_steps) = dense {
             self.sigma_start = if dense_steps == 0 {
                 f32::INFINITY
             } else if dense_steps + 1 < sigmas.len() {
@@ -893,11 +1148,29 @@ pub fn step_activation_bytes(l: usize) -> usize {
     l * (F * 2 + INNER * 2 + 2 * FFN * 2 + FFN + 1024) + 4 * 28672 * F / 3 + (128 << 20)
 }
 
-/// A sparse call's buffers: the Sol-Attn workspace, and top-k's thresholds and their scratch.
+/// A sparse call's buffers: the Sol-Attn workspace, top-k's thresholds and their scratch, and Spark's.
 struct SparseWork {
     ws: DevBuf,
     thr: Option<DevBuf>,
     scratch: Option<DevBuf>,
+    spark: Option<SparkWork>,
+}
+
+/// Spark's attention buffers, and with the reblock, each head's order of the video's rows and how many heads it orders
+/// at a time in the workspace.
+struct SparkWork {
+    aux: DevBuf,
+    perm: Option<DevBuf>,
+    heads: usize,
+}
+
+/// What Spark's reblock needs of a video grid: its Hilbert samples and its tree's levels.
+struct SparkPlan {
+    grid: (usize, usize, usize),
+    samples: DevBuf,
+    n: usize,
+    levels: DevBuf,
+    level_at: Vec<i32>,
 }
 
 pub struct Dit {
@@ -920,6 +1193,8 @@ pub struct Dit {
     pub sparse: Option<SparseAttn>,
     /// sequence lengths whose sparse or dense choice was logged
     sparse_logged: Vec<(usize, bool)>,
+    /// Spark's reblock plan for the last video grid
+    spark_plan: Option<SparkPlan>,
     /// each block's index in the checkpoint
     block_ids: Vec<usize>,
     /// video, audio
@@ -933,8 +1208,45 @@ pub struct Dit {
     /// a pi-H3 DWD adapter's output norm, and the features its last step kept for the pixel head
     dwd: Option<DwdNorm>,
     dwd_features: Option<(DevBuf, (usize, usize, usize))>,
+    /// `--ref-kv-refresh`: the conditioning rows' keys and values are computed every this many evaluations of a prompt
+    /// side and reused in between; 0 or 1 computes them every time
+    ref_kv_refresh: usize,
+    /// each side's cache, by its conditioning rows' buffer
+    ref_kv: Vec<(usize, RefKv)>,
+    /// tela's SVDQuant NVFP4 release: every block linear is [`Lin::Nvfp4`]
+    nvfp4: bool,
+    /// LoRAs on the NVFP4 linears, run beside them as tela's `:branch` runs them: per block, per linear
+    branches: Vec<[Option<Branch>; 4]>,
+    /// a LakonLab adapter's int8 ConvRot replacements of NVFP4 linears, run in their place: per block, per linear
+    replaced: Vec<[Option<Replaced>; 4]>,
     pub prof: crate::prof::Prof,
 }
+
+/// An NVFP4 linear's int8 ConvRot replacement: the weight `[n, k]` in page-locked memory, copied up as it runs, and its
+/// row scales on the device.
+struct Replaced {
+    w: crate::cuda::PinnedBuf,
+    scale: DevBuf,
+}
+
+/// The LoRAs on one NVFP4 linear, `x . downᵀ . upᵀ` added to its output: every LoRA's pair side by side, `rank` columns
+/// in all, each one's strength and alpha folded into its columns of `up`.
+struct Branch {
+    down: DevBuf,
+    up: DevBuf,
+    rank: usize,
+}
+
+/// One prompt side's conditioning rows' keys and values after RoPE, block after block: `[blocks][rows][k | v]` bf16 in
+/// page-locked memory.
+struct RefKv {
+    buf: crate::cuda::PinnedBuf,
+    rows: usize,
+    evals: usize,
+}
+
+/// Bytes of one row's keys and values in one block.
+const KV_ROW: usize = 2 * INNER * 2;
 
 impl Dit {
     /// Reads the small tensors. The blocks take no VRAM until [`Self::reserve`], and are read from the
@@ -971,6 +1283,20 @@ impl Dit {
             ref_layouts = (0..REFINER).map(|i| bf16_refiner_layout(st, i)).collect::<Result<Vec<_>>>()?;
             table = Vec::new();
             inv_freq = st.f32_vec("rope.inv_freq", false)?;
+        } else if st.has("blocks.0.attn.qkv_proj.smooth_scale") {
+            if unsafe { crate::ffi::gpu_fp4_gemm_supported() } != 1 {
+                bail!("tela's NVFP4 MiniMax H3 needs an RTX 50-series GPU and a build for CUDA_ARCH 120 or 121");
+            }
+            let n = n_blocks(st);
+            block_ids = (0..n).collect();
+            gl = hfc_globals_layout(st, n)?;
+            (layouts, units) = (0..n).map(|i| nvfp4_block_layout(st, i)).collect::<Result<Vec<_>>>()?.into_iter().unzip();
+            ref_layouts = (0..REFINER).map(|i| bf16_refiner_layout(st, i)).collect::<Result<Vec<_>>>()?;
+            dense_refiner = true;
+            table = st.f32_vec("adaln_t_table", false)?;
+            inv_freq = st.f32_vec("rope.inv_freq", false)?;
+            tdim = 8;
+            hyper = None;
         } else if is_h3_image(|k| st.has(k)) {
             let quant = st.bytes("blocks.0.attn.qkv_proj.comfy_quant").ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
             match &quant {
@@ -998,7 +1324,7 @@ impl Dit {
         } else {
             let n = n_blocks(st);
             block_ids = (0..n).collect();
-            gl = globals_layout(st, n, None)?.0;
+            gl = globals_layout(st, n, None, false)?.0;
             layouts = (0..n).map(|i| block_layout(st, i)).collect::<Result<Vec<_>>>()?;
             units = vec![Unit { lins: [Lin::W6; 4], ranks: [0; 6] }; n];
             ref_layouts = (0..REFINER).map(|i| refiner_layout(st, i)).collect::<Result<Vec<_>>>()?;
@@ -1013,13 +1339,15 @@ impl Dit {
         globals.upload(0, &host, s0)?;
         s0.sync()?;
         let mid_width = units.iter().map(Unit::mid_width).max().unwrap_or(0);
-        let float_video_head = hyper.is_some();
+        let nvfp4 = units.iter().any(|u| u.lins.contains(&Lin::Nvfp4));
+        // HyperFlow's head and tela's NVFP4 file's are float32
+        let float_video_head = hyper.is_some() || nvfp4;
         let blocks = WeightSet::lazy("h3 blocks", st.clone(), layouts, Plan { resident: 0, slots: 0 }, threads)?;
         let refiner = WeightSet::lazy("h3 refiner", st.clone(), ref_layouts, Plan { resident: 0, slots: 0 }, threads)?;
         refiner.once_per_prompt();
         Ok(Dit { globals, gl, blocks, units, refiner, table, inv_freq, tdim, hyper, mid_width, int8_attn: true, attn_variant: 0,
-            sparse: None, sparse_logged: Vec::new(), block_ids, shifts: (SHIFT_VIDEO as f32, SHIFT_AUDIO as f32), float_video_head, pdd, dense_refiner,
-            dwd: None, dwd_features: None, prof: crate::prof::Prof::new() })
+            sparse: None, sparse_logged: Vec::new(), spark_plan: None, block_ids, shifts: (SHIFT_VIDEO as f32, SHIFT_AUDIO as f32), float_video_head, pdd, dense_refiner,
+            dwd: None, dwd_features: None, ref_kv_refresh: 0, ref_kv: Vec::new(), nvfp4, branches: Vec::new(), replaced: Vec::new(), prof: crate::prof::Prof::new() })
     }
 
     /// Apply a LakonLab adapter's small tensors (`ad`) over the w6a8 checkpoint `st`, or take them back out (`None`). Its
@@ -1032,7 +1360,7 @@ impl Dit {
         if let Some(a) = ad {
             check_adapter(a, n)?;
         }
-        let (gl, float) = globals_layout(st, n, ad)?;
+        let (gl, float) = globals_layout(st, n, ad, self.nvfp4)?;
         let mut host = vec![0u8; gl.size];
         gl.pack(st, &mut host)?;
         let globals = DevBuf::alloc(gl.size)?;
@@ -1101,7 +1429,8 @@ impl Dit {
     /// Rough activation footprint of one evaluation (bytes) for `l` tokens.
     pub fn step_activation_bytes(&self, l: usize) -> usize {
         step_activation_bytes(l)
-            + if self.hyper.is_some() { l * (FFN + self.mid_width) * 2 } else { 0 }
+            + if self.hyper.is_some() || self.nvfp4 { l * (FFN + self.mid_width.max(self.branch_rank())) * 2 } else { 0 }
+            + if self.nvfp4 { FFN / 16 * l.next_multiple_of(128) } else { 0 }
             + self.sparse.as_ref().filter(|sp| l >= sp.min_tokens).map_or(0, |sp| sp.bytes(l, self.int8_attn))
     }
 
@@ -1201,12 +1530,17 @@ impl Dit {
         let mut runs: Vec<(bool, Vec<f32>)> = Vec::new();
         for z in latents {
             let (audio, rows) = match *z {
-                CondLatent::Video { z, t, h, w } => {
+                CondLatent::Video { z, t, h, w, keep } => {
                     anyhow::ensure!(h % 2 == 0 && w % 2 == 0 && z.len() == VCH * t * h * w, "a condition latent of {t}x{h}x{w}");
                     let mut r = patchify(z, t, h, w);
                     let noise = crate::sampling::torch_randn(seed, r.len());
                     let (a, b) = (COND_T, (1.0 - COND_T as f64) as f32);
                     r.iter_mut().zip(&noise).for_each(|(x, n)| *x = a * *x + b * n);
+                    // the kept rows with the noise they have unpruned
+                    if let Some(keep) = keep {
+                        anyhow::ensure!(keep.len() * PATCH == r.len(), "a keep mask of {} for {} tokens", keep.len(), r.len() / PATCH);
+                        r = r.chunks_exact(PATCH).zip(keep).filter(|(_, &k)| k).flat_map(|(row, _)| row.iter().copied()).collect();
+                    }
                     (false, r)
                 }
                 CondLatent::Audio { z, t } => {
@@ -1253,6 +1587,107 @@ impl Dit {
         std::array::from_fn(|j| self.table[i * 8 + j] + w * (self.table[(i + 1) * 8 + j] - self.table[i * 8 + j]))
     }
 
+    /// Start a sampling run that reuses the conditioning rows' keys and values for `refresh - 1` evaluations of each
+    /// side after one that computes them (`--ref-kv-refresh`); 0 or 1 computes them every time. Drops the last run's
+    /// caches, after `st` has finished with them.
+    pub fn begin_ref_kv(&mut self, refresh: usize, st: &Stream) -> Result<()> {
+        st.sync()?;
+        self.ref_kv.clear();
+        self.ref_kv_refresh = refresh;
+        Ok(())
+    }
+
+    /// True for tela's NVFP4 release.
+    pub fn is_nvfp4(&self) -> bool {
+        self.nvfp4
+    }
+
+    /// The widest LoRA branch.
+    fn branch_rank(&self) -> usize {
+        self.branches.iter().flatten().flatten().map(|b| b.rank).max().unwrap_or(0)
+    }
+
+    /// Run `pairs` beside the NVFP4 linears, in place of any before: [`crate::lora::branch_pairs`]' LoRA pairs on
+    /// `blocks.<i>.<module>.weight`.
+    pub fn set_branches(&mut self, pairs: &[crate::lora::BranchPair], replaced: &[crate::lora::Replacement], st: &Stream) -> Result<()> {
+        st.sync()?;
+        self.branches.clear();
+        self.replaced.clear();
+        let nb = self.blocks.len();
+        // each linear's output width and input width
+        let dims = [(QKV, F), (F, INNER), (2 * FFN, F), (F, FFN)];
+        let linear = |tensor: &str| -> Result<(usize, usize)> {
+            let rest = tensor.strip_prefix("blocks.").and_then(|r| r.split_once('.'));
+            let found = rest.and_then(|(i, m)| Some((i.parse::<usize>().ok()?, MODULES.iter().position(|(_, x)| format!("{x}.weight") == m)?)));
+            found.filter(|(i, _)| *i < nb).with_context(|| format!("a LoRA on {tensor}, which isn't an NVFP4 linear"))
+        };
+        if !replaced.is_empty() {
+            self.replaced = (0..nb).map(|_| Default::default()).collect();
+            let mut files: Vec<(std::path::PathBuf, SafeTensors)> = Vec::new();
+            for r in replaced {
+                let (i, m) = linear(&r.tensor)?;
+                let (n, k) = dims[m];
+                if !files.iter().any(|(p, _)| *p == r.file) {
+                    files.push((r.file.clone(), SafeTensors::open(&r.file)?));
+                }
+                let f = &files.iter().find(|(p, _)| *p == r.file).unwrap().1;
+                let (wi, scale) = (f.info(&r.weight)?, f.f32_vec(&r.scale, false)?);
+                if wi.dtype != Dt::I8 || wi.shape != [n, k] || scale.len() != n {
+                    bail!("{}: a replacement of {:?} {:?} for a {n}x{k} linear", r.weight, wi.dtype, wi.shape);
+                }
+                let mut w = crate::cuda::PinnedBuf::alloc(n * k)?;
+                w.as_mut_slice().copy_from_slice(f.bytes(&r.weight)?);
+                let sc = DevBuf::alloc(n * 4)?;
+                sc.upload(0, &f32_bytes(&scale), st)?;
+                self.replaced[i][m] = Some(Replaced { w, scale: sc });
+            }
+        }
+        if pairs.is_empty() {
+            return st.sync();
+        }
+        // per block and linear: the pairs on it
+        let mut by: Vec<[Vec<&crate::lora::BranchPair>; 4]> = (0..nb).map(|_| Default::default()).collect();
+        for p in pairs {
+            let (i, m) = linear(&p.tensor)?;
+            by[i][m].push(p);
+        }
+        for linears in by {
+            let mut out: [Option<Branch>; 4] = Default::default();
+            for (m, ps) in linears.into_iter().enumerate().filter(|(_, ps)| !ps.is_empty()) {
+                let (n, k) = dims[m];
+                let rank: usize = ps.iter().map(|p| p.rank).sum::<usize>().next_multiple_of(RANK_ALIGN);
+                let (mut down, mut up) = (vec![0f32; rank * k], vec![0f32; n * rank]);
+                let mut col = 0;
+                for p in ps {
+                    let (first, rows) = p.rows.unwrap_or((0, n));
+                    if p.down.len() != p.rank * k || p.up.len() != rows * p.rank || first + rows > n {
+                        bail!("a LoRA branch on {} of rank {} doesn't fit its {n}x{k} weight", p.tensor, p.rank);
+                    }
+                    down[col * k..][..p.rank * k].copy_from_slice(&p.down);
+                    for row in 0..rows {
+                        for j in 0..p.rank {
+                            up[(first + row) * rank + col + j] = p.scale * p.up[row * p.rank + j];
+                        }
+                    }
+                    col += p.rank;
+                }
+                let dev = |v: &[f32]| -> Result<DevBuf> {
+                    let d = DevBuf::alloc(v.len() * 2)?;
+                    d.upload(0, &crate::st::bf16_bytes(v), st)?;
+                    Ok(d)
+                };
+                out[m] = Some(Branch { down: dev(&down)?, up: dev(&up)?, rank });
+            }
+            self.branches.push(out);
+        }
+        st.sync()
+    }
+
+    /// Bytes `--ref-kv-refresh` holds in page-locked memory for `rows` conditioning rows of one prompt side.
+    pub fn ref_kv_bytes(&self, rows: usize) -> usize {
+        self.blocks.len() * rows * KV_ROW
+    }
+
     pub fn attn_workspace(&self, l: usize) -> usize {
         if self.int8_attn {
             unsafe { crate::ffi::gpu_int8_attn_workspace(1, H as i32, H as i32, l as i32, l as i32) as usize }
@@ -1277,6 +1712,27 @@ impl Dit {
             }
             return Ok(());
         }
+        if let SparseMethod::Spark { keep, reweight, .. } = sp.method {
+            let sk = sw.spark.as_ref().context("no Spark buffers")?;
+            let video = l - al;
+            let perm = match &sk.perm {
+                None => std::ptr::null(),
+                Some(perm) => {
+                    let plan = self.spark_plan.as_ref().context("no Spark reblock plan")?;
+                    anyhow::ensure!(plan.grid.0 * plan.grid.1 * plan.grid.2 == video, "Spark's reblock plan is for another video");
+                    for h0 in (0..H).step_by(sk.heads) {
+                        k!(gpu_spark_reblock(q, kp, QKV as i64, HD as i64, al as i32, video as i32, h0 as i32, sk.heads.min(H - h0) as i32,
+                            plan.samples.ptr() as *const i32, plan.n as i32, plan.levels.ptr() as *const i32, plan.level_at.as_ptr(),
+                            plan.level_at.len() as i32 - 1, SPARK_RIDGE, sw.ws.ptr(), perm.ptr() as *mut i32, s(st)))?;
+                    }
+                    perm.ptr() as *const i32
+                }
+            };
+            // the video's full blocks are the candidates; keeping all of them routes every block exactly
+            let topk = if keep >= 1.0 { -1 } else { SparseAttn::topk_count(keep, video / 64) as i32 };
+            return k!(gpu_spark_attn(q, kp, vp, out, sw.ws.ptr(), sk.aux.ptr(), l as i32, H as i32, QKV as i64, HD as i64, al as i32,
+                video as i32, topk, perm, reweight as i32, s(st)));
+        }
         let prefix = al.div_ceil(64) as i32;
         let (sink, sink_q) = match sp.sinks {
             SparseSinks::Off => ((0, 0), (0, 0)),
@@ -1294,13 +1750,14 @@ impl Dit {
                 k!(gpu_sol_topk_threshold(q, kp, QKV as i64, HD as i64, l as i32, H as i32, kk as i32, sc, sink.0, sink.1, thr.ptr(), sw.scratch.as_ref().unwrap().ptr(), s(st)))?;
                 (1.3, thr.ptr() as crate::ffi::P)
             }
-            SparseMethod::Sol3 { .. } => unreachable!("Sol³ returned above"),
+            SparseMethod::Sol3 { .. } | SparseMethod::Spark { .. } => unreachable!("Sol³ and Spark returned above"),
         };
         k!(gpu_sol_attn(q, kp, vp, out, sw.ws.ptr(), l as i32, H as i32, QKV as i64, HD as i64, tau, sc, thr, sink.0, sink.1, sink_q.0, sink_q.1, sp.extra_tokens as i32, s(st)))
     }
 
     /// The sparse settings and buffers for a call of `l` tokens at `sigma`, if it runs sparse.
-    fn sparse_work(&mut self, l: usize, sigma: f32, st: &Stream) -> Result<Option<(SparseAttn, SparseWork)>> {
+    /// `grid` is the video's (frames, height, width) in tokens.
+    fn sparse_work(&mut self, l: usize, sigma: f32, grid: (usize, usize, usize), st: &Stream) -> Result<Option<(SparseAttn, SparseWork)>> {
         let Some(sp) = self.sparse.clone() else { return Ok(None) };
         let reason = if sigma > sp.sigma_start || sigma < sp.sigma_end {
             Some(format!("sigma {sigma:.3} outside the start/end window"))
@@ -1324,7 +1781,41 @@ impl Dit {
             if n < 0 {
                 bail!("Sol³ attention can't take {l} tokens");
             }
-            return Ok(Some((sp, SparseWork { ws: DevBuf::alloc_async(n as usize, st)?, thr: None, scratch: None })));
+            return Ok(Some((sp, SparseWork { ws: DevBuf::alloc_async(n as usize, st)?, thr: None, scratch: None, spark: None })));
+        }
+        if let SparseMethod::Spark { reblock, .. } = sp.method {
+            let video = grid.0 * grid.1 * grid.2;
+            if video < 64 || video > l {
+                bail!("Spark sparse attention needs a video of at least 64 tokens, not {video} of {l}");
+            }
+            let n = unsafe { crate::ffi::gpu_sol_attn_workspace(l as i32, H as i32, 0) };
+            let aux = unsafe { crate::ffi::gpu_spark_aux_bytes(l as i32, H as i32) };
+            if n < 0 || aux < 0 {
+                bail!("Spark sparse attention can't take {l} tokens");
+            }
+            let mut ws = n as usize;
+            let (perm, heads) = if reblock {
+                // the reblock's scratch lives in the attention's workspace, as many heads at a time as fit
+                let need = |hc: usize| unsafe { crate::ffi::gpu_spark_reblock_bytes(video as i32, hc as i32) }.max(0) as usize;
+                let heads = (1..=H).rev().find(|&hc| need(hc) <= ws).unwrap_or(1);
+                ws = ws.max(need(heads));
+                if self.spark_plan.as_ref().is_none_or(|p| p.grid != grid) {
+                    let samples = hilbert_midpoints(grid, video / 64);
+                    let (levels, level_at) = spark_levels(video / 64);
+                    let bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+                    let (sb, lb) = (DevBuf::alloc(samples.len() * 4)?, DevBuf::alloc(levels.len().max(2) * 4)?);
+                    sb.upload(0, &bytes(&samples), st)?;
+                    if !levels.is_empty() {
+                        lb.upload(0, &bytes(&levels), st)?;
+                    }
+                    self.spark_plan = Some(SparkPlan { grid, samples: sb, n: samples.len(), levels: lb, level_at });
+                }
+                (Some(DevBuf::alloc_async(H * video * 4, st)?), heads)
+            } else {
+                (None, H)
+            };
+            let spark = SparkWork { aux: DevBuf::alloc_async(aux as usize, st)?, perm, heads };
+            return Ok(Some((sp, SparseWork { ws: DevBuf::alloc_async(ws, st)?, thr: None, scratch: None, spark: Some(spark) })));
         }
         let n = unsafe { crate::ffi::gpu_sol_attn_workspace(l as i32, H as i32, sp.extra_tokens as i32) };
         if n < 0 {
@@ -1332,7 +1823,7 @@ impl Dit {
         }
         let ws = DevBuf::alloc_async(n as usize, st)?;
         let (thr, scratch) = match sp.method {
-            SparseMethod::Sol { .. } | SparseMethod::Sol3 { .. } => (None, None),
+            SparseMethod::Sol { .. } | SparseMethod::Sol3 { .. } | SparseMethod::Spark { .. } => (None, None),
             SparseMethod::TopK { .. } => {
                 if l.div_ceil(64) * 4 > 96 * 1024 {
                     bail!("top-k sparse attention over {l} tokens: more key blocks than its selection holds");
@@ -1341,11 +1832,7 @@ impl Dit {
                 (Some(DevBuf::alloc_async(H * l.div_ceil(64) * 4, st)?), Some(DevBuf::alloc_async(scratch, st)?))
             }
         };
-        Ok(Some((sp, SparseWork { ws, thr, scratch })))
-    }
-
-    fn attention(&self, q: PM, out: PM, ws: PM, l: usize, st: &Stream) -> Result<()> {
-        self.attention_rows(q, out, ws, l, l, st)
+        Ok(Some((sp, SparseWork { ws, thr, scratch, spark: None })))
     }
 
     /// The first `lq` query rows against all `l` keys.
@@ -1389,11 +1876,40 @@ impl Dit {
             bail!("keyframes and references with sparse attention");
         }
         let arows = pack_audio(ax, sh.audio_t, carry);
+        // --ref-kv-refresh: this side's cache of the conditioning rows' keys and values, and whether this evaluation
+        // reuses it (and leaves the rows out) or computes and stores them
+        let kv = match pack.cond.filter(|_| nc > 0 && self.ref_kv_refresh > 1) {
+            None => None,
+            Some((c, _)) => {
+                if self.sparse.is_some() {
+                    bail!("--ref-kv-refresh with sparse attention");
+                }
+                let key = c.ptr() as usize;
+                let i = match self.ref_kv.iter().position(|(k, _)| *k == key) {
+                    Some(i) => i,
+                    None => {
+                        let bytes = self.ref_kv_bytes(nc);
+                        eprintln!("--ref-kv-refresh {}: {nc} conditioning rows' keys and values, {:.1} GB of page-locked memory", self.ref_kv_refresh,
+                            bytes as f64 / 1e9);
+                        self.ref_kv.push((key, RefKv { buf: crate::cuda::PinnedBuf::alloc(bytes)?, rows: nc, evals: 0 }));
+                        self.ref_kv.len() - 1
+                    }
+                };
+                let e = &mut self.ref_kv[i].1;
+                anyhow::ensure!(e.rows == nc, "{nc} conditioning rows for a cache of {}", e.rows);
+                let reuse = e.evals % self.ref_kv_refresh != 0;
+                e.evals += 1;
+                Some((e.buf.ptr(), reuse))
+            }
+        };
+        // the conditioning rows a reusing evaluation leaves out: their keys and values follow the computed rows'
+        let skip = if matches!(kv, Some((_, true))) { nc } else { 0 };
 
         self.prof.host("unpack", t0);
-        // the audio rows start at a0, the video's at al
-        let a0 = text + nc;
+        // the audio rows start at a0, the video's at al; `l` rows are computed, and attention reads `lk` keys
+        let a0 = text + nc - skip;
         let (al, l) = (a0 + ar, a0 + ar + vr);
+        let lk = l + skip;
         let fi = F as i64;
         let (t_v, t_a) = (1.0 - sigma_v, 1.0 - sigma_a);
         // time rows: video, audio, the visual conditions' and, where there are any, the audio conditions'
@@ -1426,8 +1942,8 @@ impl Dit {
 
         // tokens
         let x = DevBuf::alloc_async(l * F * 2, st)?;
-        // qkv, the gate-up rows and the f32 rows at either end are never live together
-        let hid = DevBuf::alloc_async(l * 2 * FFN * 2, st)?;
+        // qkv, the gate-up rows and the f32 rows at either end are never live together; qkv holds the reused keys too
+        let hid = DevBuf::alloc_async((l * 2 * FFN).max(lk * QKV) * 2, st)?;
         let (qkv, fbuf) = (&hid, &hid);
         let up = DevBuf::alloc_async((rows.len() + arows.len()) * 4, st)?;
         up.upload(0, &f32_bytes(&rows), st)?;
@@ -1439,7 +1955,7 @@ impl Dit {
             k!(gpu_f32_to_bf16(fbuf.ptr(), off(x.ptr(), a0 * F * 2), (ar * F) as i64, s(st)))?;
         }
         crate::cuda::memcpy_d2d(x.ptr(), ctx.ptr(), text * F * 2, st)?;
-        if let Some((c, _)) = pack.cond.filter(|_| nc > 0) {
+        if let Some((c, _)) = pack.cond.filter(|_| nc > 0 && skip == 0) {
             crate::cuda::memcpy_d2d(off(x.ptr(), text * F * 2), c.ptr(), nc * F * 2, st)?;
         }
         self.prof.mark("embed", st)?;
@@ -1448,15 +1964,19 @@ impl Dit {
         let asc = DevBuf::alloc_async(l * 4, st)?;
         let attn = DevBuf::alloc_async(l * INNER * 2, st)?;
         let wdec = DevBuf::alloc_async(2 * FFN * F, st)?;
-        let ws = DevBuf::alloc_async(self.attn_workspace(l), st)?;
-        let sparse = self.sparse_work(l, sigma, st)?;
+        let ws = DevBuf::alloc_async(self.attn_workspace(lk), st)?;
+        let sparse = self.sparse_work(l, sigma, (sh.t, th, tw), st)?;
         let modf = DevBuf::alloc_async(trows * MODS * 4, st)?;
         let modb = DevBuf::alloc_async(trows * MODS * 2, st)?;
-        // HyperFlow's low-rank pairs: the SwiGLU output in bf16, and the rank-wide middle
-        let (lrin, mid) = match self.hyper {
-            Some(_) => (Some(DevBuf::alloc_async(l * FFN * 2, st)?), Some(DevBuf::alloc_async(l * self.mid_width.max(8) * 2, st)?)),
-            None => (None, None),
+        // HyperFlow's low-rank pairs and the NVFP4 linears' rank-32 ones and LoRA branches: the SwiGLU output in bf16,
+        // and the rank-wide middle
+        let (lrin, mid) = match self.hyper.is_some() || self.nvfp4 {
+            true => (Some(DevBuf::alloc_async(l * FFN * 2, st)?), Some(DevBuf::alloc_async(l * self.mid_width.max(self.branch_rank()).max(8) * 2, st)?)),
+            false => (None, None),
         };
+        // the NVFP4 activations' block scales, by tiles of 128 columns over the rows rounded up to 128
+        let lpad = l.next_multiple_of(128);
+        let sfa = DevBuf::alloc_async(if self.nvfp4 { FFN / 16 * lpad } else { 0 }, st)?;
         if let Some(p) = probe.as_mut() {
             p("x_in", &x, l * F * 2);
         }
@@ -1472,7 +1992,7 @@ impl Dit {
             i += run;
         }
         let mut at = text;
-        for &(n, audio) in &runs {
+        for &(n, audio) in runs.iter().filter(|_| skip == 0) {
             segs.push(if audio { (at, n, 3, 2) } else { (at, n, 2, 0) });
             at += n;
         }
@@ -1529,7 +2049,7 @@ impl Dit {
             let modulate = |m: usize, j: usize| -> Result<()> {
                 for (i, seg) in segs.iter().enumerate() {
                     let (xs, rows, (sc, sh)) = (off(xp, seg.0 * F * 2), seg.1 as i32, (fold(i, j), vecs(seg, 3 * j)));
-                    if u.lins[m] == Lin::LowRank {
+                    if matches!(u.lins[m], Lin::LowRank | Lin::Nvfp4) {
                         k!(gpu_prologue_rows(DT_BF16, PRO_ADALN, xs, fi, null(), 0, 0, null(), EPS, sc, sh, off(attn.ptr(), seg.0 * F * 2), fi, rows, F as i32, s(st)))?;
                     } else {
                         k!(gpu_quant_rows(DT_BF16, PRO_ADALN, xs, fi, null(), 0, 0, null(), EPS, sc, sh, off(a8.ptr(), seg.0 * F), off(asc.ptr(), seg.0 * 4), rows, F as i32, 1, s(st)))?;
@@ -1545,15 +2065,44 @@ impl Dit {
                 Ok(())
             };
             let (dn, up, r) = (|slot: usize| wp(&format!("dn{slot}")), |slot: usize| wp(&format!("up{slot}")), u.ranks);
+            // an NVFP4 linear `m` of bf16 rows `x` (`k` wide) into `n` columns of `out`: the smoothed rows in NVFP4 times the
+            // weight, then the rank-32 pair, or a LakonLab adapter's int8 replacement in their place; and any LoRA branch added on
+            let branch = self.branches.get(b);
+            let replaced = self.replaced.get(b);
+            let nvfp4 = |m: usize, x: PM, k: usize, n: usize, out: PM, ldo: usize| -> Result<()> {
+                let (key, slot) = (MODULES[m].0, RANK_SLOT[m]);
+                if let Some(rp) = replaced.and_then(|a| a[m].as_ref()) {
+                    // a LakonLab adapter's int8 ConvRot weight in its place, at full strength, W8A8 behind the rotation
+                    anyhow::ensure!(ldo == n, "a replaced linear into a strided output");
+                    let w = DevBuf::alloc_async(n * k, st)?;
+                    // SAFETY: the page-locked weight stays in `self.replaced` while `st` runs this evaluation
+                    unsafe { crate::cuda::memcpy_h2d(w.ptr(), rp.w.ptr(), n * k, st)? };
+                    k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, x, k as i64, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), l as i32, k as i32, 1, s(st)))?;
+                    k!(gpu_int8_gemm(a8.ptr(), w.ptr(), asc.ptr(), rp.scale.ptr(), null(), out, l as i64, n as i64, k as i64, DT_BF16, s(st)))?;
+                } else {
+                    k!(gpu_quant_rows_fp4_smooth(x, k as i64, wp(&format!("sm_{key}")), a8.ptr(), sfa.ptr(), asc.ptr(), l as i32, k as i32, lpad as i32, s(st)))?;
+                    k!(gpu_fp4_gemm(a8.ptr(), sfa.ptr(), asc.ptr(), wp(&format!("w_{key}")), wp(&format!("sf_{key}")), wp(&format!("ws_{key}")), null(), null(), null(), out,
+                        ldo as i64, l as i64, n as i64, k as i64, s(st)))?;
+                    let rk = r[slot];
+                    low_rank(x, k, k, dn(slot), rk, &[Up { col: 0, rank: rk, w: up(slot), first: 0, rows: n, out, ldo, acc: true }], mid, l, st)?;
+                }
+                if let Some(br) = branch.and_then(|a| a[m].as_ref()) {
+                    low_rank(x, k, k, br.down.ptr(), br.rank, &[Up { col: 0, rank: br.rank, w: br.up.ptr(), first: 0, rows: n, out, ldo, acc: true }], mid, l, st)?;
+                }
+                Ok(())
+            };
             for (i, seg) in segs.iter().enumerate() {
                 k!(gpu_adaln_weight(wp("n1"), vecs(seg, 1), fold(i, 0), F as i32, s(st)))?;
                 k!(gpu_adaln_weight(wp("n2"), vecs(seg, 4), fold(i, 1), F as i32, s(st)))?;
             }
             modulate(0, 0)?;
             self.prof.mark("quant", st)?;
-            if u.lins[0] == Lin::LowRank {
+            if u.lins[0] == Lin::Nvfp4 {
+                nvfp4(0, attn.ptr(), F, QKV, q, QKV)?;
+                self.prof.mark("fp4", st)?;
+            } else if u.lins[0] == Lin::LowRank {
                 let ups: Vec<Up> =
-                    (0..3).map(|j| Up { col: r[..j].iter().sum(), rank: r[j], w: up(j), first: 0, rows: INNER, out: off(q, j * INNER * 2), ldo: QKV }).collect();
+                    (0..3).map(|j| Up { col: r[..j].iter().sum(), rank: r[j], w: up(j), first: 0, rows: INNER, out: off(q, j * INNER * 2), ldo: QKV, acc: false }).collect();
                 low_rank(attn.ptr(), F, F, dn(0), r[0] + r[1] + r[2], &ups, mid, l, st)?;
                 self.prof.mark("lowrank", st)?;
             } else {
@@ -1562,16 +2111,33 @@ impl Dit {
                 k!(gpu_int8_gemm(a8.ptr(), w, asc.ptr(), wp("c_qkv"), null(), q, l as i64, QKV as i64, fi, DT_BF16, s(st)))?;
                 self.prof.mark("gemm", st)?;
             }
-            k!(gpu_rope_bf16(q, QKV as i64, HD as i64, wp("qn"), EPS, rope.ptr(), l as i32, H as i32, HD as i32, ROPE_PAIRS as i32, s(st)))?;
-            k!(gpu_rope_bf16(off(q, INNER * 2), QKV as i64, HD as i64, wp("kn"), EPS, rope.ptr(), l as i32, H as i32, HD as i32, ROPE_PAIRS as i32, s(st)))?;
+            // all rows at once, or with the conditions' left out, the text and then the rows after them, whose positions
+            // in the table are `skip` rows on
+            let parts: &[(usize, usize, usize)] = if skip > 0 { &[(0, text, 0), (text, l - text, text + skip)] } else { &[(0, l, 0)] };
+            for &(first, rows, at) in parts.iter().filter(|p| p.1 > 0) {
+                let table = off(rope.ptr(), at * ROPE_PAIRS * 8);
+                k!(gpu_rope_bf16(off(q, first * QKV * 2), QKV as i64, HD as i64, wp("qn"), EPS, table, rows as i32, H as i32, HD as i32, ROPE_PAIRS as i32, s(st)))?;
+                k!(gpu_rope_bf16(off(q, (first * QKV + INNER) * 2), QKV as i64, HD as i64, wp("kn"), EPS, table, rows as i32, H as i32, HD as i32, ROPE_PAIRS as i32,
+                    s(st)))?;
+            }
             self.prof.mark("rope", st)?;
+            if let Some((cache, reuse)) = kv {
+                // SAFETY: the cache holds every block's `nc` rows, and only this stream reads or writes it
+                let block = unsafe { cache.add(b * nc * KV_ROW) };
+                if reuse {
+                    unsafe { crate::cuda::memcpy_2d_h2d(off(q, (l * QKV + INNER) * 2), QKV * 2, block, KV_ROW, KV_ROW, nc, st)? };
+                } else {
+                    unsafe { crate::cuda::memcpy_2d_d2h(block, KV_ROW, off(q, (text * QKV + INNER) * 2), QKV * 2, KV_ROW, nc, st)? };
+                }
+                self.prof.mark("ref kv", st)?;
+            }
             match &sparse {
                 Some((sp, sw)) if !sp.dense_block(b, self.block_ids[b]) => {
                     self.sparse_attention(sp, q, attn.ptr(), ws.ptr(), sw, l, (text, al), st)?;
                     self.prof.mark("sparse attn", st)?;
                 }
                 _ => {
-                    self.attention(q, attn.ptr(), ws.ptr(), l, st)?;
+                    self.attention_rows(q, attn.ptr(), ws.ptr(), l, lk, st)?;
                     self.prof.mark("attn", st)?;
                 }
             }
@@ -1581,9 +2147,14 @@ impl Dit {
                     p("b0.q", qkv, l * QKV * 2);
                 }
             }
-            if u.lins[1] == Lin::LowRank {
+            if u.lins[1] == Lin::Nvfp4 {
                 // q, k and v are spent, so their buffer takes the output
-                low_rank(attn.ptr(), INNER, INNER, dn(3), r[3], &[Up { col: 0, rank: r[3], w: up(3), first: 0, rows: F, out: hid.ptr(), ldo: F }], mid, l, st)?;
+                nvfp4(1, attn.ptr(), INNER, F, hid.ptr(), F)?;
+                add_gated(hid.ptr(), 2)?;
+                self.prof.mark("fp4", st)?;
+            } else if u.lins[1] == Lin::LowRank {
+                // q, k and v are spent, so their buffer takes the output
+                low_rank(attn.ptr(), INNER, INNER, dn(3), r[3], &[Up { col: 0, rank: r[3], w: up(3), first: 0, rows: F, out: hid.ptr(), ldo: F, acc: false }], mid, l, st)?;
                 add_gated(hid.ptr(), 2)?;
                 self.prof.mark("lowrank", st)?;
             } else {
@@ -1596,9 +2167,12 @@ impl Dit {
             self.prof.mark("gemm", st)?;
             modulate(2, 1)?;
             self.prof.mark("quant", st)?;
-            if u.lins[2] == Lin::LowRank {
+            if u.lins[2] == Lin::Nvfp4 {
+                nvfp4(2, attn.ptr(), F, 2 * FFN, hid.ptr(), 2 * FFN)?;
+                self.prof.mark("fp4", st)?;
+            } else if u.lins[2] == Lin::LowRank {
                 // the up rows are [gate; value], as the SwiGLU kernels read them
-                let half = |first: usize, out: PM| Up { col: 0, rank: r[4], w: up(4), first, rows: FFN, out, ldo: 2 * FFN };
+                let half = |first: usize, out: PM| Up { col: 0, rank: r[4], w: up(4), first, rows: FFN, out, ldo: 2 * FFN, acc: false };
                 low_rank(attn.ptr(), F, F, dn(4), r[4], &[half(0, hid.ptr()), half(FFN, off(hid.ptr(), FFN * 2))], mid, l, st)?;
                 self.prof.mark("lowrank", st)?;
             } else {
@@ -1607,11 +2181,18 @@ impl Dit {
                 k!(gpu_int8_gemm(a8.ptr(), w, asc.ptr(), wp("c_up"), null(), hid.ptr(), l as i64, (2 * FFN) as i64, fi, DT_BF16, s(st)))?;
                 self.prof.mark("gemm", st)?;
             }
-            if u.lins[3] == Lin::LowRank {
+            if u.lins[3] == Lin::Nvfp4 {
+                let lrin = lrin.as_ref().context("NVFP4 layers without their buffers")?;
+                k!(gpu_prologue_rows(DT_BF16, PRO_SWIGLU, hid.ptr(), (2 * FFN) as i64, null(), 0, FFN as i64, null(), 0.0, null(), null(), lrin.ptr(), FFN as i64, l as i32,
+                    FFN as i32, s(st)))?;
+                nvfp4(3, lrin.ptr(), FFN, F, hid.ptr(), F)?;
+                add_gated(hid.ptr(), 5)?;
+                self.prof.mark("fp4", st)?;
+            } else if u.lins[3] == Lin::LowRank {
                 let lrin = lrin.as_ref().context("low-rank layers without their buffers")?;
                 k!(gpu_prologue_rows(DT_BF16, PRO_SWIGLU, hid.ptr(), (2 * FFN) as i64, null(), 0, FFN as i64, null(), 0.0, null(), null(), lrin.ptr(), FFN as i64, l as i32,
                     FFN as i32, s(st)))?;
-                low_rank(lrin.ptr(), FFN, FFN, dn(5), r[5], &[Up { col: 0, rank: r[5], w: up(5), first: 0, rows: F, out: hid.ptr(), ldo: F }], mid, l, st)?;
+                low_rank(lrin.ptr(), FFN, FFN, dn(5), r[5], &[Up { col: 0, rank: r[5], w: up(5), first: 0, rows: F, out: hid.ptr(), ldo: F, acc: false }], mid, l, st)?;
                 add_gated(hid.ptr(), 5)?;
                 self.prof.mark("lowrank", st)?;
             } else {
@@ -1806,7 +2387,7 @@ mod tests {
     fn reference_videos_take_their_frames_time() {
         // PackedLayout(3, 2, 4, 4, 0, refs=[an image of 2 x 2 latents, a video of 2 latent frames of 2 x 2])
         let sh = Shape { t: 2, h: 4, w: 4, audio_t: 0 };
-        let extra = Extra { refs: vec![(2, 2)], videos: vec![RefVideo { t: 2, h: 2, w: 2, audio_t: 0 }], ..Extra::default() };
+        let extra = Extra { refs: vec![(2, 2)], videos: vec![RefVideo { t: 2, h: 2, w: 2, audio_t: 0, keep: None }], ..Extra::default() };
         let p = positions(3, &sh, &extra);
         assert_eq!(extra.rows(&sh), 1 + 2);
         assert_eq!(p.len(), 3 + 3 + 8);
@@ -1823,8 +2404,8 @@ mod tests {
         // PackedLayout(3, 2, 4, 4, 2, refs=[an image of 2 x 2 latents, a video of 2 latent frames of 2 x 4 with 10 audio
         // latents, audio of 3 latents])
         let sh = Shape { t: 2, h: 4, w: 4, audio_t: 2 };
-        let video = RefVideo { t: 2, h: 2, w: 4, audio_t: 10 };
-        let extra = Extra { refs: vec![(2, 2)], videos: vec![video], audios: vec![3], ..Extra::default() };
+        let video = RefVideo { t: 2, h: 2, w: 4, audio_t: 10, keep: None };
+        let extra = Extra { refs: vec![(2, 2)], videos: vec![video.clone()], audios: vec![3], ..Extra::default() };
         assert_eq!(extra.rows(&sh), 1 + 20 + 2 * 2 + 6);
         assert_eq!(extra.runs(&sh), [(1, false), (20, true), (4, false), (6, true)]);
         let p = positions(3, &sh, &extra);
@@ -1843,5 +2424,332 @@ mod tests {
         // a soundtrack shorter than the frames leaves the frames' time
         let extra = Extra { videos: vec![RefVideo { audio_t: 2, ..video }], ..Extra::default() };
         assert!((positions(3, &sh, &extra)[3 + 4 + 4][0] - (3.0 + 25.0 / 3.0)).abs() < 1e-12);
+    }
+
+    /// `--prune-refs`: the first frame stays, a still token drops until it drifts past the limit from its last kept
+    /// copy, and the rows and positions follow the mask.
+    #[test]
+    fn pruned_reference_video() {
+        // [24, 3, 2, 4]: two tokens a frame; token 0 still, token 1 moving by 1 a frame, plus a drift of 0.3 a frame on
+        // token 0 that crosses tau * sd only on the third frame
+        let (t, h, w) = (3, 2, 4);
+        let mut z = vec![0f32; VCH * t * h * w];
+        for c in 0..VCH {
+            for f in 0..t {
+                for y in 0..h {
+                    for x in 0..w {
+                        z[((c * t + f) * h + y) * w + x] = if x < 2 { 0.3 * f as f32 } else { f as f32 };
+                    }
+                }
+            }
+        }
+        let sd = {
+            let m = z.iter().sum::<f32>() / z.len() as f32;
+            (z.iter().map(|v| (v - m).powi(2)).sum::<f32>() / z.len() as f32).sqrt()
+        };
+        let keep = prune_mask(&z, t, h, w, 0.5 / sd);
+        assert_eq!(keep, [true, true, false, true, true, true]);
+        let sh = Shape { t: 1, h: 2, w: 2, audio_t: 0 };
+        let video = RefVideo { t, h, w, audio_t: 0, keep: Some(Arc::new(keep)) };
+        let extra = Extra { videos: vec![video], ..Extra::default() };
+        assert_eq!(extra.rows(&sh), 5);
+        assert_eq!(extra.runs(&sh), [(5, false)]);
+        let p = positions(0, &sh, &extra);
+        // frame 1 keeps only token 1, at the second column of the grid
+        assert_eq!(p.len(), 5 + 1);
+        assert_eq!(p[2][2], p[1][2]);
+        assert!(p[0][0] < p[2][0] && p[2][0] < p[3][0] && p[3][0] == p[4][0]);
+    }
+
+    /// `--ref-kv-refresh`'s reuse: the conditioning rows left out, the rest roped in two parts, and their keys and
+    /// values put back after the computed rows through page-locked memory, attend as the whole layout does.
+    #[test]
+    fn spark_tree_levels_follow_the_power_of_two_budgets() {
+        assert_eq!(spark_child_budgets(2), vec![1, 1]);
+        assert_eq!(spark_child_budgets(3), vec![2, 1]);
+        assert_eq!(spark_child_budgets(7), vec![2, 2, 2, 1]);
+        let b = spark_child_budgets(582);
+        assert_eq!(b.len(), 16);
+        assert_eq!(b.iter().sum::<usize>(), 582);
+        // halving in place interleaves the sizes: 37, 36, 37, 36, ...
+        assert!(b.iter().max().unwrap() - b.iter().min().unwrap() <= 1);
+        assert_eq!(&b[..4], &[37, 36, 37, 36]);
+        // 3 blocks: (0, 3) splits into (0, 2) and (2, 1), and (0, 2) into two single blocks
+        assert_eq!(spark_levels(3), (vec![0, 3, 0, 2, 2, 1], vec![0, 1, 3]));
+        assert_eq!(spark_levels(1), (vec![], vec![0]));
+        // every level covers every block once, in order
+        let (pairs, at) = spark_levels(582);
+        for w in at.windows(2) {
+            let level = &pairs[w[0] as usize * 2..w[1] as usize * 2];
+            let mut next = 0;
+            for p in level.chunks(2) {
+                assert_eq!(p[0], next);
+                next += p[1];
+            }
+            assert_eq!(next, 582);
+        }
+    }
+
+    #[test]
+    fn hilbert_midpoints_are_distinct_rows() {
+        assert_eq!(hilbert_distance([0, 0, 0], 1), 0);
+        // the 2x2x2 cube's Hilbert distances are a permutation of 0..8
+        let mut d: Vec<u64> = (0..8).map(|i| hilbert_distance([i >> 2, (i >> 1) & 1, i & 1], 1)).collect();
+        d.sort();
+        assert_eq!(d, (0..8).collect::<Vec<u64>>());
+        let grid = (3, 10, 17);
+        let s = hilbert_midpoints(grid, 510 / 64);
+        assert_eq!(s.len(), 7);
+        let mut u = s.clone();
+        u.sort();
+        u.dedup();
+        assert_eq!(u.len(), s.len());
+        assert!(s.iter().all(|&r| (0..510).contains(&r)));
+    }
+
+    /// Spark keeping every block attends like dense attention, the video after a prefix, with and without the reblock's
+    /// order; with few blocks kept it stays near it. The reblock gives each head a permutation of the video's rows.
+    #[test]
+    fn spark_attention_follows_dense() {
+        crate::cuda::init(0).unwrap();
+        let st = Stream::new().unwrap();
+        let (h, hd, prefix) = (4usize, HD, 100usize);
+        let grid = (2usize, 20usize, 17usize);
+        let video = grid.0 * grid.1 * grid.2;
+        let l = prefix + video;
+        let (inner, qkv) = (h * hd, 3 * h * hd);
+        let mut seed = 0x9e3779b9u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+        };
+        // keys with some structure, so that routing has something to find
+        let x: Vec<f32> = (0..l * qkv).map(|i| rnd() + if (i % qkv) / hd % 3 == 1 { ((i / qkv) as f32 * 0.05).sin() } else { 0.0 }).collect();
+        let buf = DevBuf::alloc(l * qkv * 2).unwrap();
+        buf.upload(0, &crate::st::bf16_bytes(&x), &st).unwrap();
+        let q = buf.ptr();
+        let (kp, vp) = (off(q, inner * 2), off(q, 2 * inner * 2));
+        let download = |b: &DevBuf| -> Vec<f32> {
+            let mut raw = vec![0u8; b.size()];
+            b.download(0, &mut raw, &st).unwrap();
+            raw.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect()
+        };
+        let dense = {
+            let out = DevBuf::alloc(l * inner * 2).unwrap();
+            let ws = DevBuf::alloc(h * l * 4).unwrap();
+            let (hi, hs, sc, rs, bs) = (h as i32, hd as i64, 1.0 / (hd as f32).sqrt(), qkv as i64, (l * qkv) as i64);
+            k!(gpu_flash_attn(q, kp, vp, out.ptr(), ws.ptr(), 1, l as i32, l as i32, hi, hi, bs, rs, hs, bs, rs, hs, bs, rs, hs, (l * inner) as i64, inner as i64, hs, sc, 0,
+                s(&st)))
+            .unwrap();
+            download(&out)
+        };
+        let n = unsafe { crate::ffi::gpu_sol_attn_workspace(l as i32, h as i32, 0) } as usize;
+        let ws = DevBuf::alloc(n.max(unsafe { crate::ffi::gpu_spark_reblock_bytes(video as i32, h as i32) } as usize)).unwrap();
+        let aux = DevBuf::alloc(unsafe { crate::ffi::gpu_spark_aux_bytes(l as i32, h as i32) } as usize).unwrap();
+        let perm = DevBuf::alloc(h * video * 4).unwrap();
+        let samples = hilbert_midpoints(grid, video / 64);
+        let (levels, level_at) = spark_levels(video / 64);
+        let bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let (sb, lb) = (DevBuf::alloc(samples.len() * 4).unwrap(), DevBuf::alloc(levels.len().max(2) * 4).unwrap());
+        sb.upload(0, &bytes(&samples), &st).unwrap();
+        lb.upload(0, &bytes(&levels), &st).unwrap();
+        k!(gpu_spark_reblock(q, kp, qkv as i64, hd as i64, prefix as i32, video as i32, 0, h as i32, sb.ptr() as *const i32, samples.len() as i32,
+            lb.ptr() as *const i32, level_at.as_ptr(), level_at.len() as i32 - 1, SPARK_RIDGE, ws.ptr(), perm.ptr() as *mut i32, s(&st)))
+        .unwrap();
+        let mut raw = vec![0u8; perm.size()];
+        perm.download(0, &mut raw, &st).unwrap();
+        let order: Vec<i32> = raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        for head in order.chunks(video) {
+            let mut sorted = head.to_vec();
+            sorted.sort();
+            assert_eq!(sorted, (0..video as i32).collect::<Vec<_>>(), "not a permutation");
+        }
+        assert_ne!(&order[..video], (0..video as i32).collect::<Vec<_>>().as_slice(), "the reblock left the order as it was");
+        let spark = |topk: i32, p: *const i32| -> Vec<f32> {
+            let out = DevBuf::alloc(l * inner * 2).unwrap();
+            k!(gpu_spark_attn(q, kp, vp, out.ptr(), ws.ptr(), aux.ptr(), l as i32, h as i32, qkv as i64, hd as i64, prefix as i32, video as i32, topk, p, 1,
+                s(&st)))
+            .unwrap();
+            download(&out)
+        };
+        let rel = |a: &[f32]| {
+            let e: f32 = a.iter().zip(&dense).map(|(p, q)| (p - q).powi(2)).sum();
+            (e / dense.iter().map(|v| v * v).sum::<f32>()).sqrt()
+        };
+        for (name, p) in [("video order", std::ptr::null()), ("reblocked", perm.ptr() as *const i32)] {
+            let all = rel(&spark(-1, p));
+            // int8 queries, keys and values, and u8 probabilities
+            assert!(all < 0.05, "{name}, every block: {all}");
+            let few = rel(&spark(2, p));
+            assert!(few.is_finite() && few < 0.5, "{name}, 2 blocks: {few}");
+            eprintln!("{name}: every block {all:.4}, 2 blocks {few:.4} relative RMS from dense");
+        }
+    }
+
+    /// The reblock's order of tools/spark_reblock_ref.py's q and k: reads `q.bin`, `k.bin` (bf16 [video, heads, 128])
+    /// and `grid.txt` ("t h w heads") from SPARK_REF, puts the video after a prefix of rows, and writes `perm.bin` (i32
+    /// [heads, video]).
+    #[test]
+    #[ignore = "needs tools/spark_reblock_ref.py's tensors in SPARK_REF"]
+    fn spark_reblock_dump() {
+        let dir = std::path::PathBuf::from(std::env::var("SPARK_REF").expect("SPARK_REF"));
+        let g: Vec<usize> = std::fs::read_to_string(dir.join("grid.txt")).unwrap().split_whitespace().map(|x| x.parse().unwrap()).collect();
+        let (grid, h, hd, prefix) = ((g[0], g[1], g[2]), g[3], HD, 37usize);
+        let video = grid.0 * grid.1 * grid.2;
+        let l = prefix + video;
+        let (inner, qkv) = (h * hd, 3 * h * hd);
+        let (qr, kr) = (std::fs::read(dir.join("q.bin")).unwrap(), std::fs::read(dir.join("k.bin")).unwrap());
+        assert_eq!(qr.len(), video * inner * 2);
+        let mut rows = vec![0u8; l * qkv * 2];
+        for t in 0..video {
+            let d = (prefix + t) * qkv * 2;
+            rows[d..d + inner * 2].copy_from_slice(&qr[t * inner * 2..(t + 1) * inner * 2]);
+            rows[d + inner * 2..d + 2 * inner * 2].copy_from_slice(&kr[t * inner * 2..(t + 1) * inner * 2]);
+        }
+        crate::cuda::init(0).unwrap();
+        let st = Stream::new().unwrap();
+        let buf = DevBuf::alloc(rows.len()).unwrap();
+        buf.upload(0, &rows, &st).unwrap();
+        let (q, kp) = (buf.ptr(), off(buf.ptr(), inner * 2));
+        let ws = DevBuf::alloc(unsafe { crate::ffi::gpu_spark_reblock_bytes(video as i32, h as i32) } as usize).unwrap();
+        let perm = DevBuf::alloc(h * video * 4).unwrap();
+        let samples = hilbert_midpoints(grid, video / 64);
+        let (levels, level_at) = spark_levels(video / 64);
+        let bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let (sb, lb) = (DevBuf::alloc(samples.len() * 4).unwrap(), DevBuf::alloc(levels.len().max(2) * 4).unwrap());
+        sb.upload(0, &bytes(&samples), &st).unwrap();
+        lb.upload(0, &bytes(&levels), &st).unwrap();
+        k!(gpu_spark_reblock(q, kp, qkv as i64, hd as i64, prefix as i32, video as i32, 0, h as i32, sb.ptr() as *const i32, samples.len() as i32,
+            lb.ptr() as *const i32, level_at.as_ptr(), level_at.len() as i32 - 1, SPARK_RIDGE, ws.ptr(), perm.ptr() as *mut i32, s(&st)))
+        .unwrap();
+        let mut raw = vec![0u8; perm.size()];
+        perm.download(0, &mut raw, &st).unwrap();
+        std::fs::write(dir.join("perm.bin"), &raw).unwrap();
+        std::fs::write(dir.join("samples.bin"), bytes(&samples)).unwrap();
+        // the scratch: moment, factor and features, for a closer look
+        let mut raw = vec![0u8; ws.size()];
+        ws.download(0, &mut raw, &st).unwrap();
+        std::fs::write(dir.join("ws.bin"), &raw).unwrap();
+    }
+
+    /// The reblock's time on a 768x512, 124-frame clip's video (56 heads, 14,208 rows), keys with some structure.
+    #[test]
+    #[ignore = "timing only"]
+    fn spark_reblock_speed() {
+        crate::cuda::init(0).unwrap();
+        let st = Stream::new().unwrap();
+        let (h, hd, prefix, grid) = (56usize, HD, 439usize, (37usize, 16usize, 24usize));
+        let video = grid.0 * grid.1 * grid.2;
+        let l = prefix + video;
+        let (inner, qkv) = (h * hd, 3 * h * hd);
+        let mut seed = 0x51ed27u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+        };
+        let x: Vec<f32> = (0..l * 2 * inner)
+            .map(|i| {
+                let (t, c) = (i / (2 * inner), i % hd);
+                rnd() + ((t % 384 / 40) as f32 * 0.7 + c as f32 * 0.3).sin() * 1.5
+            })
+            .collect();
+        let mut rows = vec![0u8; l * qkv * 2];
+        let b = crate::st::bf16_bytes(&x);
+        for t in 0..l {
+            rows[t * qkv * 2..(t * qkv + 2 * inner) * 2].copy_from_slice(&b[t * 2 * inner * 2..(t + 1) * 2 * inner * 2]);
+        }
+        let buf = DevBuf::alloc(rows.len()).unwrap();
+        buf.upload(0, &rows, &st).unwrap();
+        let (q, kp) = (buf.ptr(), off(buf.ptr(), inner * 2));
+        let ws = DevBuf::alloc(unsafe { crate::ffi::gpu_spark_reblock_bytes(video as i32, h as i32) } as usize).unwrap();
+        let perm = DevBuf::alloc(h * video * 4).unwrap();
+        let samples = hilbert_midpoints(grid, video / 64);
+        let (levels, level_at) = spark_levels(video / 64);
+        let bytes = |v: &[i32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let (sb, lb) = (DevBuf::alloc(samples.len() * 4).unwrap(), DevBuf::alloc(levels.len().max(2) * 4).unwrap());
+        sb.upload(0, &bytes(&samples), &st).unwrap();
+        lb.upload(0, &bytes(&levels), &st).unwrap();
+        for i in 0..4 {
+            let t0 = std::time::Instant::now();
+            k!(gpu_spark_reblock(q, kp, qkv as i64, hd as i64, prefix as i32, video as i32, 0, h as i32, sb.ptr() as *const i32,
+                samples.len() as i32, lb.ptr() as *const i32, level_at.as_ptr(), level_at.len() as i32 - 1, SPARK_RIDGE, ws.ptr(),
+                perm.ptr() as *mut i32, s(&st)))
+            .unwrap();
+            st.sync().unwrap();
+            eprintln!("reblock {i}: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+
+    #[test]
+    fn reused_condition_keys_attend_as_the_whole_layout() {
+        crate::cuda::init(0).unwrap();
+        let st = Stream::new().unwrap();
+        let (h, hd, text, nc, rest) = (4usize, HD, 7usize, 70usize, 150usize);
+        let (inner, qkv) = (h * hd, 3 * h * hd);
+        let l = text + nc + rest;
+        let lc = l - nc;
+        let mut seed = 0x2545f491u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+        };
+        let x: Vec<f32> = (0..l * qkv).map(|_| rnd()).collect();
+        let table: Vec<f32> = (0..l * ROPE_PAIRS).flat_map(|_| {
+            let a = rnd() * 3.0;
+            [a.cos(), a.sin()]
+        }).collect();
+        let rope = DevBuf::alloc(table.len() * 4).unwrap();
+        rope.upload(0, &f32_bytes(&table), &st).unwrap();
+        let rope_rows = |buf: PM, first: usize, rows: usize, at: usize| {
+            for col in [0, inner] {
+                k!(gpu_rope_bf16(off(buf, (first * qkv + col) * 2), qkv as i64, hd as i64, null(), EPS, off(rope.ptr(), at * ROPE_PAIRS * 8), rows as i32, h as i32,
+                    hd as i32, ROPE_PAIRS as i32, s(&st)))
+                .unwrap();
+            }
+        };
+        let attend = |buf: PM, lq: usize, lk: usize, int8: bool| -> Vec<f32> {
+            let out = DevBuf::alloc(lq * inner * 2).unwrap();
+            let ws = DevBuf::alloc(unsafe { crate::ffi::gpu_int8_attn_workspace(1, h as i32, h as i32, lk as i32, lk as i32) as usize }.max(h * lk * 4)).unwrap();
+            let (hi, hs, sc, rs, bs) = (h as i32, hd as i64, 1.0 / (hd as f32).sqrt(), qkv as i64, (lk * qkv) as i64);
+            let (kp, vp) = (off(buf, inner * 2), off(buf, 2 * inner * 2));
+            let (ob, or) = ((lq * inner) as i64, inner as i64);
+            if int8 {
+                k!(gpu_int8_attn(buf, kp, vp, out.ptr(), ws.ptr(), 1, lq as i32, lk as i32, hi, hi, bs, rs, hs, bs, rs, hs, bs, rs, hs, ob, or, hs, sc, s(&st))).unwrap();
+            } else {
+                k!(gpu_flash_attn(buf, kp, vp, out.ptr(), ws.ptr(), 1, lq as i32, lk as i32, hi, hi, bs, rs, hs, bs, rs, hs, bs, rs, hs, ob, or, hs, sc, 0, s(&st))).unwrap();
+            }
+            let mut raw = vec![0u8; out.size()];
+            out.download(0, &mut raw, &st).unwrap();
+            raw.chunks_exact(2).map(|b| bf16::from_le_bytes([b[0], b[1]]).to_f32()).collect()
+        };
+        // the whole layout: [text | conditions | rest]
+        let whole = DevBuf::alloc(l * qkv * 2).unwrap();
+        whole.upload(0, &crate::st::bf16_bytes(&x), &st).unwrap();
+        rope_rows(whole.ptr(), 0, l, 0);
+        // the conditions' keys and values out to page-locked memory, as an evaluation that stores them does
+        let cache = crate::cuda::PinnedBuf::alloc(nc * 2 * inner * 2).unwrap();
+        unsafe { crate::cuda::memcpy_2d_d2h(cache.ptr(), 2 * inner * 2, off(whole.ptr(), (text * qkv + inner) * 2), qkv * 2, 2 * inner * 2, nc, &st).unwrap() };
+        // without them: [text | rest | their keys and values]
+        let part = DevBuf::alloc(l * qkv * 2).unwrap();
+        let bytes = crate::st::bf16_bytes(&x);
+        part.upload(0, &bytes[..text * qkv * 2], &st).unwrap();
+        part.upload(text * qkv * 2, &bytes[(text + nc) * qkv * 2..], &st).unwrap();
+        rope_rows(part.ptr(), 0, text, 0);
+        rope_rows(part.ptr(), text, rest, text + nc);
+        unsafe { crate::cuda::memcpy_2d_h2d(off(part.ptr(), (lc * qkv + inner) * 2), qkv * 2, cache.ptr(), 2 * inner * 2, 2 * inner * 2, nc, &st).unwrap() };
+        for int8 in [false, true] {
+            let (a, b) = (attend(whole.ptr(), l, l, int8), attend(part.ptr(), lc, l, int8));
+            let kept: Vec<f32> = a[..text * inner].iter().chain(&a[(text + nc) * inner..]).copied().collect();
+            let scale = kept.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let worst = kept.iter().zip(&b).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
+            // the keys' order only changes the summation order, and int8's per-block key scales
+            assert!(worst <= scale * if int8 { 0.05 } else { 0.01 }, "int8 {int8}: worst {worst} of {scale}");
+        }
     }
 }

@@ -85,9 +85,20 @@ pub struct Config {
     #[arg(long)]
     pub override_attention: bool,
 
+    /// native engine: MiniMax H3 drops a reference video's tokens that change by less than this many standard deviations
+    /// of its latent from their last kept copy (the first latent frame stays whole). Not byte-identical; 0 is off.
+    #[arg(long, default_value_t = 0.0, value_name = "TAU")]
+    pub prune_refs: f32,
+
+    /// native engine: MiniMax H3 computes the keyframes' and references' keys and values every N evaluations of each
+    /// prompt side and reuses them in between, from page-locked RAM. Not byte-identical; 0 or 1 is off. Not with --sol3 or
+    /// --spark.
+    #[arg(long, default_value_t = 0, value_name = "N")]
+    pub ref_kv_refresh: usize,
+
     /// native engine: Sol³ sparse attention on every MiniMax H3 generation, as MagoNodes' Sol³ Sparse Attention node.
     /// A workflow with its own sparse attention node is refused while this is on.
-    #[arg(long, default_value_t = false)]
+    #[arg(long, default_value_t = false, conflicts_with = "spark")]
     pub sol3: bool,
 
     /// With --sol3: the first steps of each schedule that keep dense attention. Default 1.
@@ -101,6 +112,32 @@ pub struct Config {
     /// With --sol3: sequences shorter than this many tokens keep dense attention. Default 4096.
     #[arg(long, requires = "sol3")]
     pub sol3_min_tokens: Option<usize>,
+
+    /// native engine: Spark-H3 sparse attention on every MiniMax H3 generation, as its MiniMax H3 Spark Attention node
+    /// on the fidelity preset. A workflow with its own sparse attention node is refused while this is on.
+    #[arg(long, default_value_t = false)]
+    pub spark: bool,
+
+    /// With --spark: percent of the video's key blocks each query block attends exactly. Default 20.
+    #[arg(long, requires = "spark", value_name = "PERCENT")]
+    pub spark_keep: Option<f64>,
+
+    /// With --spark: percent of each schedule's steps, rounded up, that keep dense attention first. Default 20.
+    #[arg(long, requires = "spark", value_name = "PERCENT")]
+    pub spark_warmup: Option<f64>,
+
+    /// With --spark: sequences shorter than this many tokens keep dense attention. Default 12288.
+    #[arg(long, requires = "spark")]
+    pub spark_min_tokens: Option<usize>,
+
+    /// With --spark: keep the video's own row order instead of reordering each head's rows by Spark's landmark tree.
+    #[arg(long, requires = "spark")]
+    pub spark_no_reblock: bool,
+
+    /// With --spark: summarise the blocks a query doesn't route by their plain means instead of around the mean video
+    /// query.
+    #[arg(long, requires = "spark")]
+    pub spark_no_reweight: bool,
 
     /// Mock engine only: artificial delay per sampling step, so progress/previews are visible.
     #[arg(long, default_value_t = 40)]
@@ -144,10 +181,18 @@ impl Config {
             lossy: false,
             fp4_yolo: false,
             override_attention: false,
+            prune_refs: 0.0,
+            ref_kv_refresh: 0,
             sol3: false,
             sol3_dense_steps: None,
             sol3_dense_blocks: None,
             sol3_min_tokens: None,
+            spark: false,
+            spark_keep: None,
+            spark_warmup: None,
+            spark_min_tokens: None,
+            spark_no_reblock: false,
+            spark_no_reweight: false,
             mock_step_ms: 0,
             mock_native_only: false,
             max_history: 100,

@@ -244,6 +244,7 @@ impl NativeEngine {
             noise,
             sparse: settings.sparse.clone(),
             windows: settings.windows.clone(),
+            riflex: settings.riflex,
             conds,
             seed: req.noise_seed,
         };
@@ -302,7 +303,7 @@ impl NativeEngine {
         progress.stage("apply_loras", 0, 0);
         gen.set_loras(&settings.loras).map_err(internal)?;
         let noise = plan.noise(req, 1, (24, lh, lw));
-        let r = H3Request { positive, negative, shape, sampling, shifts: (h3::SHIFT_VIDEO, h3::SHIFT_AUDIO), noise, sparse: None, windows: None, conds, seed: req.noise_seed };
+        let r = H3Request { positive, negative, shape, sampling, shifts: (h3::SHIFT_VIDEO, h3::SHIFT_AUDIO), noise, sparse: None, windows: None, riflex: None, conds, seed: req.noise_seed };
         let sink = RefCell::new(progress);
         let mut stage = |stage, value, max| sink.borrow_mut().stage(stage_name(stage), value as u32, max as u32);
         let (out, stats) = gen

@@ -303,6 +303,18 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
     r.add(
         env,
         |_| {
+            NodeSchema::new("MiniMaxH3RIFLEx", "MiniMax H3 RIFLEx", "model/patch/minimax")
+                .describe("RIFLEx for clips longer than MiniMax H3's own: RoPE time frequency k is slowed so that one period covers the clip. Below about 339 frames (for k = 8) nothing changes.")
+                .input(link("model", "MODEL"))
+                .input(int("k", 8, 0, 15))
+                .output("MODEL", "MODEL")
+        },
+        |i, _| Ok(NodeOutput::one(Value::Model(i.model("model")?.with_patch(ModelPatch::MiniMaxH3Riflex { k: i.uint("k")? })))),
+    );
+
+    r.add(
+        env,
+        |_| {
             NodeSchema::new("SwarmAttnTokenWeights", "Swarm Attn Token Weights", "SwarmUI/clip")
                 .describe("Applies per-token prompt weights through attention patches instead of scaling the embedding.")
                 .input(link("model", "MODEL"))

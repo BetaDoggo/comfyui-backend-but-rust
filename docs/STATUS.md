@@ -87,6 +87,7 @@ What works and what doesn't, by status and priority. P0 comes first in each grou
 | P2 | Guidance and speed | CFG tweaks | Rescale, Renorm, CFG Zero Star and TCFG on Krea 2, Anima and MOSS Image, against ComfyUI's own code on random tensors, within 2e-5. Sample of real output by direct workflow test, not compared with ComfyUI. Refused on H3. |
 | P2 | Krea 2 | Reference latents | index and index_timestep_zero, tested through SwarmUI. 1% from ComfyUI on the first evaluation; images 25 dB, about what int8 and flash differ by here (27 and 19 dB). No Krea 2 edit LoRA installed, so base model only. |
 | P1 | MiniMax H3 | Spark sparse attention | `--sparse spark` (CLI) and `--spark` (server): Spark-H3's reblock, top-k routing and anchor-weighted block summaries on its patch of the vendored Sol-Attn kernels. The reblock matches Spark-H3's reference exactly. On pi-H3 at 362 frames it cut sampling from 94.6 s to 70.9 s at 32.9 dB from dense. Works in SwarmUI with `--spark`, per the maintainer; the numbers are from the CLI. See [Spark](MODELS.md#spark). |
+| P2 | MiniMax H3 | RIFLEx | `--riflex` (CLI), `MiniMaxH3RIFLEx` (server) and the comfy-rust extension's RIFLEx Frequency: slows the time axis's RoPE frequency 8 for clips over about 339 frames. Works in SwarmUI per the maintainer; no long-clip comparison with and without it has been measured. See [RIFLEx](MODELS.md#riflex). |
 
 ## Doing
 

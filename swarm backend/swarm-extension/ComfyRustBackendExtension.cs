@@ -32,7 +32,43 @@ public class ComfyRustBackendExtension : Extension
             return has("video_patch_proj.weight") && has("audio_patch_proj.weight") && has("endpoint_time_embedder.proj_in.weight");
         }});
         RegisterMingTextEncoder();
+        RegisterRiflex();
         Program.ModelPathsChangedEvent += OnModelPathsChanged;
+    }
+
+    /// <summary>The feature a backend has when it lists the MiniMaxH3RIFLEx node: comfy-rust, not ComfyUI.</summary>
+    public const string RiflexFeature = "comfy_rust_riflex";
+
+    /// <summary>RIFLEx Frequency: when switched on, MiniMax H3 clips get comfy-rust's MiniMaxH3RIFLEx node.</summary>
+    public static T2IRegisteredParam<int> RiflexFrequency;
+
+    /// <summary>RIFLEx (arXiv 2502.15894) for MiniMax H3 clips longer than the model's own, on the comfy-rust backend.</summary>
+    static void RegisterRiflex()
+    {
+        ComfyUIBackendExtension.NodeToFeatureMap["MiniMaxH3RIFLEx"] = RiflexFeature;
+        RiflexFrequency = T2IParamTypes.Register<int>(new("RIFLEx Frequency", "RIFLEx, for MiniMax H3 clips longer than the model's own (about 14 seconds).\n"
+            + "Slows one of the position encoding's time frequencies so that its period covers the whole clip, which keeps long clips from looping back on themselves.\n"
+            + "Below about 339 frames nothing changes. 8 is the frequency H3's longest clips span; change it only to experiment.",
+            "8", Min: 0, Max: 15, Step: 1, Toggleable: true, FeatureFlag: RiflexFeature, Group: T2IParamTypes.GroupAdvancedVideo, OrderPriority: 20, DoNotPreview: true
+            ));
+        // after H3's sigma shift (in the loader) and context windows (-4)
+        WorkflowGenerator.AddModelGenStep(g =>
+        {
+            if (!g.UserInput.TryGet(RiflexFrequency, out int k) || !g.IsMiniMaxH3())
+            {
+                return;
+            }
+            if (!g.Features.Contains(RiflexFeature))
+            {
+                throw new SwarmUserErrorException("RIFLEx Frequency needs the comfy-rust backend, which has the MiniMaxH3RIFLEx node.");
+            }
+            string riflex = g.CreateNode("MiniMaxH3RIFLEx", new JObject()
+            {
+                ["model"] = g.LoadingModel,
+                ["k"] = k
+            });
+            g.LoadingModel = [riflex, 0];
+        }, -3.5);
     }
 
     const string Ming01Encoder = "ming_image_0.1_ling_mini_2.0_int8_convrot.safetensors", Ming02Encoder = "ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors";

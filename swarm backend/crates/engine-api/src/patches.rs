@@ -28,6 +28,10 @@ pub enum ModelPatch {
     /// `relative`, `flat` or `overlap-linear`). SwarmUI sends `pyramid`, FreeNoise on and
     /// `split_conds_to_windows` off. Lengths are in frames, as the node takes them.
     MiniMaxH3ContextWindows { context_length: u32, context_overlap: u32, fuse_method: String, freenoise: bool, split_conds_to_windows: bool },
+    /// `MiniMaxH3RIFLEx`, comfy-rust's own node (the comfy-rust extension's RIFLEx parameter): RoPE time frequency `k`
+    /// slowed so that one period covers a clip longer than the model's own (arXiv 2502.15894). ComfyUI has no such
+    /// node for H3.
+    MiniMaxH3Riflex { k: u32 },
     /// `SwarmAttnTokenWeights`: Krea 2 "model specific enhancement" that applies per-token
     /// prompt weights inside attention instead of scaling embeddings. Carries the
     /// positive conditioning whose weights should be applied.

@@ -250,6 +250,24 @@ fn video_span(t: usize) -> f64 {
     (0..t).map(|f| FRAME_RESCALE * FRAME_PER_TOKEN[f % 5] as f64).sum()
 }
 
+/// The RoPE frequency RIFLEx slows by default: H3's longest supported clip, 345 frames, spans about 575 time steps, and
+/// frequency 8's period (628 steps) is the one closest to that, as RIFLEx picks its intrinsic frequency. tela uses it.
+pub const RIFLEX_K: usize = 8;
+
+/// RIFLEx (Zhao et al., arXiv 2502.15894): the time axis's frequencies with frequency `k` slowed so that one period
+/// covers the target's `t` latent frames over 0.9, as its reference code sets `freqs[k - 1] = 0.9 * 2 * pi / L_test`.
+/// Only ever slowed: below 0.9 of that frequency's period (about 339 frames for frequency 8) nothing changes.
+pub fn riflex_freqs(inv: &[f32], k: usize, t: usize) -> Result<Vec<f32>> {
+    let mut f = inv.to_vec();
+    let n = f.len();
+    let slot = f.get_mut(k).with_context(|| format!("RIFLEx frequency {k}: H3's RoPE has frequencies 0 to {}", n - 1))?;
+    let slow = (0.9 * 2.0 * std::f64::consts::PI / video_span(t).max(1.0)) as f32;
+    if slow < *slot {
+        *slot = slow;
+    }
+    Ok(f)
+}
+
 impl Extra {
     /// Its rows in the sequence, for a target of shape `sh`.
     pub fn rows(&self, sh: &Shape) -> usize {
@@ -405,12 +423,13 @@ pub struct Pack<'a> {
     pub dwd: bool,
 }
 
-/// RoPE table [rows][48][(cos, sin)], in bf16 steps as ComfyUI's rotation table is.
-pub fn rope_table(pos: &[[f64; 3]], inv: &[f32]) -> Vec<f32> {
+/// RoPE table [rows][48][(cos, sin)], in bf16 steps as ComfyUI's rotation table is. The time axis turns at `inv_t`,
+/// height and width at `inv`.
+pub fn rope_table(pos: &[[f64; 3]], inv_t: &[f32], inv: &[f32]) -> Vec<f32> {
     let mut t = Vec::with_capacity(pos.len() * ROPE_PAIRS * 2);
     for p in pos {
-        for a in p {
-            for f in inv {
+        for (axis, a) in p.iter().enumerate() {
+            for f in if axis == 0 { inv_t } else { inv } {
                 let ang = *a as f32 * *f;
                 t.push(bf16::from_f32(ang.cos()).to_f32());
                 t.push(bf16::from_f32(ang.sin()).to_f32());
@@ -1571,8 +1590,13 @@ impl Dit {
         Ok(out)
     }
 
-    pub fn rope(&self, text: usize, sh: &Shape, extra: &Extra, st: &Stream) -> Result<DevBuf> {
-        let t = rope_table(&positions(text, sh, extra), &self.inv_freq);
+    /// The rotation table of a layout; `riflex` is RIFLEx's frequency, for the target's length.
+    pub fn rope(&self, text: usize, sh: &Shape, extra: &Extra, riflex: Option<usize>, st: &Stream) -> Result<DevBuf> {
+        let inv_t = match riflex {
+            Some(k) => riflex_freqs(&self.inv_freq, k, sh.t)?,
+            None => self.inv_freq.clone(),
+        };
+        let t = rope_table(&positions(text, sh, extra), &inv_t, &self.inv_freq);
         let d = DevBuf::alloc_async(t.len() * 4, st)?;
         d.upload(0, &f32_bytes(&t), st)?;
         Ok(d)
@@ -2306,6 +2330,24 @@ mod tests {
         let sh = Shape::new(512, 512, 5);
         assert_eq!((sh.t, sh.h, sh.w, sh.audio_t), (2, 32, 32, 8));
         assert_eq!(video_latent_t(124), 37);
+    }
+
+    #[test]
+    fn riflex_only_slows_its_frequency_past_the_models_length() {
+        let inv: Vec<f32> = (0..16).map(|j| 10000f32.powf(-(j as f32) / 16.0)).collect();
+        // shorter clips keep every frequency; 345 frames (575 steps) is just past 0.9 of frequency 8's period
+        for frames in [124, 241, 328] {
+            assert_eq!(riflex_freqs(&inv, RIFLEX_K, video_latent_t(frames)).unwrap(), inv, "{frames} frames");
+        }
+        // a longer clip slows frequency 8 alone, so its period spans the clip over 0.9
+        let t = video_latent_t(485);
+        let f = riflex_freqs(&inv, RIFLEX_K, t).unwrap();
+        let want = (0.9 * 2.0 * std::f64::consts::PI / video_span(t)) as f32;
+        assert!(want < inv[RIFLEX_K]);
+        for (j, (a, b)) in f.iter().zip(&inv).enumerate() {
+            assert_eq!(*a, if j == RIFLEX_K { want } else { *b }, "frequency {j}");
+        }
+        assert!(riflex_freqs(&inv, 16, t).is_err());
     }
 
     #[test]

@@ -1066,6 +1066,19 @@ artifacted, at 18.4 dB from the head's frames all along the clip, which is why a
 Working in SwarmUI itself, through its usual VAE Decode; other sizes, lengths, the 4-step adapter and other fuse methods weren't tried. The head holds
 the whole clip's activations at once, so a long or large clip may not fit in VRAM.
 
+### RIFLEx
+
+RIFLEx (Zhao et al., arXiv 2502.15894) is for clips longer than the model was trained on. H3's RoPE has 16 frequencies,
+10000^(-j/16), shared by its three axes, and a time step is 5/3 of a video frame. The longest clip the model takes, 345
+frames, spans 575 steps, nearest to frequency 8's period of 628, so 8 is the default, as in tela. RIFLEx slows that one
+frequency on the time axis to 0.9 * 2π over the clip's span, and only ever slows it: below about 339 frames nothing
+changes, and at 345 frames it is 1.7% slower. Keyframes, references and context windows take the same table, so a
+context window, which is shorter than 339 frames, is left alone.
+
+It is `--riflex [K]` on the CLI, and the `MiniMaxH3RIFLEx` node (`ModelPatch::MiniMaxH3Riflex`) on the server, which the
+comfy-rust extension's RIFLEx Frequency setting adds after the sigma shift. Other families refuse it. Neither ComfyUI nor
+SwarmUI has RIFLEx, so there is nothing to compare with. `cargo test --lib riflex` checks the frequencies. The maintainer reports that it works in SwarmUI; how much it changes a long clip hasn't been measured.
+
 ### HyperFlow H3 Flash
 
 [HyperFlow H3 Flash](https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash) is a community few-step H3, which

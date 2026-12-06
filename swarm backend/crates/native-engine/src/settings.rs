@@ -39,6 +39,8 @@ pub(crate) struct ModelSettings {
     pub(crate) sparse: Option<h3::SparseAttn>,
     /// `MiniMaxH3ContextWindows`.
     pub(crate) windows: Option<h3window::ContextWindows>,
+    /// `MiniMaxH3RIFLEx`'s frequency.
+    pub(crate) riflex: Option<usize>,
     /// `SnapRef`, on Anima.
     pub(crate) snapref: Option<Box<SnapRefPatch>>,
     /// `SnapRefMossAdvanced`, on MOSS Image.
@@ -70,7 +72,7 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
         Family::Sd => default_sampling(&diffusion::families::SD1),
         Family::SenseNova => ModelSampling::SenseNova { shift: diffusion::sensenova::SHIFT as f64 },
     };
-    let mut s = ModelSettings { model_sampling, int8_attention: true, fp4_attention: false, attention_chosen: false, loras: Vec::new(), audio_shift: h3::SHIFT_AUDIO, tweaks: CfgTweaks::default(), differential: None, sparse: None, windows: None, snapref: None, snapref_moss: None, skip_layers: None, style: None, v_pred: None, attn_token_weights: None };
+    let mut s = ModelSettings { model_sampling, int8_attention: true, fp4_attention: false, attention_chosen: false, loras: Vec::new(), audio_shift: h3::SHIFT_AUDIO, tweaks: CfgTweaks::default(), differential: None, sparse: None, windows: None, riflex: None, snapref: None, snapref_moss: None, skip_layers: None, style: None, v_pred: None, attn_token_weights: None };
     let mut sparse = None;
     for p in &model.patches {
         match p {
@@ -105,6 +107,12 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
                     .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
                 w.split_conds = *split_conds_to_windows;
                 s.windows = Some(w);
+            }
+            ModelPatch::MiniMaxH3Riflex { k } => {
+                if family != Family::H3 {
+                    return Err(unsupported("RIFLEx on this model (only MiniMax H3 clips take it)"));
+                }
+                s.riflex = Some(*k as usize);
             }
             ModelPatch::BlockSparseAttention(sp) => {
                 if let SparseAttentionMethod::Vsa { .. } = sp.method {

@@ -226,6 +226,8 @@ pub struct H3Request {
     /// Video Context Window: each evaluation runs on overlapping windows of the clip. FreeNoise
     /// is applied to `noise` by the caller.
     pub windows: Option<h3window::ContextWindows>,
+    /// RIFLEx: the RoPE time frequency slowed for clips longer than H3's own ([`h3::riflex_freqs`])
+    pub riflex: Option<usize>,
     /// Reference pictures and keyframes of each positive entry.
     pub conds: Vec<H3Conds>,
     /// The sampler's seed, which the conditions' noise is drawn from.
@@ -884,7 +886,7 @@ impl Generator {
         for ((_, len, _), (extra, _)) in encoded.iter().zip(&packs) {
             for s in &shapes {
                 if !ropes.iter().any(|(l, e, k, _)| l == len && *e == extra && k == s) {
-                    ropes.push((*len, extra, *s, m.dit.rope(*len, s, extra, st)?));
+                    ropes.push((*len, extra, *s, m.dit.rope(*len, s, extra, r.riflex, st)?));
                 }
             }
         }

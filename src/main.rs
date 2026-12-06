@@ -225,6 +225,10 @@ struct Args {
     /// to the default; 0, the default, keeps every token
     #[arg(long, value_name = "TAU")]
     prune_refs: Option<f32>,
+    /// MiniMax H3: RIFLEx, for clips longer than the model's own. RoPE time frequency K (8 is the one H3's 345 frames
+    /// span) is slowed so that one period covers the clip; below about 339 frames nothing changes
+    #[arg(long, value_name = "K", num_args = 0..=1, default_missing_value = "8")]
+    riflex: Option<usize>,
     /// MiniMax H3: compute the keyframes' and references' keys and values every N evaluations of each prompt side and
     /// reuse them in between, leaving those rows out of the blocks; the cache sits in page-locked RAM. Not
     /// byte-identical to the default; 0 or 1, the default, computes them every time. Not with sparse attention
@@ -1180,6 +1184,7 @@ fn run_h3_image(args: &Args, load: pipeline::LoadOptions, dit: PathBuf, te: Path
             noise: noise.clone(),
             sparse: None,
             windows: None,
+            riflex: None,
             conds: vec![conds.clone()],
             seed: args.seed,
         };
@@ -1653,6 +1658,7 @@ fn run_h3(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
                 noise,
                 sparse: sparse.clone(),
                 windows: windows.clone(),
+                riflex: args.riflex,
                 conds: vec![conds.clone()],
                 seed,
             };
@@ -2043,6 +2049,12 @@ fn main() -> Result<()> {
         Some(_) if !args.h3 => bail!("--prune-refs is for MiniMax H3's reference videos (--h3)"),
         Some(t) if !(t >= 0.0 && t.is_finite()) => bail!("--prune-refs takes a threshold of 0 or more, not {t}"),
         _ => {}
+    }
+    if args.riflex.is_some() && !args.h3 {
+        bail!("--riflex is for MiniMax H3 clips (--h3)");
+    }
+    if args.riflex.is_some_and(|k| k >= 16) {
+        bail!("--riflex takes a frequency of H3's RoPE, 0 to 15");
     }
     if args.ref_kv_refresh.is_some() && !args.h3 {
         bail!("--ref-kv-refresh is for MiniMax H3's keyframes and references (--h3)");

@@ -753,6 +753,26 @@ async fn h3_context_windows_reach_the_engine() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn h3_riflex_reaches_the_engine() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    // the comfy-rust extension's RIFLEx Frequency: MiniMaxH3RIFLEx after the sigma shift
+    let mut wf = fixture("minimax_h3_t2v.json");
+    wf["120"] = json!({ "class_type": "MiniMaxH3RIFLEx", "inputs": { "model": ["103", 0], "k": 8 } });
+    wf["10"]["inputs"]["model"] = json!(["120", 0]);
+    let r = run_like_swarm(&s, wf.clone(), |_| {}).await;
+    assert!(r.status() == "success" || !ffmpeg_available(), "{:#}", r.history);
+    assert_eq!(
+        engine.seen.lock().unwrap().model_patches,
+        ["MiniMaxH3Shift { shift_video: 12.0, shift_audio: 3.0 }", "MiniMaxH3Riflex { k: 8 }"]
+    );
+    // H3's RoPE has frequencies 0 to 15
+    wf["120"]["inputs"]["k"] = json!(16);
+    let body: Value = s.post("prompt", json!({ "prompt": wf, "client_id": "x" })).await.json().await.unwrap();
+    assert_eq!(body["node_errors"]["120"]["errors"][0]["type"], "value_bigger_than_max", "{body:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn h3_context_windows_validate_like_comfy() {
     let s = TestServer::start(0).await;
     // the node's minimums: 22 frames of length, 5 of overlap

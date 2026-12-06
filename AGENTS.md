@@ -82,7 +82,11 @@ cargo build --release -p comfy-server --features native
 
 The `comfy-server` binary needs the `native` feature, so tests and plain builds never replace it with a mock-only build.
 Without CUDA, `comfy-server-mock` is the same server with only `--engine mock`. Compiled kernels are kept in
-`target/cuda-objs` and shared by every profile and `cargo clippy`, so only a changed unit compiles again.
+`target/cuda-objs` and shared by every profile and `cargo clippy`. Each is keyed by its nvcc command, its source and the
+local headers it includes, so only a unit whose inputs changed compiles again, and objects stay a week after their last
+use, so switching `CUDA_ARCH` or `KERNEL_LINEINFO` or going back to an earlier commit finds them again. The slowest units
+compile as several objects (`parts` in `build.rs`), each with a define that picks its share of the kernels. The release
+profile is incremental, so after an edit only the changed Rust compiles again.
 
 The kernels build for `sm_120` unless `CUDA_ARCH` is set. Windows x64 is the only supported platform. `PROFILE=1` prints
 stage timings, and `RUST_LOG=debug` prints per-node server logs.

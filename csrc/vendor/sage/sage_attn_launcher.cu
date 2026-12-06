@@ -13,7 +13,28 @@
 #include <stdexcept>
 #include <string>
 
+// build.rs compiles this file once per head dimension, with SAGE_HEAD_DIM 64, 128 or 256, so its kernels compile in
+// parallel. Each object has only its head dimension's kernels and its own copy of the launcher, and the 64 object's
+// launch_sage_attn_kernel hands each launch to the right one. Without the define, one object has everything.
+#ifdef SAGE_HEAD_DIM
+#define SAGE_CAT2(a, b) a##b
+#define SAGE_CAT(a, b) SAGE_CAT2(a, b)
+#define SAGE_LAUNCHER SAGE_CAT(launch_sage_attn_kernel_hd, SAGE_HEAD_DIM)
+#define SAGE_MAIN_PART (SAGE_HEAD_DIM == 64)
+#else
+#define SAGE_LAUNCHER launch_sage_attn_kernel
+#define SAGE_MAIN_PART 1
+#endif
+
 namespace {
+
+constexpr bool in_this_part(int head_dim) {
+#ifdef SAGE_HEAD_DIM
+  return head_dim == SAGE_HEAD_DIM;
+#else
+  return true;
+#endif
+}
 
 template <int HEAD_DIM, int CTA_K, MaskMode mask_mode, typename DTypeOut,
           bool fuse_fp32_probabilities = true, int CTA_Q = 128,
@@ -30,6 +51,10 @@ void launch_impl(int8_t *q, int8_t *k, int8_t *v, DTypeOut *o, float *q_scale,
                  int stride_seq_o, Offset stride_h_o, float sm_scale,
                  int batch_size, cudaStream_t stream, const float *mask_tile_bias,
                  float sink) {
+  if constexpr (!in_this_part(HEAD_DIM)) {
+    // launch_sage_attn_kernel sends each head dimension to its own object
+    throw std::logic_error("sage_attn: head_dim " + std::to_string(HEAD_DIM) + " launched from another object");
+  } else {
   // Tiling constants — must match sage_attention.py and dlpack_bindings.cpp.
   // D>=128 otherwise needs too many live FP32 output accumulators per thread.
   // A 16-row warp tile halves that accumulator set.
@@ -73,6 +98,7 @@ void launch_impl(int8_t *q, int8_t *k, int8_t *v, DTypeOut *o, float *q_scale,
     throw std::runtime_error(std::string("sage_attn kernel launch failed: ") +
                              cudaGetErrorString(error));
   }
+  }
 }
 
 // Compute capability (major * 10 + minor), cached per device.
@@ -98,7 +124,7 @@ bool is_ampere(int sm) { return sm >= 80 && sm < 89; }
 
 } // anonymous namespace
 
-extern "C" void launch_sage_attn_kernel(
+extern "C" void SAGE_LAUNCHER(
     const void *q, const void *k, const void *v, void *o, const void *q_scale,
     const void *k_scale, const void *v_scale, const void *mask,
     int64_t mask_stride_b, int64_t mask_stride_h, int64_t mask_stride_q,
@@ -338,6 +364,35 @@ extern "C" void launch_sage_attn_kernel(
 #undef DISPATCH_PREPARED
 }
 
+#if defined(SAGE_HEAD_DIM) && SAGE_MAIN_PART
+extern "C" {
+decltype(launch_sage_attn_kernel_hd64) launch_sage_attn_kernel_hd128, launch_sage_attn_kernel_hd256;
+}
+
+extern "C" void launch_sage_attn_kernel(
+    const void *q, const void *k, const void *v, void *o, const void *q_scale,
+    const void *k_scale, const void *v_scale, const void *mask,
+    int64_t mask_stride_b, int64_t mask_stride_h, int64_t mask_stride_q,
+    int64_t mask_stride_k, int mask_dtype_code, int cta_k, int batch_size,
+    int qo_len,
+    int kv_len, int num_qo_heads, int num_kv_heads, int head_dim,
+    int64_t stride_bz_q, int stride_seq_q, int64_t stride_h_q, int64_t stride_bz_k,
+    int stride_seq_k, int64_t stride_h_k, int64_t stride_bz_v, int64_t stride_h_v,
+    int stride_d_v, int64_t stride_bz_o, int stride_seq_o, int64_t stride_h_o,
+    float sm_scale, int output_dtype_code, cudaStream_t stream,
+    const float *mask_tile_bias, float sink) {
+  // any other head dimension goes to the 64 object, which refuses it
+  auto *launcher = head_dim == 128 ? launch_sage_attn_kernel_hd128
+                   : head_dim == 256 ? launch_sage_attn_kernel_hd256
+                                     : launch_sage_attn_kernel_hd64;
+  launcher(q, k, v, o, q_scale, k_scale, v_scale, mask, mask_stride_b, mask_stride_h, mask_stride_q, mask_stride_k,
+           mask_dtype_code, cta_k, batch_size, qo_len, kv_len, num_qo_heads, num_kv_heads, head_dim, stride_bz_q,
+           stride_seq_q, stride_h_q, stride_bz_k, stride_seq_k, stride_h_k, stride_bz_v, stride_h_v, stride_d_v,
+           stride_bz_o, stride_seq_o, stride_h_o, sm_scale, output_dtype_code, stream, mask_tile_bias, sink);
+}
+#endif
+
+#if SAGE_MAIN_PART
 namespace {
 
 // Normalize and classify each key-mask tile once, instead of repeating dtype
@@ -414,3 +469,4 @@ extern "C" void launch_sage_prepare_key_mask(
                              cudaGetErrorString(error));
   }
 }
+#endif  // SAGE_MAIN_PART

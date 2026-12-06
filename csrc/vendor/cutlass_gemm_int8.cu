@@ -19,6 +19,15 @@
 #include <cmath>
 #include <algorithm>
 
+// build.rs compiles this file six times, with CUTLASS_INT8_PART 0 to 5, so its kernels compile in parallel. Part p
+// instantiates one runner table: plain (p < 3) or with a residual, for float, half or bfloat16 output (p % 3). Part 0
+// also has the entry points. Without the define, one object has everything.
+#ifdef CUTLASS_INT8_PART
+#define CUTLASS_INT8_HAS(p) (CUTLASS_INT8_PART == (p))
+#else
+#define CUTLASS_INT8_HAS(p) 1
+#endif
+
 #ifdef COMFY_HAVE_CUTLASS
 
 #include "cutlass/cutlass.h"
@@ -300,9 +309,23 @@ const FusedResidualFn<OutT>* make_fused_residual_runners(ConfigList<Cs...>) {
     return runners;
 }
 
+}  // namespace
+
+// The runner tables, each defined in its own part, selected by a null pointer of the output type
+namespace cutlass_int8_tables {
+const FusedFn<float>* plain(const float*);
+const FusedFn<cutlass::half_t>* plain(const cutlass::half_t*);
+const FusedFn<cutlass::bfloat16_t>* plain(const cutlass::bfloat16_t*);
+const FusedResidualFn<float>* residual(const float*);
+const FusedResidualFn<cutlass::half_t>* residual(const cutlass::half_t*);
+const FusedResidualFn<cutlass::bfloat16_t>* residual(const cutlass::bfloat16_t*);
+}  // namespace cutlass_int8_tables
+
+namespace {
+
 template <typename OutT>
 const FusedFn<OutT>* fused_runners() {
-    return make_fused_runners<OutT>(FusedInt8Configs{});
+    return cutlass_int8_tables::plain(static_cast<const OutT*>(nullptr));
 }
 
 template <typename OutT>
@@ -332,7 +355,7 @@ template <typename OutT>
 bool dispatch_fused_residual(const int8_t* A, const int8_t* B, const float* xs, const float* ws,
                              const OutT* bias, const OutT* rscale, const OutT* resid,
                              OutT* D, int M, int N, int K, cudaStream_t stream) {
-    const FusedResidualFn<OutT>* runners = make_fused_residual_runners<OutT>(FusedInt8Configs{});
+    const FusedResidualFn<OutT>* runners = cutlass_int8_tables::residual(static_cast<const OutT*>(nullptr));
     return launch_fused_int8_heuristic(M, N, K, [&](int config) {
         return runners[config](A, B, xs, ws, bias, rscale, resid, D, M, N, K, stream);
     });
@@ -340,6 +363,38 @@ bool dispatch_fused_residual(const int8_t* A, const int8_t* B, const float* xs, 
 
 }  // namespace
 
+#if CUTLASS_INT8_HAS(0)
+const FusedFn<float>* cutlass_int8_tables::plain(const float*) {
+    return make_fused_runners<float>(FusedInt8Configs{});
+}
+#endif
+#if CUTLASS_INT8_HAS(1)
+const FusedFn<cutlass::half_t>* cutlass_int8_tables::plain(const cutlass::half_t*) {
+    return make_fused_runners<cutlass::half_t>(FusedInt8Configs{});
+}
+#endif
+#if CUTLASS_INT8_HAS(2)
+const FusedFn<cutlass::bfloat16_t>* cutlass_int8_tables::plain(const cutlass::bfloat16_t*) {
+    return make_fused_runners<cutlass::bfloat16_t>(FusedInt8Configs{});
+}
+#endif
+#if CUTLASS_INT8_HAS(3)
+const FusedResidualFn<float>* cutlass_int8_tables::residual(const float*) {
+    return make_fused_residual_runners<float>(FusedInt8Configs{});
+}
+#endif
+#if CUTLASS_INT8_HAS(4)
+const FusedResidualFn<cutlass::half_t>* cutlass_int8_tables::residual(const cutlass::half_t*) {
+    return make_fused_residual_runners<cutlass::half_t>(FusedInt8Configs{});
+}
+#endif
+#if CUTLASS_INT8_HAS(5)
+const FusedResidualFn<cutlass::bfloat16_t>* cutlass_int8_tables::residual(const cutlass::bfloat16_t*) {
+    return make_fused_residual_runners<cutlass::bfloat16_t>(FusedInt8Configs{});
+}
+#endif
+
+#if CUTLASS_INT8_HAS(0)
 extern "C" {
 int cutlass_int8_selected_config(int64_t M, int64_t N, int64_t K) {
     return choose_fused_int8_config(static_cast<int>(M), static_cast<int>(N), static_cast<int>(K));
@@ -423,8 +478,9 @@ bool launch_cutlass_int8_dequant_config(
     }
 }
 }  // extern "C"
+#endif  // CUTLASS_INT8_HAS(0)
 
-#else  // !COMFY_HAVE_CUTLASS -- stub; caller falls back to cuBLAS + separate dequant.
+#elif CUTLASS_INT8_HAS(0)  // !COMFY_HAVE_CUTLASS -- stub; caller falls back to cuBLAS + separate dequant.
 
 extern "C" bool launch_cutlass_int8_dequant(
     const void*, const void*, const void*, const void*, const void*,

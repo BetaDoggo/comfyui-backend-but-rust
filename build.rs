@@ -7,13 +7,19 @@
 //!   FLASH_ATTN_DIR  flash-attention checkout (default: ref/comfy-kitchen/third_party/flash-attention)
 //!   CUDA_ARCH       e.g. "120" (default 120)
 //!
-//! Compiled units go to `<target>/cuda-objs`, keyed by everything that goes into them, so every profile, `cargo clippy`
-//! and the server crates' builds share them, and only a unit whose inputs changed is compiled again.
+//!   KERNEL_LINEINFO set: keep source lines in the kernels, for Nsight Compute's source view
+//!
+//! Compiled units go to `<target>/cuda-objs`, keyed by everything that goes into them: the nvcc command, the source and
+//! the local headers it includes. Every profile, `cargo clippy` and the server crates' builds share them, and only a unit
+//! whose inputs changed is compiled again. Objects stay for a week after their last use, so going back to an earlier
+//! source, CUDA_ARCH or KERNEL_LINEINFO finds them again.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 const TARGET: &str = "x86_64-pc-windows-msvc";
 
@@ -34,18 +40,26 @@ fn env_path(var: &str, default: PathBuf) -> PathBuf {
     std::env::var_os(var).map(PathBuf::from).unwrap_or(default)
 }
 
-fn hash_file_tree(h: &mut DefaultHasher, dir: &Path, recurse: bool) {
-    let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
-    entries.sort_by_key(|e| e.path());
-    for e in entries {
-        let p = e.path();
-        if p.is_dir() {
-            if recurse {
-                hash_file_tree(h, &p, true);
-            }
-        } else if matches!(p.extension().and_then(|s| s.to_str()), Some("cuh" | "h")) {
-            p.hash(h);
-            std::fs::read(&p).unwrap().hash(h);
+/// Adds the headers in `dirs` that `file` includes, and theirs in turn, to `found`. Includes under an `#if` count too,
+/// which at worst compiles a unit again for nothing. Headers outside `dirs` (CUDA, CUTLASS, flash-attention) are keyed
+/// by their version instead.
+fn local_includes(file: &Path, dirs: &[PathBuf], found: &mut BTreeSet<PathBuf>) {
+    let text = std::fs::read(file).unwrap();
+    for line in String::from_utf8_lossy(&text).lines() {
+        let Some(rest) = line.trim_start().strip_prefix('#') else { continue };
+        let Some(rest) = rest.trim_start().strip_prefix("include") else { continue };
+        let rest = rest.trim();
+        let close = match rest.chars().next() {
+            Some('"') => '"',
+            Some('<') => '>',
+            _ => continue,
+        };
+        let Some(name) = rest[1..].split(close).next() else { continue };
+        // nvcc looks next to the including file first for "", then in the -I folders
+        let here = (close == '"').then(|| file.parent().unwrap().to_path_buf());
+        let Some(path) = here.iter().chain(dirs).map(|d| d.join(name)).find(|p| p.is_file()) else { continue };
+        if found.insert(path.clone()) {
+            local_includes(&path, dirs, found);
         }
     }
 }
@@ -72,22 +86,14 @@ fn main() {
     let cl_dir = cl.path().parent().unwrap().to_path_buf();
     let nvcc = cuda.join("bin/nvcc.exe");
 
-    // Object cache key: our headers (all units) + the unit source itself.
+    // Object cache key, with each unit's command, source and local headers added below
     let mut base_hash = DefaultHasher::new();
-    // (vendored code is keyed by the headers next to each unit instead)
-    hash_file_tree(&mut base_hash, &csrc, false);
-    hash_file_tree(&mut base_hash, &csrc.join("compat"), true);
-    arch.hash(&mut base_hash);
-    cuda.hash(&mut base_hash);
-    // KERNEL_LINEINFO=1 keeps source lines in the kernels, for Nsight Compute's source view; hashed only when set, so a
-    // normal build keeps its cached objects
+    nvcc.hash(&mut base_hash);
+    cl.path().hash(&mut base_hash);
     let lineinfo = std::env::var_os("KERNEL_LINEINFO").is_some();
     println!("cargo:rerun-if-env-changed=KERNEL_LINEINFO");
-    if lineinfo {
-        "lineinfo".hash(&mut base_hash);
-    }
-    // A different CUTLASS or flash-attention means different headers, so it rebuilds every unit; and anything but the
-    // tested commits gets a warning.
+    // A different CUTLASS or flash-attention means different headers, so it rebuilds every unit that uses them; and
+    // anything but the tested commits gets a warning.
     for (name, dir, want) in [("CUTLASS", &cutlass, CUTLASS_COMMIT), ("flash-attention", &flash, FLASH_ATTN_COMMIT)] {
         let head = git_head(dir);
         if let Some(h) = head.as_deref().filter(|h| *h != want) {
@@ -146,108 +152,131 @@ fn main() {
         units.push(Unit { src: csrc.join(format!("vendor/sage/{f}.cu")), fast_math: true, quiet: true, arch_specific: false });
     }
 
-    let includes = [
-        csrc.clone(),
-        csrc.join("compat"),
-        csrc.join("vendor"),
-        csrc.join("vendor/sage"),
-        cutlass.join("include"),
-        cutlass.join("tools/util/include"),
-        flash_src.clone(),
+    // Units compiled as several objects, one per define, so their kernels compile in parallel. The source picks its share
+    // of the kernels by the define.
+    let parts: &[(&str, &[&str])] = &[
+        ("vendor/cutlass_gemm_int8.cu", &[
+            "CUTLASS_INT8_PART=0", "CUTLASS_INT8_PART=1", "CUTLASS_INT8_PART=2",
+            "CUTLASS_INT8_PART=3", "CUTLASS_INT8_PART=4", "CUTLASS_INT8_PART=5",
+        ]),
+        ("vendor/sage/sage_attn_launcher.cu", &["SAGE_HEAD_DIM=64", "SAGE_HEAD_DIM=128", "SAGE_HEAD_DIM=256"]),
     ];
 
+    let local_dirs = [csrc.clone(), csrc.join("compat"), csrc.join("vendor"), csrc.join("vendor/sage")];
+    let mut includes = local_dirs.to_vec();
+    includes.extend([cutlass.join("include"), cutlass.join("tools/util/include"), flash_src.clone()]);
+
     let mut handles = Vec::new();
-    let mut stems = Vec::new();
     for u in units {
-        let mut h = base_hash.clone();
-        u.src.hash(&mut h);
-        std::fs::read(&u.src).unwrap().hash(&mut h);
-        if u.src.starts_with(csrc.join("vendor")) {
-            hash_file_tree(&mut h, u.src.parent().unwrap(), false);
-        }
-        u.fast_math.hash(&mut h);
-        // only when set, so the other units keep their cached objects
-        if u.arch_specific {
-            "arch_specific".hash(&mut h);
-        }
-        let key = h.finish();
-        let stem = u.src.file_stem().unwrap().to_string_lossy().to_string();
-        let obj = cache.join(format!("{stem}-{key:016x}.obj"));
-        // written under another name, then renamed: a build running beside this one never links half an object
-        let tmp = cache.join(format!("{stem}-{key:016x}.{}.tmp", std::process::id()));
-        stems.push(stem);
-        // nvcc would otherwise run vcvars64.bat, which breaks on unusual PATH entries; a clean,
-        // ready MSVC environment (cl.exe on PATH, INCLUDE/LIB set) skips that step.
-        let mut cmd = Command::new(&nvcc);
-        cmd.env_clear();
-        for var in ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "USERPROFILE", "PROGRAMDATA", "ALLUSERSPROFILE",
-            "LOCALAPPDATA", "APPDATA", "NUMBER_OF_PROCESSORS"] {
-            if let Some(v) = std::env::var_os(var) {
-                cmd.env(var, v);
+        let rel = u.src.strip_prefix(&csrc).unwrap().to_string_lossy().replace('\\', "/");
+        let defines: Vec<Option<&str>> = match parts.iter().find(|p| p.0 == rel) {
+            Some((_, d)) => d.iter().map(|d| Some(*d)).collect(),
+            None => vec![None],
+        };
+        let mut headers = BTreeSet::new();
+        local_includes(&u.src, &local_dirs, &mut headers);
+        let source = std::fs::read(&u.src).unwrap();
+        for (part, define) in defines.into_iter().enumerate() {
+            let mut args: Vec<String> = vec!["-c".into(), u.src.display().to_string()];
+            args.extend(["-O3", "-std=c++17", "--expt-relaxed-constexpr", "--expt-extended-lambda", "-DNDEBUG",
+                "-D_USE_MATH_DEFINES"].map(String::from));
+            // only sm_120 and sm_121 have the FP4 MMA attn_fp4.cu and gemm_fp4.cu use; for any other arch it builds
+            // without it
+            if u.arch_specific && (arch == "120" || arch == "121") {
+                args.push(format!("-gencode=arch=compute_{arch}a,code=sm_{arch}a"));
+                args.push("-DFP4_ATTN".into());
+            } else {
+                args.push(format!("-gencode=arch=compute_{arch},code=sm_{arch}"));
             }
-        }
-        cmd.env("PATH", format!(r"{};C:\Windows\System32;{}", cl_dir.display(), cuda.join("bin").display()));
-        for (k, v) in cl.get_envs() {
-            if !k.eq_ignore_ascii_case("PATH") {
-                cmd.env(k, v);
+            args.push("-Xcompiler=/MD,/O2,/Zc:__cplusplus,/Zc:preprocessor,/EHsc,/bigobj".into());
+            args.extend(["-DCOMFY_HAVE_CUTLASS", "-U__CUDA_NO_HALF_OPERATORS__", "-U__CUDA_NO_HALF_CONVERSIONS__",
+                "-U__CUDA_NO_HALF2_OPERATORS__", "-U__CUDA_NO_BFLOAT16_CONVERSIONS__"].map(String::from));
+            if u.fast_math {
+                args.push("--use_fast_math".into());
             }
+            if lineinfo {
+                args.push("-lineinfo".into());
+            }
+            if u.quiet {
+                args.push("-w".into());
+            }
+            if let Some(d) = define {
+                args.push(format!("-D{d}"));
+            }
+            for i in &includes {
+                args.push(format!("-I{}", i.display()));
+            }
+
+            let mut h = base_hash.clone();
+            args.hash(&mut h);
+            source.hash(&mut h);
+            for p in &headers {
+                p.hash(&mut h);
+                std::fs::read(p).unwrap().hash(&mut h);
+            }
+            let key = h.finish();
+            let mut stem = u.src.file_stem().unwrap().to_string_lossy().to_string();
+            if define.is_some() {
+                stem = format!("{stem}.part{part}");
+            }
+            let obj = cache.join(format!("{stem}-{key:016x}.obj"));
+            if obj.exists() {
+                // last used now, for the pruning below; an object another build has open just keeps its old time
+                let _ = std::fs::File::options().write(true).open(&obj).and_then(|f| f.set_modified(SystemTime::now()));
+                handles.push((obj, None));
+                continue;
+            }
+            // written under another name, then renamed: a build running beside this one never links half an object
+            let tmp = cache.join(format!("{stem}-{key:016x}.{}.tmp", std::process::id()));
+            // nvcc would otherwise run vcvars64.bat, which breaks on unusual PATH entries; a clean,
+            // ready MSVC environment (cl.exe on PATH, INCLUDE/LIB set) skips that step.
+            let mut cmd = Command::new(&nvcc);
+            cmd.env_clear();
+            for var in ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "USERPROFILE", "PROGRAMDATA", "ALLUSERSPROFILE",
+                "LOCALAPPDATA", "APPDATA", "NUMBER_OF_PROCESSORS"] {
+                if let Some(v) = std::env::var_os(var) {
+                    cmd.env(var, v);
+                }
+            }
+            cmd.env("PATH", format!(r"{};C:\Windows\System32;{}", cl_dir.display(), cuda.join("bin").display()));
+            for (k, v) in cl.get_envs() {
+                if !k.eq_ignore_ascii_case("PATH") {
+                    cmd.env(k, v);
+                }
+            }
+            cmd.args(&args).arg("-o").arg(&tmp);
+            let name = match define {
+                Some(d) => format!("{rel} ({d})"),
+                None => rel.clone(),
+            };
+            handles.push((
+                obj.clone(),
+                Some(std::thread::spawn(move || {
+                    let t = std::time::Instant::now();
+                    let o = cmd.output().expect("failed to run nvcc");
+                    let ok = o.status.success();
+                    if ok && std::fs::rename(&tmp, &obj).is_err() {
+                        // another build finished the same unit first
+                        assert!(obj.exists(), "couldn't move {} to {}", tmp.display(), obj.display());
+                    }
+                    let _ = std::fs::remove_file(&tmp);
+                    (name, o, t.elapsed())
+                })),
+            ));
         }
-        cmd.arg("-c").arg(&u.src).arg("-o").arg(&tmp);
-        cmd.args(["-O3", "-std=c++17", "--expt-relaxed-constexpr", "--expt-extended-lambda", "-DNDEBUG", "-D_USE_MATH_DEFINES"]);
-        // only sm_120 and sm_121 have the FP4 MMA attn_fp4.cu and gemm_fp4.cu use; for any other arch it builds without it
-        if u.arch_specific && (arch == "120" || arch == "121") {
-            cmd.arg(format!("-gencode=arch=compute_{arch}a,code=sm_{arch}a")).arg("-DFP4_ATTN");
-        } else {
-            cmd.arg(format!("-gencode=arch=compute_{arch},code=sm_{arch}"));
-        }
-        cmd.arg("-Xcompiler=/MD,/O2,/Zc:__cplusplus,/Zc:preprocessor,/EHsc,/bigobj");
-        cmd.args(["-DCOMFY_HAVE_CUTLASS", "-U__CUDA_NO_HALF_OPERATORS__", "-U__CUDA_NO_HALF_CONVERSIONS__",
-            "-U__CUDA_NO_HALF2_OPERATORS__", "-U__CUDA_NO_BFLOAT16_CONVERSIONS__"]);
-        if u.fast_math {
-            cmd.arg("--use_fast_math");
-        }
-        if lineinfo {
-            cmd.arg("-lineinfo");
-        }
-        if u.quiet {
-            cmd.arg("-w");
-        }
-        for i in &includes {
-            cmd.arg(format!("-I{}", i.display()));
-        }
-        if obj.exists() {
-            handles.push((obj, tmp, None));
-            continue;
-        }
-        let src = u.src.clone();
-        handles.push((
-            obj,
-            tmp,
-            Some(std::thread::spawn(move || {
-                let t = std::time::Instant::now();
-                let o = cmd.output().expect("failed to run nvcc");
-                (src, o, t.elapsed())
-            })),
-        ));
     }
 
     let mut objs = Vec::new();
     let mut failed = false;
-    for (obj, tmp, h) in handles {
+    for (obj, h) in handles {
         if let Some(h) = h {
-            let (src, o, dt) = h.join().unwrap();
-            if !o.status.success() {
-                failed = true;
-                eprintln!("nvcc failed for {}:\n{}\n{}", src.display(), String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr));
-                let _ = std::fs::remove_file(&tmp);
+            let (name, o, dt) = h.join().unwrap();
+            if o.status.success() {
+                println!("cargo:warning=compiled {name} in {:.0}s", dt.as_secs_f64());
             } else {
-                if std::fs::rename(&tmp, &obj).is_err() {
-                    // another build finished the same unit first
-                    assert!(obj.exists(), "couldn't move {} to {}", tmp.display(), obj.display());
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                println!("cargo:warning=compiled {} in {:.0}s", src.file_name().unwrap().to_string_lossy(), dt.as_secs_f64());
+                failed = true;
+                eprintln!("nvcc failed for {name}:\n{}\n{}", String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr));
             }
         }
         objs.push(obj);
@@ -255,13 +284,17 @@ fn main() {
     if failed {
         panic!("CUDA compilation failed");
     }
-    // Drop each unit's older objects. Units of another CUDA_ARCH go too, and are compiled again when it comes back.
+    // Drop objects, and leftovers of killed builds, that no build has used for a week
     let current: std::collections::HashSet<_> = objs.iter().filter_map(|o| o.file_name()).map(|n| n.to_owned()).collect();
+    let week = Duration::from_secs(7 * 24 * 3600);
     for e in std::fs::read_dir(&cache).unwrap().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        let Some(key) = name.strip_suffix(".obj").and_then(|n| n.rsplit_once('-')) else { continue };
-        let ours = stems.iter().any(|s| *s == key.0) && key.1.len() == 16 && key.1.chars().all(|c| c.is_ascii_hexdigit());
-        if ours && !current.contains(&e.file_name()) {
+        let keyed = |n: &str| n.rsplit_once('-').is_some_and(|(_, k)| k.len() == 16 && k.chars().all(|c| c.is_ascii_hexdigit()));
+        let ours = name.ends_with(".tmp") || name.strip_suffix(".obj").is_some_and(keyed);
+        let unused = e.metadata().and_then(|m| m.modified()).ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age > week);
+        if ours && unused && !current.contains(&e.file_name()) {
             let _ = std::fs::remove_file(e.path());
         }
     }

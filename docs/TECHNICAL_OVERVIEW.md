@@ -490,7 +490,8 @@ diffusion blocks are demoted to make room and the encoder returns to streaming a
 ## Source layout
 
 ```
-build.rs            nvcc build of csrc/ (works around vcvars by passing a clean MSVC env)
+build.rs            nvcc build of csrc/ (works around vcvars by passing a clean MSVC env), cached in target/cuda-objs;
+                    cutlass_gemm_int8.cu and sage_attn_launcher.cu compile as several objects, in parallel
 csrc/common.cuh     shared device helpers
 csrc/kernels.cu     fused prologue+ConvRot+int8-quantize, QK-norm+RoPE, small attention, VAE ops
 csrc/gemm.cu        cuBLASLt bf16/fp32 GEMM, CUTLASS conv2d, int8 GEMM wrappers

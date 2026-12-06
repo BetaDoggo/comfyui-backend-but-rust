@@ -57,10 +57,14 @@ type_complexity = "allow"
 [build-dependencies]
 cc = "1"
 
+# Incremental: after an edit, or a kernel change, the workspace crates reuse their unchanged code instead of compiling
+# all of it again (one file touched: 6 s instead of 55 s). Measured no slower at run time on the CPU-side Rust, and
+# dependencies are never built incrementally.
 [profile.release]
 opt-level = 3
 debug = 1
 codegen-units = 16
+incremental = true
 
 [profile.dev]
 opt-level = 1

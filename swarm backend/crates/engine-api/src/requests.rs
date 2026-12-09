@@ -6,7 +6,7 @@ use crate::conditioning::{ClipVisionOutput, Conditioning};
 use crate::handles::{AddonHandle, AddonKind, ModelFile, ModelHandle, TextEncoderHandle, VaeHandle, WeightDtype};
 use crate::latent::Latent;
 use crate::media::{AudioData, ImageBatch, Mask};
-use crate::patches::LoraHook;
+use crate::patches::{LoraHook, TextEncoderPatch};
 use crate::prompt::ParsedPrompt;
 
 // ---------------------------------------------------------------- loading ---
@@ -687,6 +687,11 @@ pub struct TextGenerateRequest {
     /// Think before replying: for a model [`crate::Engine::thinks`] is true for. The reply's text leaves the thinking out.
     pub thinking: bool,
     pub sampling: TextSampling,
+    /// The text encoder's patches (`LoraLoader`'s clip half), baked in for this reply. Engines refuse the others.
+    pub patches: Vec<TextEncoderPatch>,
+    /// Pictures the last user turn shows, each frame one, in front of its text as Qwen3-VL's template puts them: Ideogram
+    /// 4.6's magic prompt. Empty for a plain chat.
+    pub images: Vec<ImageBatch>,
 }
 
 #[derive(Clone, Debug)]

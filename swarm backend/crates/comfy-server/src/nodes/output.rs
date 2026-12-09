@@ -4,7 +4,7 @@
 use serde_json::json;
 use swarm_engine_api::WarmupRequest;
 
-use super::{input_err, NodeError, NodeOutput, NodeRegistry, NodeResult, SWARM_OUTPUT_IMAGE, SWARM_OUTPUT_VIDEO};
+use super::{input_err, NodeError, NodeOutput, NodeRegistry, NodeResult, ADD_METADATA, SWARM_OUTPUT_IMAGE, SWARM_OUTPUT_TEXT, SWARM_OUTPUT_VIDEO};
 use crate::encode;
 use crate::env::ServerEnv;
 use crate::schema::*;
@@ -12,6 +12,9 @@ use crate::value::Value;
 
 /// ComfyUI `BinaryEventTypes` value SwarmUI treats as "raw BMP" (used by `bit_depth = raw`).
 const EVENT_RAW_BMP: u32 = 10;
+/// ComfyUI `BinaryEventTypes.TEXT`.
+const EVENT_TEXT: u32 = 3;
+
 
 /// Saves `images` as `{prefix}_{counter:05}_.png` in `dir`, ComfyUI style. Returns the `ui` entries.
 /// ComfyUI's `get_save_image_path`: the target folder, subfolder, file stem and next free counter
@@ -52,6 +55,27 @@ fn save_pngs(dir: &std::path::Path, type_name: &str, prefix: &str, images: &swar
 }
 
 pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
+    r.add(
+        env,
+        |_| {
+            NodeSchema::new(ADD_METADATA, "Swarm Add Save Metadata WS", "SwarmUI/images")
+                .describe("Adds a metadata key/value pair to SwarmUI's metadata tracker for this generation, which will be appended to any images saved after this node triggers.")
+                .input(string("key", "", false))
+                .input(string("value", "", false))
+                .output_node()
+        },
+        |i, ctx| {
+            // SwarmUI's own node: a text progress, then a TEXT frame of a 4-byte zero and "key:value"
+            let text = format!("{}:{}", i.string("key")?, i.string("value")?);
+            let node = ctx.node_id.clone();
+            ctx.events.progress(&node, SWARM_OUTPUT_TEXT, SWARM_OUTPUT_TEXT);
+            let mut payload = 0u32.to_be_bytes().to_vec();
+            payload.extend_from_slice(text.as_bytes());
+            ctx.events.binary(EVENT_TEXT, payload);
+            Ok(NodeOutput::empty())
+        },
+    );
+
     r.add(
         env,
         |_| {

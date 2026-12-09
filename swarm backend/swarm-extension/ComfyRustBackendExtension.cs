@@ -1,5 +1,7 @@
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using FreneticUtilities.FreneticDataSyntax;
 using Newtonsoft.Json.Linq;
 using SwarmUI.Backends;
@@ -33,6 +35,7 @@ public class ComfyRustBackendExtension : Extension
         }});
         RegisterMingTextEncoder();
         RegisterRiflex();
+        RegisterIdeogram();
         Program.ModelPathsChangedEvent += OnModelPathsChanged;
     }
 
@@ -69,6 +72,289 @@ public class ComfyRustBackendExtension : Extension
             });
             g.LoadingModel = [riflex, 0];
         }, -3.5);
+    }
+
+    /// <summary>The feature a backend has when it lists Ideogram 4.6's own nodes: comfy-rust, or a ComfyUI with them.</summary>
+    public const string IdeogramFeature = "ideogram46_nodes";
+
+    /// <summary>Ideogram Magic Prompt: the prompt goes through Ideogram46MagicPrompt, with the magic prompt LoRA on the text
+    /// encoder, and the JSON caption it writes is what gets encoded.</summary>
+    public static T2IRegisteredParam<bool> IdeogramMagicPrompt;
+
+    /// <summary>Ideogram Snapback: an edit's decoded image goes through Ideogram46Snapback against the first prompt image.</summary>
+    public static T2IRegisteredParam<bool> IdeogramSnapback;
+
+    /// <summary>The metadata key the magic prompt's caption is saved under.</summary>
+    const string MagicPromptMetaKey = "ideogram_magic_prompt";
+
+    /// <summary>What the magic prompt LoRA's file name has in it.</summary>
+    const string MagicPromptLora = "ideogram_4.6_magic_prompt";
+
+    /// <summary>Ideogram 4.6's reference limits, as its own pipeline checks them: a reference token covers 32x32 pixels.</summary>
+    const int IdeogramRefTokenSide = 32, IdeogramMaxRefTokens = 20480, IdeogramMaxRefPixels = 4096 * 4096, IdeogramMinRefSide = 256;
+
+    /// <summary>Ideogram 4.6 edits from reference latents, the images it reads in its sequence. SwarmUI's graph gives an
+    /// Ideogram model's Prompt Images to the text encoder only, which the engine refuses and Ideogram's own pipeline never
+    /// does, and no <c>ReferenceLatent</c>. On comfy-rust, each Prompt Image instead goes through VAE Encode into a
+    /// <c>ReferenceLatent</c> on both prompts, in order (the first is the image being edited), at Ideogram's 32 pixel grid
+    /// and within its limits.</summary>
+    static void RegisterIdeogram()
+    {
+        ComfyUIBackendExtension.NodeToFeatureMap["Ideogram46MagicPrompt"] = IdeogramFeature;
+        ComfyUIBackendExtension.NodeToFeatureMap["Ideogram46Snapback"] = IdeogramFeature;
+        // SwarmUI would save the caption as custom_ideogram_magic_prompt; under its own key, it reads better
+        ComfyUIAPIAbstractBackend.AltCustomMetadataHandlers.Add((input, key, value) =>
+        {
+            if (key != MagicPromptMetaKey)
+            {
+                return false;
+            }
+            input.ExtraMeta[MagicPromptMetaKey] = value.Trim();
+            return true;
+        });
+        IdeogramMagicPrompt = T2IParamTypes.Register<bool>(new("Ideogram Magic Prompt", "Ideogram 4.6: rewrite the prompt as the JSON caption the model reads, with the magic prompt LoRA on its text encoder.\n"
+            + "With Prompt Images it writes an edit's instruction caption. The caption is written again for each seed.\n"
+            + $"Needs the LoRA '{MagicPromptLora}' from Ideogram's Hugging Face repository in your LoRA folder, and the int8 Qwen3-VL 8B text encoder.",
+            "false", IgnoreIf: "false", FeatureFlag: IdeogramFeature, Group: T2IParamTypes.GroupAdvancedSampling, OrderPriority: 30
+            ));
+        IdeogramSnapback = T2IParamTypes.Register<bool>(new("Ideogram Snapback", "Ideogram 4.6 edits: put back the pixels the edit didn't change from the first Prompt Image, so they don't drift over repeated edits.\n"
+            + "An edit that changes the whole image only a little, such as a subtle restyle, can be partly undone. Only applies when the output is the first image's size, or that size floored to multiples of 32.",
+            "true", IgnoreIf: "true", FeatureFlag: IdeogramFeature, Group: T2IParamTypes.GroupAdvancedSampling, OrderPriority: 31
+            ));
+        // before the references (999), which prune the text encoders' image loads
+        WorkflowGenerator.AddStep(g =>
+        {
+            if (!g.IsIdeogram4() || !g.UserInput.Get(IdeogramMagicPrompt, false))
+            {
+                return;
+            }
+            if (!g.Features.Contains(IdeogramFeature))
+            {
+                throw new SwarmUserErrorException("Ideogram Magic Prompt needs a backend with the Ideogram46MagicPrompt node, such as comfy-rust.");
+            }
+            if (g.UserInput.Get(T2IParamTypes.Prompt, "").Contains("<bbox", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new SwarmUserErrorException("Ideogram Magic Prompt writes its own caption, without boxes. Remove the boxes, or turn the magic prompt off.");
+            }
+            T2IModel lora = Program.T2IModelSets["LoRA"].ListModelsFor(g.UserInput.SourceSession).FirstOrDefault(m => m.Name.Contains(MagicPromptLora, StringComparison.OrdinalIgnoreCase))
+                ?? throw new SwarmUserErrorException($"Ideogram Magic Prompt needs the magic prompt LoRA (qwen3vl_8b_{MagicPromptLora}_lora_bf16.safetensors, from Ideogram's Hugging Face repository) in your LoRA folder.");
+            g.UserInput.TryGet(T2IParamTypes.PromptImages, out List<Image> images);
+            images ??= [];
+            Dictionary<string, JArray> written = [];
+            foreach (string encoder in PositiveEncoders(g))
+            {
+                JObject inputs = (JObject)g.Workflow[encoder]["inputs"];
+                if (inputs["prompt"] is not JValue { Type: JTokenType.String } text || inputs["clip"] is not JArray clip)
+                {
+                    continue;
+                }
+                string prompt = $"{text}";
+                // one caption a prompt: a refiner's encode of the same words shares it
+                if (!written.TryGetValue(prompt, out JArray caption))
+                {
+                    string withLora = g.CreateNode("LoraLoader", new JObject()
+                    {
+                        ["model"] = g.CurrentModel.Path,
+                        ["clip"] = clip,
+                        ["lora_name"] = lora.ToString(g.ModelFolderFormat),
+                        ["strength_model"] = 0.0,
+                        ["strength_clip"] = 1.0
+                    });
+                    JObject magic = new()
+                    {
+                        ["clip"] = new JArray(withLora, 1),
+                        ["prompt"] = prompt,
+                        ["seed"] = Math.Max(0, g.UserInput.Get(T2IParamTypes.Seed, 0L))
+                    };
+                    if (images.Count == 0)
+                    {
+                        magic["width"] = g.UserInput.GetImageWidth();
+                        magic["height"] = g.UserInput.GetImageHeight();
+                    }
+                    for (int i = 0; i < images.Count; i++)
+                    {
+                        magic[$"images.image{i + 1}"] = g.GetPromptImage(false, false, i);
+                    }
+                    caption = [g.CreateNode("Ideogram46MagicPrompt", magic), 0];
+                    written[prompt] = caption;
+                    // the caption into the image's metadata, shown with its parameters; the main prompt's only
+                    if (written.Count == 1)
+                    {
+                        g.CreateNode("SwarmAddSaveMetadataWS", new JObject()
+                        {
+                            ["key"] = MagicPromptMetaKey,
+                            ["value"] = new JArray(caption)
+                        });
+                    }
+                }
+                inputs["prompt"] = new JArray(caption);
+            }
+        }, 998);
+        WorkflowGenerator.AddStep(g =>
+        {
+            if (!g.IsIdeogram4() || !g.UserInput.Get(IdeogramSnapback, true) || !g.Features.Contains(IdeogramFeature)
+                || !g.UserInput.TryGet(T2IParamTypes.PromptImages, out List<Image> images) || images.Count == 0)
+            {
+                return;
+            }
+            JArray reference = g.GetPromptImage(false, false, 0);
+            List<string> decodes = [.. g.Workflow.Properties().Where(n => $"{n.Value["class_type"]}" is "VAEDecode" or "VAEDecodeTiled").Select(n => n.Name)];
+            foreach (string decode in decodes)
+            {
+                string snap = g.CreateNode("Ideogram46Snapback", new JObject()
+                {
+                    ["image"] = new JArray(decode, 0),
+                    ["reference"] = reference
+                });
+                Relink(g, decode, [snap, 0], [snap]);
+            }
+        }, 998);
+        // after every stage has encoded its prompts, before YABBE's last step
+        WorkflowGenerator.AddStep(g =>
+        {
+            if (!g.IsIdeogram4() || !g.Features.Contains(IdeogramFeature) || !g.UserInput.TryGet(T2IParamTypes.PromptImages, out List<Image> images) || images.Count == 0)
+            {
+                return;
+            }
+            List<string> encoders = [.. g.Workflow.Properties().Where(n => $"{n.Value["class_type"]}" == "SwarmTextEncodeAdvanced"
+                && n.Value["inputs"] is JObject inputs && inputs["images"] is JArray).Select(n => n.Name)];
+            if (encoders.Count == 0)
+            {
+                return;
+            }
+            // With Smart Image Prompt Resizing (on by default), each image goes to the output's area, up or down, as SwarmUI
+            // sizes other models' prompt images. Without it, Ideogram's own pipeline: only shrunk past its largest area.
+            // Either way, each side goes down to the 32 pixel grid.
+            bool smart = g.UserInput.Get(T2IParamTypes.SmartImagePromptResizing, true);
+            double outputArea = (double)g.UserInput.GetImageWidth() * g.UserInput.GetImageHeight();
+            List<JArray> latents = [];
+            int tokens = 0;
+            for (int i = 0; i < images.Count; i++)
+            {
+                (int width, int height) = images[i].GetResolution();
+                double area = (double)width * height;
+                double scale = Math.Min(smart ? Math.Sqrt(outputArea / area) : 1.0, Math.Sqrt(IdeogramMaxRefPixels / area));
+                int w = (int)(width * scale) / IdeogramRefTokenSide * IdeogramRefTokenSide, h = (int)(height * scale) / IdeogramRefTokenSide * IdeogramRefTokenSide;
+                if (w < IdeogramMinRefSide || h < IdeogramMinRefSide || Math.Max(w, h) > 6 * Math.Min(w, h))
+                {
+                    string why = smart ? "at the output's size" : "with Smart Image Prompt Resizing off, which keeps them at their own size";
+                    throw new SwarmUserErrorException($"Ideogram 4.6 takes prompt images with sides of at least {IdeogramMinRefSide} pixels and shapes up to 6:1. Image {i + 1}, {width}x{height}, comes to {w}x{h} {why}.");
+                }
+                tokens += w / IdeogramRefTokenSide * (h / IdeogramRefTokenSide);
+                JArray image = g.GetPromptImage(false, false, i);
+                if (w != width || h != height)
+                {
+                    image = [g.CreateNode("ImageScale", new JObject()
+                    {
+                        ["image"] = image,
+                        ["width"] = w,
+                        ["height"] = h,
+                        ["crop"] = "disabled",
+                        ["upscale_method"] = "lanczos"
+                    }), 0];
+                }
+                latents.Add([g.CreateVAEEncode(g.CurrentVae.Path, image), 0]);
+            }
+            if (tokens > IdeogramMaxRefTokens)
+            {
+                throw new SwarmUserErrorException($"Ideogram 4.6's prompt images come to {tokens} reference tokens, past its {IdeogramMaxRefTokens}: use fewer or smaller images.");
+            }
+            foreach (string encoder in encoders)
+            {
+                JObject inputs = (JObject)g.Workflow[encoder]["inputs"];
+                JArray oldImages = (JArray)inputs["images"];
+                inputs.Remove("images");
+                JArray cond = [encoder, 0];
+                HashSet<string> chain = [];
+                foreach (JArray latent in latents)
+                {
+                    string node = g.CreateNode("ReferenceLatent", new JObject()
+                    {
+                        ["conditioning"] = cond,
+                        ["latent"] = latent
+                    });
+                    chain.Add(node);
+                    cond = [node, 0];
+                }
+                // everything that read the text encode reads the references' conditioning instead
+                Relink(g, encoder, cond, chain);
+                PruneUnused(g, oldImages);
+            }
+        }, 999);
+    }
+
+    /// <summary>Points every input that reads output 0 of <paramref name="from"/> at <paramref name="to"/> instead, except
+    /// in the nodes <paramref name="skip"/> names.</summary>
+    static void Relink(WorkflowGenerator g, string from, JArray to, HashSet<string> skip)
+    {
+        foreach (JProperty node in g.Workflow.Properties().Where(n => !skip.Contains(n.Name)))
+        {
+            if (node.Value["inputs"] is not JObject inputs)
+            {
+                continue;
+            }
+            foreach (JProperty input in inputs.Properties())
+            {
+                if (input.Value is JArray link && link.Count == 2 && $"{link[0]}" == from && link[1].Type == JTokenType.Integer && (int)link[1] == 0)
+                {
+                    input.Value = new JArray(to);
+                }
+            }
+        }
+    }
+
+    /// <summary>The text encode nodes the samplers' positive prompts come from, through any conditioning nodes between.</summary>
+    static List<string> PositiveEncoders(WorkflowGenerator g)
+    {
+        HashSet<string> found = [];
+        foreach (JProperty node in g.Workflow.Properties())
+        {
+            if (node.Value["inputs"] is not JObject inputs || inputs["positive"] is not JArray link)
+            {
+                continue;
+            }
+            string id = $"{link[0]}";
+            for (int depth = 0; depth < 64 && g.Workflow[id] is JObject at; depth++)
+            {
+                if ($"{at["class_type"]}" == "SwarmTextEncodeAdvanced")
+                {
+                    found.Add(id);
+                    break;
+                }
+                if (at["inputs"]?["conditioning"] is not JArray next)
+                {
+                    break;
+                }
+                id = $"{next[0]}";
+            }
+        }
+        return [.. found];
+    }
+
+    /// <summary>Removes the node <paramref name="link"/> points at, and the nodes only it read, once nothing reads them.</summary>
+    static void PruneUnused(WorkflowGenerator g, JArray link)
+    {
+        if (link is null || link.Count != 2 || g.Workflow[$"{link[0]}"] is not JObject node)
+        {
+            return;
+        }
+        string id = $"{link[0]}";
+        bool used = g.Workflow.Properties().Any(n => n.Value["inputs"] is JObject inputs && inputs.Properties().Any(p => p.Value is JArray l && l.Count == 2 && $"{l[0]}" == id));
+        if (used)
+        {
+            return;
+        }
+        g.Workflow.Remove(id);
+        if (node["inputs"] is JObject inputs)
+        {
+            foreach (JProperty input in inputs.Properties())
+            {
+                if (input.Value is JArray l && l.Count == 2)
+                {
+                    PruneUnused(g, l);
+                }
+            }
+        }
     }
 
     const string Ming01Encoder = "ming_image_0.1_ling_mini_2.0_int8_convrot.safetensors", Ming02Encoder = "ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors";

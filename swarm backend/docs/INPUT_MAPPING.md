@@ -599,6 +599,34 @@ Read from SwarmUI's workflow code, not captured from a live SwarmUI.
 **Engine-side work:** the empty latent is `Image16Ch`'s zeros, which become `LatentFormat::MingImage` as they are sampled:
 the scale isn't the Wan 2.1 latent's, so other models' latents and VAEs are refused with it.
 
+## 17b. Ideogram 4.6
+
+**Detected as:** compat class `ideogram-4` (VAE family `flux2`), SwarmUI's for every Ideogram 4 model. Not yet run
+through SwarmUI: what follows is read from SwarmUI's code.
+
+| Input | Node | Default file | Notes |
+|---|---|---|---|
+| Diffusion model | `CheckpointLoaderSimple` or `UNETLoader` | user's model | 4.0 files are refused |
+| Text encoder | `CLIPLoader` | `qwen3vl_8b.safetensors` | `type = "ideogram4"`. Choose the full Qwen3-VL 8B, such as `qwen3vl_8b_int8_convrot.safetensors`, in the Qwen Model parameter. SwarmUI's default is Comfy-Org's fp8 file, which it downloads when missing: refused, as is a file without the vision tower |
+| VAE | `VAELoader` | `flux2-vae.safetensors` | Flux 2's, as MOSS Image |
+
+**Graph:** `SwarmTextEncodeAdvanced` with `llama_template = "krea2"`, which the node only uses with images, and Scheduler
+`ideogram4` by default, the 4.0 schedule: 4.6's is `ideogram46`, which this server adds to SwarmKSampler's list. SwarmUI
+gives Prompt Images to the text encoder (refused here) and adds no `ReferenceLatent` for this class. On comfy-rust, the
+backend extension takes the images off the text encode nodes and adds, for each, an `ImageScale` to the output's pixel
+count (or, with Smart Image Prompt Resizing off, at most 4096x4096 pixels), floored to a 32 pixel grid, a `VAEEncode` and a `ReferenceLatent` on both prompts. With the YABBE extension, `<bbox>` tags become
+the elements of Ideogram's JSON caption.
+
+The extension's own parameters, shown when the backend lists Ideogram 4.6's nodes:
+
+| Parameter | Nodes added | Notes |
+|---|---|---|
+| Ideogram Magic Prompt (off) | `LoraLoader` (clip strength 1, model 0) → `Ideogram46MagicPrompt` → the positive `SwarmTextEncodeAdvanced`'s `prompt` | The LoRA is found by `ideogram_4.6_magic_prompt` in its name. Prompt Images go to the node as `images.image1`, ...; without them, the output size. The main prompt's caption also goes to `SwarmAddSaveMetadataWS` (key `ideogram_magic_prompt`), which the server runs before the other outputs, so SwarmUI saves it in each image's metadata and shows it with its parameters. Refused with `<bbox>` tags |
+| Ideogram Snapback (on) | `Ideogram46Snapback` after each `VAEDecode`, against the first Prompt Image | Only with Prompt Images |
+
+**Engine-side work:** the latent stays Flux 2's (`LatentFormat::Flux2`) outside the sampler, and the engine applies 4.6's
+scale and shift to the latent and the reference latents as it samples, as ComfyUI's `Ideogram46` latent format does.
+
 ## 18. Beers-CPT (through the Beers extension)
 
 Beers-CPT holds a Qwen3-VL 4B language model, its vision tower and the diffusion heads in one checkpoint, and draws in

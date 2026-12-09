@@ -62,7 +62,7 @@ lacks the newer models and SwarmUI's nodes, which is why newer scripts use Swarm
 |---|---|
 | `MODELS_ROOT` | The models folder. The CLI, `start-backend.bat` and most reference scripts read it |
 | `SWARM_DIR` | The SwarmUI folder. Scripts that use SwarmUI's ComfyUI read it, and stop with a message when it isn't set |
-| `COMFY_DIR` | A different ComfyUI, in place of SwarmUI's or `ref/ComfyUI` for every script, such as one with a model only an unmerged ComfyUI branch has (`tools/h3_image_ref.py`). Leave it unset otherwise |
+| `COMFY_DIR` | A different ComfyUI, in place of SwarmUI's or `ref/ComfyUI` for every script, such as one with a model only an unmerged ComfyUI branch has (`tools/h3_image_ref.py`, `tools/ideogram_ref.py`). Leave it unset otherwise |
 | `CUDA_ARCH` | The GPU architecture to build for, `120` by default |
 | `PROFILE=1`, `RUST_LOG=debug` | Stage timings, and per-node server logs |
 
@@ -97,6 +97,9 @@ the ones on `ref/ComfyUI` with `ref/venv/Scripts/python.exe`.
 `pih3_ref` also needs [ComfyUI-piFlow](https://github.com/Lakonik/ComfyUI-piFlow), cloned to `ref/ComfyUI-piFlow` or
 wherever `PIFLOW_DIR` points; it imports the nodes itself, so they needn't be installed in SwarmUI's ComfyUI. Compare its
 output with `tools/h3_cmp.py`. `h3_ref --ref-image`, `--ref-video`, `--ref-video-sound` and `--ref-audio` add references through `MiniMaxH3ReferenceToVideo`, and need `ffmpeg` and `ffprobe` on `PATH` for a video. `qwen21_cmp` imports SwarmUI's ComfyUI. `sparse_attn_ref` and `te_q` need `comfy_kitchen`, which SwarmUI's Python has. `sol3_ref` needs a CUDA PyTorch with Triton (`triton-windows` on Windows) and [sol3_attn](https://github.com/FofGofx/sol3) at the commit its docstring names, which SwarmUI's Python doesn't have. `spark_reblock_ref` needs a CUDA PyTorch with Triton and a checkout of [Spark-H3](https://github.com/zechengtang/Spark-H3) in `SPARK_H3`; its docstring gives the steps.
+`ideogram_ref` needs ComfyUI with PR 18322 (Ideogram 4.6), which SwarmUI's copy predates: fetch it into a worktree of
+`ref/ComfyUI` (`git fetch origin pull/18322/head:pr-18322`, then `git worktree add ../ComfyUI-ideogram46 pr-18322`), point
+`COMFY_DIR` at that, and run SwarmUI's Python. Compare its output with `tools/ideogram_cmp.py`.
 `comfy_bench.py` benchmarks a running ComfyUI over HTTP.
 
 ## Golden files

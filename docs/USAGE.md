@@ -11,21 +11,21 @@ RTX 5070 12 GB with PCIe 5.0 and 64 GB of RAM. To set up, see the [README](../RE
 | flag | meaning |
 | --- | --- |
 | `--width/--height` | multiples of 16 (default 1024×1024) |
-| `--steps`, `--shift`, `--seed` | sampler settings; the seed gives the **same noise as ComfyUI's KSampler**. Left out, `--steps` is 8 (12 on Ming-Image) and `--shift` the family's: 1.15 on Krea 2, 3 on Anima, 5 on MOSS Image, 0.69 on Qwen Image 2.1 and 3.16 on Ming-Image. `--shift` is refused on MiniMax H3, MiniMax-H3-Image, SD 1.x and SDXL, which fix their own sigmas |
-| `--sampler`, `--scheduler`, `--cfg`, `--negative` | any ComfyUI sampler and scheduler, on any model; `--cfg` defaults to 1 |
+| `--steps`, `--shift`, `--seed` | sampler settings; the seed gives the **same noise as ComfyUI's KSampler**. Left out, `--steps` is 8 (12 on Ming-Image and Ideogram 4.6) and `--shift` the family's: 1.15 on Krea 2, 3 on Anima, 5 on MOSS Image, 0.69 on Qwen Image 2.1 and 3.16 on Ming-Image. `--shift` is refused on MiniMax H3, MiniMax-H3-Image, SD 1.x and SDXL, which fix their own sigmas |
+| `--sampler`, `--scheduler`, `--cfg`, `--negative` | any ComfyUI sampler and scheduler, on any model; `--scheduler` defaults to `simple` (`ideogram46` on Ideogram 4.6), `--cfg` to 1 |
 | `--image`, `--ref-image`, `--ref-method` | Krea 2 reference images, see [Krea 2 reference images](MODELS.md#reference-images) |
 | `--prompt-file f.txt`, `-n N` | many prompts / seeds with the models loaded once. `--prompt-file` is read by Krea 2, Anima, MOSS Image, Ming-Image, MiniMax H3 (with HyperFlow and pi-H3) and MiniMax-H3-Image; H3 makes its clips one after another |
 | `--batch N` | sample up to N of a prompt's `-n` images together, through the model at once. Each image keeps its own seed's noise, and the sampler's own noise is one tensor for the batch, as in ComfyUI, so stochastic samplers give other images than with `--batch 1`. Refused on MiniMax H3 |
 | `--attention flash` | bf16 FlashAttention-2 like ComfyUI's default (closest numerics, ~15% slower per step); the default is `int8`, comfy-kitchen's SageAttention-style INT8 attention, except on WeGen2, which takes `flash` unless `--attention int8` is given. On SD 1.x and SDXL, `flash` is exact fp16 attention as a GEMM and a softmax, about twice as slow as `int8` |
 | `--attention fp4` | Anima only, a test: NVFP4 attention on RTX 50-series FP4 tensor cores, a little faster than `int8` and further from exact attention. Needs a build for CUDA_ARCH 120 or 121 (the default); other models refuse it. See [FP4 attention](MODELS.md#fp4-attention-test) |
-| `--override-attention` | Ming-Image: int8 attention on every block, rather than on those its checkpoint marks for it; the others use flash. The other families are int8 throughout already. Not with `--attention`. See [Ming-Image](MODELS.md#ming-image) |
+| `--override-attention` | Ming-Image and Ideogram 4.6: int8 attention on every block, rather than on those its checkpoint marks for it; the others use flash. The other families are int8 throughout already. Not with `--attention`. See [Ming-Image](MODELS.md#ming-image) |
 | `--reserve-vram MB` | VRAM left untouched for the desktop (default 256, as ComfyUI's `--reserve-vram`; 512 with `--legacy-offload`) |
 | `--slots N` | cast buffers for streamed blocks (default 2, ComfyUI's offload streams); the streaming ring's slots with `--legacy-offload` |
 | `--legacy-offload` | plan VRAM residency from estimates, the older offloading, instead of the default [ComfyUI memory management](TECHNICAL_OVERVIEW.md#comfyui-memory-management) |
 | `--resident-blocks N` | with `--legacy-offload`: force the number of diffusion blocks kept in VRAM |
 | `--threads N` | threads reading the model files as they load (default 6) |
 | `--attn-variant N` | the FlashAttention tile shape, `0` (128x64, the default) or `1` (128x32). It only changes the flash paths, such as `--attention flash` |
-| `--anima`, `--moss`, `--qwen21`, `--ming`, `--h3`, `--h3-image` | pick the model family; the default is Krea 2. `--h3` with a MiniMax-H3-Image `--dit` runs it too; see [MiniMax-H3-Image](MODELS.md#minimax-h3-image). Only one family flag, or one of the tools and checks below (`--pixal3d`, `--triposplat`, `--remove-background`, `--super-res` and the `--...-check` flags), is taken at a time: two are refused |
+| `--anima`, `--moss`, `--qwen21`, `--ming`, `--ideogram`, `--h3`, `--h3-image` | pick the model family; the default is Krea 2. `--h3` with a MiniMax-H3-Image `--dit` runs it too; see [MiniMax-H3-Image](MODELS.md#minimax-h3-image). Only one family flag, or one of the tools and checks below (`--pixal3d`, `--triposplat`, `--remove-background`, `--super-res` and the `--...-check` flags), is taken at a time: two are refused |
 | `--sd`, `--sdxl` | an SD 1.x or SDXL checkpoint, `--dit` (default SD 1.5's or SDXL base 1.0's file), with the CLIP and VAE it carries; `--vae` takes another VAE. `--steps` defaults to 20 and `--cfg` to 7, and `--shift` is refused; set `--width` and `--height` to the model's size, in multiples of 8. See [SD 1.x and SDXL](MODELS.md#sd-1x-and-sdxl) |
 | `--nemotron`, `--temperature T` | Nemotron-Labs-Image: text to image from the file `tools/nemotron_image_convert.py` writes (`--dit`, default `diffusion_models/Nemotron-Labs-Image-30B-A3B-nvfp4.safetensors`). Takes `--prompt`, `--prompt-file`, `--seed`, `--width`/`--height` (multiples of 16), `-n`, `--batch` up to 8 and the token temperature (default 0.9, the model card's; 0 takes the likeliest token). See [Nemotron-Labs-Image](MODELS.md#nemotron-labs-image) |
 | `--beers`, `--image-cfg X`, `--kappa K` | Beers-CPT: text to image in pixels from the release's folder (`--dit`, default `Stable-diffusion/Beers-CPT`, or either shard), and with `--image` (any size, repeatable) an edit of those pictures. Takes `--prompt`, `--prompt-file`, `--negative` (empty is the model's unconditional branch, with no prompt), `--seed`, `--width`/`--height` (multiples of 32), `--steps` (75), `--cfg` (4, or 6 for an edit), `--shift` (3, or 6 for an edit), `--image-cfg` (an edit's guidance by its pictures, 1.25; 1 skips the branch without them), `--kappa` (the schedule's, 0.35), `-n` and `--batch`. `--beers-ref DUMP` compares the first step's stages and the image with a dump of `tools/beers_ref.py`, taking its settings and noise. See [Beers-CPT](MODELS.md#beers-cpt) |
@@ -136,8 +136,10 @@ Differences to know about:
   compared with ComfyUI's adapters run by hand in float32, and agree to 1.6% of the change. Tucker LoKr has no reference result.
 * LoHa and LoKr multiply out to a full weight on the host, so a large file bakes slowly: 13 full-size patches on Krea 2 took 73 s, against 11 s for 228 plain ones.
 * Anima's text encoder keeps bf16 weights where ComfyUI computes in float32, so patched weights there are rounded to bf16.
-* Refused with an error: reshaped patches, which widen a model's inputs; text encoder patches to the vision tower, `embed_tokens` or
-  norm weights this engine doesn't store as patchable; control images; different LoRAs on the positive and negative text encoders;
+* Text encoder LoRAs on the Qwen3-VL encoders (Krea 2's, Qwen Image 2.1's, Ideogram 4.6's) also patch the vision tower, which
+  reads Prompt Images, in ComfyUI's `transformer.visual` names; images encoded before the change are encoded again.
+* Refused with an error: reshaped patches, which widen a model's inputs; text encoder patches to the vision tower on other
+  encoders, `embed_tokens` or norm weights this engine doesn't store as patchable; control images; different LoRAs on the positive and negative text encoders;
   and LoRA hooks. Files for ComfyUI custom nodes, such as SnapRef's `anima_ref_kv`, match no key and change nothing, as in ComfyUI.
   SnapRef files go to `--snapref` instead.
 * LakonLab adapters (pi-H3's) load through `--lora` on H3 and apply as a whole, as ComfyUI-piFlow's `Load LakonLab Adapter`
@@ -147,7 +149,7 @@ Differences to know about:
 ## Samplers
 
 Every ComfyUI sampler and scheduler runs on the image and video models, plus SwarmUI's `turbo`, `align_your_steps`,
-`flux2`, `ideogram4`, `ideogram4turbo` and `ltxv` (`ltxv-image` is refused), its Sigma Min, Sigma Max and Rho overrides,
+`flux2`, `ideogram4`, `ideogram4turbo` and `ltxv` (`ltxv-image` is refused), and Ideogram 4.6's `ideogram46`, its Sigma Min, Sigma Max and Rho overrides,
 and any CFG with a negative prompt, now including Krea 2. One more scheduler, `hyperflow`, is HyperFlow H3 Flash's
 4, 6 or 8-step grid and runs on that model only, with `euler` or `res_multistep` ([details](MODELS.md#hyperflow-h3-flash)).
 Another, `piflow`, is ComfyUI-piFlow's pi-Flow schedule for H3 with a pi-H3 1.0 adapter, and `piflow_1_5` is the one

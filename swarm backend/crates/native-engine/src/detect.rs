@@ -22,6 +22,8 @@ pub(crate) const MINIMAX_ENCODER: &str = "minimax";
 /// [`TextEncoderHandle::encoder_type`] of Ming-Image's Ling encoder; SwarmUI's own type is `qwen_image`, which Qwen Image
 /// shares.
 pub(crate) const MING_ENCODER: &str = "ming_image";
+/// [`TextEncoderHandle::encoder_type`] of Ideogram 4.6's Qwen3-VL 8B, SwarmUI's `CLIPLoader` type.
+pub(crate) const IDEOGRAM_ENCODER: &str = "ideogram4";
 /// [`TextEncoderHandle::encoder_type`] of a SenseNova checkpoint's text tower, which only `CheckpointLoaderSimple` hands
 /// out.
 pub(crate) const SENSENOVA_ENCODER: &str = "sensenova";
@@ -41,6 +43,8 @@ pub(crate) enum Family {
     Qwen21,
     /// Ming-Image: RGBA text to image
     Ming,
+    /// Ideogram 4.6: Flux 2's latent, edits from reference latents
+    Ideogram,
     /// SeedVR2 3B, the restoration model SwarmUI's SeedVR stage runs
     SeedVr2,
     /// RelayVSR's keyframe model (Wan 2.2 TI2V 5B), the video upscaler of the RelayVSR extension's stage
@@ -55,7 +59,7 @@ impl Family {
     /// (latent channels, pixels per latent)
     pub(crate) fn latent(self) -> (usize, usize) {
         match self {
-            Family::Moss => (diffusion::moss::CH, 16),
+            Family::Moss | Family::Ideogram => (diffusion::moss::CH, 16),
             Family::Qwen21 => (diffusion::qwen21::CH, diffusion::vae21::SCALE),
             Family::Sd => (diffusion::unet::CH, 8),
             Family::SenseNova => (3, 1),
@@ -70,7 +74,7 @@ impl Family {
 
     /// The families that read reference latents.
     pub(crate) fn references(self) -> bool {
-        matches!(self, Family::Krea2 | Family::Qwen21)
+        matches!(self, Family::Krea2 | Family::Qwen21 | Family::Ideogram)
     }
 }
 
@@ -173,6 +177,16 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         }
         return Ok(Family::Ming);
     }
+    if diffusion::ideogram::is_ideogram(|k| h.get(k).is_some()) {
+        if !diffusion::ideogram::is_46(|k| h.get(k).is_some()) {
+            return Err(unsupported(format!("{}: Ideogram 4.0 (this backend runs Ideogram 4.6)", file.name)));
+        }
+        let qkv = &h["layers.0.attention.qkv.weight"]["dtype"];
+        if !(qkv == "I8" && h.get("layers.0.attention.qkv.weight_scale").is_some() || qkv == "BF16") {
+            return Err(unsupported(format!("{}: this backend only runs int8 ConvRot or bf16 Ideogram 4.6 checkpoints", file.name)));
+        }
+        return Ok(Family::Ideogram);
+    }
     if diffusion::pipeline::is_sd(|k| h.get(k).is_some()) {
         sd_is_xl(file, &h)?;
         return Ok(Family::Sd);
@@ -206,7 +220,7 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
     }
     // The keys SwarmUI's `isKrea2` tests.
     if ["txtfusion.projector.weight", "blocks.0.attn.gate.weight", "blocks.0.mod.lin"].iter().any(|k| h.get(k).is_none()) {
-        return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image, SenseNova U1.6, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image models", file.name)));
+        return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6, SenseNova U1.6, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image models", file.name)));
     }
     if h.get("blocks.0.attn.gate.weight_scale").is_none() {
         return Err(unsupported(format!("{}: this backend only runs W8A8 (ConvRot int8) Krea 2 checkpoints", file.name)));
@@ -254,6 +268,19 @@ pub(crate) fn is_qwen3vl_8b(file: &ModelFile) -> bool {
     read_header(&file.path).is_ok_and(|h| {
         h["model.layers.0.input_layernorm.weight"]["shape"][0] == 4096 && h.get("model.visual.deepstack_merger_list.0.linear_fc1.weight").is_some()
     })
+}
+
+/// The Qwen3-VL 8B as the encoder loads it: int8 ConvRot, embeddings included. SwarmUI's own default for Qwen Image 2.1
+/// and Ideogram, `qwen3vl_8b.safetensors`, is Comfy-Org's fp8 file, refused here before any weights are read.
+pub(crate) fn check_qwen3vl_8b_int8(file: &ModelFile) -> EngineResult<()> {
+    let h = read_header(&file.path).map_err(internal)?;
+    if h["model.layers.0.self_attn.q_proj.weight"]["dtype"] == "I8" && h.get("model.embed_tokens.weight_scale").is_some() {
+        return Ok(());
+    }
+    Err(unsupported(format!(
+        "{}: this backend runs the int8 ConvRot Qwen3-VL 8B (qwen3vl_8b_int8_convrot.safetensors); choose it in SwarmUI's Qwen Model parameter",
+        file.name
+    )))
 }
 
 /// Ming-Image's text encoder, whose `CLIPLoader` type is `qwen_image` too.

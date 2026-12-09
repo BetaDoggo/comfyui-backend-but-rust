@@ -22,6 +22,7 @@ pub mod lora;
 mod lora_adapters;
 pub mod ming;
 pub mod mingte;
+pub mod ideogram;
 pub mod moss;
 pub mod nemotron;
 pub mod beers;

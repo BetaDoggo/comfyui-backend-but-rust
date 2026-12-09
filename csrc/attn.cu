@@ -1,4 +1,4 @@
-// FlashAttention-2 forward (bf16, head dim 128 or 64, no dropout/mask) wrapped behind a C ABI.
+// FlashAttention-2 forward (bf16, head dim 128, 64 or 256, no dropout/mask) wrapped behind a C ABI.
 // Only the kernel variants this pipeline needs are instantiated.
 #include "common.cuh"
 #include "namespace_config.h"
@@ -34,20 +34,22 @@ using TraitsA = Flash_fwd_kernel_traits<128, 128, 64, 4, false, false, cutlass::
 using TraitsB = Flash_fwd_kernel_traits<128, 128, 32, 4, false, false, cutlass::bfloat16_t>;
 // head dim 64, the tiles FlashAttention's own launcher picks for it
 using Traits64 = Flash_fwd_kernel_traits<64, 128, 128, 4, false, false, cutlass::bfloat16_t>;
+// head dim 256 (Ideogram 4.6): FlashAttention's sm86 tiles, 96 KB of shared memory
+using Traits256 = Flash_fwd_kernel_traits<256, 64, 64, 4, false, false, cutlass::bfloat16_t>;
 
 int round_up(int x, int m) { return (x + m - 1) / m * m; }
 
 }  // namespace gpu_fa
 using namespace gpu_fa;
 
-// q/k/v/o: bf16, layout [b, seq, heads, d] with arbitrary batch/row/head strides (elements), d 128 or 64.
+// q/k/v/o: bf16, layout [b, seq, heads, d] with arbitrary batch/row/head strides (elements), d 128, 64 or 256.
 // lse: float scratch [b, h, seqlen_q]. variant 0: 128x64 tiles, 1: 128x32 tiles (head dim 128 only).
 GPU_API int gpu_flash_attn_d(const void* q, const void* k, const void* v, void* o, float* lse, int b, int sq, int sk,
                                int h, int hk, int d, int64_t q_bs, int64_t q_rs, int64_t q_hs, int64_t k_bs, int64_t k_rs,
                                int64_t k_hs, int64_t v_bs, int64_t v_rs, int64_t v_hs, int64_t o_bs, int64_t o_rs,
                                int64_t o_hs, float scale, int variant, void* stream) {
     if (h % hk != 0) return -1;
-    if (d != 128 && d != 64) return -2;
+    if (d != 128 && d != 64 && d != 256) return -2;
     Flash_fwd_params p;
     memset(&p, 0, sizeof(p));
     p.is_bf16 = true;
@@ -84,6 +86,7 @@ GPU_API int gpu_flash_attn_d(const void* q, const void* k, const void* v, void* 
     p.num_splits = 1;
     cudaStream_t st = (cudaStream_t)stream;
     if (d == 64) launch_traits<Traits64>(p, st);
+    else if (d == 256) launch_traits<Traits256>(p, st);
     else if (variant == 1) launch_traits<TraitsB>(p, st);
     else launch_traits<TraitsA>(p, st);
     KCHECK();

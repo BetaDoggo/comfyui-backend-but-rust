@@ -188,7 +188,9 @@ pub fn validate(graph: &PromptGraph, schemas: &HashMap<String, NodeSchema>) -> R
         e.error["extra_info"] = json!({ "node_id": id, "class_type": node.class_type });
         return Err(e);
     }
-    let outputs: Vec<String> = graph.nodes.iter().filter(|(_, n)| schemas[&n.class_type].output_node).map(|(id, _)| id.clone()).collect();
+    let mut outputs: Vec<String> = graph.nodes.iter().filter(|(_, n)| schemas[&n.class_type].output_node).map(|(id, _)| id.clone()).collect();
+    // SwarmUI stamps metadata on the images it receives after it, so it has to come first
+    outputs.sort_by_key(|id| graph.nodes[id].class_type != crate::nodes::ADD_METADATA);
     if outputs.is_empty() {
         return Err(PromptError::simple("prompt_no_outputs", "Prompt has no outputs", ""));
     }

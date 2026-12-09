@@ -10,6 +10,7 @@
 
 mod anima;
 mod h3;
+mod ideogram;
 mod krea;
 mod ming;
 mod moss;
@@ -25,6 +26,7 @@ mod text;
 
 pub use anima::{AnimaRequest, SnapRefRequest, StyleRequest};
 pub use h3::{adapt_canvas, h3_clip_frames, h3_presentation, h3_tokens, image_pictures, ref2va_pictures, ref2va_size, ref2va_video, resize as h3_resize, size_short_edge, H3Audio, H3Conds, H3Picture, H3Request, H3Stage, H3Video, VideoFrames};
+pub use ideogram::IdeogramRequest;
 pub use krea::{KreaEntry, KreaRequest};
 pub use ming::MingRequest;
 pub use moss::{moss_tokens, MossRequest, SnapRefMossRequest};
@@ -690,11 +692,27 @@ struct SharedTe {
     enc: te::TextEncoder,
     /// Loaded by the first prompt image.
     vision: Option<vision::Vision>,
-    /// Latest images, most recent last.
+    /// Latest images, most recent last, encoded with [`Self::loras`] baked in.
     vision_cache: Vec<(PromptImage, Arc<vision::Embeds>)>,
+    /// The text encoder LoRAs baked in, which the vision tower gets too when it loads.
+    loras: Vec<lora::Lora>,
 }
 
 impl SharedTe {
+    /// Bake `loras` into the encoder and, when it's loaded, its vision tower; true when the weights changed. Images
+    /// encoded before a vision tower change are dropped.
+    fn apply_loras(&mut self, loras: &[lora::Lora], st: &Stream) -> Result<bool> {
+        let mut changed = self.enc.apply_loras(loras, st)?;
+        if let Some(v) = &mut self.vision {
+            if v.apply_loras(loras, self.enc.lora_comfy(), st)? {
+                self.vision_cache.clear();
+                changed = true;
+            }
+        }
+        self.loras = loras.to_vec();
+        Ok(changed)
+    }
+
     /// The vision tower's tokens for `images`, through the cache.
     fn vision_embeds(&mut self, images: &[PromptImage], env: &Env, mut dump: Option<&mut Dump>) -> Result<Vec<Arc<vision::Embeds>>> {
         let st = &env.st;
@@ -706,8 +724,10 @@ impl SharedTe {
             }
             if self.vision.is_none() {
                 let t0 = Instant::now();
-                self.vision = Some(vision::Vision::load(st::SafeTensors::open(&self.path)?, env.threads, st)?);
-                self.vision.as_mut().unwrap().flash = env.lossy;
+                let mut v = vision::Vision::load(st::SafeTensors::open(&self.path)?, env.threads, st)?;
+                v.flash = env.lossy;
+                v.apply_loras(&self.loras, self.enc.lora_comfy(), st)?;
+                self.vision = Some(v);
                 eprintln!("vision tower ready in {:.1}s", t0.elapsed().as_secs_f64());
             }
             let t0 = Instant::now();
@@ -735,7 +755,7 @@ impl SharedTe {
 /// Bake text encoder LoRAs into the shared text encoder; true when the weights changed.
 fn shared_te_loras(te: Option<&mut SharedTe>, loras: &[lora::Lora], st: &Stream) -> Result<bool> {
     match te {
-        Some(t) => t.enc.apply_loras(loras, st),
+        Some(t) => t.apply_loras(loras, st),
         None => nothing_for(loras, "text encoder").map(|_| false),
     }
 }
@@ -754,12 +774,13 @@ enum Kind {
     Nemotron,
     Beers,
     Wegen,
+    Ideogram,
 }
 
 impl Kind {
-    /// Krea 2 and Qwen Image 2.1 share [`SharedTe`].
+    /// Krea 2, Qwen Image 2.1 and Ideogram 4.6 share [`SharedTe`].
     fn uses_shared_te(self) -> bool {
-        matches!(self, Kind::Krea | Kind::Qwen21)
+        matches!(self, Kind::Krea | Kind::Qwen21 | Kind::Ideogram)
     }
 }
 
@@ -793,6 +814,7 @@ enum Family {
     Nemotron(nemotron::Nemotron),
     Beers(beers::Beers),
     Wegen(wegen2::Wegen),
+    Ideogram(ideogram::Ideogram),
 }
 
 impl Family {
@@ -809,6 +831,7 @@ impl Family {
             Kind::Nemotron => Family::Nemotron(Default::default()),
             Kind::Beers => Family::Beers(Default::default()),
             Kind::Wegen => Family::Wegen(Default::default()),
+            Kind::Ideogram => Family::Ideogram(Default::default()),
         }
     }
 
@@ -826,6 +849,7 @@ impl Family {
             Family::Nemotron(_) => Kind::Nemotron,
             Family::Beers(_) => Kind::Beers,
             Family::Wegen(_) => Kind::Wegen,
+            Family::Ideogram(_) => Kind::Ideogram,
         })
     }
 
@@ -843,6 +867,7 @@ impl Family {
             Family::Nemotron(f) => f,
             Family::Beers(f) => f,
             Family::Wegen(f) => f,
+            Family::Ideogram(f) => f,
         })
     }
 }
@@ -853,6 +878,8 @@ pub struct Generator {
     /// MOSS Image's text encoder, writing text beside another family; MOSS Image keeps its own (see [`text`]).
     te35: Option<moss::Te>,
     vae: Option<(PathBuf, vae::Vae)>,
+    /// The Flux 2 VAE, which MOSS Image and Ideogram 4.6 share.
+    flux2_vae: Option<(PathBuf, crate::flux2vae::Vae)>,
     family: Family,
     /// SeedVR2, which restores any family's pictures: kept beside the family (see [`seedvr`]).
     seedvr: Option<seedvr::Model>,
@@ -896,7 +923,7 @@ impl Generator {
             dynamic: o.resident_blocks.is_none() && o.comfy_memory.is_none(),
             comfy: o.comfy_memory.is_some(),
         };
-        Ok(Generator { env, te: None, te35: None, vae: None, family: Family::None, seedvr: None, seedvr_vae: None, relayvsr: None, relayvsr_vae: None })
+        Ok(Generator { env, te: None, te35: None, vae: None, flux2_vae: None, family: Family::None, seedvr: None, seedvr_vae: None, relayvsr: None, relayvsr_vae: None })
     }
 
     /// The stream the models run on.
@@ -946,7 +973,7 @@ impl Generator {
         }
         let t0 = Instant::now();
         let enc = te::TextEncoder::load(path, 0, self.env.threads, &self.env.st)?;
-        self.te = Some(SharedTe { path: path.to_path_buf(), enc, vision: None, vision_cache: Vec::new() });
+        self.te = Some(SharedTe { path: path.to_path_buf(), enc, vision: None, vision_cache: Vec::new(), loras: Vec::new() });
         eprintln!("text encoder ready in {:.1}s", t0.elapsed().as_secs_f64());
         Ok(())
     }
@@ -988,6 +1015,7 @@ impl Generator {
         self.te = None;
         self.te35 = None;
         self.vae = None;
+        self.flux2_vae = None;
         self.seedvr = None;
         self.seedvr_vae = None;
         self.relayvsr = None;

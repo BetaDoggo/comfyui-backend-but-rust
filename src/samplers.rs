@@ -20,7 +20,7 @@ pub const SAMPLERS: &[&str] = &[
 
 pub const SCHEDULERS: &[&str] = &[
     "simple", "sgm_uniform", "karras", "exponential", "ddim_uniform", "beta", "normal", "linear_quadratic", "kl_optimal", "turbo",
-    "align_your_steps", "ltxv", "flux2", "ideogram4", "ideogram4turbo", "hyperflow", "piflow",
+    "align_your_steps", "ltxv", "flux2", "ideogram4", "ideogram4turbo", "ideogram46", "hyperflow", "piflow",
     "piflow_1_5",
 ];
 
@@ -555,11 +555,11 @@ fn flux2_sigmas(steps: usize, seq_len: f64) -> V {
     linspace(1.0, 0.0, steps + 1).iter().map(|&t| e / (e + (1.0 / t - 1.0))).collect()
 }
 
-/// `ideogram4_sigmas`.
-fn ideogram4_sigmas(steps: usize, width: f64, height: f64, mu: f64, std: f64) -> V {
-    const LOGSNR_MIN: f64 = -18.0;
+/// `ideogram4_sigmas`: `alpha` is the resolution shift of the mean, 0.5 for Ideogram 4 and 0.25 for 4.6 (Comfy-Org/ComfyUI#18322).
+fn ideogram4_sigmas(steps: usize, width: f64, height: f64, mu: f64, std: f64, alpha: f64) -> V {
+    const LOGSNR_MIN: f64 = -15.0;
     const LOGSNR_MAX: f64 = 18.0;
-    let mean = mu + 0.5 * ((width * height) / (512.0 * 512.0)).ln();
+    let mean = mu + alpha * ((width * height) / (512.0 * 512.0)).ln();
     let (t_min, t_max) = (1.0 / (1.0 + (0.5 * LOGSNR_MAX).exp()), 1.0 / (1.0 + (0.5 * LOGSNR_MIN).exp()));
     let n = steps + 1;
     let mut s: V = (0..n).rev().map(|i| {
@@ -613,8 +613,10 @@ pub fn sigmas(ms: ModelSampling, sampler: &str, scheduler: &str, steps: usize, (
         }
         "flux2" => return Ok(flux2_sigmas(steps, w * h / (16.0 * 16.0))),
         "align_your_steps" => return Ok(align_your_steps(steps)),
-        "ideogram4" => return Ok(ideogram4_sigmas(steps, w, h, 0.0, 1.75)),
-        "ideogram4turbo" => return Ok(ideogram4_sigmas(steps, w, h, 0.5, 1.75)),
+        "ideogram4" => return Ok(ideogram4_sigmas(steps, w, h, 0.0, 1.75, 0.5)),
+        "ideogram4turbo" => return Ok(ideogram4_sigmas(steps, w, h, 0.5, 1.75, 0.5)),
+        // the Ideogram 4.6 reference's 12-step schedule
+        "ideogram46" => return Ok(ideogram4_sigmas(steps, w, h, 1.25, 2.25, 0.25)),
         "hyperflow" => return hyperflow_sigmas(ms, steps),
         "piflow" | "piflow_1_5" => return piflow_sigmas(ms, scheduler, steps),
         _ => {}

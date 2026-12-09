@@ -2,6 +2,7 @@
 
 pub(crate) mod anima;
 pub(crate) mod h3;
+pub(crate) mod ideogram;
 pub(crate) mod krea;
 pub(crate) mod ming;
 pub(crate) mod moss;

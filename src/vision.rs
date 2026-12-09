@@ -221,6 +221,7 @@ pub struct Vision {
     zeros: DevBuf,
     /// Attention in bf16 through flash attention (`--lossy`), heads padded to 64 or 128, instead of ComfyUI's f32
     pub flash: bool,
+    lora: crate::lora::State,
 }
 
 /// fc1 + fc2 of a merger, and its norm.
@@ -314,7 +315,13 @@ impl Vision {
         let zeros = DevBuf::alloc(spec.merged() * 4)?;
         zeros.upload(0, &vec![0u8; spec.merged() * 4], s0)?;
         s0.sync()?;
-        Ok(Vision { spec, pre, st, ws, pos, zeros, flash: false })
+        Ok(Vision { spec, pre, st, ws, pos, zeros, flash: false, lora: Default::default() })
+    }
+
+    /// Bake the vision tower modules of text encoder `loras` into its weights, in place of any others; `comfy` is the
+    /// encoder's name in ComfyUI's keys. True when the weights changed, after which images encoded before are stale.
+    pub fn apply_loras(&mut self, loras: &[crate::lora::Lora], comfy: &'static str, s0: &Stream) -> Result<bool> {
+        crate::lora::apply(crate::lora::Arch::Vision { comfy }, &self.st, self.pre, vec![crate::offload::Store::Set(&mut self.ws)], &mut self.lora, loras, s0)
     }
 
     /// The tokens of one image.

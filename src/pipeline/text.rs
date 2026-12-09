@@ -5,7 +5,8 @@ use super::moss::Te;
 use super::{shared_te_loras, Dump, Env, Family, FamilyState, Generator, Kind};
 use crate::offload::{self, WeightSet};
 use crate::textgen::{Role, Sampling};
-use crate::{cuda, lora, qwen35, qwen35gen, st, tokenizer};
+use crate::vision::PromptImage;
+use crate::{cuda, lora, qwen35, qwen35gen, st, te, tokenizer};
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -20,6 +21,10 @@ pub struct TextRequest {
     /// Qwen3.5: think before replying. The thinking is left out of the reply. Other models are refused.
     pub thinking: bool,
     pub sampling: Sampling,
+    /// Text encoder LoRAs, at their clip strengths, baked in for this reply. Qwen3-VL only.
+    pub loras: Vec<lora::Lora>,
+    /// Pictures in front of the last user turn's text, as ComfyUI's Qwen3-VL template puts them. Qwen3-VL only.
+    pub images: Vec<PromptImage>,
 }
 
 #[derive(Clone, Debug)]
@@ -111,27 +116,45 @@ impl Generator {
     pub fn generate_text(&mut self, r: &TextRequest, dump: Option<&mut Dump>, progress: impl FnMut(&str, usize) -> bool) -> Result<TextReply> {
         r.sampling.check()?;
         if qwen35gen::writes_text(&st::SafeTensors::open(&r.text_encoder)?) {
+            if !r.loras.is_empty() || !r.images.is_empty() {
+                return Err(lora::Unsupported("LoRAs and pictures on Qwen3.5's text generation: only Qwen3-VL's takes them".into()).into());
+            }
             return self.generate_text35(r, dump, progress);
         }
         if r.thinking {
             return Err(lora::Unsupported("thinking with this text encoder: only Qwen3.5 thinks".into()).into());
         }
         self.ensure_te(&r.text_encoder)?;
+        // a strength of 0 skips a LoRA, as ComfyUI's loader does
+        let loras: Vec<lora::Lora> = r.loras.iter().filter(|l| l.strength != 0.0).cloned().collect();
+        self.te.as_ref().unwrap().enc.check_generate_loras(&loras)?;
         if self.family.kind().is_some_and(Kind::uses_shared_te) {
-            self.set_text_encoder_loras(&[])?;
+            self.set_text_encoder_loras(&loras)?;
         } else {
-            shared_te_loras(self.te.as_mut(), &[], &self.env.st)?;
+            shared_te_loras(self.te.as_mut(), &loras, &self.env.st)?;
         }
+        let mut turns = r.turns.clone();
+        if !r.images.is_empty() {
+            let Some(user) = turns.iter_mut().rev().find(|(role, _)| *role == Role::User) else {
+                anyhow::bail!("pictures need a user turn to go in");
+            };
+            user.1 = format!("{}{}", te::VISION_BLOCK.repeat(r.images.len()), user.1);
+        }
+        let shared = self.te.as_mut().unwrap();
+        let embeds = if r.images.is_empty() { Vec::new() } else { shared.vision_embeds(&r.images, &self.env, None)? };
+        let images: Vec<&crate::vision::Embeds> = embeds.iter().map(|e| e.as_ref()).collect();
         let enc = &self.te.as_ref().unwrap().enc;
-        let ids = enc.chat_tokens(&r.turns)?;
+        let ids = enc.chat_tokens(&turns)?;
+        // each picture's tokens take the place of its one <|image_pad|>
+        let rows = ids.len() + images.iter().map(|e| e.tokens - 1).sum::<usize>();
         let mut pieces = Pieces::new(enc.tokenizer().decoder(), None, progress);
-        let need = enc.generate_bytes(ids.len(), ids.len() + r.max_tokens)?;
+        let need = enc.generate_bytes(rows, rows + r.max_tokens)?;
         self.make_room(weights(&self.te.as_ref().unwrap().enc.ws) + need)?;
         let enc = &mut self.te.as_mut().unwrap().enc;
         let before = take_room(&self.env, &mut enc.ws, &enc.st, need)?;
-        let out = enc.generate(&ids, r.max_tokens, &r.sampling, &self.env.st, dump, &mut |id| pieces.token(id));
+        let out = enc.generate(&ids, &images, r.max_tokens, &r.sampling, &self.env.st, dump, &mut |id| pieces.token(id));
         give_back(&self.env, &mut enc.ws, &enc.st, before)?;
-        Ok(pieces.reply(ids.len(), out?))
+        Ok(pieces.reply(rows, out?))
     }
 
     /// As MOSS Image's own encoder if that family is loaded, and beside the family otherwise.

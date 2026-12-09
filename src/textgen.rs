@@ -10,6 +10,7 @@ use crate::ffi::{k, null, off, s, DT_F32, PM, PRO_PLAIN, PRO_RMS, PRO_SWIGLU};
 use crate::offload::Layout;
 use crate::pipeline::{Cancelled, Dump};
 use crate::te::{position_ids, rope_table, Spec, TextEncoder, EPS, HD, HK, HQ, IM_START, PAD};
+use crate::vision::Embeds;
 use anyhow::{bail, ensure, Result};
 use std::time::Instant;
 
@@ -352,6 +353,28 @@ impl TextEncoder {
         Ok(tail + 2 * layers * cap * KV * 4 + 2 * ff * d * 4 + prompt * (2 * d + 3 * ff + 3 * HQ * HD) * 4)
     }
 
+    /// Refuses LoRAs a reply couldn't take whole: their patches go into the encoder's loaded layers and its vision tower
+    /// only, and a module that matches none of them (the output head's, another model's) would be passed over.
+    pub fn check_generate_loras(&self, loras: &[crate::lora::Lora]) -> Result<()> {
+        if loras.is_empty() {
+            return Ok(());
+        }
+        let (loaded, layers) = (self.ws.len(), self.file_layers());
+        if loaded < layers {
+            return Err(crate::lora::Unsupported(format!("text encoder LoRAs on text generation with an encoder loaded for {loaded} of its {layers} layers")).into());
+        }
+        // the vision tower's modules are baked into it, by the shared encoder that holds both
+        let vision = crate::vision::Spec::detect(&self.st).ok().map(|(_, pre)| pre);
+        for l in loras {
+            let misses = crate::lora::text_encoder_misses(self.lora_comfy(), &self.st, self.spec.pre, vision, l)?;
+            if let Some(first) = misses.first() {
+                let name = l.path.file_name().map_or_else(|| l.path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                return Err(crate::lora::Unsupported(format!("{name}: {} of its modules patch nothing this engine can change in the text encoder, such as {first}", misses.len())).into());
+            }
+        }
+        Ok(())
+    }
+
     fn load_extra(&mut self) -> Result<()> {
         if self.gen.is_some() {
             return Ok(());
@@ -474,15 +497,24 @@ impl TextEncoder {
     }
 
     /// The reply to the prompt `ids`, at most `max_tokens` of it, without the token that ends it, and whether the model
-    /// ended it. `on_token` hears each token as it comes, and stops the run with [`Cancelled`] by returning false. The
-    /// encoder's weights are kept in VRAM for the run while there is room, over the diffusion model's.
-    pub fn generate(&mut self, ids: &[u32], max_tokens: usize, sampling: &Sampling, st: &Stream, dump: Option<&mut Dump>,
+    /// ended it. `images` go in place of the first `<|image_pad|>` tokens, in order. `on_token` hears each token as it
+    /// comes, and stops the run with [`Cancelled`] by returning false. The encoder's weights are kept in VRAM for the run
+    /// while there is room, over the diffusion model's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate(&mut self, ids: &[u32], images: &[&Embeds], max_tokens: usize, sampling: &Sampling, st: &Stream, dump: Option<&mut Dump>,
         on_token: &mut dyn FnMut(u32) -> bool) -> Result<(Vec<u32>, bool)> {
         check_request(ids, max_tokens, sampling)?;
+        let pads = ids.iter().filter(|&&t| t == crate::te::IMAGE_PAD).count();
+        ensure!(pads >= images.len(), "{} pictures for {pads} <|image_pad|> tokens", images.len());
+        // each picture's tokens take the place of its one pad
+        let rows = ids.len() + images.iter().map(|e| e.tokens - 1).sum::<usize>();
+        if rows + max_tokens > MAX_CONTEXT {
+            return Err(crate::lora::Unsupported(format!("{rows} prompt tokens, pictures included, and {max_tokens} more: the context is {MAX_CONTEXT} tokens")).into());
+        }
         self.load_extra()?;
         self.ws.run_often(true)?;
         let mut held = false;
-        let out = self.generate_held(ids, max_tokens, sampling, st, dump, on_token, &mut held);
+        let out = self.generate_held(ids, images, rows, max_tokens, sampling, st, dump, on_token, &mut held);
         if held {
             for i in 0..self.ws.len() {
                 self.ws.release(i, st)?;
@@ -496,19 +528,22 @@ impl TextEncoder {
 
     /// `held` is set when the encoder's units are, which the caller lets go.
     #[allow(clippy::too_many_arguments)]
-    fn generate_held(&mut self, ids: &[u32], max_tokens: usize, sampling: &Sampling, st: &Stream, dump: Option<&mut Dump>,
-        on_token: &mut dyn FnMut(u32) -> bool, held: &mut bool) -> Result<(Vec<u32>, bool)> {
+    #[allow(clippy::too_many_arguments)]
+    fn generate_held(&mut self, ids: &[u32], images: &[&Embeds], rows: usize, max_tokens: usize, sampling: &Sampling, st: &Stream,
+        dump: Option<&mut Dump>, on_token: &mut dyn FnMut(u32) -> bool, held: &mut bool) -> Result<(Vec<u32>, bool)> {
         let Spec { d, ff, .. } = self.spec;
         let vocab = self.st.info(&format!("{}.weight", head_name(&self.st, &self.spec)))?.shape[0];
         let t0 = Instant::now();
-        let cap = ids.len() + max_tokens;
+        let cap = rows + max_tokens;
         let c = self.cache(cap, st)?;
-        let (hidden, l, _) = self.forward(ids, &[], Some(&c), st)?;
+        let (hidden, l, spans) = self.forward(ids, images, Some(&c), st)?;
+        ensure!(l == rows, "the prompt came to {l} rows, not {rows}");
         let f = |n: usize| DevBuf::alloc_async(n * 4, st);
         let w = Row { x: f(d)?, xr: f(ff.max(HQ * HD))?, qkv: f((HQ + 2 * HK) * HD)?, attn: f(HQ * HD)?, gu: f(2 * ff)?, emb: f(d / 4 + 4)? };
         let logits_d = f(vocab)?;
         let rope = f(cap * HD)?;
-        rope.upload(0, &crate::st::f32_bytes(&rope_table(&position_ids(cap, &[]))), st)?;
+        // the reply's positions go on from the pictures' MRoPE ones
+        rope.upload(0, &crate::st::f32_bytes(&rope_table(&position_ids(cap, &spans))), st)?;
         self.score(&c, off(hidden.ptr(), (l - 1) * d * 4), &w, vocab, &logits_d, st)?;
 
         *held = true;
@@ -522,7 +557,10 @@ impl TextEncoder {
             }
         });
 
+        // write_reply counts positions in `ids`, in which each picture is one token
+        let grown = rows - ids.len();
         let mut next = |id: u32, pos: usize| -> Result<()> {
+            let pos = pos + grown;
             self.embed_one(&c, id, &w, st)?;
             if let Some(t) = &token {
                 let t = Token { rope: rope.at(pos * HD * 4), pos: pos as i32, ..*t };

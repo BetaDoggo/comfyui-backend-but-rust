@@ -68,6 +68,9 @@ fn prompt_chunks(leaves: &[PromptLeaf], family: Family) -> Result<Chunks, String
     if chunks.len() != 1 && family == Family::Ming {
         return Err("<break> on Ming-Image".into());
     }
+    if chunks.len() != 1 && family == Family::Ideogram {
+        return Err("<break> on Ideogram 4.6".into());
+    }
     chunks.iter().map(|leaves| chunk_segments(leaves, family)).collect()
 }
 
@@ -82,6 +85,9 @@ fn chunk_segments(leaves: &[PromptLeaf], family: Family) -> Result<Vec<(String, 
             PromptLeafKind::Text(t) if family == Family::SenseNova => text.push_str(t),
             // the weights would scale hidden states that reach the model by two routes
             PromptLeafKind::Text(_) if family == Family::Ming && leaf.weight != 1.0 => return Err("prompt weights on Ming-Image".into()),
+            // ComfyUI's Ideogram tokenizer drops weights, and the model's context norm would cancel a uniform one
+            PromptLeafKind::Text(_) if family == Family::Ideogram && leaf.weight != 1.0 => return Err("prompt weights on Ideogram 4.6".into()),
+            PromptLeafKind::Text(t) if family == Family::Ideogram => text.push_str(t),
             // one segment per leaf, tokenized apart and weighted by the pipeline, as SwarmTextEncodeAdvanced does for a tokenizer without weights
             PromptLeafKind::Text(t) if matches!(family, Family::Krea2 | Family::Qwen21) => segments.push((t.clone(), leaf.weight as f32)),
             PromptLeafKind::Text(t) if family.one_piece() => text.push_str(t),
@@ -94,7 +100,7 @@ fn chunk_segments(leaves: &[PromptLeaf], family: Family) -> Result<Vec<(String, 
             PromptLeafKind::Break => unreachable!("chunks() splits on breaks"),
         }
     }
-    if family == Family::SenseNova || family.one_piece() && !matches!(family, Family::Krea2 | Family::Qwen21) {
+    if matches!(family, Family::SenseNova | Family::Ideogram) || family.one_piece() && !matches!(family, Family::Krea2 | Family::Qwen21) {
         segments.push((text, 1.0));
     }
     Ok(segments)

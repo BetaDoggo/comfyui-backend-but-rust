@@ -241,6 +241,7 @@ impl NativeEngine {
             Family::H3Image => (self.gen().ensure_h3(&file.path), "minimax-h3-image"),
             Family::Qwen21 => (self.gen().ensure_qwen21(&file.path), "qwen-image-2.1"),
             Family::Ming => (self.gen().ensure_ming(&file.path), "ming-image"),
+            Family::Ideogram => (self.gen().ensure_ideogram(&file.path), "ideogram-4.6"),
             Family::SenseNova => (self.gen().ensure_sensenova(&file.path), "sensenova-u1.5"),
             Family::SeedVr2 => (self.gen().ensure_seedvr(&file.path), "seedvr2"),
             Family::RelayVsr => (self.gen().ensure_relayvsr(&file.path), "relayvsr"),
@@ -312,12 +313,19 @@ impl Engine for NativeEngine {
             }
             // Qwen Image 1's encoder (Qwen2.5-VL 7B) goes by the same type
             "qwen_image" if is_qwen3vl_8b(file) => {
+                check_qwen3vl_8b_int8(file)?;
                 self.gen().ensure_te(&file.path).map_err(internal)?;
                 QWEN21_ENCODER
             }
             // mapped when it encodes, since which of its versions does depends on the diffusion model
             "qwen_image" if is_ming_te(file) => MING_ENCODER,
             "qwen_image" => return Err(unsupported("Qwen Image 1's text encoder (this backend runs Qwen Image 2.1 and Ming-Image)")),
+            IDEOGRAM_ENCODER if is_qwen3vl_8b(file) => {
+                check_qwen3vl_8b_int8(file)?;
+                self.gen().ensure_te(&file.path).map_err(internal)?;
+                IDEOGRAM_ENCODER
+            }
+            IDEOGRAM_ENCODER => return Err(unsupported("this Ideogram text encoder (this backend runs the full Qwen3-VL 8B, as Qwen Image 2.1's or Ideogram 4.6's int8 ConvRot file)")),
             "stable_diffusion" if is_qwen3_600m(file) => {
                 self.gen().ensure_qwen3(&file.path).map_err(internal)?;
                 ANIMA_ENCODER
@@ -330,7 +338,7 @@ impl Engine for NativeEngine {
                 self.gen().ensure_h3_te(&file.path).map_err(internal)?;
                 MINIMAX_ENCODER
             }
-            t => return Err(unsupported(format!("text encoder type {t} (this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image and MiniMax H3)"))),
+            t => return Err(unsupported(format!("text encoder type {t} (this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6 and MiniMax H3)"))),
         };
         Ok(TextEncoderHandle { sources: req.files.clone(), encoder_type: encoder_type.into(), device: req.device.clone(), engine: Opaque::none(), patches: vec![] })
     }
@@ -373,6 +381,7 @@ impl Engine for NativeEngine {
             MINIMAX_ENCODER => Family::H3,
             QWEN21_ENCODER => Family::Qwen21,
             MING_ENCODER => Family::Ming,
+            IDEOGRAM_ENCODER => Family::Ideogram,
             KREA_ENCODER => Family::Krea2,
             SD1_ENCODER | SDXL_ENCODER => Family::Sd,
             SENSENOVA_ENCODER => Family::SenseNova,
@@ -533,6 +542,7 @@ impl Engine for NativeEngine {
             Family::Moss => self.sample_moss(req, shape, &settings, &plan, progress)?,
             Family::Qwen21 => self.sample_qwen21(req, shape, &settings, &plan, progress)?,
             Family::Ming => self.sample_ming(req, shape, &settings, &plan, progress)?,
+            Family::Ideogram => self.sample_ideogram(req, shape, &settings, &plan, progress)?,
             Family::Sd => self.sample_sd(req, shape, &settings, &plan, progress)?,
             Family::SenseNova => self.sample_sensenova(req, shape, &settings, &plan, progress)?,
             Family::H3 | Family::H3Image | Family::SeedVr2 | Family::RelayVsr => unreachable!("H3, SeedVR2 and RelayVSR sample above"),

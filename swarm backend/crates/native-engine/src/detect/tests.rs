@@ -107,6 +107,15 @@ fn families() -> Vec<(Family, &'static str, Tensors)> {
             ("layers.0.attention.qkv.weight", "I8", &[1]),
             ("layers.0.attention.qkv.weight_scale", "F32", &[1]),
         ]),
+        (Family::Ideogram, "ideogram", vec![
+            ("embed_image_indicator.weight", "BF16", &[1]),
+            ("llm_cond_proj.weight", "BF16", &[1]),
+            ("final_layer.linear.weight", "BF16", &[1]),
+            ("ref_latent_proj.weight", "BF16", &[1]),
+            ("reference_latent_indicator.weight", "BF16", &[1]),
+            ("layers.0.attention.qkv.weight", "I8", &[1]),
+            ("layers.0.attention.qkv.weight_scale", "F32", &[1]),
+        ]),
         (Family::SeedVr2, "seedvr2", vec![
             ("blocks.31.mlp.all.proj_in_gate.weight", "I8", &[1]),
             ("positive_conditioning", "BF16", &[1]),
@@ -186,6 +195,7 @@ fn weights_in_another_format_are_refused() {
             Family::H3Image => "int8 ConvRot MiniMax-H3-Image",
             Family::Qwen21 => "int8 ConvRot Qwen Image 2.1",
             Family::Ming => "int8 ConvRot Ming-Image",
+            Family::Ideogram => "int8 ConvRot or bf16 Ideogram 4.6",
             Family::SeedVr2 => "int8 ConvRot SeedVR2 3B",
             Family::RelayVsr => "int8 ConvRot RelayVSR",
             Family::Sd => "I8 SD weights",
@@ -227,6 +237,12 @@ fn unsupported_models_are_refused() {
             tensors.push(("cap_pad_token", "BF16", &[1]));
             let m = refusal(&files.file(name, &tensors));
             assert!(m.contains("only runs Krea 2, Anima"), "{m}");
+        }
+        if family == Family::Ideogram {
+            // 4.0 has no reference projection
+            let old: Tensors = tensors.iter().filter(|(k, ..)| !k.contains("ref")).copied().collect();
+            let m = refusal(&files.file("ideogram4", &old));
+            assert!(m.contains("Ideogram 4.0"), "{m}");
         }
         if family == Family::SenseNova {
             let m = refusal(&prefixed(&files, name, &tensors));
@@ -360,6 +376,20 @@ fn text_encoders_that_share_a_type_are_told_apart() {
     // neither's: another width, and a text model as wide as the 8B
     assert_eq!(found(files.file("width", &[("model.layers.0.input_layernorm.weight", "BF16", &[3584])])), (false, false, false));
     assert_eq!(found(files.file("no-vision", &[("model.layers.0.input_layernorm.weight", "BF16", &[4096])])), (false, false, false));
+}
+
+#[test]
+fn only_the_int8_qwen3vl_8b_loads() {
+    let files = Files::new("qwen3vl-formats");
+    let int8 = files.file("int8", &[
+        ("model.layers.0.self_attn.q_proj.weight", "I8", &[1]),
+        ("model.embed_tokens.weight_scale", "F32", &[1]),
+    ]);
+    assert!(check_qwen3vl_8b_int8(&int8).is_ok());
+    // Comfy-Org's fp8 file, SwarmUI's default: fp8 layers, a bf16 embedding
+    let fp8 = files.file("fp8", &[("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[1]), ("model.embed_tokens.weight", "BF16", &[1])]);
+    let Err(EngineError::Unsupported(m)) = check_qwen3vl_8b_int8(&fp8) else { panic!("the fp8 file was taken") };
+    assert!(m.contains("qwen3vl_8b_int8_convrot"), "{m}");
 }
 
 #[test]

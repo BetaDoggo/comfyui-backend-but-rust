@@ -235,7 +235,8 @@ async fn run_like_swarm(server: &TestServer, workflow: Value, mut on_progress: i
                 let event = u32::from_be_bytes(data[0..4].try_into().unwrap());
                 let format = u32::from_be_bytes(data[4..8].try_into().unwrap());
                 if receiving_outputs {
-                    assert!(event == 1 || event == 10, "unexpected output event {event}");
+                    // 3 is SwarmAddSaveMetadataWS's TEXT frame
+                    assert!(event == 1 || event == 3 || event == 10, "unexpected output event {event}");
                     r.outputs.push(Output { format, node: current_node.clone(), bytes: data[8..].to_vec() });
                 } else {
                     assert_eq!(event, 1, "previews should be PREVIEW_IMAGE events");
@@ -316,6 +317,20 @@ async fn krea2_text_to_image() {
     assert!(r.previews >= 1);
     assert_eq!(r.message_types.first().map(String::as_str), Some("execution_start"));
     assert!(r.message_types.contains(&"execution_success".to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn added_metadata_reaches_swarm_before_the_image() {
+    let s = TestServer::start(0).await;
+    let mut workflow = fixture("krea2_t2i.json");
+    // "99" sorts after the output "9", so only running metadata first puts it ahead
+    workflow["99"] = json!({ "class_type": "SwarmAddSaveMetadataWS", "inputs": { "key": "ideogram_magic_prompt", "value": "{\"a\": \"b:c\"}" } });
+    let r = run_like_swarm(&s, workflow, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    assert_eq!(r.outputs.len(), 2);
+    assert_eq!((r.outputs[0].node.as_str(), r.outputs[0].format), ("99", 0));
+    assert_eq!(String::from_utf8_lossy(&r.outputs[0].bytes), "ideogram_magic_prompt:{\"a\": \"b:c\"}");
+    assert_eq!(r.outputs[1].node, "9");
 }
 
 #[tokio::test(flavor = "multi_thread")]

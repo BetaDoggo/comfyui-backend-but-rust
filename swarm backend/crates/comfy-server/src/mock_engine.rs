@@ -44,7 +44,7 @@ struct MockVae {
 fn arch_latent(arch: Option<&str>) -> Option<(LatentFormat, usize, u32)> {
     match arch? {
         "qwen-image-2.1" => Some((LatentFormat::QwenImage21, 64, 16)),
-        "moss-image" => Some((LatentFormat::Flux2, 128, 16)),
+        "moss-image" | "ideogram-4.6" => Some((LatentFormat::Flux2, 128, 16)),
         "ming-image" => Some((LatentFormat::MingImage, 16, 8)),
         "krea-2" | "anima" => Some((LatentFormat::Image16Ch, 16, 8)),
         _ => None,
@@ -108,6 +108,8 @@ fn guess_arch(name: &str) -> Option<String> {
         Some("minimax-h3".into())
     } else if n.contains("moss") {
         Some("moss-image".into())
+    } else if n.contains("ideogram") {
+        Some("ideogram-4.6".into())
     } else if n.contains("ming_image") {
         Some("ming-image".into())
     } else if n.contains("qwen") && (n.contains("2.1") || n.contains("2_1") || n.contains("21")) {

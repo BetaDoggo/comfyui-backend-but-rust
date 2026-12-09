@@ -14,6 +14,7 @@ It supports the following models:
 | MOSS Image | Text to image | 550 to 573 ms/step at CFG 4 | 601 ms/step |
 | Qwen Image 2.1 | Text to image with alpha, and edits with reference images | 0.36 s/step, 0.22 to 0.44 s/step with references | 0.46 s/step |
 | Ming-Image 0.2 Design | Text to image with alpha, 12 steps | 0.33 s/step, 1.70 to 1.85 s/step at 2048x2048 | 0.41 s/step |
+| Ideogram 4.6 | Text to image and edits with reference images, 12 steps at CFG 1. Ported, not yet run | not measured | not measured |
 | SD 1.x and SDXL | Text to image from fp16 checkpoints, linears quantized to int8 at load | SDXL 0.19 s/step at CFG 7; SD 1.5 45 ms/step at 512x512 | 0.29 s/step; 50 ms/step |
 | MiniMax H3 | Text to video with audio | 0.24 s/step, 5 frames at 512x512 | 1.59 s/step |
 | HyperFlow H3 Flash | Text to video with audio, 6 steps | 0.49 s/step, 22 frames at 512x512 | needs custom nodes, not timed |
@@ -28,7 +29,7 @@ It supports the following models:
 | WeGen2 | Text to image in pixels, edits and compositions, by a 61B MoE; CLI, and SwarmUI through its extension (not tested there yet) | 37 s an image at 1024x1024 and CFG 4 | not in ComfyUI |
 
 The image and video models take every ComfyUI sampler and scheduler and LoRAs, with exceptions listed in
-[Models](docs/MODELS.md): HyperFlow H3 Flash samples with `euler` and `res_multistep` only, and it, MiniMax-H3-Image, Ming-Image, SD 1.x and SDXL refuse LoRAs. Nemotron-Labs-Image isn't diffusion, so it has no sampler and
+[Models](docs/MODELS.md): HyperFlow H3 Flash samples with `euler` and `res_multistep` only, and it, MiniMax-H3-Image, Ming-Image, Ideogram 4.6, SD 1.x and SDXL refuse LoRAs. Nemotron-Labs-Image isn't diffusion, so it has no sampler and
 refuses LoRAs. Beers-CPT and WeGen2 sample with their own Euler only, and refuse LoRAs. Init
 images, inpainting and refiners work on the image models. ControlNet and every other model family don't work yet. The
 server accepts far more of SwarmUI's features than that, but they only reach a mock engine, so run this beside a normal
@@ -86,6 +87,11 @@ Put your models in one folder, keeping these subfolders, and point `MODELS_ROOT`
 Ming-Image 0.2 Design takes `diffusion_models/ming_image_0.2_design_int8_convrot.safetensors`,
 `clip/ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors` and `VAE/MingImage/ming_image_vae_bf16.safetensors`, all from
 [Comfy-Org/Ming-Image](https://huggingface.co/Comfy-Org/Ming-Image). Its text encoder is 19.5 GB; the 0.1 one is another file.
+
+Ideogram 4.6 takes `Stable-diffusion/ideogram_4.6_int8_convrot.safetensors` (or the bf16 file, quantized as it loads),
+`clip/qwen3vl_8b_int8_convrot.safetensors` and `VAE/flux2-vae.safetensors`, from
+[ideogram-ai/Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy). See
+[Ideogram 4.6](docs/MODELS.md#ideogram-46) for what has and hasn't run.
 
 Pixal3D uses other folders: `diffusion_models/Pixal3D/pixal3d_int8_convrot.safetensors`, `clip_vision/dino_v3_L_naf_fp32.safetensors`,
 and `VAE/Pixal3D/trellis_2_shape_vae_bf16.safetensors` with `trellis_2_texture_vae_bf16.safetensors`, all from
@@ -162,7 +168,7 @@ MOSS Image's text encoder ([Text generation](docs/MODELS.md#text-generation)); t
 target/release/diffusion.exe --generate-text -p "a lighthouse on a rocky coast"
 ```
 
-Add `--lora path/to/lora.safetensors:0.8` to any of them but Ming-Image, SD 1.x and SDXL. H3 has its own [example](docs/MODELS.md#minimax-h3).
+Add `--lora path/to/lora.safetensors:0.8` to any of them but Ming-Image, Ideogram 4.6, SD 1.x and SDXL. H3 has its own [example](docs/MODELS.md#minimax-h3).
 
 ### Generate from SwarmUI
 

@@ -5,6 +5,7 @@ use diffusion::textgen::{Role, Sampling};
 use swarm_engine_api::*;
 
 use crate::detect::{thinks, writes_text};
+use crate::pixels::rgb_frames;
 use crate::{internal, unsupported, NativeEngine};
 
 impl NativeEngine {
@@ -34,12 +35,22 @@ impl NativeEngine {
             seed: s.seed,
         };
         sampling.check().map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+        let mut loras = Vec::new();
+        for p in &req.patches {
+            match p {
+                TextEncoderPatch::Lora { file, strength } => loras.push(diffusion::lora::Lora { path: file.path.clone(), strength: *strength }),
+                TextEncoderPatch::Hooks { .. } => return Err(unsupported("LoRA hooks on text generation: load the LoRA with LoraLoader")),
+                TextEncoderPatch::StopAtLayer { .. } => return Err(unsupported("CLIPSetLastLayer on text generation")),
+            }
+        }
         let r = pipeline::TextRequest {
             text_encoder: req.model.path.clone(),
             turns: req.turns.iter().map(turn).collect(),
             max_tokens: req.max_tokens as usize,
             thinking: req.thinking,
             sampling,
+            loras,
+            images: req.images.iter().flat_map(rgb_frames).collect(),
         };
         let out = self.gen().generate_text(&r, None, |_, tokens| {
             progress.progress(tokens as u32, req.max_tokens);

@@ -69,7 +69,7 @@ with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)
 untested in SwarmUI: bf16 Anima checkpoints load with NVFP4 projections, and attention is FP4 unless a generation picks a
 backend; int8 Anima checkpoints, LoRAs and SnapRef on Anima are refused while it is on; see
 [FP4 weights](../docs/MODELS.md#fp4-weights-test)), `--override-attention` (int8 attention on every block of
-Ming-Image, not only those its checkpoint marks; see [Ming-Image](../docs/MODELS.md#ming-image)), `--sol3` (Sol³ sparse attention on
+Ming-Image and Ideogram 4.6, not only those their checkpoints mark; see [Ming-Image](../docs/MODELS.md#ming-image)), `--sol3` (Sol³ sparse attention on
 every MiniMax H3 generation, with `--sol3-dense-steps 1`, `--sol3-dense-blocks 1` and `--sol3-min-tokens 4096`; a workflow
 with Use Sparse Attention is refused while it is on, and its exact tokens use int8 unless Model Attention Backend is
 `flash`; see [Sol³](../docs/MODELS.md#sol³)), `--spark` (Spark-H3 sparse attention on every MiniMax H3 generation, with
@@ -148,6 +148,12 @@ Running the server by hand with `start-backend.bat` still works, through ComfyUI
 
 The extension also gives Ming-Image 0.2 models their own text encoder. SwarmUI asks for the 0.1 one for every Ming-Image
 model, and would download it (19.5 GB). It picks by the model's name, which must contain `0.2`.
+
+It sends an Ideogram model's Prompt Images as reference latents, which Ideogram 4.6 edits from, in place of SwarmUI's
+graph, which gives them to the text encoder only: see [Ideogram 4.6](../docs/MODELS.md#ideogram-46). This applies on any
+comfy-rust backend, self-starting or by URL, and not on a ComfyUI one. Its **Ideogram Magic Prompt** parameter writes
+Ideogram's JSON caption with the magic prompt LoRA, and **Ideogram Snapback**, on by default, puts back what an edit left
+alone; both use nodes this server has from ComfyUI's Ideogram 4.6 PR.
 
 ## Connect SwarmUI
 

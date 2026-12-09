@@ -73,7 +73,8 @@ pub const IMAGE_PAD: u32 = 151655;
 pub(crate) const IM_START: u32 = 151644;
 /// `<|endoftext|>`, ComfyUI's pad token for Qwen3-VL, which SwarmUI drops from each prompt piece's tokens.
 pub(crate) const PAD: u32 = 151643;
-const VISION_BLOCK: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+/// One picture's place in a prompt, its tokens in place of the pad.
+pub const VISION_BLOCK: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 pub struct TextEncoder {
     pub(crate) st: SafeTensors,
@@ -306,9 +307,16 @@ impl TextEncoder {
     }
 
     /// Bake `loras` into the encoder. Returns true if any weight changed.
+    /// Its vision tower's modules, if it has one, are left to [`crate::vision::Vision::apply_loras`].
     pub fn apply_loras(&mut self, loras: &[crate::lora::Lora], s0: &Stream) -> Result<bool> {
-        let comfy = if self.spec == QWEN21 { "qwen3vl_8b" } else { "qwen3vl_4b" };
-        crate::lora::apply(crate::lora::Arch::TextEncoder { comfy }, &self.st, self.spec.pre, vec![crate::offload::Store::Set(&mut self.ws)], &mut self.lora, loras, s0)
+        let comfy = self.lora_comfy();
+        let vision = crate::vision::Spec::detect(&self.st).is_ok();
+        crate::lora::apply(crate::lora::Arch::TextEncoder { comfy, vision }, &self.st, self.spec.pre, vec![crate::offload::Store::Set(&mut self.ws)], &mut self.lora, loras, s0)
+    }
+
+    /// ComfyUI's name for this encoder in LoRA keys.
+    pub(crate) fn lora_comfy(&self) -> &'static str {
+        if self.spec == QWEN21 { "qwen3vl_8b" } else { "qwen3vl_4b" }
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -418,7 +426,24 @@ impl TextEncoder {
     /// values in the cache, and the last hidden states are returned instead: f32 [tokens, d].
     pub(crate) fn forward(&mut self, ids: &[u32], images: &[&Embeds], gen: Option<&crate::textgen::Cache>, st: &Stream)
         -> Result<(DevBuf, usize, Vec<Span>)> {
-        let Spec { d: dm, ff, pre, taps: tap_at } = self.spec;
+        let taps = self.spec.taps;
+        self.forward_at(ids, images, gen, taps, st)
+    }
+
+    /// Ideogram's conditioning of `ids`: the hidden states after each of [`crate::ideogram::TAPS`]' layer counts, raw (no
+    /// final norm), f32 [tokens, 13 * d] tap-major.
+    pub fn encode_ideogram(&mut self, ids: &[u32], st: &Stream) -> Result<DevBuf> {
+        let last = *crate::ideogram::TAPS.last().unwrap();
+        if last > self.ws.len() {
+            anyhow::bail!("Ideogram taps layer {last} of a {}-layer text encoder", self.ws.len());
+        }
+        Ok(self.forward_at(ids, &[], None, &crate::ideogram::TAPS, st)?.0)
+    }
+
+    /// [`Self::forward`] tapping after the layer counts `tap_at`; every loaded layer runs.
+    fn forward_at(&mut self, ids: &[u32], images: &[&Embeds], gen: Option<&crate::textgen::Cache>, tap_at: &[usize], st: &Stream)
+        -> Result<(DevBuf, usize, Vec<Span>)> {
+        let Spec { d: dm, ff, pre, .. } = self.spec;
         let qkv_w = self.spec.qkv();
         let pads: Vec<usize> = ids.iter().enumerate().filter(|(_, &t)| t == IMAGE_PAD).map(|(i, _)| i).take(images.len()).collect();
         // the image tokens' places, in the sequence with the images in it

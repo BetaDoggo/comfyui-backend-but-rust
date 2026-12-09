@@ -63,6 +63,7 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
         Family::Qwen21 => default_sampling(&diffusion::families::QWEN21),
         Family::Anima => default_sampling(&diffusion::families::ANIMA),
         Family::Ming => default_sampling(&diffusion::families::MING),
+        Family::Ideogram => default_sampling(&diffusion::families::IDEOGRAM),
         Family::Moss => default_sampling(&diffusion::families::MOSS),
         Family::H3 => default_sampling(&diffusion::families::H3),
         // ComfyUI's SeedVR2 sampling_settings

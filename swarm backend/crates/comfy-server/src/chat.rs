@@ -132,7 +132,7 @@ fn parse(body: &Json, seed: u64) -> Result<(String, TextGenerateRequest), String
     }
     let max_tokens = u32::try_from(max_tokens).map_err(|_| "max_tokens is too large")?;
     let model_file = ModelFile { folder: ModelFolder::TextEncoders, name: model.clone(), path: Default::default() };
-    Ok((model, TextGenerateRequest { model: model_file, turns, max_tokens, thinking, sampling }))
+    Ok((model, TextGenerateRequest { model: model_file, turns, max_tokens, thinking, sampling, patches: Vec::new(), images: Vec::new() }))
 }
 
 /// The engine's progress, which only hears whether the client is still there.

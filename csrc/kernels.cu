@@ -639,6 +639,7 @@ GPU_API int gpu_qk_norm_rope(int dtype, int head_dim, void* buf, int64_t row_str
 #define QKN(T, EPL) qk_norm_rope_kernel<T, EPL><<<blocks, threads, 0, st>>>((T*)buf, row_stride, q_off, k_off, hq, hk, qw, kw, eps, rope, rope_mode, L)
     if (dtype == DT_BF16 && head_dim == 128) QKN(bf16, 4);
     else if (dtype == DT_BF16 && head_dim == 64) QKN(bf16, 2);
+    else if (dtype == DT_BF16 && head_dim == 256) QKN(bf16, 8);
     else if (dtype == DT_F32 && head_dim == 128) QKN(float, 4);
     else return -4;
 #undef QKN

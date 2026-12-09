@@ -9,6 +9,8 @@ mod controlnet;
 mod custom_sampling;
 mod generic;
 mod guidance;
+mod ideogram;
+mod ideogram_prompts;
 mod imageprompt;
 mod inpaint;
 mod loaders;
@@ -160,6 +162,7 @@ impl NodeRegistry {
         custom_sampling::register(&mut r, env);
         three_d::register(&mut r, env);
         nemotron::register(&mut r, env);
+        ideogram::register(&mut r, env);
         beers::register(&mut r, env);
         wegen2::register(&mut r, env);
         snapref::register(&mut r, env);
@@ -377,6 +380,8 @@ pub const EVENT_PREVIEW_IMAGE: u32 = 1;
 pub const SWARM_OUTPUT_IMAGE: u32 = 12345;
 pub const SWARM_OUTPUT_VIDEO: u32 = 12346;
 pub const SWARM_OUTPUT_TEXT: u32 = 12347;
+/// The class SwarmUI adds metadata with, which [`crate::graph::validate`] runs before the other outputs.
+pub const ADD_METADATA: &str = "SwarmAddSaveMetadataWS";
 
 /// Per-node execution context.
 pub struct ExecContext<'a> {

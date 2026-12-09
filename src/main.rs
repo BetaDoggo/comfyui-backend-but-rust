@@ -27,7 +27,7 @@ struct Args {
     width: usize,
     #[arg(long, default_value_t = 1024)]
     height: usize,
-    /// Steps (default 8; 12 on Ming-Image; 20 on SD 1.x and SDXL; the distilled grid's own on MiniMax-H3-Image)
+    /// Steps (default 8; 12 on Ming-Image and Ideogram 4.6; 20 on SD 1.x and SDXL; the distilled grid's own on MiniMax-H3-Image)
     #[arg(long)]
     steps: Option<usize>,
     /// Sampling shift (default the family's: 1.15 on Krea 2, 3 on Anima, 5 on MOSS Image, 0.69 on Qwen Image 2.1, 3.16 on
@@ -196,6 +196,10 @@ struct Args {
     /// --shift to 3.16). Saves RGBA
     #[arg(long, group = "mode")]
     ming: bool,
+    /// Run Ideogram 4.6 instead of Krea 2 (--dit, --te and --vae then default to its files, --steps to 12 and --scheduler
+    /// to ideogram46). --image: pictures to edit, the first the one being edited
+    #[arg(long, group = "mode")]
+    ideogram: bool,
     /// Run an SD 1.x checkpoint (--dit defaults to SD 1.5; its text encoder and VAE come from the same file unless
     /// --vae is given). --steps defaults to 20 and --cfg to 7
     #[arg(long, group = "mode")]
@@ -349,9 +353,9 @@ struct Args {
     /// Any ComfyUI sampler, default er_sde for Anima, euler otherwise
     #[arg(long)]
     sampler: Option<String>,
-    /// Any ComfyUI scheduler
-    #[arg(long, default_value = "simple")]
-    scheduler: String,
+    /// Any ComfyUI scheduler (default simple; ideogram46 on Ideogram 4.6)
+    #[arg(long)]
+    scheduler: Option<String>,
     /// LoRA file, `path`, `path:strength` or `path:strength:clip_strength`, in order (repeatable)
     #[arg(long)]
     lora: Vec<String>,
@@ -604,6 +608,8 @@ impl Args {
             &families::QWEN21
         } else if self.ming {
             &families::MING
+        } else if self.ideogram {
+            &families::IDEOGRAM
         } else if self.sd {
             &families::SD1
         } else if self.sdxl {
@@ -615,6 +621,11 @@ impl Args {
         } else {
             &families::KREA2
         }
+    }
+
+    /// `--scheduler`, else the family's default.
+    fn scheduler(&self) -> &str {
+        self.scheduler.as_deref().unwrap_or(if self.ideogram { "ideogram46" } else { "simple" })
     }
 
     /// `--steps`, else the family's default. MiniMax-H3-Image takes its own from the checkpoint's grid instead.
@@ -652,7 +663,7 @@ impl Args {
     }
 
     fn sampling(&self, default: &str, ms: ModelSampling, seed: u64, latent: (usize, usize)) -> Result<pipeline::Sampling> {
-        pipeline::Sampling::new(self.sampler.as_deref().unwrap_or(default), &self.scheduler, ms, self.steps(), self.cfg(), seed, latent)
+        pipeline::Sampling::new(self.sampler.as_deref().unwrap_or(default), self.scheduler(), ms, self.steps(), self.cfg(), seed, latent)
     }
 
     /// The sampling of images `first..first + k` of a prompt, sampled together.
@@ -824,7 +835,7 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
             sampling: {
                 let mut s = args.batch_sampling(fam.sampler, ms, group, (args.width / 8, args.height / 8))?;
                 if let Some(l) = &init {
-                    let (sampler, sched, lat) = (s.sampler.clone(), args.scheduler.clone(), (args.width / 8, args.height / 8));
+                    let (sampler, sched, lat) = (s.sampler.clone(), args.scheduler().to_string(), (args.width / 8, args.height / 8));
                     let schedule = |k| diffusion::samplers::sigmas(ms, &sampler, &sched, k, lat, None);
                     s.sigmas = diffusion::samplers::ksampler_sigmas(args.steps(), args.denoise, 0, args.steps(), false, schedule)?
                         .context("--denoise leaves no step")?;
@@ -1138,6 +1149,64 @@ fn run_ming(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     Ok(())
 }
 
+fn run_ideogram(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+    let fam = &families::IDEOGRAM;
+    let unused = [
+        (!args.lora.is_empty(), "--lora"),
+        (!args.ref_image.is_empty() || args.init_image.is_some(), "--ref-image / --init-image (give pictures to edit with --image)"),
+        (args.style_image.is_some() || args.snapref.is_some(), "--style-image / --snapref"),
+    ];
+    if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
+        bail!("Ideogram 4.6 doesn't take {flag}");
+    }
+    let (dit, te, vae) = (args.model(&args.dit, fam.dit), args.te_of(fam), args.vae_of(fam));
+    let ms = args.model_sampling(fam)?;
+    let mut gen = pipeline::Generator::new(&load)?;
+    gen.ensure_ideogram(&dit)?;
+    gen.ensure_te(&te)?;
+    gen.ensure_flux2_vae(&vae)?;
+    // the pictures to edit, VAE-encoded at their own size (to a multiple of 16) as ReferenceLatent takes them
+    let mut references = Vec::new();
+    for p in &args.image {
+        let img = read_png(p)?;
+        references.push(gen.encode_ideogram(&img.rgb, img.width, img.height)?);
+    }
+    let (lw, lh) = (args.width / 16, args.height / 16);
+    let n = diffusion::ideogram::CH * lh * lw;
+    let prompts = args.prompts()?;
+    for (p, prompt) in prompts.iter().enumerate() {
+        for group in args.batches() {
+            let r = pipeline::IdeogramRequest {
+                positive: vec![pipeline::Cond::plain(Prompt::text(prompt.trim()))],
+                negative: vec![pipeline::Cond::plain(Prompt::text(args.negative.trim()))],
+                width: args.width,
+                height: args.height,
+                sampling: args.batch_sampling(fam.sampler, ms, group, (lw, lh))?,
+                noise: args.noise(group, n)?,
+                references: [vec![references.clone()], vec![references.clone()]],
+            };
+            let mut dump = pipeline::Dump::new();
+            let t0 = Instant::now();
+            let (latents, _) = gen.sample_ideogram(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
+            for (j, latent) in latents.chunks_exact(n).enumerate() {
+                let i = p * args.count + group.0 + j;
+                let t1 = Instant::now();
+                let rgb = gen.decode_ideogram(latent, args.width, args.height)?;
+                eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
+                let path = out_path(&args.out, i, prompts.len() * args.count);
+                std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                eprintln!("[{i}] saved {} (seed {})", path.display(), args.seed + (group.0 + j) as u64);
+            }
+            eprintln!("{} image(s) done in {:.2}s", group.1, t0.elapsed().as_secs_f64());
+            if let Some(d) = &args.dump {
+                write_safetensors(d, &dump)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// MiniMax-H3-Image: one image from H3's transformer without its audio, on the sigma grid its heads were distilled on.
 fn run_h3_image(args: &Args, load: pipeline::LoadOptions, dit: PathBuf, te: PathBuf) -> Result<()> {
     use diffusion::h3;
@@ -1161,7 +1230,7 @@ fn run_h3_image(args: &Args, load: pipeline::LoadOptions, dit: PathBuf, te: Path
     };
     // the heads are distilled for their grid's steps: --steps left at its default takes them
     let steps = args.steps.unwrap_or(grid.len() - 1);
-    let sampling = pipeline::Sampling::new(args.sampler.as_deref().unwrap_or(families::H3_IMAGE.sampler), &args.scheduler, ms, steps, args.cfg(), args.seed, (args.width / 16, args.height / 16))?;
+    let sampling = pipeline::Sampling::new(args.sampler.as_deref().unwrap_or(families::H3_IMAGE.sampler), args.scheduler(), ms, steps, args.cfg(), args.seed, (args.width / 16, args.height / 16))?;
     // MiniMaxH3ImageConditioning's edit pictures, through the image VAE
     let images = args.image.iter().map(|p| read_png(p)).collect::<Result<Vec<_>>>()?;
     if !args.ref_video.is_empty() || !args.ref_audio.is_empty() {
@@ -1501,6 +1570,8 @@ fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
                 max_tokens: args.max_tokens.unwrap_or(if args.thinking { 6144 } else { 512 }),
                 thinking: args.thinking,
                 sampling: Sampling { seed: args.seed.wrapping_add(i as u64), ..sampling },
+                loras: Vec::new(),
+                images: Vec::new(),
             };
             let mut dump = pipeline::Dump::new();
             let r = gen.generate_text(&req, args.dump.as_ref().map(|_| &mut dump), |_, _| true)?;
@@ -2108,6 +2179,9 @@ fn main() -> Result<()> {
     }
     if args.ming {
         return run_ming(&args, load);
+    }
+    if args.ideogram {
+        return run_ideogram(&args, load);
     }
     if args.sd || args.sdxl {
         return run_sd(&args, load);

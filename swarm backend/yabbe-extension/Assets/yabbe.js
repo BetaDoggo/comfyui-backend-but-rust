@@ -8,7 +8,7 @@ class YabbeBox {
         this.y1 = y1;
         this.x2 = x2;
         this.y2 = y2;
-        /** object, character or text. Only MOSS Image tells them apart. */
+        /** object, character or text. Only MOSS Image tells them apart; Ideogram has objects and text. */
         this.label = 'object';
         /** The words a text box writes. */
         this.text = '';
@@ -397,6 +397,10 @@ class YabbeCanvas {
 
     isMoss() {
         return this.format() == 'moss-image-layout';
+    }
+
+    isIdeogram() {
+        return this.format() == 'ideogram-4-caption';
     }
 
     colorOf(box, i) {
@@ -930,13 +934,15 @@ class YabbeCanvas {
         if (!show) {
             return;
         }
-        let moss = this.isMoss();
+        let moss = this.isMoss(), ideogram = this.isIdeogram(), rich = moss || ideogram;
         this.numLabel.textContent = this.selected + 1;
         this.numLabel.style.background = this.colorOf(box, this.selected);
         this.numLabel.style.color = yabbeInk(this.colorOf(box, this.selected));
-        this.kinds.style.display = moss || box.label != 'object' ? '' : 'none';
+        this.kinds.style.display = rich || box.label != 'object' ? '' : 'none';
         for (let kind of this.kinds.querySelectorAll('button')) {
             kind.classList.toggle('yabbe-kind-on', kind.dataset.kind == box.label);
+            // Ideogram has no characters: the button stays only for a box that is one, to turn it into another kind
+            kind.style.display = ideogram && kind.dataset.kind == 'character' && box.label != 'character' ? 'none' : '';
         }
         this.wordsInput.style.display = box.label == 'text' ? '' : 'none';
         this.captionInput.placeholder = box.label == 'text' ? 'How the words look: lettering, color, surface' : box.label == 'character' ? 'Who this is and how they look' : "What's in this box";
@@ -956,12 +962,15 @@ class YabbeCanvas {
         if (box.label == 'text' && !box.text) {
             warnings.push('A text box needs the words to write.');
         }
-        if (!moss && (box.label != 'object' || box.palette.length > 0)) {
-            warnings.push('Only MOSS Image reads characters, text and colors. Other models refuse them.');
+        if (!rich && (box.label != 'object' || box.palette.length > 0)) {
+            warnings.push('Only MOSS Image and Ideogram read text and colors, and only MOSS Image characters. Other models refuse them.');
+        }
+        if (ideogram && box.label == 'character') {
+            warnings.push("Ideogram has no character boxes: make this an object.");
         }
         this.warn.textContent = warnings.join(' ');
         this.warn.style.display = warnings.length ? '' : 'none';
-        this.renderPalette(box, moss);
+        this.renderPalette(box, rich);
         this.backButton.disabled = this.selected == 0;
         this.frontButton.disabled = this.selected == this.boxes.length - 1;
         this.positionEditor(box);

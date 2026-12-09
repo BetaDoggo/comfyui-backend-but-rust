@@ -42,15 +42,19 @@ pub enum Arch {
     SenseNova,
     /// Only for [`matched_modules`]: the engine can't patch SeedVR2.
     SeedVr2,
-    /// `comfy` names the encoder inside ComfyUI's text encoder model, as in `qwen3vl_4b`.
-    TextEncoder { comfy: &'static str },
+    /// `comfy` names the encoder inside ComfyUI's text encoder model, as in `qwen3vl_4b`. With `vision`, the LoRA's vision
+    /// tower modules go to [`Arch::Vision`], baked apart; without it, a LoRA with them is refused.
+    TextEncoder { comfy: &'static str, vision: bool },
+    /// A Qwen3-VL text encoder's vision tower, which ComfyUI names `{comfy}.transformer.visual`.
+    Vision { comfy: &'static str },
 }
 
 impl Arch {
     /// ComfyUI's name for a module, which seeds its requantization.
     fn module(self, stem: &str) -> String {
         match self {
-            Arch::TextEncoder { comfy } => format!("{comfy}.transformer.model.{stem}"),
+            Arch::TextEncoder { comfy, .. } => format!("{comfy}.transformer.model.{stem}"),
+            Arch::Vision { comfy } => format!("{comfy}.transformer.visual.{stem}"),
             Arch::SenseNova => format!("diffusion_model.{}", sensenova_name(stem).unwrap_or_else(|| stem.to_string())),
             _ => format!("diffusion_model.{stem}"),
         }
@@ -58,7 +62,7 @@ impl Arch {
 
     /// The dtype ComfyUI patches in: its compute dtype, float32 for text encoders (`full_precision_mm`).
     fn dtype(self) -> i32 {
-        if matches!(self, Arch::TextEncoder { .. }) { DT_F32 } else { DT_BF16 }
+        if matches!(self, Arch::TextEncoder { .. } | Arch::Vision { .. }) { DT_F32 } else { DT_BF16 }
     }
 }
 
@@ -151,6 +155,19 @@ fn sensenova_name(name: &str) -> Option<String> {
     Some(n.replace("vision_model_mot_gen.embeddings.", "patch_embed.").replace("fm_head.", "head.").replace("_mot_gen", ""))
 }
 
+/// `comfy.lora.model_lora_keys_clip` for a Qwen3-VL vision tower, whose tensors `keys` are named without its prefix.
+fn vision_keys(comfy: &str, keys: &[(String, usize)]) -> HashMap<String, Target> {
+    let mut map = HashMap::new();
+    for (k, _) in keys {
+        if let Some(base) = k.strip_suffix(".weight") {
+            let to = Target { tensor: k.clone(), rows: None };
+            map.insert(format!("text_encoders.{comfy}.transformer.visual.{base}"), to.clone());
+            map.insert(format!("text_encoders.transformer.visual.{base}"), to);
+        }
+    }
+    map
+}
+
 /// `comfy.lora.model_lora_keys_clip` for an encoder of one Llama-like model: `lora_te_` is kohya's.
 fn text_encoder_keys(comfy: &str, keys: &[(String, usize)]) -> HashMap<String, Target> {
     let mut map = HashMap::new();
@@ -168,8 +185,11 @@ fn text_encoder_keys(comfy: &str, keys: &[(String, usize)]) -> HashMap<String, T
 /// `comfy.lora.model_lora_keys_unet` for these models, or the text encoder's. `keys` are the model's
 /// tensors with `.0` the row count of each.
 fn key_map(arch: Arch, keys: &[(String, usize)]) -> HashMap<String, Target> {
-    if let Arch::TextEncoder { comfy } = arch {
+    if let Arch::TextEncoder { comfy, .. } = arch {
         return text_encoder_keys(comfy, keys);
+    }
+    if let Arch::Vision { comfy } = arch {
+        return vision_keys(comfy, keys);
     }
     let mut map = HashMap::new();
     let whole = |t: &str| Target { tensor: t.to_string(), rows: None };
@@ -332,7 +352,7 @@ fn adapter_of(st: &SafeTensors, x: &str, alpha: Option<f32>, dora: Option<&Strin
 /// file has one patch per target, the last one found. Also returns how many modules matched nothing.
 fn load_patches(st: &SafeTensors, file: usize, name: &str, strength: f32, arch: Arch, map: &HashMap<String, Target>, tensors: &HashMap<String, usize>)
     -> Result<(Vec<(String, Patch)>, usize)> {
-    let text_encoder = matches!(arch, Arch::TextEncoder { .. });
+    let vision_apart = matches!(arch, Arch::TextEncoder { vision: true, .. });
     let mut found: BTreeMap<(String, Option<(usize, usize)>), Op> = BTreeMap::new();
     let mut put = |to: &Target, op: Op| {
         if tensors.contains_key(&to.tensor) {
@@ -348,7 +368,10 @@ fn load_patches(st: &SafeTensors, file: usize, name: &str, strength: f32, arch: 
     }
     let mut ignored = 0;
     for x in module_names(st) {
-        if text_encoder && x.contains(".transformer.visual.") {
+        if matches!(arch, Arch::TextEncoder { .. }) && x.contains(".transformer.visual.") {
+            if vision_apart {
+                continue;
+            }
             return Err(Unsupported(format!("{name}: LoRAs that patch the vision tower")).into());
         }
         let Some(to) = map.get(x) else {
@@ -822,7 +845,7 @@ pub fn apply_except(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<
     for (i, l) in loras.iter().enumerate() {
         let name = file_label(&l.path);
         let (patches, ignored) = load_patches(&files[i], i, &name, l.strength, arch, &map, &tensors).with_context(|| format!("reading {name}"))?;
-        if ignored > 0 && !matches!(arch, Arch::TextEncoder { .. }) {
+        if ignored > 0 && !matches!(arch, Arch::TextEncoder { .. } | Arch::Vision { .. }) {
             eprintln!("[lora] {name}: {ignored} modules not loaded (no such key in this model)");
         }
         for (t, p) in patches.into_iter().filter(|(t, _)| !skip(t)) {
@@ -886,6 +909,29 @@ pub fn apply_except(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<
     state.stack = loras.to_vec();
     eprintln!("[lora] {} LoRAs: {baked} tensors baked, {} restored in {:.2}s", loras.len(), restore.len(), t0.elapsed().as_secs_f64());
     Ok(baked + restore.len() > 0)
+}
+
+/// The modules of a text encoder LoRA that would patch nothing in the encoder `st` (prefix `prefix`) or its vision tower
+/// (prefix `vision`), which [`apply`] passes over because a file can hold other encoders' too. Text generation reads every
+/// one of its weights, so it refuses such a LoRA instead.
+pub fn text_encoder_misses(comfy: &'static str, st: &SafeTensors, prefix: &str, vision: Option<&str>, lora: &Lora) -> Result<Vec<String>> {
+    let (tensors, map) = model_keys(Arch::TextEncoder { comfy, vision: vision.is_some() }, st, prefix);
+    let tower = vision.map(|v| model_keys(Arch::Vision { comfy }, st, v));
+    let file = SafeTensors::open(&lora.path)?;
+    let mut misses = Vec::new();
+    for x in module_names(&file) {
+        let placed = |tensors: &HashMap<String, usize>, map: &HashMap<String, Target>| map.get(x).is_some_and(|to| tensors.contains_key(&to.tensor));
+        if x.contains(".transformer.visual.") {
+            match &tower {
+                Some((t, m)) if !placed(t, m) => misses.push(x.to_string()),
+                Some(_) => {}
+                None => return Err(Unsupported(format!("{}: LoRAs that patch the vision tower", file_label(&lora.path))).into()),
+            }
+        } else if !placed(&tensors, &map) {
+            misses.push(x.to_string());
+        }
+    }
+    Ok(misses)
 }
 
 fn file_label(p: &Path) -> String {
@@ -979,11 +1025,19 @@ mod tests {
 
     #[test]
     fn text_encoders_use_comfys_three_names() {
-        let m = key_map(Arch::TextEncoder { comfy: "qwen3_06b" }, &[("layers.0.self_attn.q_proj.weight".to_string(), 4096)]);
+        let m = key_map(Arch::TextEncoder { comfy: "qwen3_06b", vision: false }, &[("layers.0.self_attn.q_proj.weight".to_string(), 4096)]);
         for k in ["lora_te_layers_0_self_attn_q_proj", "text_encoders.transformer.model.layers.0.self_attn.q_proj",
             "text_encoders.qwen3_06b.transformer.model.layers.0.self_attn.q_proj"] {
             assert_eq!(m[k].tensor, "layers.0.self_attn.q_proj.weight");
         }
-        assert_eq!(Arch::TextEncoder { comfy: "qwen3_06b" }.module("layers.0"), "qwen3_06b.transformer.model.layers.0");
+        assert_eq!(Arch::TextEncoder { comfy: "qwen3_06b", vision: false }.module("layers.0"), "qwen3_06b.transformer.model.layers.0");
+    }
+
+    #[test]
+    fn vision_towers_use_comfys_visual_names() {
+        let m = key_map(Arch::Vision { comfy: "qwen3vl_8b" }, &[("blocks.0.attn.qkv.weight".to_string(), 3456)]);
+        for k in ["text_encoders.transformer.visual.blocks.0.attn.qkv", "text_encoders.qwen3vl_8b.transformer.visual.blocks.0.attn.qkv"] {
+            assert_eq!(m[k].tensor, "blocks.0.attn.qkv.weight");
+        }
     }
 }

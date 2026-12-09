@@ -103,6 +103,19 @@ pub const MING: Defaults = Defaults {
     cfg: 1.0,
 };
 
+/// Ideogram 4.6: ComfyUI's native shift, which its own scheduler (`ideogram46`, the CLI's default for it) doesn't read.
+pub const IDEOGRAM: Defaults = Defaults {
+    name: "Ideogram 4.6",
+    dit: "Stable-diffusion/ideogram_4.6_int8_convrot.safetensors",
+    te: Some("clip/qwen3vl_8b_int8_convrot.safetensors"),
+    vae: Some(FLUX2_VAE),
+    sampling: Some(ModelSampling::Flow { shift: 1.0 }),
+    takes_shift: true,
+    sampler: "euler",
+    steps: Some(12),
+    cfg: 1.0,
+};
+
 /// SD 1.x: CLIP and VAE come in the checkpoint.
 pub const SD1: Defaults = Defaults {
     name: "SD 1.x",
@@ -178,7 +191,7 @@ pub const IDOL_DECODER: &str = "VAE/idol_decoder_fp16.safetensors";
 mod tests {
     use super::*;
 
-    const ALL: [Defaults; 9] = [KREA2, ANIMA, MOSS, QWEN21, MING, SD1, SDXL, H3, H3_IMAGE];
+    const ALL: [Defaults; 10] = [KREA2, ANIMA, MOSS, QWEN21, MING, IDEOGRAM, SD1, SDXL, H3, H3_IMAGE];
 
     #[test]
     fn shift_replaces_only_a_shift() {

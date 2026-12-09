@@ -77,7 +77,6 @@ pub(super) struct Te {
 pub(super) struct Moss {
     model: Option<Model>,
     pub(super) te: Option<Te>,
-    vae: Option<(PathBuf, flux2vae::Vae)>,
     /// Latest encoded tokens, most recent last.
     contexts: Vec<(TokenKey, moss::Context)>,
     /// SnapRef Moss's weights, loaded by the first request that uses them.
@@ -334,17 +333,14 @@ impl Generator {
         Ok(())
     }
 
-    /// Load the Flux 2 VAE unless `path` is loaded.
+    /// Load the Flux 2 VAE (MOSS Image's and Ideogram 4.6's) unless `path` is loaded.
     pub fn ensure_flux2_vae(&mut self, path: &Path) -> Result<()> {
-        self.enter(Kind::Moss)?;
-        let st = &self.env.st;
-        let f = self.family.moss().context("MOSS Image not entered")?;
-        if f.vae.as_ref().is_some_and(|(p, _)| p == path) {
+        if self.flux2_vae.as_ref().is_some_and(|(p, _)| p == path) {
             return Ok(());
         }
-        f.vae = None;
+        self.flux2_vae = None;
         let t0 = Instant::now();
-        f.vae = Some((path.to_path_buf(), flux2vae::Vae::load(path, st)?));
+        self.flux2_vae = Some((path.to_path_buf(), flux2vae::Vae::load(path, &self.env.st)?));
         eprintln!("VAE ready in {:.1}s", t0.elapsed().as_secs_f64());
         Ok(())
     }
@@ -492,7 +488,7 @@ impl Generator {
         }
         self.make_room(flux2vae::Vae::activation_bytes(lh, lw))?;
         let st = &self.env.st;
-        let vae = &self.family.moss().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1;
+        let vae = &self.flux2_vae.as_ref().context("no VAE loaded")?.1;
         vae.decode(&upload(latent, st)?, lh, lw, st)
     }
 
@@ -515,7 +511,7 @@ impl Generator {
         let (cropped, cw, ch) = crop(rgb, width, height, 3, 16)?;
         self.make_room(flux2vae::Vae::activation_bytes(ch / 16, cw / 16))?;
         let st = &self.env.st;
-        let vae = &self.family.moss().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1;
+        let vae = &self.flux2_vae.as_ref().context("no VAE loaded")?.1;
         let t0 = Instant::now();
         let latent = vae.encode(&cropped, ch, cw, st)?;
         eprintln!("VAE encode {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);

@@ -17,8 +17,10 @@ namespace KreaRust.Yabbe;
 /// <c>&lt;bbox[x1,y1,x2,y2]:description&gt;</c> tags, which SwarmUI turns into each model's JSON elements. For MOSS Image this
 /// replaces SwarmUI's bare elements with the model's own layout prompt, the one MOSS-Image's <c>compile_prompt.py</c> and
 /// ComfyUI's <c>MOSSImageLayoutPrompt</c> write: the rest of the prompt as the summary caption, and items labelled object,
-/// character or text, with optional palettes. The <see cref="BoxFormat"/> parameter writes the boxes in another format than
-/// the model's own, for models SwarmUI doesn't know read boxes.</summary>
+/// character or text, with optional palettes. For Ideogram 4 it writes the model's JSON caption instead: the rest of the
+/// prompt as its high level description and background, and the boxes as its elements, objects or text with optional
+/// palettes. The <see cref="BoxFormat"/> parameter writes the boxes in another format than the model's own, for models
+/// SwarmUI doesn't know read boxes.</summary>
 public class YabbeExtension : Extension
 {
     /// <summary><see cref="BoxFormat"/>'s value for the model's own format.</summary>
@@ -26,6 +28,12 @@ public class YabbeExtension : Extension
 
     /// <summary>First key of each MOSS item SwarmUI writes into the prompt, until <see cref="WrapLayouts"/> gathers them.</summary>
     const string ItemMarker = "{\"__layout_item__\":";
+
+    /// <summary>First key of each Ideogram element SwarmUI writes into the prompt, until <see cref="WrapLayouts"/> gathers them.</summary>
+    const string IdeogramMarker = "{\"__ideogram_item__\":";
+
+    /// <summary>A box marked as a character, which only MOSS Image's layout has.</summary>
+    static readonly Regex CharacterMark = new(@"<bbox\[[^\]]*\]:[^>]*\[character\]", RegexOptions.IgnoreCase);
 
     /// <summary>A box whose description starts with a mark, which only MOSS Image's layout has a place for. Marks come first, so
     /// the first one is enough.</summary>
@@ -58,11 +66,40 @@ public class YabbeExtension : Extension
         return item;
     }});
 
+    /// <summary>Ideogram 4 elements in its JSON caption's key order, y1,x1,y2,x2 on a 0 to 1000 grid, marked for
+    /// <see cref="WrapLayouts"/>. Palettes are its uppercase hex colors, up to 5 an element.</summary>
+    public static T2IBoundingBoxFormat IdeogramCaption = T2IBoundingBoxFormat.Register(new() { ID = "ideogram-4-caption", Format = (box, prompt, width, height, index) =>
+    {
+        Marks marks = Marks.Parse(prompt);
+        bool text = marks.Label == "text";
+        JObject item = new()
+        {
+            ["__ideogram_item__"] = 1,
+            ["type"] = text ? "text" : "obj",
+            ["bbox"] = T2IBoundingBoxFormat.ToYxyx1000(box)
+        };
+        if (text)
+        {
+            item["text"] = marks.Text;
+        }
+        item["desc"] = marks.Caption;
+        if (marks.Palette.Count > 5)
+        {
+            throw new SwarmUserErrorException($"Ideogram takes at most 5 colors a box, not {marks.Palette.Count}, in: {prompt}");
+        }
+        if (marks.Palette.Count > 0)
+        {
+            item["color_palette"] = new JArray(marks.Palette.Select(c => c.ToUpperInvariant()));
+        }
+        return item;
+    }});
+
     /// <summary>What each format is called in the parameter's list.</summary>
     public static Dictionary<string, string> Labels = new()
     {
         ["generic"] = "Generic: x1,y1,x2,y2 as fractions",
-        ["ideogram-4"] = "Ideogram 4",
+        ["ideogram-4"] = "Ideogram 4, SwarmUI's bare elements",
+        ["ideogram-4-caption"] = "Ideogram 4 JSON caption",
         ["flux-3"] = "FLUX 3",
         ["fibo-2"] = "Fibo 2",
         ["ming-image"] = "Ming Image",
@@ -81,7 +118,7 @@ public class YabbeExtension : Extension
     public override void OnPreInit()
     {
         ExtensionName = "Yet Another Bounding Box Extension";
-        Description = "YABBE: draw bounding boxes for MOSS Image and other models that read them straight over the Generate tab's image.";
+        Description = "YABBE: draw bounding boxes for MOSS Image, Ideogram and other models that read them straight over the Generate tab's image.";
         License = "GPL-3.0";
         ScriptFiles.Add("Assets/yabbe.js");
         StyleSheetFiles.Add("Assets/yabbe.css");
@@ -90,6 +127,7 @@ public class YabbeExtension : Extension
     public override void OnInit()
     {
         T2IModelClassSorter.CompatMossImage.BoundingBoxFormat = MossLayout;
+        T2IModelClassSorter.CompatIdeogram4.BoundingBoxFormat = IdeogramCaption;
         Group = new("YABBE", Toggles: false, Open: false, OrderPriority: -2.1, Description: "Yet Another Bounding Box Extension: how the prompt's bounding boxes, its <bbox[...]> tags, are written for the model.");
         BoxFormat = T2IParamTypes.Register<string>(new("YABBE Box Format", "How the prompt's <bbox[...]> boxes are written for the model.\n'Model Default' uses the format SwarmUI has for the model's class, or 'Generic' for a class with none.\nChoose another for a model that reads boxes in a format SwarmUI doesn't know it uses. It needs a model SwarmUI has classed.",
             ModelDefault, IgnoreIf: ModelDefault, Group: Group, OrderPriority: -10,
@@ -144,8 +182,10 @@ public class YabbeExtension : Extension
     }
 
     /// <summary>Sets <see cref="Chosen"/> for this workflow, and refuses what a model can't take: a chosen format on a model
-    /// SwarmUI hasn't classed, whose boxes always get the generic format, and the marks of a format other than MOSS Image's
-    /// layout prompt, which would read them as words.</summary>
+    /// SwarmUI hasn't classed, whose boxes always get the generic format, the marks of a format other than MOSS Image's
+    /// layout prompt and Ideogram's caption, which would read them as words, and characters on Ideogram, which has none.
+    /// Boxes on an Ideogram edit pass: its documented instruction caption has none, but neither Ideogram's pipeline nor
+    /// ComfyUI refuses a box caption with references.</summary>
     static void Choose(WorkflowGenerator g)
     {
         Chosen = null;
@@ -155,11 +195,11 @@ public class YabbeExtension : Extension
             throw new SwarmUserErrorException($"YABBE Box Format '{id}' isn't a box format this SwarmUI knows. Choose another, or 'Model Default'.");
         }
         string prompts = $"{g.UserInput.Get(T2IParamTypes.Prompt, "")}\n{g.UserInput.Get(T2IParamTypes.NegativePrompt, "")}";
-        bool marks = MossMarks.IsMatch(prompts);
-        if (Chosen is null && !marks || !prompts.Contains("<bbox", StringComparison.OrdinalIgnoreCase))
+        if (!prompts.Contains("<bbox", StringComparison.OrdinalIgnoreCase))
         {
             return;
         }
+        bool marks = MossMarks.IsMatch(prompts), character = CharacterMark.IsMatch(prompts);
         foreach (T2IModel model in new[] { g.UserInput.Get(T2IParamTypes.Model), g.UserInput.Get(T2IParamTypes.RefinerModel, null) })
         {
             if (model is null)
@@ -170,15 +210,21 @@ public class YabbeExtension : Extension
             {
                 throw new SwarmUserErrorException($"SwarmUI doesn't know what kind of model {model.Name} is, so a YABBE Box Format can't be applied to it. Set its architecture in the model's metadata, or set the format to 'Model Default'.");
             }
-            if (marks && FormatFor(model) != MossLayout)
+            T2IBoundingBoxFormat format = FormatFor(model);
+            string notThis = Chosen is null ? model.ModelClass?.Name ?? model.Name : $"the '{Labels.GetValueOrDefault(Chosen.ID, Chosen.ID)}' YABBE Box Format";
+            if (marks && format != MossLayout && format != IdeogramCaption)
             {
-                string notThis = Chosen is null ? model.ModelClass?.Name ?? model.Name : $"the '{Labels.GetValueOrDefault(Chosen.ID, Chosen.ID)}' YABBE Box Format";
-                throw new SwarmUserErrorException($"Character boxes, text boxes, box palettes and [object] marks only work with MOSS Image's layout prompt, not {notThis}. Make them plain boxes, or use a MOSS Image model with the format at 'Model Default'.");
+                throw new SwarmUserErrorException($"Character boxes, text boxes, box palettes and [object] marks only work with MOSS Image's layout prompt and Ideogram's JSON caption, not {notThis}. Make them plain boxes, or use a MOSS Image or Ideogram model with the format at 'Model Default'.");
+            }
+            if (character && format == IdeogramCaption)
+            {
+                throw new SwarmUserErrorException("Ideogram's caption has no character boxes, only objects and text. Make the character an object box.");
             }
         }
     }
 
-    /// <summary>Gathers the MOSS items SwarmUI wrote into each encoded prompt into one layout prompt.</summary>
+    /// <summary>Gathers the MOSS items or Ideogram elements SwarmUI wrote into each encoded prompt into one layout prompt or
+    /// caption.</summary>
     static void WrapLayouts(WorkflowGenerator g)
     {
         foreach (JProperty node in g.Workflow.Properties())
@@ -189,36 +235,88 @@ public class YabbeExtension : Extension
             }
             foreach (JProperty input in inputs.Properties())
             {
-                if (input.Value.Type == JTokenType.String && input.Value.Value<string>() is string text && text.Contains(ItemMarker))
+                if (input.Value.Type == JTokenType.String && input.Value.Value<string>() is string text)
                 {
-                    input.Value = Wrap(text);
+                    if (text.Contains(ItemMarker))
+                    {
+                        input.Value = Wrap(text);
+                    }
+                    else if (text.Contains(IdeogramMarker))
+                    {
+                        input.Value = WrapIdeogram(text);
+                    }
                 }
             }
         }
     }
 
-    /// <summary>The layout prompt for text with marked items in it: its other words are the summary caption.</summary>
-    public static string Wrap(string text)
+    /// <summary>The items marked with <paramref name="marker"/> in <paramref name="text"/>, without the mark, and the text
+    /// around them.</summary>
+    static (JArray Items, string Remainder) Items(string text, string marker, string key)
     {
         JArray items = [];
-        StringBuilder caption = new();
+        StringBuilder rest = new();
         int at = 0;
         while (true)
         {
-            int start = text.IndexOf(ItemMarker, at, StringComparison.Ordinal);
+            int start = text.IndexOf(marker, at, StringComparison.Ordinal);
             if (start == -1)
             {
-                caption.Append(text[at..]);
+                rest.Append(text[at..]);
                 break;
             }
-            caption.Append(text[at..start]);
+            rest.Append(text[at..start]);
             int end = ObjectEnd(text, start);
             JObject item = JObject.Parse(text[start..end]);
-            item.Remove("__layout_item__");
+            item.Remove(key);
             items.Add(item);
             at = end;
         }
-        string summary = string.Join("\n", caption.ToString().Split('\n').Select(line => Regex.Replace(line, @"\s+", " ").Trim()).Where(line => line.Length > 0));
+        return (items, rest.ToString());
+    }
+
+    /// <summary>The non-empty lines of <paramref name="text"/>, each with its runs of whitespace made one space.</summary>
+    static List<string> Lines(string text) => [.. text.Split('\n').Select(line => Regex.Replace(line, @"\s+", " ").Trim()).Where(line => line.Length > 0)];
+
+    /// <summary>Ideogram's JSON caption for text with marked elements in it: a line of it that starts <c>background:</c> is
+    /// the background, its other words the high level description. A prompt that is a JSON caption already, its elements
+    /// written as boxes, keeps its own shape: only the marks come out.</summary>
+    public static string WrapIdeogram(string text)
+    {
+        (JArray elements, string rest) = Items(text, IdeogramMarker, "__ideogram_item__");
+        if (rest.TrimStart().StartsWith('{'))
+        {
+            StringBuilder own = new();
+            int at = 0, i = 0;
+            while (text.IndexOf(IdeogramMarker, at, StringComparison.Ordinal) is int start && start != -1)
+            {
+                own.Append(text[at..start]).Append(elements[i++].ToString(Formatting.None));
+                at = ObjectEnd(text, start);
+            }
+            return own.Append(text[at..]).ToString();
+        }
+        List<string> lines = Lines(rest);
+        static bool isBackground(string line) => line.StartsWith("background:", StringComparison.OrdinalIgnoreCase);
+        string background = string.Join(" ", lines.Where(isBackground).Select(line => line["background:".Length..].Trim()));
+        string description = string.Join(" ", lines.Where(line => !isBackground(line)));
+        JObject caption = [];
+        if (description.Length > 0)
+        {
+            caption["high_level_description"] = description;
+        }
+        caption["compositional_deconstruction"] = new JObject()
+        {
+            ["background"] = background,
+            ["elements"] = elements
+        };
+        return caption.ToString(Formatting.None);
+    }
+
+    /// <summary>The layout prompt for text with marked items in it: its other words are the summary caption.</summary>
+    public static string Wrap(string text)
+    {
+        (JArray items, string rest) = Items(text, ItemMarker, "__layout_item__");
+        string summary = string.Join("\n", Lines(rest));
         JObject layout = new()
         {
             ["summary"] = new JObject() { ["caption"] = summary },
@@ -265,7 +363,7 @@ public class YabbeExtension : Extension
                 return i + 1;
             }
         }
-        throw new SwarmReadableErrorException("YABBE: a MOSS Image item was cut off in the prompt.");
+        throw new SwarmReadableErrorException("YABBE: a box's item was cut off in the prompt.");
     }
 
     /// <summary>The index just past the JSON string whose opening quote is at <paramref name="start"/>, or -1.</summary>

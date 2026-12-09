@@ -120,7 +120,7 @@ impl TextEncoder {
 
     /// Bake `loras` into the encoder. Returns true if any weight changed.
     pub fn apply_loras(&mut self, loras: &[crate::lora::Lora], s0: &Stream) -> Result<bool> {
-        crate::lora::apply(crate::lora::Arch::TextEncoder { comfy: "qwen35_9b" }, &self.st, PRE, vec![crate::offload::Store::Set(&mut self.ws)], &mut self.lora, loras, s0)
+        crate::lora::apply(crate::lora::Arch::TextEncoder { comfy: "qwen35_9b", vision: false }, &self.st, PRE, vec![crate::offload::Store::Set(&mut self.ws)], &mut self.lora, loras, s0)
     }
 
     /// ids -> hidden states f32 [len, 4096].

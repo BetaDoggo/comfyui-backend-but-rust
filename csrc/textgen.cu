@@ -309,6 +309,19 @@ __device__ __forceinline__ void tg_attention(const Token& t, const Layer& l, flo
     }
 }
 
+// Units of 512 weights sent to L2 before each grid sync: the next projection's first, which then load while the grid
+// waits and the inputs rotate (measured best of 256 to 4096 on the 8B: 13.3 to 13.0 ms a token).
+constexpr int kTgAhead = 1024;
+
+// The first `units` units of 512 weights of this block's share of tg_gemv's rows (N rows of K), sent to L2 ahead of a grid
+// sync, while no weights stream.
+__device__ __forceinline__ void tg_prefetch(const int8_t* q, int K, int N, int units) {
+    const int lo = (int)((int64_t)N * blockIdx.x / gridDim.x), hi = (int)((int64_t)N * (blockIdx.x + 1) / gridDim.x);
+    const int64_t bytes = min((int64_t)units << 9, (int64_t)(hi - lo) * K);
+    const int8_t* p = q + (int64_t)lo * K;
+    for (int64_t b = (int64_t)threadIdx.x << 7; b < bytes; b += kTgThreads << 7) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + b));
+}
+
 __global__ void __launch_bounds__(kTgThreads) tg_token_kernel(TgToken t) {
     extern __shared__ __align__(16) float sm[];
     __shared__ __align__(16) float qs[kHD], ks[kHD];
@@ -321,21 +334,491 @@ __global__ void __launch_bounds__(kTgThreads) tg_token_kernel(TgToken t) {
         const TgLayer l = t.layers[i];
         tg_rotate<TG_RMS>(t.x, 0, l.ln1, t.eps, t.d, xr, part, red);
         tg_gemv(l.wqkv, l.sqkv, xr, part, t.qkv, qkv_w, t.d, false);
+        tg_prefetch(l.wo, kHQ * kHD, t.d, kTgAhead);
         grid.sync();
         tg_attention<Tg3>(t, l, xr, part, qs, ks, red);
         grid.sync();
         tg_rotate<TG_PLAIN>(t.attn, 0, nullptr, 0.f, kHQ * kHD, xr, part, red);
         tg_gemv(l.wo, l.so, xr, part, t.x, t.d, kHQ * kHD, true);
+        tg_prefetch(l.wgu, t.d, 2 * t.ff, kTgAhead);
         grid.sync();
         tg_rotate<TG_RMS>(t.x, 0, l.ln2, t.eps, t.d, xr, part, red);
         tg_gemv(l.wgu, l.sgu, xr, part, t.gu, 2 * t.ff, t.d, false);
+        tg_prefetch(l.wd, t.ff, t.d, kTgAhead);
         grid.sync();
         tg_rotate<TG_SWIGLU>(t.gu, t.ff, nullptr, 0.f, t.ff, xr, part, red);
         tg_gemv(l.wd, l.sd, xr, part, t.x, t.d, t.ff, true);
+        if (i + 1 < t.nlayers) tg_prefetch(t.layers[i + 1].wqkv, t.d, qkv_w, kTgAhead);
+        else tg_prefetch(t.head, t.d, t.vocab, kTgAhead);
         grid.sync();
     }
     tg_rotate<TG_RMS>(t.x, 0, t.norm, t.eps, t.d, xr, part, red);
     tg_gemv(t.head, t.shead, xr, part, t.logits, t.vocab, t.d, false);
+}
+
+// ---------------------------------------------------------------------------------------------
+// R tokens at once, at positions pos .. pos + R - 1, through one read of the weights: a reply's new token and up to three
+// drafted after it, for speculative decoding. Every row is worked as tg_token_kernel works its one, in the same order, so
+// each row's scores are the ones the one-row kernel would give it. The rows, rotated, are kept side by side in shared
+// memory (k-major, R values each); a projection over more than kRowsChunk inputs (the MLP's down projection) is worked in
+// chunks, its sums carried in kRowsAcc from one chunk to the next in the one-row kernel's order.
+// ---------------------------------------------------------------------------------------------
+constexpr int kRowsPart = 8192, kRowsChunk = 4096, kRowsAcc = 352;
+
+// The RMS factor of each row, as tg_rotate reaches it: the same values summed by the same threads in the same order.
+template <int R>
+__device__ __forceinline__ void tgr_rstd(const float* x, int64_t ld, int K, float eps, float (&rstd)[R], float* red) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int ngroups = K / 256;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float ss = 0.f;
+#pragma unroll
+        for (int gi = 0; gi < 2; ++gi) {
+            const int g = warp + gi * kTgWarps;
+            if (g >= ngroups) break;
+            const int c = (g << 8) + lane * 8;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const float4 a = *reinterpret_cast<const float4*>(x + (int64_t)r * ld + c + 4 * h);
+                ss += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+            }
+        }
+        rstd[r] = rsqrtf(block_sum(ss, red) / (float)K + eps);
+    }
+}
+
+// Inputs k0 .. k0 + kc of each row, normalized or gated as tg_rotate does, rotated into xr (chunk-relative tg_at, R values
+// each). `slots` warps work, each with kRotPadded floats of `scratch`.
+template <int PRO, int R>
+__device__ __forceinline__ void tgr_rotate(const float* x, int64_t ld, int up, const float* w, const float (&rstd)[R], int k0, int kc, float* xr,
+                                           float* scratch, int slots) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    auto at = [](int i) { return i + (i >> 3); };
+    if (warp < slots) {
+        float* b = scratch + warp * kRotPadded;
+        for (int p = warp; p < (kc >> 8) * R; p += slots) {
+            const int r = p % R, c = k0 + ((p / R) << 8) + lane * 8;
+            const float* row = x + (int64_t)r * ld;
+            float v[8];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const float4 a = *reinterpret_cast<const float4*>(row + c + 4 * h);
+                float* o = v + 4 * h;
+                if (PRO == TG_SWIGLU) {
+                    const float4 u = *reinterpret_cast<const float4*>(row + up + c + 4 * h);
+                    o[0] = tg_silu(a.x) * u.x; o[1] = tg_silu(a.y) * u.y; o[2] = tg_silu(a.z) * u.z; o[3] = tg_silu(a.w) * u.w;
+                } else {
+                    o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = a.w;
+                }
+            }
+            if (PRO == TG_RMS) {
+                float rs = rstd[0];
+#pragma unroll
+                for (int i = 1; i < R; ++i) rs = r == i ? rstd[i] : rs;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) v[j] = v[j] * rs * w[c + j];
+            }
+#pragma unroll
+            for (int bb = 0; bb < 2; ++bb) {
+                const float* y = v + 4 * bb;
+#pragma unroll
+                for (int d = 0; d < 4; ++d) b[lane * 9 + 4 * bb + d] = 0.5f * h4_row(d, y[0], y[1], y[2], y[3]);
+            }
+            __syncwarp();
+#pragma unroll
+            for (int stage = 1; stage < 4; ++stage) {
+                const int s = 1 << (2 * stage);
+#pragma unroll
+                for (int bb = 0; bb < 2; ++bb) {
+                    const int rr = lane * 2 + bb;
+                    const int i0 = (rr / s) * (s << 2) + (rr % s);
+                    const int a0 = at(i0), a1 = at(i0 + s), a2 = at(i0 + 2 * s), a3 = at(i0 + 3 * s);
+                    const float x0 = b[a0], x1 = b[a1], x2 = b[a2], x3 = b[a3];
+                    b[a0] = 0.5f * h4_row(0, x0, x1, x2, x3);
+                    b[a1] = 0.5f * h4_row(1, x0, x1, x2, x3);
+                    b[a2] = 0.5f * h4_row(2, x0, x1, x2, x3);
+                    b[a3] = 0.5f * h4_row(3, x0, x1, x2, x3);
+                }
+                __syncwarp();
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) xr[(int64_t)tg_at(c - k0 + j) * R + r] = b[lane * 9 + j];
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+}
+
+// tg_dot16 for R rows: xb holds element 0 of the lane's 16, R values side by side, the others 32 elements apart.
+template <int R>
+__device__ __forceinline__ void tgr_dot16(uint4 u, const float* xb, float (&acc)[R]) {
+    const unsigned c[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const float wv = (float)(int8_t)(c[i >> 2] >> (8 * (i & 3)));
+        const float* p = xb + (i << 5) * R;
+        float xv[R];
+        if (R == 4) {
+            const float4 f = *reinterpret_cast<const float4*>(p);
+            xv[0] = f.x; xv[1 % R] = f.y; xv[2 % R] = f.z; xv[3 % R] = f.w;
+        } else if (R == 2) {
+            const float2 f = *reinterpret_cast<const float2*>(p);
+            xv[0] = f.x; xv[1 % R] = f.y;
+        } else {
+#pragma unroll
+            for (int r = 0; r < R; ++r) xv[r] = p[r];
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) acc[r] += wv * xv[r];
+    }
+}
+
+// Warp sums of N values (a power of two up to 32) at once, by halves: at each step a lane keeps half of what it holds and
+// sends the other half to its partner, so 8 values take 9 shuffles, not 40. Each sum is reached by the same pairs in the same
+// order as warp_sum's, and ends in the lanes l with (l / (32 / N)) % N == i for value i; returns that value's sum to them.
+template <int N>
+__device__ __forceinline__ float warp_sum_n(float (&v)[N]) {
+    const int lane = threadIdx.x & 31;
+#pragma unroll
+    for (int o = 16, m = N; m > 1; o >>= 1, m >>= 1) {
+        const bool up = lane & o;
+#pragma unroll
+        for (int j = 0; j < m / 2; ++j) {
+            const float keep = up ? v[j + m / 2] : v[j], send = up ? v[j] : v[j + m / 2];
+            v[j] = keep + __shfl_xor_sync(0xffffffff, send, o);
+        }
+    }
+    float s = v[0];
+#pragma unroll
+    for (int o = 16 / N; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
+    return s;
+}
+
+// block_max (MAX) or block_sum of R values at once, each reached as that function reaches it, warp r finishing row r;
+// red holds R * 33 floats.
+template <int R, bool MAX>
+__device__ __forceinline__ void tgr_block_reduce(float (&v)[R], float* red) {
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = kTgThreads >> 5;
+#pragma unroll
+    for (int r = 0; r < R; ++r) v[r] = MAX ? warp_max(v[r]) : warp_sum(v[r]);
+    __syncthreads();
+    if (lane == 0)
+#pragma unroll
+        for (int r = 0; r < R; ++r) red[r * 32 + wid] = v[r];
+    __syncthreads();
+    if (wid < R) {
+        float t = lane < nw ? red[wid * 32 + lane] : (MAX ? -INFINITY : 0.f);
+        t = MAX ? warp_max(t) : warp_sum(t);
+        if (lane == 0) red[R * 32 + wid] = t;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int r = 0; r < R; ++r) v[r] = red[R * 32 + r];
+}
+
+// Units a warp works at once where they share their columns, while the next ones load.
+constexpr int kRowsDepth = 2;
+// Units of 512 weights sent to L2 ahead of a rotation.
+constexpr int kRowsPrefetch = 128;
+
+// The first `units` units of 512 weights this block's share of a projection (N outputs over K inputs) reads, sent to L2
+// ahead of a grid sync, while no weights stream.
+__device__ __forceinline__ void tgr_prefetch(const int8_t* q, int K, int N, int units) {
+    const int lo = (int)((int64_t)N * blockIdx.x / gridDim.x), hi = (int)((int64_t)N * (blockIdx.x + 1) / gridDim.x);
+    const int C = min(K, kRowsChunk) >> 9;
+    units = min(units, (hi - lo) * C);
+    for (int v = threadIdx.x >> 2; v < units; v += kTgThreads >> 2)
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(q + (int64_t)(lo + v / C) * K + ((v % C) << 9) + (threadIdx.x & 3) * 128));
+}
+
+// tg_gemv for R rows of inputs at x (row stride ld): out[r][n] (+)= s[n] * sum_k q[n, k] xr_r[k], rotating the inputs first
+// (in chunks where K is longer than kRowsChunk). Outputs have row stride ldo.
+template <int PRO, int R>
+__device__ __forceinline__ void tgr_gemv(const int8_t* __restrict__ q, const float* __restrict__ s, const float* x, int64_t ld, int up, const float* w,
+                                         const float (&rstd)[R], int K, float* xr, float* part, float* acc, float* out, int64_t ldo, int N, bool add) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int lo = (int)((int64_t)N * blockIdx.x / gridDim.x), hi = (int)((int64_t)N * (blockIdx.x + 1) / gridDim.x);
+    const bool chunked = K > kRowsChunk;
+    const int nch = (K + kRowsChunk - 1) / kRowsChunk;
+    const int cmax = min(K, kRowsChunk) >> 9;
+    int pass = kRowsPart / (cmax * R);
+    if (chunked) pass = min(pass, kRowsAcc / R);
+    const int slots = min(kTgWarps, kRowsPart / kRotPadded);
+    if (!chunked) {
+        const int units = min(hi - lo, pass) * cmax;
+        for (int v = threadIdx.x >> 2; v < min(units, kRowsPrefetch); v += kTgThreads >> 2)
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(q + (int64_t)(lo + v / cmax) * K + ((v % cmax) << 9) + (threadIdx.x & 3) * 128));
+        tgr_rotate<PRO, R>(x, ld, up, w, rstd, 0, K, xr, part, slots);
+    }
+    for (int r0 = lo; r0 < hi; r0 += pass) {
+        const int rows = min(pass, hi - r0);
+        if (chunked)
+            for (int i = threadIdx.x; i < rows * R; i += kTgThreads) acc[i] = 0.f;
+        for (int ch = 0; ch < nch; ++ch) {
+            const int k0 = ch * kRowsChunk, kc = min(kRowsChunk, K - k0), C = kc >> 9, units = rows * C;
+            const int8_t* wq = q + (int64_t)r0 * K + k0;
+            if (chunked) {
+                // the chunk's first weights on their way to L2 while its inputs rotate
+                for (int v = threadIdx.x >> 2; v < min(units, kRowsPrefetch); v += kTgThreads >> 2)
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(wq + (int64_t)(v / C) * K + ((v % C) << 9) + (threadIdx.x & 3) * 128));
+                __syncthreads();
+                tgr_rotate<PRO, R>(x, ld, up, w, rstd, k0, kc, xr, part, slots);
+            }
+            // a warp's units then lie kTgWarps apart, in the same columns when those come back every kTgWarps: one read of
+            // the inputs serves them all
+            const bool same = kTgWarps % C == 0;
+            auto load = [&](int v) {
+                return v < units ? __ldg(reinterpret_cast<const uint4*>(wq + (int64_t)(v / C) * K + ((v % C) << 9) + lane * 16)) : make_uint4(0, 0, 0, 0);
+            };
+            if (same) {
+                // the warp's units, kRowsDepth at a time, the next ones loading while these are worked; unit warp + n kTgWarps
+                // is n steps of `step` bytes on from the warp's first
+                const int8_t* w0 = wq + (int64_t)(warp / C) * K + ((warp % C) << 9) + lane * 16;
+                const int64_t step = (int64_t)(kTgWarps / C) * K;
+                const int mine = units > warp ? (units - warp + kTgWarps - 1) / kTgWarps : 0;
+                auto ld = [&](int n) {
+                    return n < mine ? __ldg(reinterpret_cast<const uint4*>(w0 + n * step)) : make_uint4(0, 0, 0, 0);
+                };
+                uint4 a[kRowsDepth], next[kRowsDepth];
+#pragma unroll
+                for (int i = 0; i < kRowsDepth; ++i) a[i] = ld(i);
+                const float* xb = xr + (int64_t)(((warp % C) << 9) + lane) * R;
+                for (int n0 = 0, u = warp; n0 < mine; n0 += kRowsDepth, u += kRowsDepth * kTgWarps) {
+#pragma unroll
+                    for (int i = 0; i < kRowsDepth; ++i) next[i] = ld(n0 + kRowsDepth + i);
+                    // the bytes, offset by 128, into the low byte of 2^23: exact floats with a permute and a subtract
+                    unsigned b[kRowsDepth][4];
+#pragma unroll
+                    for (int i = 0; i < kRowsDepth; ++i) {
+                        b[i][0] = a[i].x ^ 0x80808080u; b[i][1] = a[i].y ^ 0x80808080u;
+                        b[i][2] = a[i].z ^ 0x80808080u; b[i][3] = a[i].w ^ 0x80808080u;
+                    }
+                    float d[4 * kRowsDepth] = {};
+#pragma unroll
+                    for (int k = 0; k < 16; ++k) {
+                        const float* p = xb + (k << 5) * R;
+                        float xv[R];
+                        if (R == 4) {
+                            const float4 f = *reinterpret_cast<const float4*>(p);
+                            xv[0] = f.x; xv[1 % R] = f.y; xv[2 % R] = f.z; xv[3 % R] = f.w;
+                        } else if (R == 2) {
+                            const float2 f = *reinterpret_cast<const float2*>(p);
+                            xv[0] = f.x; xv[1 % R] = f.y;
+                        } else {
+#pragma unroll
+                            for (int r = 0; r < R; ++r) xv[r] = p[r];
+                        }
+#pragma unroll
+                        for (int i = 0; i < kRowsDepth; ++i) {
+                            const float wv = __int_as_float(__byte_perm(b[i][k >> 2], 0x4B000000u, 0x7650 | (k & 3))) - 8388736.f;
+#pragma unroll
+                            for (int r = 0; r < R; ++r) d[i * 4 + r] += wv * xv[r];
+                        }
+                    }
+                    constexpr int spread = 32 / (4 * kRowsDepth);
+                    const float sum = warp_sum_n<4 * kRowsDepth>(d);
+                    const int at = lane / spread, i = at >> 2, r = at & 3, v = u + i * kTgWarps;
+                    if (lane % spread == 0 && r < R && v < units) part[v * R + r] = sum;
+#pragma unroll
+                    for (int i = 0; i < kRowsDepth; ++i) a[i] = next[i];
+                }
+            } else {
+                for (int u = warp; u < units; u += kDepth * kTgWarps) {
+                    uint4 a[kDepth];
+#pragma unroll
+                    for (int i = 0; i < kDepth; ++i) a[i] = load(u + i * kTgWarps);
+#pragma unroll
+                    for (int i = 0; i < kDepth; ++i) {
+                        const int v = u + i * kTgWarps;
+                        if (v >= units) break;
+                        float d[R];
+                        tgr_dot16<R>(a[i], xr + (int64_t)(((v % C) << 9) + lane) * R, d);
+#pragma unroll
+                        for (int r = 0; r < R; ++r) {
+                            const float sum = warp_sum(d[r]);
+                            if (lane == 0) part[v * R + r] = sum;
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (chunked) {
+                for (int i = threadIdx.x; i < rows * R; i += kTgThreads) {
+                    const int row = i / R, r = i % R;
+                    float t = acc[i];
+                    for (int c = 0; c < C; ++c) t += part[(row * C + c) * R + r];
+                    acc[i] = t;
+                }
+            }
+        }
+        for (int i = threadIdx.x; i < rows * R; i += kTgThreads) {
+            const int row = i / R, r = i % R;
+            float t;
+            if (chunked) {
+                t = acc[i];
+            } else {
+                t = 0.f;
+                for (int c = 0; c < cmax; ++c) t += part[(row * cmax + c) * R + r];
+            }
+            t *= s[r0 + row];
+            float* o = out + (int64_t)r * ldo + r0 + row;
+            *o = add ? *o + t : t;
+        }
+        __syncthreads();
+    }
+}
+
+template <int R>
+__global__ void __launch_bounds__(kTgThreads) tg_rows_kernel(TgToken t) {
+    extern __shared__ __align__(16) float sm[];
+    __shared__ __align__(16) float qs[kHD];
+    __shared__ float red[33];
+    float* part = sm;
+    float* xr = part + kRowsPart;
+    float* acc = xr + kRowsChunk * R;
+    cg::grid_group grid = cg::this_grid();
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, e = threadIdx.x;
+    const int qkv_w = (kHQ + 2 * kHK) * kHD, KV = kHK * kHD, A = kHQ * kHD;
+    const float scale = 1.f / sqrtf((float)kHD);
+    float rstd[R];
+    for (int i = 0; i < t.nlayers; ++i) {
+        const TgLayer l = t.layers[i];
+        tgr_rstd<R>(t.x, t.d, t.d, t.eps, rstd, red);
+        tgr_gemv<TG_RMS, R>(l.wqkv, l.sqkv, t.x, t.d, 0, l.ln1, rstd, t.d, xr, part, acc, t.qkv, qkv_w, qkv_w, false);
+        tgr_prefetch(l.wo, A, t.d, kTgAhead);
+        grid.sync();
+        // every row's key and value into the cache, which the rows after it read
+        for (int it = blockIdx.x; it < kHK * R; it += gridDim.x) {
+            const int kh = it % kHK, r = it / kHK;
+            const float* know = t.qkv + (int64_t)r * qkv_w + kHQ * kHD + kh * kHD;
+            const int64_t at = (int64_t)(t.pos + r) * KV + kh * kHD;
+            if (warp == 0) tg_norm_rope(know, l.kn, t.eps, t.rope + r * kHD, l.keys + at);
+            if (e >= 32 && e < 32 + kHD) l.values[at + e - 32] = know[KV + e - 32];
+        }
+        grid.sync();
+        // a head's rows together, while their scores fit beside each other: each key and value is read once for all of
+        // them, and each row's sums run as below
+        if (t.pos + R <= kRowsChunk) {
+            for (int h = blockIdx.x; h < kHQ; h += gridDim.x) {
+                const int kh = h / (kHQ / kHK), nmax = t.pos + R;
+                float* q = part;
+                if (warp < R) tg_norm_rope(t.qkv + (int64_t)warp * qkv_w + h * kHD, l.qn, t.eps, t.rope + warp * kHD, q + warp * kHD);
+                __syncthreads();
+                for (int j = warp; j < nmax; j += kTgWarps) {
+                    const float* key = l.keys + (int64_t)j * KV + kh * kHD;
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        // a guard, not a break: with a break out of this unrolled loop, rows came out wrong
+                        const float sc = tg_dot_row<Tg3>(q + r * kHD, key) * scale;
+                        if (lane == 0 && j <= t.pos + r) xr[r * kRowsChunk + j] = sc;
+                    }
+                }
+                __syncthreads();
+                // the rows' softmaxes, their block reductions together (in acc, after the sums)
+                float mx[R], sum[R];
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float* p = xr + r * kRowsChunk;
+                    mx[r] = -INFINITY;
+                    for (int j = e; j < t.pos + r + 1; j += kTgThreads) mx[r] = fmaxf(mx[r], p[j]);
+                }
+                tgr_block_reduce<R, true>(mx, acc + 8);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    float* p = xr + r * kRowsChunk;
+                    sum[r] = 0.f;
+                    for (int j = e; j < t.pos + r + 1; j += kTgThreads) {
+                        const float x = expf(p[j] - mx[r]);
+                        p[j] = x;
+                        sum[r] += x;
+                    }
+                }
+                tgr_block_reduce<R, false>(sum, acc + 8);
+                if (e == 0)
+#pragma unroll
+                    for (int r = 0; r < R; ++r) acc[r] = sum[r];
+                float a[R][4] = {};
+                for (int j = warp; j < nmax; j += kTgWarps) {
+                    const float4 v = *reinterpret_cast<const float4*>(l.values + (int64_t)j * KV + kh * kHD + lane * 4);
+#pragma unroll
+                    for (int r = 0; r < R; ++r) {
+                        if (j > t.pos + r) continue;
+                        const float wj = xr[r * kRowsChunk + j];
+                        a[r][0] += wj * v.x; a[r][1] += wj * v.y; a[r][2] += wj * v.z; a[r][3] += wj * v.w;
+                    }
+                }
+                // two rows' partial sums at a time fill `part`
+#pragma unroll
+                for (int r0 = 0; r0 < R; r0 += 2) {
+#pragma unroll
+                    for (int r = r0; r < R && r < r0 + 2; ++r)
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) part[(r - r0) * kTgWarps * kHD + warp * kHD + lane * 4 + k] = a[r][k];
+                    __syncthreads();
+                    const int r = r0 + e / kHD, c = e % kHD;
+                    if (e < 2 * kHD && r < R) {
+                        float o = 0.f;
+                        for (int w = 0; w < kTgWarps; ++w) o += part[(e / kHD) * kTgWarps * kHD + w * kHD + c];
+                        t.attn[(int64_t)r * A + h * kHD + c] = o / acc[r];
+                    }
+                    __syncthreads();
+                }
+            }
+        } else
+        for (int it = blockIdx.x; it < kHQ * R; it += gridDim.x) {
+            const int h = it % kHQ, r = it / kHQ, kh = h / (kHQ / kHK), n = t.pos + r + 1;
+            float* p = xr;
+            if (warp == 0) tg_norm_rope(t.qkv + (int64_t)r * qkv_w + h * kHD, l.qn, t.eps, t.rope + r * kHD, qs);
+            __syncthreads();
+            for (int j = warp; j < n; j += kTgWarps) {
+                const float sc = tg_dot_row<Tg3>(qs, l.keys + (int64_t)j * KV + kh * kHD) * scale;
+                if (lane == 0) p[j] = sc;
+            }
+            __syncthreads();
+            float mx = -INFINITY;
+            for (int j = e; j < n; j += kTgThreads) mx = fmaxf(mx, p[j]);
+            mx = block_max(mx, red);
+            float sum = 0.f;
+            for (int j = e; j < n; j += kTgThreads) {
+                const float x = expf(p[j] - mx);
+                p[j] = x;
+                sum += x;
+            }
+            sum = block_sum(sum, red);
+            float a[4] = {};
+            for (int j = warp; j < n; j += kTgWarps) {
+                const float4 v = *reinterpret_cast<const float4*>(l.values + (int64_t)j * KV + kh * kHD + lane * 4);
+                const float wj = p[j];
+                a[0] += wj * v.x; a[1] += wj * v.y; a[2] += wj * v.z; a[3] += wj * v.w;
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) part[warp * kHD + lane * 4 + k] = a[k];
+            __syncthreads();
+            if (e < kHD) {
+                float o = 0.f;
+                for (int w = 0; w < kTgWarps; ++w) o += part[w * kHD + e];
+                t.attn[(int64_t)r * A + h * kHD + e] = o / sum;
+            }
+            __syncthreads();
+        }
+        grid.sync();
+        tgr_gemv<TG_PLAIN, R>(l.wo, l.so, t.attn, A, 0, nullptr, rstd, A, xr, part, acc, t.x, t.d, t.d, true);
+        tgr_prefetch(l.wgu, t.d, 2 * t.ff, kTgAhead);
+        grid.sync();
+        tgr_rstd<R>(t.x, t.d, t.d, t.eps, rstd, red);
+        tgr_gemv<TG_RMS, R>(l.wgu, l.sgu, t.x, t.d, 0, l.ln2, rstd, t.d, xr, part, acc, t.gu, 2 * t.ff, 2 * t.ff, false);
+        tgr_prefetch(l.wd, t.ff, t.d, kTgAhead);
+        grid.sync();
+        tgr_gemv<TG_SWIGLU, R>(l.wd, l.sd, t.gu, 2 * t.ff, t.ff, nullptr, rstd, t.ff, xr, part, acc, t.x, t.d, t.d, true);
+        if (i + 1 < t.nlayers) tgr_prefetch(t.layers[i + 1].wqkv, t.d, qkv_w, kTgAhead);
+        else tgr_prefetch(t.head, t.d, t.vocab, kTgAhead);
+        grid.sync();
+    }
+    tgr_rstd<R>(t.x, t.d, t.d, t.eps, rstd, red);
+    tgr_gemv<TG_RMS, R>(t.head, t.shead, t.x, t.d, 0, t.norm, rstd, t.d, xr, part, acc, t.logits, t.vocab, t.vocab, false);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -525,6 +1008,22 @@ int tg_launch(void (*kernel)(T), T t, cudaStream_t stream) {
     return 0;
 }
 
+// R rows at once: one block for each SM, with the rows' shared memory.
+template <int R>
+int tg_rows_launch(TgToken t, cudaStream_t stream) {
+    if (t.d % 512 || t.ff % 512 || t.d > kRowsChunk || t.ff > 16384 || t.pos + R > 8192) return -1;
+    int dev = 0, sms = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const size_t smem = (kRowsPart + kRowsChunk * R + kRowsAcc) * sizeof(float);
+    cudaFuncSetAttribute((const void*)tg_rows_kernel<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    void* args[] = {&t};
+    const cudaError_t e = cudaLaunchCooperativeKernel((const void*)tg_rows_kernel<R>, dim3(sms), dim3(kTgThreads), args, smem, stream);
+    if (e != cudaSuccess) return (int)e;
+    KCHECK();
+    return 0;
+}
+
 }  // namespace
 
 GPU_API int gpu_tg_gemv_i8(const int8_t* q, const float* s, const float* x, float* out, int N, int K, int accumulate, void* stream) {
@@ -547,4 +1046,16 @@ GPU_API int gpu_tg_token(const void* token, void* stream) {
 
 GPU_API int gpu_tg35_token(const void* token, void* stream) {
     return tg_launch(tg35_token_kernel, *(const Tg35Token*)token, (cudaStream_t)stream);
+}
+
+// `rows` tokens (1 to 4) at once: x, qkv, attn, gu and logits hold that many rows each, at positions pos onward.
+GPU_API int gpu_tg_rows(const void* token, int rows, void* stream) {
+    const TgToken& t = *(const TgToken*)token;
+    switch (rows) {
+        case 1: return tg_launch(tg_token_kernel, t, (cudaStream_t)stream);
+        case 2: return tg_rows_launch<2>(t, (cudaStream_t)stream);
+        case 3: return tg_rows_launch<3>(t, (cudaStream_t)stream);
+        case 4: return tg_rows_launch<4>(t, (cudaStream_t)stream);
+        default: return -1;
+    }
 }

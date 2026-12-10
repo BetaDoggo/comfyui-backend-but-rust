@@ -127,6 +127,8 @@ extern "C" {
     pub fn gpu_tg_can_token(d: i32, ff: i32) -> i32;
     /// A whole token's forward pass in one launch; `token` is a `textgen::Token`, read before this returns.
     pub fn gpu_tg_token(token: P, s: PM) -> i32;
+    /// `rows` tokens (1 to 4) through `gpu_tg_token`'s pass at once, each row's scores as that kernel gives them.
+    pub fn gpu_tg_rows(token: P, rows: i32, s: PM) -> i32;
     /// The same for Qwen3.5's layers; `token` is a `qwen35gen::Token`.
     pub fn gpu_tg35_token(token: P, s: PM) -> i32;
     /// Attention of a few query rows over cached keys, `offset` as `gpu_attn_small`'s `causal`. Heads 128 wide

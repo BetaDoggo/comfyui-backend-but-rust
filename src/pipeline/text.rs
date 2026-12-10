@@ -25,6 +25,10 @@ pub struct TextRequest {
     pub loras: Vec<lora::Lora>,
     /// Pictures in front of the last user turn's text, as ComfyUI's Qwen3-VL template puts them. Qwen3-VL only.
     pub images: Vec<PromptImage>,
+    /// Qwen3-VL: tokens drafted from the conversation after each one and checked in the same pass, 0 to 3
+    /// ([`crate::textgen::DRAFTS`]). Only the speed changes: replies are drawn as without, from other random numbers.
+    /// Qwen3.5 drafts none.
+    pub drafts: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -152,7 +156,7 @@ impl Generator {
         self.make_room(weights(&self.te.as_ref().unwrap().enc.ws) + need)?;
         let enc = &mut self.te.as_mut().unwrap().enc;
         let before = take_room(&self.env, &mut enc.ws, &enc.st, need)?;
-        let out = enc.generate(&ids, &images, r.max_tokens, &r.sampling, &self.env.st, dump, &mut |id| pieces.token(id));
+        let out = enc.generate(&ids, &images, r.max_tokens, r.drafts, &r.sampling, &self.env.st, dump, &mut |id| pieces.token(id));
         give_back(&self.env, &mut enc.ws, &enc.st, before)?;
         Ok(pieces.reply(rows, out?))
     }

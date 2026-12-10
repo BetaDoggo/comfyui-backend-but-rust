@@ -284,6 +284,9 @@ struct Args {
     /// --generate-text: the most tokens written, thinking included [default: 512, or 6144 with --thinking]
     #[arg(long)]
     max_tokens: Option<usize>,
+    /// --generate-text on Qwen3-VL: tokens drafted after each one, 0 to 3; 0 writes one token a pass
+    #[arg(long, default_value_t = diffusion::textgen::DRAFTS)]
+    drafts: usize,
     /// --generate-text with Qwen3.5: think before replying. The thinking isn't printed
     #[arg(long)]
     thinking: bool,
@@ -1534,7 +1537,6 @@ fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::textgen::{Role, Sampling, EXPAND};
     // what writing text has no use for is refused rather than dropped
     let unused = [
-        (!args.lora.is_empty(), "--lora"),
         (!args.image.is_empty() || !args.ref_image.is_empty(), "--image / --ref-image"),
         (args.init_image.is_some() || args.style_image.is_some() || args.snapref.is_some(), "--init-image / --style-image / --snapref"),
         (args.dit.is_some() || args.vae.is_some(), "--dit / --vae"),
@@ -1555,7 +1557,12 @@ fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         presence_penalty: args.presence_penalty.unwrap_or(d.presence_penalty),
         seed: args.seed,
     };
+    if args.drafts > diffusion::textgen::DRAFTS {
+        bail!("--drafts is 0 to {}", diffusion::textgen::DRAFTS);
+    }
     let system = args.system.as_deref().unwrap_or(EXPAND);
+    // a LoRA's clip strength, on the encoder that writes
+    let loras = parse_loras(args)?.1;
     let mut gen = pipeline::Generator::new(&load)?;
     for prompt in args.prompts()? {
         for i in 0..args.count {
@@ -1570,8 +1577,9 @@ fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
                 max_tokens: args.max_tokens.unwrap_or(if args.thinking { 6144 } else { 512 }),
                 thinking: args.thinking,
                 sampling: Sampling { seed: args.seed.wrapping_add(i as u64), ..sampling },
-                loras: Vec::new(),
+                loras: loras.clone(),
                 images: Vec::new(),
+                drafts: args.drafts,
             };
             let mut dump = pipeline::Dump::new();
             let r = gen.generate_text(&req, args.dump.as_ref().map(|_| &mut dump), |_, _| true)?;

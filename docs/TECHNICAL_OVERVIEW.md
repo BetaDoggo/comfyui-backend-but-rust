@@ -475,7 +475,17 @@ drawn.
 A layer is about a dozen such steps, most of them too short to fill the GPU, and as separate kernels they cost more in
 launches and drains than in work. So with the weights all in VRAM a token is one cooperative kernel, a block on every SM,
 whose phases meet at grid barriers; each block rotates its own copy of the row in shared memory. Without them all in VRAM,
-the layers run one by one through the separate kernels, which give the same text.
+the layers run one by one through the separate kernels, which give the same text. Before each barrier, every block sends
+the first 512 KB of its share of the next projection's weights to L2, so they arrive while the grid waits and the inputs
+rotate.
+
+Qwen3-VL replies also draft: after each token, the reply and prompt are searched for the last three tokens (then two, then
+one), and up to three tokens that followed them there go through the model with it, in `tg_rows_kernel`, which reads the
+weights once for up to four rows. Each row is worked in the one-row kernel's order, so its scores are the same bits, and
+the host checks the drafts in turn by rejection sampling: a draft is kept with its probability, and the first one that
+isn't is replaced by a token drawn from what remains. The reply then follows the same distribution as without drafts, from
+other random numbers, and greedy replies are the same text. In attention, a block takes one head's rows together and
+reads each key and value once for all of them, while their scores fit in shared memory (up to 4096 positions).
 
 Qwen3.5 ([`src/qwen35gen.rs`](../src/qwen35gen.rs)) does the same through [`src/qwen35.rs`](../src/qwen35.rs)'s layers, with a
 token kernel of its own. Three layers of four are linear attention, which keep a state per head and the convolution's last
@@ -502,7 +512,7 @@ csrc/gemm_fp4.cu    NVFP4 w4a4 GEMM on sm_120a's FP4 tensor cores, Anima's --fp4
 csrc/h3.cu          MiniMax H3 kernels
 csrc/qwen21.cu      Qwen Image 2.1: VAE shortcuts, prefix attention for text and reference tokens
 csrc/ming.cu        Ming-Image: the text encoder's grouped router and int8 experts, the DiT's patches and sandwich norms
-csrc/textgen.cu     text generation: one token through int8 ConvRot weights
+csrc/textgen.cu     text generation: one token (or up to four, drafted) through int8 ConvRot weights
 csrc/sensenova.cu   SenseNova U1.6: q/k norm and rope, patch embedding (GELU, 2D rope, space to depth), pixel shuffle, the denoised pixels
 csrc/seedvr.cu      SeedVR2: patch embedding input, window attention reordering, VAE pixel shuffle and temporal taps
 csrc/relayvsr.cu    RelayVSR: tensor-core sliding-window attention over several planes, int8 key cache, LQ projection, Flash output

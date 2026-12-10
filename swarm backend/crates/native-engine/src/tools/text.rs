@@ -51,6 +51,7 @@ impl NativeEngine {
             sampling,
             loras,
             images: req.images.iter().flat_map(rgb_frames).collect(),
+            drafts: diffusion::textgen::DRAFTS,
         };
         let out = self.gen().generate_text(&r, None, |_, tokens| {
             progress.progress(tokens as u32, req.max_tokens);

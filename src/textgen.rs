@@ -70,6 +70,14 @@ impl Sampling {
     /// The next token from its scores, in which the tokens already `seen`, each listed once, are penalized first. `draw` is
     /// from 0 to 1.
     fn pick(&self, logits: &mut [f32], seen: &[u32], draw: f32) -> u32 {
+        match self.choices(logits, seen) {
+            Choices::Greedy(id) => id,
+            Choices::Weighted(top, p) => draw_from(&top, &p, draw),
+        }
+    }
+
+    /// What [`Self::pick`] draws from.
+    fn choices(&self, logits: &mut [f32], seen: &[u32]) -> Choices {
         if self.repetition_penalty != 1.0 || self.presence_penalty != 0.0 {
             for &id in seen {
                 let v = &mut logits[id as usize];
@@ -78,14 +86,20 @@ impl Sampling {
         }
         let max = greatest(logits);
         if self.temperature == 0.0 {
-            return logits.iter().position(|v| *v == max).unwrap_or(0) as u32;
+            return Choices::Greedy(logits.iter().position(|v| *v == max).unwrap_or(0) as u32);
         }
         let t = self.temperature;
         // a score below what min_p allows is dropped here, with room for rounding, as nearly every one is: min_p is applied
         // to what is left
         let floor = if self.min_p > 0.0 { max + t * (self.min_p.ln() - 0.1) } else { f32::NEG_INFINITY };
-        // likeliest first
-        let mut top: Vec<(f32, u32)> = logits.iter().enumerate().filter(|(_, v)| **v >= floor).map(|(i, v)| (v / t, i as u32)).collect();
+        // likeliest first. With top_k, only the scores at least as high as the k-th highest can stay: one pass finds it, so
+        // the rest of the vocabulary isn't gathered and sorted. Dividing by t can tie scores that differ, so the bar is
+        // that score over t, which keeps every tie for the sort below to settle by id, as before
+        let bar = match self.top_k {
+            k @ 1..=256 => kth_greatest(logits, k) / t,
+            _ => f32::NEG_INFINITY,
+        };
+        let mut top: Vec<(f32, u32)> = logits.iter().enumerate().filter(|(_, v)| **v >= floor && **v / t >= bar).map(|(i, v)| (v / t, i as u32)).collect();
         let order = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
         if self.top_k > 0 && self.top_k < top.len() {
             top.select_nth_unstable_by(self.top_k - 1, order);
@@ -106,15 +120,90 @@ impl Sampling {
             let n = p.iter().take_while(|&&v| { let keep = before < self.top_p as f64; before += v / sum; keep }).count();
             p.truncate(n.max(1));
         }
-        let mut left = draw as f64 * p.iter().sum::<f64>();
-        for (v, (_, id)) in p.iter().zip(&top) {
-            left -= v;
-            if left < 0.0 {
-                return *id;
-            }
-        }
-        top[p.len() - 1].1
+        top.truncate(p.len());
+        Choices::Weighted(top, p)
     }
+}
+
+/// The tokens a draw can give: the likeliest alone, or each kept one (likeliest first) with its weight, not normalized.
+enum Choices {
+    Greedy(u32),
+    Weighted(Vec<(f32, u32)>, Vec<f64>),
+}
+
+/// The token `draw` (from 0 to 1) lands on, across the weights `p` of `top`'s tokens.
+fn draw_from(top: &[(f32, u32)], p: &[f64], draw: f32) -> u32 {
+    let mut left = draw as f64 * p.iter().sum::<f64>();
+    for (v, (_, id)) in p.iter().zip(top) {
+        left -= v;
+        if left < 0.0 {
+            return *id;
+        }
+    }
+    top[p.len() - 1].1
+}
+
+/// Speculative decoding's check of a drafted token against the model's choices for that place: the token itself with the
+/// probability the model gives it, else one drawn from what is left once it is taken out. What comes out is distributed as
+/// a plain draw would be. `draw` is called once or twice.
+fn check_draft(choices: Choices, drafted: u32, draw: &mut dyn FnMut() -> f32) -> u32 {
+    match choices {
+        Choices::Greedy(id) => id,
+        Choices::Weighted(top, mut p) => {
+            let sum: f64 = p.iter().sum();
+            let at = top.iter().position(|v| v.1 == drafted);
+            if let Some(i) = at {
+                if (draw() as f64) < p[i] / sum {
+                    return drafted;
+                }
+                p[i] = 0.0;
+                if p.iter().all(|v| *v == 0.0) {
+                    return drafted;
+                }
+            }
+            draw_from(&top, &p, draw())
+        }
+    }
+}
+
+/// Up to `k` tokens that may come next, copied from the last place in `ctx` that ended as it ends now (on its last 3
+/// tokens, else 2, else 1): prompt lookup, which suits replies that restate their prompt.
+fn draft(ctx: &[u32], k: usize) -> Vec<u32> {
+    if k == 0 {
+        return Vec::new();
+    }
+    for n in (1..=3).rev() {
+        if ctx.len() <= n {
+            continue;
+        }
+        let tail = &ctx[ctx.len() - n..];
+        if let Some(s) = (0..ctx.len() - n).rev().find(|&s| &ctx[s..s + n] == tail) {
+            let from = s + n;
+            return ctx[from..(from + k).min(ctx.len())].to_vec();
+        }
+    }
+    Vec::new()
+}
+
+/// The k-th greatest value (counting equal ones apart), or minus infinity where there are fewer: one pass that keeps the k
+/// greatest so far, smallest first, which almost every value falls short of.
+fn kth_greatest(v: &[f32], k: usize) -> f32 {
+    let mut kept: Vec<f32> = Vec::with_capacity(k + 1);
+    let mut bar = f32::NEG_INFINITY;
+    for &x in v {
+        if kept.len() == k && x <= bar {
+            continue;
+        }
+        let at = kept.partition_point(|&y| y < x);
+        kept.insert(at, x);
+        if kept.len() > k {
+            kept.remove(0);
+        }
+        if kept.len() == k {
+            bar = kept[0];
+        }
+    }
+    if kept.len() == k { bar } else { f32::NEG_INFINITY }
 }
 
 /// The greatest value, in lanes the compiler can run side by side.
@@ -258,12 +347,11 @@ impl Written {
     }
 }
 
-/// The reply to `ids`, whose last token's scores are in `scores` (f32, one for each token of the vocabulary) or on their way
+/// The reply to `ids`, whose last token's scores are in `scores` (f32, `vocab` of them) or on their way
 /// there since `t0`. `next(id, pos)` leaves the scores after the token `id` at `pos` there.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_reply(ids: &[u32], max_tokens: usize, sampling: &Sampling, stop: &[u32], scores: &DevBuf, t0: Instant, st: &Stream,
+pub(crate) fn write_reply(ids: &[u32], max_tokens: usize, sampling: &Sampling, stop: &[u32], scores: &DevBuf, vocab: usize, t0: Instant, st: &Stream,
     mut dump: Option<&mut Dump>, on_token: &mut dyn FnMut(u32) -> bool, next: &mut dyn FnMut(u32, usize) -> Result<()>) -> Result<Written> {
-    let vocab = scores.size() / 4;
     let mut bytes = PinnedBuf::alloc(vocab * 4)?;
     let mut logits = vec![0f32; vocab];
     let mut seen: Vec<u32> = Vec::new();
@@ -309,6 +397,84 @@ pub(crate) fn write_reply(ids: &[u32], max_tokens: usize, sampling: &Sampling, s
     Ok(Written { tokens: reply, ended, prompt_s, wrote_s: t0.elapsed().as_secs_f64() - prompt_s })
 }
 
+/// Rows a pass of [`write_drafted`] runs at most: the new token and the drafts after it.
+pub(crate) const MAX_ROWS: usize = 4;
+
+/// Tokens drafted after each one by default: as many as a pass takes.
+pub const DRAFTS: usize = MAX_ROWS - 1;
+
+/// [`write_reply`] with speculative decoding: after each token, up to `drafts` (at most `MAX_ROWS - 1`) tokens [`draft`]ed
+/// from the prompt and the reply so far go through the model with it in one pass, and are kept while [`check_draft`] keeps
+/// them. The reply is drawn as `write_reply` would draw it, with other random numbers. `scores` holds `MAX_ROWS` rows of
+/// `vocab`; `next(tokens, pos)` leaves there the scores after each of `tokens`, the first at `pos`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_drafted(ids: &[u32], max_tokens: usize, drafts: usize, sampling: &Sampling, stop: &[u32], scores: &DevBuf, vocab: usize, t0: Instant,
+    st: &Stream, on_token: &mut dyn FnMut(u32) -> bool, next: &mut dyn FnMut(&[u32], usize) -> Result<()>) -> Result<Written> {
+    let drafts = drafts.min(MAX_ROWS - 1);
+    let mut bytes = PinnedBuf::alloc(MAX_ROWS * vocab * 4)?;
+    let mut logits = vec![0f32; vocab];
+    let mut seen: Vec<u32> = Vec::new();
+    let mut rng = Rng(sampling.seed);
+    let mut ctx = ids.to_vec();
+    let mut reply = Vec::new();
+    let mut ended = false;
+    let mut prompt_s = 0.0;
+    // the tokens after the one the last pass ran first
+    let mut fed: Vec<u32> = Vec::new();
+    let (mut passes, mut kept) = (0usize, 0usize);
+    'reply: loop {
+        let rows = fed.len() + 1;
+        scores.download(0, &mut bytes.as_mut_slice()[..rows * vocab * 4], st)?;
+        if passes == 0 {
+            prompt_s = t0.elapsed().as_secs_f64();
+        }
+        passes += 1;
+        for row in 0..rows {
+            // SAFETY: any four bytes are an f32, and the buffer holds `rows * vocab` of them
+            logits.copy_from_slice(unsafe { std::slice::from_raw_parts((bytes.ptr() as *const f32).add(row * vocab), vocab) });
+            let bad = logits.iter().fold(false, |b, v| b | (v.to_bits() & 0x7f80_0000 == 0x7f80_0000));
+            ensure!(!bad, "the model's scores aren't finite at token {}", reply.len());
+            let choices = sampling.choices(&mut logits, &seen);
+            let id = match fed.get(row) {
+                Some(&d) => check_draft(choices, d, &mut || rng.draw()),
+                None => match choices {
+                    Choices::Greedy(id) => id,
+                    Choices::Weighted(top, p) => draw_from(&top, &p, rng.draw()),
+                },
+            };
+            if stop.contains(&id) {
+                ended = true;
+                break 'reply;
+            }
+            if !seen.contains(&id) {
+                seen.push(id);
+            }
+            reply.push(id);
+            ctx.push(id);
+            if !on_token(id) {
+                bail!(Cancelled);
+            }
+            if reply.len() == max_tokens {
+                break 'reply;
+            }
+            if fed.get(row) != Some(&id) {
+                break;
+            }
+            kept += 1;
+        }
+        // the newest token, then what may follow it, within the reply's length
+        let last = *reply.last().unwrap();
+        fed = draft(&ctx, drafts.min(max_tokens - reply.len() - 1));
+        let tokens: Vec<u32> = std::iter::once(last).chain(fed.iter().copied()).collect();
+        next(&tokens, ids.len() + reply.len() - 1)?;
+    }
+    st.sync()?;
+    if passes > 1 {
+        eprintln!("text: {} tokens in {} passes, {kept} drafted tokens kept", reply.len(), passes - 1);
+    }
+    Ok(Written { tokens: reply, ended, prompt_s, wrote_s: t0.elapsed().as_secs_f64() - prompt_s })
+}
+
 /// Whether `st` is a text encoder that can write text: Qwen3-VL 4B or 8B, or Qwen3.5 9B, in int8, with the layers and the
 /// norm that encoding alone doesn't need.
 pub fn writes_text(st: &crate::st::SafeTensors) -> bool {
@@ -350,7 +516,10 @@ impl TextEncoder {
             tail += self.spec.layer(&self.st, i)?.size;
         }
         let Spec { d, ff, .. } = self.spec;
-        Ok(tail + 2 * layers * cap * KV * 4 + 2 * ff * d * 4 + prompt * (2 * d + 3 * ff + 3 * HQ * HD) * 4)
+        let vocab = self.st.info(&format!("{}.weight", head_name(&self.st, &self.spec)))?.shape[0];
+        // a drafted pass's rows and their scores
+        let rows = MAX_ROWS * (d + (HQ + 2 * HK) * HD + HQ * HD + 2 * ff + vocab) * 4;
+        Ok(tail + 2 * layers * cap * KV * 4 + 2 * ff * d * 4 + prompt * (2 * d + 3 * ff + 3 * HQ * HD) * 4 + rows)
     }
 
     /// Refuses LoRAs a reply couldn't take whole: their patches go into the encoder's loaded layers and its vision tower
@@ -421,19 +590,20 @@ impl TextEncoder {
         k!(gpu_tg_gemv_i8(b.at(l.off("w")), b.at(l.off("s")), w.xr.ptr(), out.ptr(), vocab as i32, d as i32, 0, s(st)))
     }
 
-    /// The embedding of `id` into `w.x`.
-    fn embed_one(&self, c: &Cache, id: u32, w: &Row, st: &Stream) -> Result<()> {
+    /// The embedding of `id` into row `row` of `w.x`.
+    fn embed_one(&self, c: &Cache, id: u32, w: &Row, row: usize, st: &Stream) -> Result<()> {
         let (d, t) = (self.spec.d, id as usize);
+        let x = w.x.at(row * d * 4);
         if head_name(&self.st, &self.spec) != "lm_head" {
             let (b, l) = &c.head;
-            return k!(gpu_embed_dequant(b.at(l.off("w") + t * d), b.at(l.off("s") + t * 4), w.x.ptr(), 1, d as i32, 1, s(st)));
+            return k!(gpu_embed_dequant(b.at(l.off("w") + t * d), b.at(l.off("s") + t * 4), x, 1, d as i32, 1, s(st)));
         }
         let name = format!("{}embed_tokens", self.spec.pre);
         let row = &self.st.bytes(&format!("{name}.weight"))?[t * d..(t + 1) * d];
         let scale = &self.st.bytes(&format!("{name}.weight_scale"))?[t * 4..t * 4 + 4];
         w.emb.upload(0, row, st)?;
         w.emb.upload(d, scale, st)?;
-        k!(gpu_embed_dequant(w.emb.ptr(), w.emb.at(d), w.x.ptr(), 1, d as i32, 1, s(st)))
+        k!(gpu_embed_dequant(w.emb.ptr(), w.emb.at(d), x, 1, d as i32, 1, s(st)))
     }
 
     /// Every layer's pointers for `gpu_tg_token` (`TgLayer`), with the encoder's units held, if they are all in VRAM; `None`
@@ -499,9 +669,10 @@ impl TextEncoder {
     /// The reply to the prompt `ids`, at most `max_tokens` of it, without the token that ends it, and whether the model
     /// ended it. `images` go in place of the first `<|image_pad|>` tokens, in order. `on_token` hears each token as it
     /// comes, and stops the run with [`Cancelled`] by returning false. The encoder's weights are kept in VRAM for the run
-    /// while there is room, over the diffusion model's.
+    /// while there is room, over the diffusion model's. With every layer in VRAM and no `dump`, up to `drafts` tokens are
+    /// drafted after each one ([`write_drafted`]).
     #[allow(clippy::too_many_arguments)]
-    pub fn generate(&mut self, ids: &[u32], images: &[&Embeds], max_tokens: usize, sampling: &Sampling, st: &Stream, dump: Option<&mut Dump>,
+    pub fn generate(&mut self, ids: &[u32], images: &[&Embeds], max_tokens: usize, drafts: usize, sampling: &Sampling, st: &Stream, dump: Option<&mut Dump>,
         on_token: &mut dyn FnMut(u32) -> bool) -> Result<(Vec<u32>, bool)> {
         check_request(ids, max_tokens, sampling)?;
         let pads = ids.iter().filter(|&&t| t == crate::te::IMAGE_PAD).count();
@@ -514,7 +685,7 @@ impl TextEncoder {
         self.load_extra()?;
         self.ws.run_often(true)?;
         let mut held = false;
-        let out = self.generate_held(ids, images, rows, max_tokens, sampling, st, dump, on_token, &mut held);
+        let out = self.generate_held(ids, images, rows, max_tokens, drafts, sampling, st, dump, on_token, &mut held);
         if held {
             for i in 0..self.ws.len() {
                 self.ws.release(i, st)?;
@@ -529,7 +700,7 @@ impl TextEncoder {
     /// `held` is set when the encoder's units are, which the caller lets go.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
-    fn generate_held(&mut self, ids: &[u32], images: &[&Embeds], rows: usize, max_tokens: usize, sampling: &Sampling, st: &Stream,
+    fn generate_held(&mut self, ids: &[u32], images: &[&Embeds], rows: usize, max_tokens: usize, drafts: usize, sampling: &Sampling, st: &Stream,
         dump: Option<&mut Dump>, on_token: &mut dyn FnMut(u32) -> bool, held: &mut bool) -> Result<(Vec<u32>, bool)> {
         let Spec { d, ff, .. } = self.spec;
         let vocab = self.st.info(&format!("{}.weight", head_name(&self.st, &self.spec)))?.shape[0];
@@ -539,8 +710,10 @@ impl TextEncoder {
         let (hidden, l, spans) = self.forward(ids, images, Some(&c), st)?;
         ensure!(l == rows, "the prompt came to {l} rows, not {rows}");
         let f = |n: usize| DevBuf::alloc_async(n * 4, st);
-        let w = Row { x: f(d)?, xr: f(ff.max(HQ * HD))?, qkv: f((HQ + 2 * HK) * HD)?, attn: f(HQ * HD)?, gu: f(2 * ff)?, emb: f(d / 4 + 4)? };
-        let logits_d = f(vocab)?;
+        // room for the rows of a drafted pass
+        let m = MAX_ROWS;
+        let w = Row { x: f(m * d)?, xr: f(ff.max(HQ * HD))?, qkv: f(m * (HQ + 2 * HK) * HD)?, attn: f(m * HQ * HD)?, gu: f(m * 2 * ff)?, emb: f(d / 4 + 4)? };
+        let logits_d = f(m * vocab)?;
         let rope = f(cap * HD)?;
         // the reply's positions go on from the pictures' MRoPE ones
         rope.upload(0, &crate::st::f32_bytes(&rope_table(&position_ids(cap, &spans))), st)?;
@@ -559,9 +732,22 @@ impl TextEncoder {
 
         // write_reply counts positions in `ids`, in which each picture is one token
         let grown = rows - ids.len();
+        if let (Some(t), None, 1..) = (&token, &dump, drafts) {
+            let mut next = |tokens: &[u32], pos: usize| -> Result<()> {
+                let pos = pos + grown;
+                for (row, &id) in tokens.iter().enumerate() {
+                    self.embed_one(&c, id, &w, row, st)?;
+                }
+                let t = Token { rope: rope.at(pos * HD * 4), pos: pos as i32, ..*t };
+                k!(gpu_tg_rows(&t as *const Token as *const _, tokens.len() as i32, s(st)))
+            };
+            let r = write_drafted(ids, max_tokens, drafts, sampling, &STOP, &logits_d, vocab, t0, st, on_token, &mut next)?;
+            r.report(ids, self.ws.resident(), self.ws.len());
+            return Ok((r.tokens, r.ended));
+        }
         let mut next = |id: u32, pos: usize| -> Result<()> {
             let pos = pos + grown;
-            self.embed_one(&c, id, &w, st)?;
+            self.embed_one(&c, id, &w, 0, st)?;
             if let Some(t) = &token {
                 let t = Token { rope: rope.at(pos * HD * 4), pos: pos as i32, ..*t };
                 k!(gpu_tg_token(&t as *const Token as *const _, s(st)))
@@ -570,7 +756,7 @@ impl TextEncoder {
                 self.score(&c, w.x.ptr(), &w, vocab, &logits_d, st)
             }
         };
-        let r = write_reply(ids, max_tokens, sampling, &STOP, &logits_d, t0, st, dump, on_token, &mut next)?;
+        let r = write_reply(ids, max_tokens, sampling, &STOP, &logits_d, vocab, t0, st, dump, on_token, &mut next)?;
         r.report(ids, self.ws.resident(), self.ws.len());
         Ok((r.tokens, r.ended))
     }
@@ -620,6 +806,33 @@ mod tests {
         let seen = [1];
         assert_eq!(drawn(Sampling { temperature: 0.0, repetition_penalty: 2.0, ..PLAIN }, &l, &seen), [3]);
         assert_eq!(drawn(Sampling { temperature: 0.0, presence_penalty: 0.5, ..PLAIN }, &l, &seen), [3]);
+    }
+
+    /// The one-pass top-k keeps what gathering every score kept, ties included.
+    #[test]
+    fn top_k_matches_a_full_sort() {
+        let mut rng = Rng(3);
+        for trial in 0..200 {
+            // coarse values, so ties are common
+            let logits: Vec<f32> = (0..3000).map(|_| (rng.draw() * 40.0).floor() * 0.25 - 5.0).collect();
+            let s = Sampling { temperature: 0.3 + (trial % 7) as f32 * 0.2, top_k: 1 + trial % 40, top_p: 0.9, ..PLAIN };
+            for d in [0.0, 0.3, 0.77, 0.999] {
+                let fast = s.pick(&mut logits.clone(), &[], d);
+                // the same draw without the top-k shortcut: top_k past 256 sorts every score
+                let mut slow = logits.clone();
+                let full = Sampling { top_k: 0, ..s };
+                let order = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1));
+                let mut all: Vec<(f32, u32)> = slow.iter_mut().enumerate().map(|(i, v)| (*v / s.temperature, i as u32)).collect();
+                all.sort_by(order);
+                let keep: Vec<u32> = all[..s.top_k].iter().map(|v| v.1).collect();
+                let mut masked = logits.clone();
+                masked.iter_mut().enumerate().filter(|(i, _)| !keep.contains(&(*i as u32))).for_each(|(_, v)| *v = f32::NEG_INFINITY);
+                assert_eq!(fast, full.pick(&mut masked, &[], d), "trial {trial} draw {d}");
+            }
+        }
+        assert_eq!(kth_greatest(&[1.0, 3.0, 3.0, 2.0], 2), 3.0);
+        assert_eq!(kth_greatest(&[1.0, 3.0, 3.0, 2.0], 3), 2.0);
+        assert_eq!(kth_greatest(&[1.0], 2), f32::NEG_INFINITY);
     }
 
     #[test]

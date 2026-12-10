@@ -198,7 +198,7 @@ impl TextEncoder {
             };
             k!(gpu_tg35_token(&t as *const Token as *const _, s(st)))
         };
-        let r = write_reply(ids, max_tokens, sampling, &STOP, &logits, t0, st, dump, on_token, &mut next)?;
+        let r = write_reply(ids, max_tokens, sampling, &STOP, &logits, vocab, t0, st, dump, on_token, &mut next)?;
         r.report(ids, self.ws.resident(), self.ws.len());
         Ok((r.tokens, r.ended))
     }

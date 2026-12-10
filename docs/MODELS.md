@@ -673,13 +673,16 @@ caption from a short prompt, in two turns (a brief, then the caption), or with r
 edit's instruction caption. It uses the system prompts the LoRA was trained with and the PR's key order and clean-up. The
 engine's text generation takes the clip's LoRAs and the pictures for it, and refuses a LoRA with any module it can't put
 in the encoder or its vision tower, which would otherwise be passed over. The magic prompt LoRA patches both: all 368 of its
-modules map to weights the engine stores, 252 in the language model and 116 in the vision tower (checked from the files'
-names, not yet run). References over 1024 pixels are shrunk with PIL's bicubic, as in
+modules map to weights the engine stores, 252 in the language model and 116 in the vision tower. References over 1024 pixels are shrunk with PIL's bicubic, as in
 training, but re-encoded as JPEG with this server's codec, so they're close to ComfyUI's, not the same; replies differ
 anyway, as the sampler draws its own random numbers. In SwarmUI, the **Ideogram Magic Prompt** parameter (comfy-rust
 extension) loads the LoRA onto the text encoder and encodes its caption in place of the prompt, and saves the caption in
 the image's metadata as `ideogram_magic_prompt`, shown with its parameters; boxes with it are refused,
-since its caption has none. Built; not run yet.
+since its caption has none. Run through `comfy-server` for text to image (a 292-token brief prompt, then a 615-token
+caption prompt); not yet in SwarmUI, and not yet with reference images. Warm, with the LoRA already baked, the node took
+11.5 s: the brief 396 tokens at 13.4 ms each, the caption 507 at 9.1 ms, which the drafting described under
+[Text generation](#text-generation) speeds up. Before the drafting and the kernels' prefetch, the same workflow wrote
+15.1 and 15.5 ms a token.
 
 **Snapback.** The PR's `Ideogram46Snapback` node, in `comfy-server`, on the CPU: kornia's blur and Lab conversion, an
 exact distance transform in place of scipy's, and torch's bicubic resize. In SwarmUI it runs on every edit, after the VAE
@@ -1959,13 +1962,30 @@ Longer conversations, on the 4B. The whole conversation is read again for each r
 Where the encoder doesn't fit in VRAM whole, its layers stream: a token took 65 ms with 17 of the 4B's 35 in VRAM, and
 100 ms with 19 of the 9B's 32.
 
+**Drafting.** With every layer in VRAM, Qwen3-VL drafts up to three tokens after each one by looking up the conversation's
+last tokens earlier in it, and checks them in the same pass (`--drafts`, 3 by default; the server always drafts 3). It
+changes only the speed: greedy replies are the same text, and sampled ones are drawn from the same distribution with other
+random numbers. It pays where replies repeat what came before, as Ideogram 4.6's magic prompt caption repeats its brief.
+On the 8B with that LoRA, warm, at temperature 0.7, top-k 20 and top-p 0.8, two seeds each:
+
+| Reply | Prompt tokens | Without drafts | With 3 | Tokens a pass |
+|---|---|---|---|---|
+| Magic prompt caption | 744 | 13.8 to 14.0 ms a token | 9.1 to 9.3 ms | 1.74 to 1.77 |
+| Magic prompt brief | 270 | 13.4 to 13.5 ms | 12.5 to 12.6 ms | 1.15 |
+
+A greedy caption of 489 tokens went from 14.0 to 9.3 ms a token, the same text. A short chat reply ("hi", 100 tokens),
+with almost nothing to draft from, took 13.6 ms a token. A pass of four rows took 14.7 ms on a short prompt against 13.0
+for one row (Nsight Systems medians), and under 1 ms more at 1,400 positions. Sending each projection's first weights to L2
+before the grid barriers took the one-row pass from 13.3 to 13.0 ms. Qwen3.5 doesn't draft.
+
 With Krea 2 loaded beside it, a 91-token reply through the server took 1.0 s in all. The next 1024x1024, 8-step image took
 5.0 s, against 4.9 s without a reply before it, and was the same byte for byte; so were Anima's, and Krea 2's with a text
 encoder LoRA and under `--legacy-offload`. LoRAs on the text encoder are taken off for a reply and baked again by the next
 image that has them; that was run with a made-up LoRA. A request can instead bring its own text encoder LoRAs and
 pictures, as Ideogram 4.6's magic prompt does (see [Ideogram 4.6](#ideogram-46)): the LoRAs are baked for the reply, and
 any module of theirs the engine can't put in the encoder's layers refuses the request; the pictures go through the vision
-tower and in front of the last user turn, as ComfyUI's Qwen3-VL template puts them. Qwen3.5 refuses both. Not yet run.
+tower and in front of the last user turn, as ComfyUI's Qwen3-VL template puts them. Qwen3.5 refuses both. The LoRAs have
+run, with Ideogram's magic prompt LoRA through `comfy-server`; the pictures haven't.
 
 Against ComfyUI, `tools/textgen_ref.py` feeds its `BaseGenerate.generate` the same tokens. In f32, with the weights
 dequantized, the first 16 steps' scores are within 3.9e-6 relative on the 4B and 4.2e-6 on the 8B, and ComfyUI's likeliest

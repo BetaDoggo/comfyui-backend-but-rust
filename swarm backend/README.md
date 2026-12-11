@@ -149,11 +149,10 @@ Running the server by hand with `start-backend.bat` still works, through ComfyUI
 The extension also gives Ming-Image 0.2 models their own text encoder. SwarmUI asks for the 0.1 one for every Ming-Image
 model, and would download it (19.5 GB). It picks by the model's name, which must contain `0.2`.
 
-It sends an Ideogram model's Prompt Images as reference latents, which Ideogram 4.6 edits from, in place of SwarmUI's
-graph, which gives them to the text encoder only: see [Ideogram 4.6](../docs/MODELS.md#ideogram-46). This applies on any
-comfy-rust backend, self-starting or by URL, and not on a ComfyUI one. Its **Ideogram Magic Prompt** parameter writes
-Ideogram's JSON caption with the magic prompt LoRA, and **Ideogram Snapback**, on by default, puts back what an edit left
-alone; both use nodes this server has from ComfyUI's Ideogram 4.6 PR.
+For Ideogram 4.6, SwarmUI's own graph does the edits (reference latents, pictures for the text encoder, and Snapback under
+Model Specific Enhancements); the extension adds the **Ideogram Magic Prompt** parameter, which writes Ideogram's JSON
+caption with the magic prompt LoRA through the `Ideogram46MagicPrompt` node, which this server and ComfyUI both have. See
+[Ideogram 4.6](../docs/MODELS.md#ideogram-46).
 
 ## Connect SwarmUI
 

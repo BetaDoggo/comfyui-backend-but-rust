@@ -640,15 +640,37 @@ pub fn check_encoder(d: usize) -> Result<()> {
     Ok(())
 }
 
-/// The token ids of a prompt: its text in [`TEMPLATE`], unless it brings its own turns.
-pub fn tokens(tok: &crate::tokenizer::Tokenizer, prompt: &str) -> Result<Vec<u32>> {
-    let text = if prompt.starts_with("<|im_start|>") { prompt.to_string() } else { TEMPLATE.replace("{}", prompt) };
-    tok.encode(&text).context("tokenizing the prompt")
+/// The token ids of a prompt: its text in [`TEMPLATE`], after a vision block for each of `images` pictures as ComfyUI's
+/// Qwen3-VL tokenizer puts them, unless it brings its own turns (and then its own `<|image_pad|>` for each picture).
+pub fn tokens(tok: &crate::tokenizer::Tokenizer, prompt: &str, images: usize) -> Result<Vec<u32>> {
+    let text = if prompt.starts_with("<|im_start|>") {
+        prompt.to_string()
+    } else {
+        TEMPLATE.replace("{}", &format!("{}{prompt}", crate::te::VISION_BLOCK.repeat(images)))
+    };
+    let ids = tok.encode(&text).context("tokenizing the prompt")?;
+    let pads = ids.iter().filter(|&&t| t == crate::te::IMAGE_PAD).count();
+    if pads < images {
+        return Err(crate::lora::Unsupported(format!("{images} prompt images on a prompt with its own turns and {pads} <|image_pad|> for them")).into());
+    }
+    Ok(ids)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_images_go_before_the_prompt() {
+        let tok = crate::tokenizer::Tokenizer::new().unwrap();
+        let plain = tokens(&tok, "a lighthouse", 0).unwrap();
+        let ids = tokens(&tok, "a lighthouse", 2).unwrap();
+        // "<|im_start|>user\n" is 3 tokens, then each picture's vision start, pad and end
+        assert_eq!(&ids[3..9], &[151652, crate::te::IMAGE_PAD, 151653, 151652, crate::te::IMAGE_PAD, 151653]);
+        assert_eq!([&plain[..3], &plain[3..]].concat(), [&ids[..3], &ids[9..]].concat());
+        // a prompt with its own turns has to bring its own pads
+        assert!(tokens(&tok, "<|im_start|>user\nx<|im_end|>\n", 1).is_err());
+    }
 
     #[test]
     fn channels_map_to_tokens_as_comfy_does() {

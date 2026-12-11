@@ -409,6 +409,10 @@ struct Args {
     /// Krea 2: PNG for a reference latent, for edit LoRAs (repeatable)
     #[arg(long)]
     ref_image: Vec<PathBuf>,
+    /// Ideogram 4.6: PNG for the text encoder's vision tower, in front of the prompt, as SwarmUI's prompt images reach
+    /// ComfyUI (repeatable; --image gives the pictures to edit)
+    #[arg(long)]
+    prompt_image: Vec<PathBuf>,
     /// MiniMax H3: PNG anchored as the clip's first frame, stretched to its size
     #[arg(long)]
     first_frame: Option<PathBuf>,
@@ -1174,6 +1178,7 @@ fn run_ideogram(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         let img = read_png(p)?;
         references.push(gen.encode_ideogram(&img.rgb, img.width, img.height)?);
     }
+    let pictures = args.prompt_image.iter().map(|p| read_png(p)).collect::<Result<Vec<_>>>()?;
     let (lw, lh) = (args.width / 16, args.height / 16);
     let n = diffusion::ideogram::CH * lh * lw;
     let prompts = args.prompts()?;
@@ -1187,6 +1192,7 @@ fn run_ideogram(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
                 sampling: args.batch_sampling(fam.sampler, ms, group, (lw, lh))?,
                 noise: args.noise(group, n)?,
                 references: [vec![references.clone()], vec![references.clone()]],
+                pictures: [vec![pictures.clone()], vec![pictures.clone()]],
             };
             let mut dump = pipeline::Dump::new();
             let t0 = Instant::now();
@@ -2137,6 +2143,9 @@ fn main() -> Result<()> {
     }
     if args.ref_kv_refresh.is_some() && !args.h3 {
         bail!("--ref-kv-refresh is for MiniMax H3's keyframes and references (--h3)");
+    }
+    if !args.prompt_image.is_empty() && !args.ideogram {
+        bail!("--prompt-image is for Ideogram 4.6 (--ideogram); other models take prompt pictures with --image");
     }
     // refused here for every family but Anima
     args.fp4_weights()?;

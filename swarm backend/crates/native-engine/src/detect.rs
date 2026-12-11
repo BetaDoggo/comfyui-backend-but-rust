@@ -72,6 +72,11 @@ impl Family {
         matches!(self, Family::Krea2 | Family::Qwen21)
     }
 
+    /// The families whose text encoders read SwarmTextEncodeAdvanced's images through the vision tower.
+    pub(crate) fn encoder_images(self) -> bool {
+        self.one_piece() || matches!(self, Family::H3 | Family::Ideogram)
+    }
+
     /// The families that read reference latents.
     pub(crate) fn references(self) -> bool {
         matches!(self, Family::Krea2 | Family::Qwen21 | Family::Ideogram)

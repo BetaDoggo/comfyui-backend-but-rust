@@ -430,14 +430,16 @@ impl TextEncoder {
         self.forward_at(ids, images, gen, taps, st)
     }
 
-    /// Ideogram's conditioning of `ids`: the hidden states after each of [`crate::ideogram::TAPS`]' layer counts, raw (no
-    /// final norm), f32 [tokens, 13 * d] tap-major.
-    pub fn encode_ideogram(&mut self, ids: &[u32], st: &Stream) -> Result<DevBuf> {
+    /// Ideogram's conditioning of `ids`, with `images` in place of its first `<|image_pad|>` tokens: the hidden states after
+    /// each of [`crate::ideogram::TAPS`]' layer counts, raw (no final norm), f32 [tokens, 13 * d] tap-major, and the
+    /// number of tokens, each picture's included.
+    pub fn encode_ideogram(&mut self, ids: &[u32], images: &[&Embeds], st: &Stream) -> Result<(DevBuf, usize)> {
         let last = *crate::ideogram::TAPS.last().unwrap();
         if last > self.ws.len() {
             anyhow::bail!("Ideogram taps layer {last} of a {}-layer text encoder", self.ws.len());
         }
-        Ok(self.forward_at(ids, &[], None, &crate::ideogram::TAPS, st)?.0)
+        let (taps, len, _) = self.forward_at(ids, images, None, &crate::ideogram::TAPS, st)?;
+        Ok((taps, len))
     }
 
     /// [`Self::forward`] tapping after the layer counts `tap_at`; every loaded layer runs.

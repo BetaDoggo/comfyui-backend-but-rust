@@ -23,6 +23,9 @@ def row(name, a, b):
     print(f"{name:10} relative error {rel:.5f}  cosine {cos:.6f}")
 
 
+for k in sorted(ref):
+    if k.startswith("vision") and k in ours:
+        row(k, ours[k], ref[k])
 a, b = ours["ids"].tolist(), ref["ids"].tolist()
 print("tokens", "equal" if a == b else f"differ: {a} / {b}", len(a))
 if "cond" in ours:

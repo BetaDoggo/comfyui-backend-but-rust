@@ -146,7 +146,7 @@ fn encode_chunks(req: &TextEncodeRequest, family: Family) -> Result<Encoded, Str
         TextEncodeMode::MiniMax { text, .. } if family == Family::H3 => Ok(Encoded::Whole(vec![vec![(text.clone(), 1.0)]])),
         TextEncodeMode::MiniMax { .. } => Err("MiniMax H3 pictures on another text encoder".into()),
         TextEncodeMode::Swarm(s) => {
-            if s.images.is_some() && (!family.one_piece() && family != Family::H3 || family == Family::SenseNova) {
+            if s.images.is_some() && !family.encoder_images() {
                 return Err("Prompt Images".into());
             }
             if s.minimax_refs.is_some() && family != Family::H3 || s.clip_vision.is_some() {

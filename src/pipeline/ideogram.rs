@@ -4,6 +4,7 @@
 use super::{nothing_for, regions, remember, run_batches, scale_rows, shared_te_loras, touch, PLAIN};
 use super::{Cond, Dump, Env, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, Side, Stats, Step, CONTEXTS};
 use crate::cuda::{DevBuf, Stream};
+use crate::vision::{self, PromptImage};
 use crate::{cuda, ideogram, lora, offload, st};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -26,6 +27,9 @@ pub struct IdeogramRequest {
     /// Each entry's reference latents (`ReferenceLatent`) at model scale, the first the image being edited: one list per
     /// entry of `positive`, then one per entry of `negative`.
     pub references: [Vec<Vec<Reference>>; 2],
+    /// Each entry's pictures for the text encoder's vision tower, in front of its prompt as ComfyUI's Qwen3-VL template
+    /// puts them (SwarmUI's prompt images); empty lists, or none at all, for none.
+    pub pictures: [Vec<Vec<PromptImage>>; 2],
 }
 
 struct Model {
@@ -34,10 +38,11 @@ struct Model {
     st: st::SafeTensors,
 }
 
-/// A prompt as the text encoder saw it: its tokens and `ConditioningMultiply`'s factor.
+/// A prompt as the text encoder saw it: its tokens, its pictures and `ConditioningMultiply`'s factor.
 #[derive(Clone, PartialEq)]
 struct Key {
     ids: Vec<u32>,
+    images: Vec<PromptImage>,
     scale: u32,
 }
 
@@ -117,30 +122,32 @@ fn same_references(a: &[Reference], b: &[Reference]) -> bool {
 }
 
 impl Ideogram {
-    /// The key of `prompt`, its tokens through `te`'s tokenizer.
-    fn key(te: &SharedTe, prompt: &Prompt) -> Result<Key> {
-        Ok(Key { ids: ideogram::tokens(te.enc.tokenizer(), &prompt_text(prompt)?)?, scale: prompt.scale.to_bits() })
+    /// The key of `prompt` with `images`, its tokens through `te`'s tokenizer.
+    fn key(te: &SharedTe, prompt: &Prompt, images: &[PromptImage]) -> Result<Key> {
+        let ids = ideogram::tokens(te.enc.tokenizer(), &prompt_text(prompt)?, images.len())?;
+        Ok(Key { ids, images: images.to_vec(), scale: prompt.scale.to_bits() })
     }
 
     /// Move the context of `key` to the end of the cache, encoding it if needed, and keep at most `keep` contexts.
-    fn context(&mut self, te: &mut SharedTe, env: &Env, key: &Key, keep: usize, dump: Option<&mut Dump>) -> Result<()> {
+    fn context(&mut self, te: &mut SharedTe, env: &Env, key: &Key, keep: usize, mut dump: Option<&mut Dump>) -> Result<()> {
         if touch(&mut self.contexts, |(k, _)| k == key) {
             return Ok(());
         }
         ideogram::check_encoder(te.enc.spec.d)?;
         let st = &env.st;
         let m = self.model.as_mut().context("no diffusion model loaded")?;
+        let embeds = te.vision_embeds(&key.images, env, dump.as_deref_mut())?;
+        let pictures: Vec<&vision::Embeds> = embeds.iter().map(|e| &**e).collect();
         let t0 = Instant::now();
-        let len = key.ids.len();
-        let taps = te.enc.encode_ideogram(&key.ids, st)?;
+        let (taps, len) = te.enc.encode_ideogram(&key.ids, &pictures, st)?;
         let width = ideogram::TE_TAPS * ideogram::TE_D;
         let scale = f32::from_bits(key.scale);
         scale_rows(&taps, width, &vec![scale; len], st)?;
         let ctx = m.dit.encode_context(&taps, len, st)?;
         st.sync()?;
-        eprintln!("text: {len} tokens in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
+        eprintln!("text: {len} tokens ({} pictures) in {:.0} ms", key.images.len(), t0.elapsed().as_secs_f64() * 1e3);
         if let Some(d) = dump {
-            d.insert("ids".into(), ("I64".into(), vec![len], key.ids.iter().flat_map(|&t| (t as i64).to_le_bytes()).collect()));
+            d.insert("ids".into(), ("I64".into(), vec![key.ids.len()], key.ids.iter().flat_map(|&t| (t as i64).to_le_bytes()).collect()));
             let mut b = vec![0u8; len * width * 4];
             taps.download(0, &mut b, st)?;
             d.insert("cond".into(), ("F32".into(), vec![ideogram::TE_TAPS, len, ideogram::TE_D], tap_major_to_comfy(&b, len)));
@@ -229,6 +236,9 @@ impl Generator {
             if r.references[s].len() != conds.len() {
                 bail!("{} conditioning entries with {} lists of reference latents", conds.len(), r.references[s].len());
             }
+            if !r.pictures[s].is_empty() && r.pictures[s].len() != conds.len() {
+                bail!("{} conditioning entries with {} lists of pictures", conds.len(), r.pictures[s].len());
+            }
         }
         let f = self.family.ideogram().context("no diffusion model loaded")?;
         let te = self.te.as_mut().context("no text encoder loaded")?;
@@ -241,7 +251,9 @@ impl Generator {
         let t0 = Instant::now();
         let mut keys: [Vec<Key>; 2] = Default::default();
         for s in 0..used {
-            keys[s] = sides[s].iter().map(|c| Ideogram::key(te, &c.prompt)).collect::<Result<_>>()?;
+            keys[s] = sides[s].iter().enumerate()
+                .map(|(i, c)| Ideogram::key(te, &c.prompt, r.pictures[s].get(i).map_or(&[][..], |p| &p[..])))
+                .collect::<Result<_>>()?;
         }
         let all: Vec<&Key> = keys.iter().flatten().collect();
         let keep = CONTEXTS.max(super::distinct(&all));

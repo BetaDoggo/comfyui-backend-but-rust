@@ -46,6 +46,9 @@ impl NativeEngine {
         }
         let references = |side: &[(&DeferredCond, &CondMeta, Cond)]| side.iter().map(|(_, m, _)| ideogram_references(m)).collect::<EngineResult<Vec<_>>>();
         let (pos_refs, neg_refs) = (references(&positive)?, references(&negative)?);
+        // SwarmTextEncodeAdvanced's images, which ComfyUI's Qwen3-VL tokenizer puts in front of the prompt
+        let pictures = |side: &[(&DeferredCond, &CondMeta, Cond)]| side.iter().map(|(c, ..)| c.images.clone()).collect::<Vec<_>>();
+        let (pos_pics, neg_pics) = (pictures(&positive), pictures(&negative));
         let mut gen = self.gen();
         gen.ensure_ideogram(&file.path).map_err(internal)?;
         gen.ensure_te(&first.text_encoder).map_err(internal)?;
@@ -60,6 +63,7 @@ impl NativeEngine {
             sampling,
             noise: plan.noise(req, batch, (ideogram::CH, lh, lw)),
             references: [pos_refs, neg_refs],
+            pictures: [pos_pics, neg_pics],
         };
         let preview = |x0: &[f32]| {
             let mut v = x0.to_vec();

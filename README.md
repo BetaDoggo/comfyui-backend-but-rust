@@ -14,7 +14,7 @@ It supports the following models:
 | MOSS Image | Text to image | 550 to 573 ms/step at CFG 4 | 601 ms/step |
 | Qwen Image 2.1 | Text to image with alpha, and edits with reference images | 0.36 s/step, 0.22 to 0.44 s/step with references | 0.46 s/step |
 | Ming-Image 0.2 Design | Text to image with alpha, 12 steps | 0.33 s/step, 1.70 to 1.85 s/step at 2048x2048 | 0.41 s/step |
-| Ideogram 4.6 | Text to image and edits with reference images, 12 steps at CFG 1. Ported, not yet run | not measured | not measured |
+| Ideogram 4.6 | Text to image and edits with reference images, 12 steps at CFG 1. Run on the CLI and server; not yet confirmed in SwarmUI | not measured | not measured |
 | SD 1.x and SDXL | Text to image from fp16 checkpoints, linears quantized to int8 at load | SDXL 0.19 s/step at CFG 7; SD 1.5 45 ms/step at 512x512 | 0.29 s/step; 50 ms/step |
 | MiniMax H3 | Text to video with audio | 0.24 s/step, 5 frames at 512x512 | 1.59 s/step |
 | HyperFlow H3 Flash | Text to video with audio, 6 steps | 0.49 s/step, 22 frames at 512x512 | needs custom nodes, not timed |

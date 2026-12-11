@@ -388,7 +388,7 @@ impl Engine for NativeEngine {
             t => return Err(unsupported(format!("text encoder type {t}"))),
         };
         let images = match &req.mode {
-            TextEncodeMode::Swarm(s) if family.one_piece() || family == Family::H3 => s.images.as_ref().map(prompt_images).unwrap_or_default(),
+            TextEncodeMode::Swarm(s) if family.encoder_images() => s.images.as_ref().map(prompt_images).unwrap_or_default(),
             _ => Vec::new(),
         };
         let loras = req.text_encoder.patches.iter().filter_map(|p| match p {
@@ -530,6 +530,14 @@ impl Engine for NativeEngine {
             })))
         };
         let shape = (batch, lh, lw);
+        // SwarmKSampler's ideogram4 is Ideogram 4.6's own schedule on a 4.6 model, the only Ideogram this backend runs
+        let renamed;
+        let req = if family == Family::Ideogram && req.scheduler == "ideogram4" {
+            renamed = SampleRequest { scheduler: "ideogram46".into(), ..req.clone() };
+            &renamed
+        } else {
+            req
+        };
         let Some(sigmas) = schedule(req, &settings, (lh, lw))? else {
             // no step left: ComfyUI returns the latent it was given
             let plan = Plan::new(Vec::new(), latent, tensor, &settings)?;

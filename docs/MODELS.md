@@ -639,9 +639,8 @@ checkpoints and encoders that aren't int8 ConvRot.
 
 ## Ideogram 4.6
 
-**Ported, not yet run.** Nothing below has produced an image: the text encoder file wasn't on this machine when the port
-was written, so neither the CLI nor `comfy-server` has run it, and nothing has been compared with ComfyUI. Only the unit
-tests (channel order, sequence positions, MRoPE, reference tokens, latent scaling) and the server's detection tests pass.
+Runs on the CLI and through `comfy-server`, compared with ComfyUI below. SwarmUI has Ideogram 4.6 itself since December
+2026, and this backend follows its graph; that graph hasn't been run in SwarmUI against this backend yet.
 
 Runs [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev), as ComfyUI's PR 18322 does: a 34-block
 single-stream DiT on the Flux 2 VAE's latent, conditioned on 13 layers of Qwen3-VL 8B, with no CFG. The model card
@@ -651,16 +650,37 @@ samples 12 steps without guidance, which are this family's defaults (CFG 1, `eul
 target/release/diffusion.exe --ideogram -p "no humans, scenery, a stone lighthouse on a rocky coast at sunset, calm sea" -o ideogram.png
 ```
 
-**Edits.** `--image` (CLI), `ReferenceLatent` (`comfy-server`), or SwarmUI's Prompt Images: each picture is VAE-encoded
-and goes into the sequence between the prompt and the image, as 4.6's own projection reads it, the first being the one
-edited. SwarmUI's graph sends an Ideogram model's Prompt Images only to the text encoder, which this engine refuses, so the
-comfy-rust backend extension rewrites it: each image is scaled, VAE-encoded and given with `ReferenceLatent` to both
-prompts, in order. With SwarmUI's Smart Image Prompt Resizing on (its default), each image is scaled up or down to the
-output's pixel count, as SwarmUI sizes other models' prompt images; with it off, as Ideogram's own pipeline scales
-references, only down to 4096x4096 pixels. Then each side goes down to a multiple of 32. Sides under 256 pixels, shapes past
-6:1 and more than 20480 reference tokens in all are refused after that, as Ideogram's pipeline refuses them; ComfyUI's PR
-checks none of these. Ideogram's own pipeline keeps references at their size, only shrinking large ones, and makes an edit at
-the first one's size; in SwarmUI the output is the resolution you set. Not run yet.
+**Edits.** Pictures reach the model two ways, both as in ComfyUI, and SwarmUI's Prompt Images use both:
+
+* **As reference latents**, `--image` on the CLI or `ReferenceLatent` in a graph: each picture is VAE-encoded and goes into
+  the sequence between the prompt and the image, as 4.6's own projection reads it, the first being the one edited. A
+  latent of odd size wraps round to whole tokens, as ComfyUI pads it.
+* **Through the text encoder**, `--prompt-image` on the CLI or SwarmTextEncodeAdvanced's `images`: each picture goes
+  through the Qwen3-VL vision tower and sits before the prompt, one vision block each, as ComfyUI's Qwen3-VL tokenizer puts
+  pictures when no template is given. Its tokens are part of the 13 taps the model reads. A prompt that brings its own
+  `<|im_start|>` turns has to bring an `<|image_pad|>` for each picture, or it is refused.
+
+SwarmUI's graph gives each Prompt Image to the positive prompt as a `ReferenceLatent`, and to both text encodes as a
+picture. With Smart Image Prompt Resizing on (its default) it keeps them at their own size for both; with it off, or with
+a Text Encoded Image size chosen, it scales them first. The output is the resolution you set. ComfyUI checks no limits on
+references, and neither does this engine; Ideogram's own pipeline refuses sides under 256 pixels and shapes past 6:1.
+
+Compared with ComfyUI (SwarmUI's copy, `tools/ideogram_ref.py` and `ideogram_cmp.py`), editing a 768x768 picture given both
+ways, 12 steps, CFG 1, int8 ConvRot DiT and text encoder:
+
+| Stage | Against ComfyUI |
+|---|---|
+| Tokens | the same 20 ids, 595 rows with the picture's 576 |
+| Text rows of the 13 taps (text only, no picture) | identical in f32 |
+| The picture's rows in the taps, first to last | 1.9% to 18.6% relative error (1024x1024 picture); 4.2% at the last tap with a 384x384 one |
+| The vision tower's merged tokens | 2.1% at 1024x1024, 0.74% at 384x384; its first block 0.03% |
+| Model input, first evaluation's output | 1.7%, 2.3% |
+| Picture | 50.7 dB with int8 attention, 49.0 dB with flash (the two differ from each other by 49.4 dB) |
+
+The vision tower's gap grows with the picture's size and isn't from attention precision: bf16 flash attention in the
+tower (`--lossy`) is as far from ComfyUI. The same edit through `comfy-server`, on a graph shaped as SwarmUI builds it, is
+50.5 dB from ComfyUI's picture. At CFG 2, with the empty negative prompt carrying the picture but no reference as in
+SwarmUI's graph, ComfyUI and this engine both wash the lower half of the picture out in the same way: the model does it.
 
 **Boxes.** Ideogram reads a JSON caption, whose elements can carry boxes. With the
 [YABBE extension](../swarm%20backend/yabbe-extension/README.md), SwarmUI's `<bbox>` tags become that caption's elements,
@@ -676,23 +696,26 @@ in the encoder or its vision tower, which would otherwise be passed over. The ma
 modules map to weights the engine stores, 252 in the language model and 116 in the vision tower. References over 1024 pixels are shrunk with PIL's bicubic, as in
 training, but re-encoded as JPEG with this server's codec, so they're close to ComfyUI's, not the same; replies differ
 anyway, as the sampler draws its own random numbers. In SwarmUI, the **Ideogram Magic Prompt** parameter (comfy-rust
-extension) loads the LoRA onto the text encoder and encodes its caption in place of the prompt, and saves the caption in
-the image's metadata as `ideogram_magic_prompt`, shown with its parameters; boxes with it are refused,
-since its caption has none. Run through `comfy-server` for text to image (a 292-token brief prompt, then a 615-token
-caption prompt); not yet in SwarmUI, and not yet with reference images. Warm, with the LoRA already baked, the node took
+extension; SwarmUI has no magic prompt of its own) loads the LoRA onto the text encoder and encodes its caption in place of
+the prompt, and saves the caption in the image's metadata as `ideogram_magic_prompt`, shown with its parameters; boxes
+with it are refused, since its caption has none. Run through `comfy-server` for text to image (a 292-token brief prompt,
+then a 615-token caption prompt), and for an edit with one 768x768 picture (a 292-token caption);
+not yet in SwarmUI. Warm, with the LoRA already baked, the node took
 11.5 s: the brief 396 tokens at 13.4 ms each, the caption 507 at 9.1 ms, which the drafting described under
 [Text generation](#text-generation) speeds up. Before the drafting and the kernels' prefetch, the same workflow wrote
 15.1 and 15.5 ms a token.
 
 **Snapback.** The PR's `Ideogram46Snapback` node, in `comfy-server`, on the CPU: kornia's blur and Lab conversion, an
-exact distance transform in place of scipy's, and torch's bicubic resize. In SwarmUI it runs on every edit, after the VAE
-decode, against the first Prompt Image, unless **Ideogram Snapback** is off. Unit-tested only.
+exact distance transform in place of scipy's, and torch's bicubic resize. SwarmUI adds it to every edit itself, after the
+base model's VAE decode, against the first Prompt Image, unless Model Specific Enhancements is off. It ran through
+`comfy-server` on that graph; not compared with ComfyUI's node.
 
 **Transparency.** None: the Flux 2 VAE decodes RGB, and the model has no alpha output.
 
-**Schedule.** 4.6 has its own: the `ideogram46` scheduler, the CLI's default for it, is ComfyUI's Ideogram 4 Scheduler at
-4.6's values (mu 1.25, std 2.25, alpha 0.25). SwarmUI picks `ideogram4`, the 4.0 schedule, for every Ideogram model;
-choose `ideogram46` in its Scheduler parameter, which this server adds to the list.
+**Schedule.** 4.6 has its own: ComfyUI's Ideogram 4 Scheduler at 4.6's values (mu 1.25, std 2.25, alpha 0.25), the CLI's
+default for it as `ideogram46`. SwarmUI picks `ideogram4`, which its sampler gives 4.6's values on a 4.6 model, and so does
+this engine, which runs no other Ideogram. `ideogram46` is still in SwarmKSampler's list here. SwarmUI's Sigma Shift
+(`ModelSamplingAuraFlow`, 5 by default) leaves this schedule alone, as in ComfyUI, and only moves the others.
 
 **Latents.** Outside the sampler they're Flux 2's, as ComfyUI's `LATENT` holds them, and 4.6's own per-channel scale and
 shift apply only while sampling. So VAE nodes, latent operations and reference latents are MOSS Image's.
@@ -704,8 +727,7 @@ shift apply only while sampling. So VAE nodes, latent operations and reference l
 13 taps are raw layer outputs, as the PR now reads them.
 
 Refused: Ideogram 4.0 (no reference projection), LoRAs on the diffusion model, prompt weights (ComfyUI's tokenizer drops
-them), `<break>`, Prompt Images through the text encoder (the extension sends them as references instead), and files that are
-neither int8 ConvRot nor bf16.
+them), `<break>`, a prompt template with pictures (SwarmUI sends none), and files that are neither int8 ConvRot nor bf16.
 
 ## SenseNova U1.6
 

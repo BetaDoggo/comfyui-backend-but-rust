@@ -602,7 +602,8 @@ the scale isn't the Wan 2.1 latent's, so other models' latents and VAEs are refu
 ## 17b. Ideogram 4.6
 
 **Detected as:** compat class `ideogram-4` (VAE family `flux2`), SwarmUI's for every Ideogram 4 model. Not yet run
-through SwarmUI: what follows is read from SwarmUI's code.
+through SwarmUI: what follows is read from SwarmUI's code (December 2026, with its own Ideogram 4.6 support), and a graph
+of that shape ran through `comfy-server`.
 
 | Input | Node | Default file | Notes |
 |---|---|---|---|
@@ -610,19 +611,25 @@ through SwarmUI: what follows is read from SwarmUI's code.
 | Text encoder | `CLIPLoader` | `qwen3vl_8b.safetensors` | `type = "ideogram4"`. Choose the full Qwen3-VL 8B, such as `qwen3vl_8b_int8_convrot.safetensors`, in the Qwen Model parameter. SwarmUI's default is Comfy-Org's fp8 file, which it downloads when missing: refused, as is a file without the vision tower |
 | VAE | `VAELoader` | `flux2-vae.safetensors` | Flux 2's, as MOSS Image |
 
-**Graph:** `SwarmTextEncodeAdvanced` with `llama_template = "krea2"`, which the node only uses with images, and Scheduler
-`ideogram4` by default, the 4.0 schedule: 4.6's is `ideogram46`, which this server adds to SwarmKSampler's list. SwarmUI
-gives Prompt Images to the text encoder (refused here) and adds no `ReferenceLatent` for this class. On comfy-rust, the
-backend extension takes the images off the text encode nodes and adds, for each, an `ImageScale` to the output's pixel
-count (or, with Smart Image Prompt Resizing off, at most 4096x4096 pixels), floored to a 32 pixel grid, a `VAEEncode` and a `ReferenceLatent` on both prompts. With the YABBE extension, `<bbox>` tags become
-the elements of Ideogram's JSON caption.
+**Graph:** `ModelSamplingAuraFlow` (Sigma Shift, 5 by default), an `EmptyFlux2LatentImage`, and `SwarmTextEncodeAdvanced`
+with `llama_template = null` on both prompts. With Prompt Images:
 
-The extension's own parameters, shown when the backend lists Ideogram 4.6's nodes:
+* the text encodes get them as `images`, through `ImageBatch` (up to 10), at their own size unless Smart Image Prompt
+  Resizing is off or a Text Encoded Image size is chosen. The engine puts each before the prompt, through the vision tower,
+  as ComfyUI's Qwen3-VL tokenizer does;
+* the positive prompt gets a `VAEEncode` and a `ReferenceLatent` for each, in order; the negative gets none;
+* with Model Specific Enhancements on (the default), the base model's latent is decoded and goes through
+  `Ideogram46Snapback` against the first Prompt Image as it was loaded.
+
+Scheduler `ideogram4` by default, which SwarmKSampler gives 4.6's values (mu 1.25, std 2.25, alpha 0.25) on a 4.6 model;
+the engine does the same, as it runs no other Ideogram. With the YABBE extension, `<bbox>` tags become the elements of
+Ideogram's JSON caption.
+
+The comfy-rust extension's own parameter, shown when the backend lists Ideogram 4.6's nodes:
 
 | Parameter | Nodes added | Notes |
 |---|---|---|
 | Ideogram Magic Prompt (off) | `LoraLoader` (clip strength 1, model 0) → `Ideogram46MagicPrompt` → the positive `SwarmTextEncodeAdvanced`'s `prompt` | The LoRA is found by `ideogram_4.6_magic_prompt` in its name. Prompt Images go to the node as `images.image1`, ...; without them, the output size. The main prompt's caption also goes to `SwarmAddSaveMetadataWS` (key `ideogram_magic_prompt`), which the server runs before the other outputs, so SwarmUI saves it in each image's metadata and shows it with its parameters. Refused with `<bbox>` tags |
-| Ideogram Snapback (on) | `Ideogram46Snapback` after each `VAEDecode`, against the first Prompt Image | Only with Prompt Images |
 
 **Engine-side work:** the latent stays Flux 2's (`LatentFormat::Flux2`) outside the sampler, and the engine applies 4.6's
 scale and shift to the latent and the reference latents as it samples, as ComfyUI's `Ideogram46` latent format does.

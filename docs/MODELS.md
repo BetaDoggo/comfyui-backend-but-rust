@@ -358,11 +358,39 @@ the extension's Mix mode only compiled. Not run: `character_2`, `style_2`, IMAGE
 mode, which this server doesn't have (it loads its pictures by file name from ComfyUI's input folder). A Mix node
 replaces a SnapRef node earlier on the same model, as the node does.
 
+`v3` (2026-12-12, [snapref-v3](https://huggingface.co/0ppxnhximxr/snapref-v3)) is one file with a retrained main
+adapter, a style branch and a two-character branch, in the same weight format. Its node adds `two_characters` to
+SnapRef (Advanced) and SnapRef (Mix): every character picture is a different character, two at most, still encoded one
+at a time with their keys joined. The character pictures are then read in a two-character mode: `cs` as `duo`, the
+adapter's own mode with its embedding row and its `duo_ref` and `duo_tgt` branches, and `char` as `char_duo`, the
+`char` row with the same branches. `duo_tgt` is the first branch on the target stream: it runs only in evaluations
+that read the pictures, so on the negative only below Fidelity 1. In Mix, a target evaluation runs the target branches
+of every mode it reads; this engine refuses two different modes with target branches, which no adapter has. As the
+node does, the check does nothing in Style, and is refused with stitched pictures and with more than two character
+pictures. Compared with the node in ComfyUI (the copy in the SwarmUI-SnapRef extension) on `v3`, a red robot and a fox
+in a scarf as the pictures (each 1024x1024), 8 turbo steps at 1024x1024 and this engine's reference latents:
+
+| | Two characters, `cs` | Mix, two characters in `char` and a style picture: 1.25 / 0.8, Fidelity 0.5, CFG 3 | `cs`, the robot alone | Style, a woodblock print |
+|---|---|---|---|---|
+| Reference keys / values, first block | 0.31% / 0.28% | 0.31% / 0.28% | 0.19% / 0.06% | 0.31% / 0.29% |
+| Reference keys / values, last block | 0.47% / 1.1% | 0.46% / 0.78% | 0.42% / 1.2% | 0.47% / 0.91% |
+| Target first block, first evaluation | 1.4% | 1.4%, the negative's 1.5% | 1.3% | 1.3% |
+| Image PSNR | 17.9 dB | 15.0 dB | 15.4 dB | 21.0 dB |
+| This engine's int8 against its flash | 20.1 dB | | 14.4 dB | |
+
+The two-character pictures look the same as ComfyUI's: the robot and the fox side by side on the bench, each like its
+own picture; in Mix both are drawn with the woodblock print's outlines and flat colors. The same pictures read without
+two characters are 7.2% from the node's two-character run at the first block (10.5 dB), and the node with its
+`duo_tgt` branch taken out is 5.6% from this engine (12.0 dB), so both branches are applied. `v3` with Two characters
+works in SwarmUI itself through the SwarmUI-SnapRef extension, per the maintainer, on this backend and on ComfyUI.
+`char_duo` outside Mix was not compared with ComfyUI.
+
 ```bash
 target/release/diffusion.exe --anima --snapref Lora/snapref_v2a.safetensors --image robot.png -p "no humans, robot, sitting on a park bench, autumn leaves"
 ```
 
-`--snapref-mode`, `--snapref-strength`, `--snapref-fidelity` and `--snapref-megapixels` are the extension's parameters.
+`--snapref-mode`, `--snapref-strength`, `--snapref-fidelity` and `--snapref-megapixels` are the extension's parameters,
+and `--snapref-two-characters` is the node's `two_characters` (`v3` on; each `--image` a different character).
 For Mix, `--snapref-mode mix` with `--snapref-roles`, each `--image`'s mode in order (`char,style`; without it the first
 picture is the character and the others the style, as the node's `mix_roles`), and `--snapref-style-strength` for the
 style pictures:
@@ -382,7 +410,7 @@ robot and an 8-step turbo run at 1024x1024, both engines start from this engine'
 
 The VAE encode of that picture differs from ComfyUI's by 2.2%, which moves the first block's reference keys by 10%.
 Images are 17 to 18 dB from ComfyUI's, the same as this engine's int8 and flash attention are from each other (17.3 dB),
-and show the same character in the same pose. Only v2a and v2s-pre1 were compared; v1a and v1b were not run.
+and show the same character in the same pose. Only v2a, v2s-pre1 and v3 were compared; v1a and v1b were not run.
 
 Speed at 1024x1024 with one 1 MP picture: encoding the picture's keys takes about 225 ms once. Each evaluation takes
 183 ms instead of 129 ms. A strength other than 1, or Fidelity below 1 on the negative, uses bf16 flash attention with a

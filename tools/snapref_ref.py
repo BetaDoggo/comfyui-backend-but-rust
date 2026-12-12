@@ -5,6 +5,7 @@ usage: python snapref_ref.py <out_dir> <snapref node dir> <adapter.safetensors> 
                              [--seed N] [--size W H] [--steps N] [--cfg X] [--negative TEXT] [--mode cs|char|style]
                              [--strength X] [--fidelity X] [--latent ours.safetensors]
                              [--mix-style style.png ...] [--character-mode Character|"Character & Style"] [--style-strength X]
+                             [--image-2 second.png] [--two-characters]
 
 Run it with SwarmUI's python_embeded and ComfyUI (ref/ComfyUI is too old), with SWARM_DIR set to the SwarmUI folder
 and MODELS_ROOT to the models folder. <snapref node dir> is the node package, e.g. the
@@ -16,6 +17,10 @@ With `--mix-style`, the node's SnapRef (Mix) runs instead (`SnapRefMixSockets`, 
 reference as `character` (read in `--character-mode`, at `--strength`) and up to two style pictures as `style` and
 `style_2` (at `--style-strength`). Compare with `diffusion --snapref-mode mix --snapref-roles char,style ...` (`cs` for
 Character & Style). `--latent` then takes each picture's latent from the dump (`ref_latent`, `ref_latent_1`, ...).
+
+`--image-2` is a second picture (`image_2`, or `character_2` in Mix). `--two-characters` turns on the node's
+`two_characters` (SnapRef v3 on): the reference and `--image-2` are two different characters. Compare with
+`diffusion --snapref-two-characters --image a.png --image b.png ...`.
 """
 import argparse
 import importlib.util
@@ -43,6 +48,8 @@ ap.add_argument("--latent", help="a --dump of this engine: use its reference lat
 ap.add_argument("--mix-style", action="append", default=[], help="SnapRef (Mix): a style picture (at most two)")
 ap.add_argument("--character-mode", default="Character")
 ap.add_argument("--style-strength", type=float, default=1.0)
+ap.add_argument("--image-2", help="a second picture: image_2, or character_2 in Mix")
+ap.add_argument("--two-characters", action="store_true", help="the node's two_characters")
 args, _ = ap.parse_known_args()
 sys.argv = [sys.argv[0]]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -112,13 +119,17 @@ def picture(path):
 
 snapref._encode_image = recorded_encode
 img = picture(args.reference)
-if args.mix_style:
+img_2 = picture(args.image_2) if args.image_2 else None
+duo = {"two_characters": True} if args.two_characters else {}   # nodes before v3 have no such input
+if args.mix_style or args.mode == "mix":
     styles = {name: picture(p) for name, p in zip(("style", "style_2"), args.mix_style)}
     (patched,) = snapref.SnapRefMixSockets().apply(model, clip, vae, os.path.basename(args.adapter), args.character_mode,
-                                                   args.strength, args.style_strength, args.fidelity, character=img, **styles)
+                                                   args.strength, args.style_strength, args.fidelity, character=img,
+                                                   character_2=img_2, **duo, **styles)
 else:
     (patched,) = snapref.SnapRef().apply(model, clip, vae, img, os.path.basename(args.adapter), args.mode, False, 1.0,
-                                         strength=0.0, weight_1=args.strength, fidelity=args.fidelity)
+                                         strength=0.0, image_2=img_2, weight_1=args.strength, weight_2=args.strength,
+                                         fidelity=args.fidelity, **duo)
 
 # the target stream's blocks on the first evaluation (the reference stream runs them too, before it)
 evals = {"n": 0}

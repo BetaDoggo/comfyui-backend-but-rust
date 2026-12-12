@@ -18,6 +18,10 @@
 //! mode: each is encoded in that mode, and the target reads them all, a style picture only from [`STYLE_FROM`] of the
 //! depth on. A target evaluation that reads a style picture runs the style branches. The node never trained this
 //! combination.
+//!
+//! Two characters (v3 on): every character picture is a different character, two at most, read in a two-character
+//! mode. `cs` becomes `duo`, the adapter's own mode with its embedding row and its reference and target branches;
+//! `char` becomes `char_duo`, the `char` row with `duo`'s branches. Nothing else keeps the two apart.
 
 use crate::cuda::{DevBuf, Stream};
 use crate::ffi::PM;
@@ -124,10 +128,52 @@ struct Branch {
 }
 
 /// The modes that exist only through a branch: `cs` and `char` work with every adapter.
-const BRANCH_MODES: [&str; 1] = ["style"];
+const BRANCH_MODES: [&str; 3] = ["style", "duo", "char_duo"];
 
-/// A picture's modes.
-pub const MODES: [&str; 3] = ["cs", "char", "style"];
+/// A picture's modes: the node's three, and the two-character modes of [`duo_mode`].
+pub const MODES: [&str; 5] = ["cs", "char", "style", "duo", "char_duo"];
+
+/// The two-character modes (`DUO_MODES`).
+pub const DUO_MODES: [&str; 2] = ["duo", "char_duo"];
+
+/// Two characters: one picture per character (`DUO_MAX`).
+pub const DUO_MAX: usize = 2;
+
+/// The node modes Two characters is offered in (`TWO_CHARACTER_MODES`): `cs` was trained, `char` and Mix weren't.
+pub const TWO_CHARACTER_MODES: [&str; 3] = ["cs", "char", "mix"];
+
+/// The mode a picture of `mode` is read in with Two characters on (`duo_mode`): `cs` as `duo`, `char` as `char_duo`,
+/// a style picture unchanged.
+pub fn duo_mode(mode: &str) -> &str {
+    match mode {
+        "cs" => "duo",
+        "char" => "char_duo",
+        m => m,
+    }
+}
+
+/// The node's `check_duo`: Two characters in `mode` (cs, char or mix) with `count` character pictures.
+pub fn check_duo(count: usize, mode: &str) -> Result<()> {
+    if !TWO_CHARACTER_MODES.contains(&mode) {
+        bail!("SnapRef: two characters is not available in mode {mode} (it works in: {}). Turn it off or change the mode.",
+            TWO_CHARACTER_MODES.join(", "));
+    }
+    if count > DUO_MAX {
+        bail!("SnapRef: with two characters on, give one picture per character, {DUO_MAX} at most ({count} given). Several \
+            pictures of the same character work only with it off.");
+    }
+    Ok(())
+}
+
+/// The mode whose branches run for `mode` (`branches_for`): `char_duo` runs `duo`'s.
+fn branch_key(mode: &str) -> &str {
+    if mode == "char_duo" { "duo" } else { mode }
+}
+
+/// The mode whose embedding row a picture of `mode` is encoded with (`row_mode`): its own, except `char_duo` (`char`).
+fn row_mode(mode: &str) -> &str {
+    if mode == "char_duo" { "char" } else { mode }
+}
 
 /// Mix: the fraction of the model's depth from which a style picture is read (the node's `mix_rules.STYLE_FROM`, block
 /// 10 of 28).
@@ -144,11 +190,6 @@ pub fn first_block(mode: &str, blocks: usize) -> usize {
     ((STYLE_FROM * blocks as f64 + 0.5).floor() as usize).min(blocks.saturating_sub(1))
 }
 
-/// The mode whose branches run in a target evaluation that reads pictures of `modes`: style when any is (Mix's
-/// `branches_for` of every mode read; only style has branches), else the first.
-pub fn branch_mode(modes: &[String]) -> &str {
-    modes.iter().find(|m| *m == "style").or(modes.first()).map_or("cs", String::as_str)
-}
 
 /// The JSON metadata of a safetensors file.
 pub(crate) fn metadata(path: &Path) -> Result<serde_json::Map<String, serde_json::Value>> {
@@ -435,7 +476,7 @@ impl Adapter {
     /// The LoRA on a projection in `stream`; with `branches`, the one of that mode's branches merged in, where they
     /// touch it.
     pub fn mat(&self, stream: LoraStream, block: usize, module: Module, branches: Option<&str>) -> Option<&Mat> {
-        branches.and_then(|mode| self.branched.get(&(mode.to_string(), stream, block, module)))
+        branches.and_then(|mode| self.branched.get(&(branch_key(mode).to_string(), stream, block, module)))
             .or_else(|| self.mats.get(&(stream, block, module)))
     }
 
@@ -446,6 +487,18 @@ impl Adapter {
             return Ok(());
         }
         let name = self.path.file_name().map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        if DUO_MODES.contains(&mode) {
+            let row = row_mode(mode);
+            let embedded = self.mode_embed.is_some() && self.modes.iter().any(|m| m == row);
+            if !self.modes.iter().any(|m| m == "duo") || !embedded || !self.branched.keys().any(|k| k.0 == "duo") {
+                if let Some((_, e)) = self.broken.iter().find(|(m, _)| m == "duo") {
+                    bail!("SnapRef: {name}'s two-character branch can't run on this engine: {e}");
+                }
+                bail!("SnapRef: {name} has no 2-character branch (its modes: {}). Turn two characters off, or use an adapter that \
+                    has one (SnapRef v3 or later).", self.modes.join(", "));
+            }
+            return Ok(());
+        }
         if !self.modes.iter().any(|m| m == mode) {
             bail!("SnapRef: {name} has no '{mode}' mode (its modes: {}). Style mode needs an adapter with a style branch, such as \
                 snapref_v2s_pre1; use mode cs or char with this adapter.", self.modes.join(", "));
@@ -460,14 +513,33 @@ impl Adapter {
         Ok(())
     }
 
+    /// The mode whose target branches run in a target evaluation that reads pictures of `modes`: Mix's union of
+    /// `branches_for` every mode read, of which only the target stream's count here. None of them has a target branch:
+    /// the first mode. Different modes with target branches would need their union, which no adapter has: refused.
+    pub fn target_mode<'m>(&self, modes: &'m [String]) -> Result<&'m str> {
+        let mut with: Vec<&str> = Vec::new();
+        for m in modes.iter().map(String::as_str) {
+            let has = self.branched.keys().any(|k| k.0 == branch_key(m) && k.1 == LoraStream::Tgt);
+            if has && !with.iter().any(|w| branch_key(w) == branch_key(m)) {
+                with.push(m);
+            }
+        }
+        match with.as_slice() {
+            [] => Ok(modes.first().map_or("cs", String::as_str)),
+            [m] => Ok(m),
+            [a, b, ..] => bail!("SnapRef: pictures in modes {a} and {b} both have target branches, which can't be read together"),
+        }
+    }
+
     pub fn at(&self, off: usize) -> PM {
         self.buf.at(off)
     }
 
-    /// The mode embedding to add for `mode`, or none when the file has no embedding. A mode the file doesn't list is
-    /// refused (the node would silently skip the embedding).
+    /// The mode embedding to add for `mode` (`char_duo`: the `char` row), or none when the file has no embedding. A
+    /// mode the file doesn't list is refused (the node would silently skip the embedding).
     pub fn mode_embed(&self, mode: &str, width: usize) -> Result<Option<PM>> {
         let Some(e) = &self.mode_embed else { return Ok(None) };
+        let mode = row_mode(mode);
         let i = self.modes.iter().position(|m| m == mode)
             .ok_or_else(|| anyhow!("SnapRef mode '{mode}' is not one of this adapter's ({})", self.modes.join(", ")))?;
         Ok(Some(e.at(i * width * 2)))
@@ -727,8 +799,16 @@ mod tests {
         assert_eq!(first_block("style", 40), 14);
         assert_eq!(first_block("char", 28), 0);
         assert_eq!(first_block("cs", 40), 0);
-        let modes = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(branch_mode(&modes(&["char", "style"])), "style");
-        assert_eq!(branch_mode(&modes(&["cs", "char"])), "cs");
+        assert_eq!(first_block("char_duo", 28), 0);
+    }
+
+    #[test]
+    fn two_characters_like_the_node() {
+        assert_eq!((duo_mode("cs"), duo_mode("char"), duo_mode("style")), ("duo", "char_duo", "style"));
+        assert_eq!((branch_key("char_duo"), branch_key("duo"), branch_key("style")), ("duo", "duo", "style"));
+        assert_eq!((row_mode("char_duo"), row_mode("duo")), ("char", "duo"));
+        assert!(check_duo(2, "cs").is_ok() && check_duo(1, "mix").is_ok());
+        assert!(check_duo(3, "char").is_err());
+        assert!(check_duo(1, "style").is_err());
     }
 }

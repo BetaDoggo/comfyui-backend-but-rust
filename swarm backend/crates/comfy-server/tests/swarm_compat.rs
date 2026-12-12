@@ -1396,6 +1396,57 @@ async fn snapref_mix_leaves_out_a_side_of_strength_zero() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn snapref_two_characters_reads_them_in_the_duo_modes() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    // SnapRef (Advanced) in char and cs: char_duo and duo, as the node's duo_mode
+    for (mode, want) in [("char", "char_duo"), ("cs", "duo")] {
+        let mut w = fixture("anima_snapref.json");
+        w["104"]["inputs"]["mode"] = json!(mode);
+        w["104"]["inputs"]["two_characters"] = json!(true);
+        let r = run_like_swarm(&s, w, |_| {}).await;
+        assert_eq!(r.status(), "success", "{:#}", r.history);
+        let seen = engine.seen.lock().unwrap();
+        let p = seen.model_patches.iter().rev().find(|p| p.starts_with("SnapRef")).expect("SnapRef patch");
+        assert!(p.contains(&format!("modes: [\"{want}\", \"{want}\"]")), "{p}");
+    }
+    // Mix: the character pictures in their two-character mode, the style picture as it is
+    let w = snapref_mix(json!({ "character": ["102", 0], "character_2": ["103", 0], "style": ["102", 0], "two_characters": true }));
+    let r = run_like_swarm(&s, w, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    let seen = engine.seen.lock().unwrap();
+    let p = seen.model_patches.iter().rev().find(|p| p.starts_with("SnapRef")).expect("SnapRef patch");
+    assert!(p.contains("modes: [\"char_duo\", \"char_duo\", \"style\"]") && p.contains("mix: true"), "{p}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn snapref_two_characters_refuses_like_the_node() {
+    let s = TestServer::start(0).await;
+    // a third picture
+    let mut w = fixture("anima_snapref.json");
+    w["104"]["inputs"]["two_characters"] = json!(true);
+    w["104"]["inputs"]["image_3"] = json!(["102", 0]);
+    let r = run_like_swarm(&s, w, |_| {}).await;
+    assert_eq!(r.status(), "error");
+    assert!(r.history.to_string().contains("one picture per character, 2 at most (3 given)"), "{:#}", r.history);
+    // stitched
+    let mut w = fixture("anima_snapref.json");
+    w["104"]["inputs"]["two_characters"] = json!(true);
+    w["104"]["inputs"]["multi_layout"] = json!("stitch");
+    let r = run_like_swarm(&s, w, |_| {}).await;
+    assert_eq!(r.status(), "error");
+    assert!(r.history.to_string().contains("set multi_layout to separate"), "{:#}", r.history);
+    // Mix with two pictures of each character
+    let w = snapref_mix(json!({ "character": ["102", 0], "character_2": ["103", 0], "two_characters": true }));
+    let mut w2 = w.clone();
+    w2["104"]["inputs"]["character"] = json!(["105", 0]);
+    w2["105"] = json!({ "class_type": "ImageBatch", "inputs": { "image1": ["102", 0], "image2": ["102", 0] } });
+    let r = run_like_swarm(&s, w2, |_| {}).await;
+    assert_eq!(r.status(), "error");
+    assert!(r.history.to_string().contains("(3 given)"), "{:#}", r.history);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn snapref_refuses_when_every_weight_is_zero() {
     let s = TestServer::start(0).await;
     let mut w = fixture("anima_snapref.json");

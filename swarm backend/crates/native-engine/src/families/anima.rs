@@ -77,6 +77,9 @@ impl NativeEngine {
         if !p.mix && p.modes.windows(2).any(|w| w[0] != w[1]) {
             return Err(EngineError::InvalidInput("SnapRef pictures of different modes outside Mix".into()));
         }
+        if p.stitch && p.modes.iter().any(|m| diffusion::snapref::DUO_MODES.contains(&m.as_str())) {
+            return Err(EngineError::InvalidInput("SnapRef's two characters reads one picture per character, not stitched".into()));
+        }
         if p.mix && (p.stitch || p.ref_in_uncond || p.ref_guidance.is_some()) {
             return Err(unsupported("SnapRef Mix with stitch, ref_in_uncond or reference guidance"));
         }

@@ -394,6 +394,10 @@ struct Args {
     /// past its end, the first picture is the character and the others the style, as the node's mix_roles
     #[arg(long)]
     snapref_roles: Option<String>,
+    /// SnapRef: every character picture is a different character, two at most, read with the adapter's 2-character
+    /// branches (v3 on). In cs, char and mix; style pictures are read as before
+    #[arg(long)]
+    snapref_two_characters: bool,
     /// SnapRef: how much the pictures count, 1 as trained. In Mix, the pictures other than style ones
     #[arg(long, default_value_t = 1.0)]
     snapref_strength: f32,
@@ -740,7 +744,7 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
                     bail!("SnapRef Mix takes at most {} pictures", diffusion::snapref::MIX_PICTURES);
                 }
                 (0..references.len()).map(|i| match given.get(i) {
-                    Some(m) if diffusion::snapref::MODES.contains(m) => Ok(m.to_string()),
+                    Some(m) if diffusion::snapref::MODES[..3].contains(m) => Ok(m.to_string()),
                     Some(m) => bail!("--snapref-roles: unknown mode {m} (cs, char or style)"),
                     None => Ok(if i == 0 { "char" } else { "style" }.to_string()),
                 }).collect::<Result<_>>()?
@@ -749,6 +753,13 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
                     bail!("--snapref-roles and --snapref-style-strength need --snapref-mode mix");
                 }
                 vec![args.snapref_mode.clone(); references.len()]
+            };
+            let modes: Vec<String> = if args.snapref_two_characters {
+                let characters = modes.iter().filter(|m| *m != "style").count();
+                diffusion::snapref::check_duo(characters, &args.snapref_mode)?;
+                modes.iter().map(|m| diffusion::snapref::duo_mode(m).to_string()).collect()
+            } else {
+                modes
             };
             let biases = modes.iter().map(|m| if mix && m == "style" { style_strength.ln() } else { strength.ln() }).collect();
             let fidelity = args.snapref_fidelity;
@@ -908,8 +919,10 @@ fn moss_snapref(gen: &mut pipeline::Generator, args: &Args, adapter: &Path) -> R
     if args.image.is_empty() || args.image.len() > srm::MAX_REFERENCES {
         bail!("SnapRef Moss takes 1 to {} --image pictures", srm::MAX_REFERENCES);
     }
-    if args.snapref_mode != "cs" || args.snapref_roles.is_some() || args.snapref_style_strength != 1.0 || args.snapref_megapixels != 1.0 {
-        bail!("SnapRef Moss has one mode and reads every picture at up to 0.5 megapixels: --snapref-mode, --snapref-roles,             --snapref-style-strength and --snapref-megapixels are Anima's");
+    if args.snapref_mode != "cs" || args.snapref_roles.is_some() || args.snapref_style_strength != 1.0 || args.snapref_megapixels != 1.0
+        || args.snapref_two_characters {
+        bail!("SnapRef Moss has one mode and reads every picture at up to 0.5 megapixels: --snapref-mode, --snapref-roles, \
+            --snapref-style-strength, --snapref-megapixels and --snapref-two-characters are Anima's");
     }
     if !(0.0..=1.0).contains(&args.snapref_fidelity) || args.snapref_strength < 0.0 {
         bail!("--snapref-fidelity is 0 to 1 and --snapref-strength at least 0");

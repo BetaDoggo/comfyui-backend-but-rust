@@ -132,8 +132,9 @@ pub struct SnapRefPatch {
     /// Each picture (one frame) and its weight (`weight_1`..`weight_5`, a batch sharing its input's; in Mix its side's
     /// linear strength).
     pub references: Vec<(ImageBatch, f64)>,
-    /// Each picture's mode: `cs` (character and style), `char` (character only) or `style` (art style only). The same
-    /// for every picture, except in Mix.
+    /// Each picture's mode: `cs` (character and style), `char` (character only) or `style` (art style only), or with
+    /// the nodes' `two_characters` on (every character picture a different character, two at most) `duo` for `cs` and
+    /// `char_duo` for `char`. The same for every picture, except in Mix.
     pub modes: Vec<String>,
     /// Mix (`SnapRefMixSockets`): every picture in its own mode, a style picture read only from 10/28 of the model's
     /// depth on.

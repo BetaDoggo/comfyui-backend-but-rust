@@ -637,7 +637,10 @@ impl Generator {
         });
         let (pos_pass, neg_pass) = match (&reads, a.snapref.as_ref(), a.ref_kv.as_ref()) {
             (Some((pr, nr)), Some(adapter), Some((_, kv))) => {
-                let mode = r.snapref.as_ref().map_or("cs", |sr| snapref::branch_mode(&sr.modes));
+                let mode = match &r.snapref {
+                    Some(sr) => adapter.target_mode(&sr.modes)?,
+                    None => "cs",
+                };
                 (
                     anima::Pass::Target { adapter: Some((adapter, mode)), read: Some((kv, pr)) },
                     anima::Pass::Target { adapter: Some((adapter, mode)), read: nr.as_ref().map(|n| (kv, n)) },

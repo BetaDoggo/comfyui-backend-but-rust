@@ -1,13 +1,15 @@
 //! `SnapRef`: ArcAnima's reference adapter for Anima (https://github.com/ArcAnima/SnapRef), as the
 //! SwarmUI-SnapRef extension emits it. The node's inputs become a [`ModelPatch::SnapRef`]; the engine encodes the
 //! pictures and runs the reference stream. `SnapRefMixSockets` (SnapRef (Mix)) is the node pack's Mix: character
-//! pictures and style pictures together, each in its own mode. `SnapRefMossAdvanced` is SnapRef Moss, the adapter for
+//! pictures and style pictures together, each in its own mode. Both take `two_characters` (SnapRef v3 on): every
+//! character picture is a different character, two at most, read in the node's two-character mode (`duo` for `cs`,
+//! `char_duo` for `char`). `SnapRefMossAdvanced` is SnapRef Moss, the adapter for
 //! MOSS Image, with the node from its own repository (ComfyUI-SnapRef-Moss).
 
 use swarm_engine_api::{ModelFolder, ModelPatch, SnapRefMossPatch, SnapRefPatch, TextEncodeMode, TextEncodeRequest};
 
 use super::loaders::resolve;
-use super::{input_err, NodeOutput, NodeRegistry};
+use super::{input_err, NodeError, NodeOutput, NodeRegistry};
 use crate::env::ServerEnv;
 use crate::schema::*;
 use crate::value::Value;
@@ -18,6 +20,33 @@ fn adapter_files(env: &ServerEnv) -> Vec<String> {
     let named: Vec<String> = all.iter().filter(|n| n.to_lowercase().contains("snapref") || n.contains("anima_ref_kv")).cloned().collect();
     if named.is_empty() { all } else { named }
 }
+
+/// The node's `TWO_CHARACTERS_TIP`.
+const TWO_CHARACTERS_TIP: &str = "on: every picture is a DIFFERENT character, two at most (off: every picture is the same character). With one picture, the prompt describes the other character. Needs an adapter with a 2-character branch (SnapRef v3 or later); does nothing in Style";
+
+/// The node's `check_duo`: `count` character pictures read with two characters on, in node mode `mode` (cs, char or
+/// mix).
+fn check_duo(count: usize, mode: &str) -> Result<(), NodeError> {
+    if !["cs", "char", "mix"].contains(&mode) {
+        return Err(input_err(format!("SnapRef: two characters is not available in mode {mode} (it works in: cs, char, mix). Turn it off or change the mode.")));
+    }
+    if count > DUO_MAX {
+        return Err(input_err(format!("SnapRef: with two characters on, give one picture per character, {DUO_MAX} at most ({count} given). Several pictures of the same character work only with it off.")));
+    }
+    Ok(())
+}
+
+/// The node's `duo_mode`: the mode a character picture is read in with two characters on.
+fn duo_mode(mode: &str) -> &str {
+    match mode {
+        "cs" => "duo",
+        "char" => "char_duo",
+        m => m,
+    }
+}
+
+/// Two characters: one picture per character (`DUO_MAX`).
+const DUO_MAX: usize = 2;
 
 pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
     r.add(
@@ -30,7 +59,7 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 .input(link("vae", "VAE"))
                 .input(link("image", "IMAGE").tooltip("the reference (first image of the batch)"))
                 .input(combo("adapter", &adapter_files(env)))
-                .input(combo("mode", &["cs", "char", "style"]).tooltip("cs = character and style from the reference; char = character only (put artist tags in the prompt); style = only the art style of the picture (write the character and the scene in the prompt; needs an adapter with a style branch, e.g. snapref_v2s_pre)"))
+                .input(combo("mode", &["cs", "char", "style"]).tooltip("cs = character and style from the reference; char = character only (put artist tags in the prompt); style = only the art style of the picture (write the character and the scene in the prompt; needs an adapter with a style branch, e.g. snapref_v2s_pre or snapref_v3)"))
                 .input(boolean("ref_in_uncond", false).tooltip("off (trained default): only the positive branch reads the reference, so CFG pushes toward it. on: weaker, closer to the prompt"))
                 .input(float("ref_megapixels", 1.0, 0.25, 2.0, 0.05).tooltip("the reference is shrunk (never enlarged) to this area, aspect kept; trained at <= 1.0"))
                 .input(float("strength", 0.0, -3.0, 3.0, 0.1).optional().tooltip("attention to the reference, log scale. 0 = as trained; +1 = about 2.7x more, -1 = about 2.7x less. Non-zero values make sampling about 1.3x slower"))
@@ -39,7 +68,7 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 .input(float("ref_guidance", 4.5, 0.0, 15.0, 0.1).optional().tooltip("reference strength, separate from cfg. Equal to cfg = the same strength as with ref_guidance off (plus APG); above cfg = closer to the reference, below = closer to the prompt; 1 = no push"))
                 .input(combo("correction", &["apg", "rescale", "none"]).optional().tooltip("keeps colors in check when ref_guidance is on"))
                 .input(float("ref_end", 1.0, 0.0, 1.0, 0.01).optional().tooltip("last step with the extra call, as a fraction of the denoising; ~0.6 is faster"))
-                .input(link("image_2", "IMAGE").optional().tooltip("another reference of the SAME character (e.g. full body when image is an upper-body shot). For two different characters, stitch them into image instead"))
+                .input(link("image_2", "IMAGE").optional().tooltip("another reference of the SAME character (e.g. full body when image is an upper-body shot). With two_characters on: the second character"))
                 .input(link("image_3", "IMAGE").optional().tooltip("a third reference of the same character"))
                 .input(boolean("use_batch", false).optional().tooltip("use every image of each IMAGE batch as a reference of the same character (off: only the first image of each input)"))
                 .input(combo("multi_layout", &["separate", "stitch"]).optional().tooltip("several references: separate = each at ref_megapixels, encoded on its own (sharper, slower with more references); stitch = side by side in one ref_megapixels image (as Image Stitch, same speed as one reference)"))
@@ -47,7 +76,8 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 .input(weight("weight_2", "how much image_2 counts (e.g. 0.4: mostly the first image, a little of this one); 0 = ignored"))
                 .input(weight("weight_3", "how much image_3 counts"))
                 .input(float("fidelity", 1.0, 0.0, 1.0, 0.05).optional().tooltip("1 = keep every detail of the picture; lower = follow the prompt more freely. Ignored when ref_in_uncond or ref_guidance_on is on"))
-                // SwarmUI-SnapRef's copy of the node: two more references, after fidelity
+                .input(boolean("two_characters", false).optional().tooltip(TWO_CHARACTERS_TIP))
+                // SwarmUI-SnapRef's copy of the node: two more references, after two_characters
                 .input(link("image_4", "IMAGE").optional().tooltip("a fourth reference of the same character (style: of the same artist)"))
                 .input(link("image_5", "IMAGE").optional().tooltip("a fifth reference of the same character (style: of the same artist)"))
                 .input(weight("weight_4", "how much image_4 counts"))
@@ -59,6 +89,16 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
             let opt_float = |n: &str, d: f64| if i.get(n).is_none() { Ok(d) } else { i.float(n) };
             let opt_bool = |n: &str| if i.get(n).is_none() { Ok(false) } else { i.boolean(n) };
             let use_batch = opt_bool("use_batch")?;
+            let stitch = i.opt_string("multi_layout")? == Some("stitch");
+            // `duo_mode`: style reads no character, so the check does nothing there, as in the node
+            let asked = i.string("mode")?;
+            let mode = if opt_bool("two_characters")? { duo_mode(asked) } else { asked };
+            if mode != asked {
+                check_duo(0, asked)?;
+                if stitch {
+                    return Err(input_err("SnapRef: two_characters reads one picture per character; set multi_layout to separate"));
+                }
+            }
             // `_reference_images`: the first image of each input (every one with use_batch), weight-0 inputs dropped
             let mut references = Vec::new();
             for (name, weight) in [("image", "weight_1"), ("image_2", "weight_2"), ("image_3", "weight_3"), ("image_4", "weight_4"), ("image_5", "weight_5")] {
@@ -74,13 +114,16 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
             if references.is_empty() {
                 return Err(input_err("SnapRef: every reference has weight 0"));
             }
+            if mode != asked {
+                check_duo(references.len(), asked)?;
+            }
             let caption = i.opt_string("ref_caption")?.unwrap_or("").trim().to_string();
             let caption = ctx.engine.encode_text(&TextEncodeRequest { text_encoder: i.clip("clip")?.clone(), mode: TextEncodeMode::Plain { text: caption } })?;
             let ref_guidance = match opt_bool("ref_guidance_on")? {
                 true => Some((opt_float("ref_guidance", 4.5)?, i.opt_string("correction")?.unwrap_or("apg").to_string(), opt_float("ref_end", 1.0)?)),
                 false => None,
             };
-            let mode = i.string("mode")?.to_string();
+            let mode = mode.to_string();
             let patch = SnapRefPatch {
                 adapter,
                 vae: i.vae("vae")?.clone(),
@@ -92,7 +135,7 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 ref_megapixels: i.float("ref_megapixels")?,
                 strength: opt_float("strength", 0.0)?,
                 fidelity: opt_float("fidelity", 1.0)?,
-                stitch: i.opt_string("multi_layout")? == Some("stitch"),
+                stitch,
                 ref_guidance,
             };
             Ok(NodeOutput::one(Value::Model(i.model("model")?.with_patch(ModelPatch::SnapRef(Box::new(patch))))))
@@ -109,15 +152,16 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 .input(link("model", "MODEL"))
                 .input(link("clip", "CLIP"))
                 .input(link("vae", "VAE"))
-                .input(combo("adapter", &adapter_files(env)).tooltip("SnapRef weights (models/loras). Style pictures need an adapter with a style branch, e.g. snapref_v2s_pre"))
+                .input(combo("adapter", &adapter_files(env)).tooltip("SnapRef weights (models/loras). Style pictures need an adapter with a style branch, e.g. snapref_v2s_pre or snapref_v3"))
                 .input(combo("character_mode", &["Character", "Character & Style"]).tooltip("how the character pictures are read. Character: the character only, so the style pictures set the look (most style). Character & Style: the character with its own look; it stays closer to the picture and takes less from the style pictures"))
                 .input(strength("character_strength", "how much the character pictures count, LINEAR: 1 = as trained, 0 = left out, 2 = twice"))
                 .input(strength("style_strength", "how much the style pictures count, LINEAR: 1 = as trained, 0 = left out, 2 = twice"))
                 .input(float("fidelity", 1.0, 0.0, 1.0, 0.05).tooltip("1 = keep every detail of the pictures; lower = follow the prompt more freely (e.g. to change the outfit)"))
                 .input(link("character", "IMAGE").optional().tooltip("a picture of the character. Write only the scene in the prompt"))
-                .input(link("character_2", "IMAGE").optional().tooltip("another picture of the SAME character (e.g. full body)"))
+                .input(link("character_2", "IMAGE").optional().tooltip("another picture of the SAME character (e.g. full body); with two_characters on, the second character"))
                 .input(link("style", "IMAGE").optional().tooltip("a picture in the art style you want; its character is not taken. Without a character picture, write the character in the prompt"))
                 .input(link("style_2", "IMAGE").optional().tooltip("another picture in the same art style"))
+                .input(boolean("two_characters", false).optional().tooltip("on: character and character_2 are two DIFFERENT characters (one picture each). Needs an adapter with a 2-character branch (SnapRef v3 or later)"))
                 .output("MODEL", "MODEL")
         },
         |i, ctx| {
@@ -148,6 +192,11 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
             }
             if references.len() > MIX_PICTURES {
                 return Err(input_err(format!("SnapRef Mix: at most {MIX_PICTURES} pictures ({} given; an IMAGE batch counts every picture in it)", references.len())));
+            }
+            // `duo_pictures`: every character picture in its two-character mode, the style pictures as they are
+            if i.get("two_characters").is_some() && i.boolean("two_characters")? {
+                modes = modes.iter().map(|m| duo_mode(m).to_string()).collect();
+                check_duo(modes.iter().filter(|m| *m != "style").count(), "mix")?;
             }
             let adapter = resolve(ctx.env, &[ModelFolder::Loras], i.string("adapter")?)?;
             // the reference stream's prompt is the empty one

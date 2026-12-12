@@ -686,15 +686,23 @@ target/release/diffusion.exe --ideogram -p "no humans, scenery, a stone lighthou
 * **Through the text encoder**, `--prompt-image` on the CLI or SwarmTextEncodeAdvanced's `images`: each picture goes
   through the Qwen3-VL vision tower and sits before the prompt, one vision block each, as ComfyUI's Qwen3-VL tokenizer puts
   pictures when no template is given. Its tokens are part of the 13 taps the model reads. A prompt that brings its own
-  `<|im_start|>` turns has to bring an `<|image_pad|>` for each picture, or it is refused.
+  `<|im_start|>` turns has to bring an `<|image_pad|>` for each picture, or it is refused. **This hurts edits**, and
+  Ideogram's own pipeline never does it: it runs the text encoder text-only. It is here because ComfyUI does it when a
+  graph asks.
+
+With the same picture as a reference at 768x768 and seed 7, adding a picture in the text encoder too stopped two of three
+edits: "make it a snowy winter scene" came back unchanged (34.7 dB from the source, against 14.8 dB with the reference
+alone), and "change the sign text to SEA VIEW" kept the old sign. "Add a small red sailboat on the sea" worked either way.
 
 SwarmUI's graph gives each Prompt Image to the positive prompt as a `ReferenceLatent`, and to both text encodes as a
-picture. With Smart Image Prompt Resizing on (its default) it keeps them at their own size for both; with it off, or with
-a Text Encoded Image size chosen, it scales them first. The output is the resolution you set. ComfyUI checks no limits on
-references, and neither does this engine; Ideogram's own pipeline refuses sides under 256 pixels and shapes past 6:1.
+picture. On comfy-rust, the backend extension takes the pictures back off the text encodes, so edits come from the
+references alone, as in Ideogram's pipeline; choosing Small or Large in SwarmUI's Text Encoded Image parameter keeps
+them. With Smart Image Prompt Resizing on (its default), SwarmUI keeps references at their own size; with it off, it
+scales them to the output's area. The output is the resolution you set. ComfyUI checks no limits on references, and
+neither does this engine; Ideogram's own pipeline refuses sides under 256 pixels and shapes past 6:1.
 
 Compared with ComfyUI (SwarmUI's copy, `tools/ideogram_ref.py` and `ideogram_cmp.py`), editing a 768x768 picture given both
-ways, 12 steps, CFG 1, int8 ConvRot DiT and text encoder:
+ways, to check the text encoder's path, 12 steps, CFG 1, int8 ConvRot DiT and text encoder:
 
 | Stage | Against ComfyUI |
 |---|---|
@@ -707,7 +715,8 @@ ways, 12 steps, CFG 1, int8 ConvRot DiT and text encoder:
 
 The vision tower's gap grows with the picture's size and isn't from attention precision: bf16 flash attention in the
 tower (`--lossy`) is as far from ComfyUI. The same edit through `comfy-server`, on a graph shaped as SwarmUI builds it, is
-50.5 dB from ComfyUI's picture. At CFG 2, with the empty negative prompt carrying the picture but no reference as in
+50.5 dB from ComfyUI's picture. With the pictures taken off the text encodes, as the extension leaves SwarmUI's graph, the
+server's edit is byte-identical to the CLI's with `--image` alone. At CFG 2, with the empty negative prompt carrying the picture but no reference as in
 SwarmUI's graph, ComfyUI and this engine both wash the lower half of the picture out in the same way: the model does it.
 
 **Boxes.** Ideogram reads a JSON caption, whose elements can carry boxes. With the

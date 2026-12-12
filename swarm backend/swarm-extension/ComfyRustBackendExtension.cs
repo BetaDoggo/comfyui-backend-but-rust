@@ -39,7 +39,8 @@ public class ComfyRustBackendExtension : Extension
         Program.ModelPathsChangedEvent += OnModelPathsChanged;
     }
 
-    /// <summary>The feature a backend has when it lists the MiniMaxH3RIFLEx node: comfy-rust, not ComfyUI.</summary>
+    /// <summary>The feature a backend has when it lists the MiniMaxH3RIFLEx node: comfy-rust, not ComfyUI. It also marks
+    /// comfy-rust for the Ideogram step.</summary>
     public const string RiflexFeature = "comfy_rust_riflex";
 
     /// <summary>RIFLEx Frequency: when switched on, MiniMax H3 clips get comfy-rust's MiniMaxH3RIFLEx node.</summary>
@@ -87,9 +88,10 @@ public class ComfyRustBackendExtension : Extension
     /// <summary>What the magic prompt LoRA's file name has in it.</summary>
     const string MagicPromptLora = "ideogram_4.6_magic_prompt";
 
-    /// <summary>Ideogram 4.6 in SwarmUI's own graph: SwarmUI sends the Prompt Images to the text encoder and as
-    /// <c>ReferenceLatent</c>s, picks the 4.6 schedule for <c>ideogram4</c>, and adds <c>Ideogram46Snapback</c> under Model
-    /// Specific Enhancements. This adds Ideogram Magic Prompt, which SwarmUI doesn't have.</summary>
+    /// <summary>Ideogram 4.6 in SwarmUI's own graph: SwarmUI sends the Prompt Images as <c>ReferenceLatent</c>s and to the
+    /// text encoder, picks the 4.6 schedule for <c>ideogram4</c>, and adds <c>Ideogram46Snapback</c> under Model Specific
+    /// Enhancements. On comfy-rust this takes the images back off the text encoder, and adds Ideogram Magic Prompt, which
+    /// SwarmUI doesn't have.</summary>
     static void RegisterIdeogram()
     {
         ComfyUIBackendExtension.NodeToFeatureMap["Ideogram46MagicPrompt"] = IdeogramFeature;
@@ -177,6 +179,52 @@ public class ComfyRustBackendExtension : Extension
                 inputs["prompt"] = new JArray(caption);
             }
         }, 998);
+        // Ideogram 4.6 reads its text encoder text-only, as its own pipeline runs it: edits come from the reference latents.
+        // A picture in the text encoder's prompt too keeps edits from taking (a restyle or a sign's new text doesn't
+        // happen). After every stage has encoded its prompts, the images come off the text encodes on comfy-rust, unless
+        // Text Encoded Image asks for a size.
+        WorkflowGenerator.AddStep(g =>
+        {
+            if (!g.IsIdeogram4() || !g.Features.Contains(RiflexFeature) || g.UserInput.Get(ComfyUIBackendExtension.TextEncodedImage, "auto") is "small" or "large")
+            {
+                return;
+            }
+            foreach (JProperty node in g.Workflow.Properties().ToList())
+            {
+                if ($"{node.Value["class_type"]}" != "SwarmTextEncodeAdvanced" || node.Value["inputs"] is not JObject inputs || inputs["images"] is not JArray images)
+                {
+                    continue;
+                }
+                inputs.Remove("images");
+                PruneUnused(g, images);
+            }
+        }, 999);
+    }
+
+    /// <summary>Removes the node <paramref name="link"/> points at, and the nodes only it read, once nothing reads them.</summary>
+    static void PruneUnused(WorkflowGenerator g, JArray link)
+    {
+        if (link is null || link.Count != 2 || g.Workflow[$"{link[0]}"] is not JObject node)
+        {
+            return;
+        }
+        string id = $"{link[0]}";
+        bool used = g.Workflow.Properties().Any(n => n.Value["inputs"] is JObject inputs && inputs.Properties().Any(p => p.Value is JArray l && l.Count == 2 && $"{l[0]}" == id));
+        if (used)
+        {
+            return;
+        }
+        g.Workflow.Remove(id);
+        if (node["inputs"] is JObject inputs)
+        {
+            foreach (JProperty input in inputs.Properties())
+            {
+                if (input.Value is JArray l && l.Count == 2)
+                {
+                    PruneUnused(g, l);
+                }
+            }
+        }
     }
 
     /// <summary>The text encode nodes the samplers' positive prompts come from, through any conditioning nodes between.</summary>

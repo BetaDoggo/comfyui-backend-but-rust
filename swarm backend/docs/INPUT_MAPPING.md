@@ -615,8 +615,11 @@ of that shape ran through `comfy-server`.
 with `llama_template = null` on both prompts. With Prompt Images:
 
 * the text encodes get them as `images`, through `ImageBatch` (up to 10), at their own size unless Smart Image Prompt
-  Resizing is off or a Text Encoded Image size is chosen. The engine puts each before the prompt, through the vision tower,
-  as ComfyUI's Qwen3-VL tokenizer does;
+  Resizing is off or a Text Encoded Image size is chosen. A picture there stops many edits from taking, and Ideogram's own
+  pipeline reads its text encoder text-only, so on comfy-rust the extension removes `images` from every
+  `SwarmTextEncodeAdvanced` (step 999, after every stage's encodes) and prunes what only fed them, unless Text Encoded
+  Image is Small or Large. Given pictures, the engine puts each before the prompt through the vision tower, as ComfyUI's
+  Qwen3-VL tokenizer does;
 * the positive prompt gets a `VAEEncode` and a `ReferenceLatent` for each, in order; the negative gets none;
 * with Model Specific Enhancements on (the default), the base model's latent is decoded and goes through
   `Ideogram46Snapback` against the first Prompt Image as it was loaded.
@@ -625,7 +628,8 @@ Scheduler `ideogram4` by default, which SwarmKSampler gives 4.6's values (mu 1.2
 the engine does the same, as it runs no other Ideogram. With the YABBE extension, `<bbox>` tags become the elements of
 Ideogram's JSON caption.
 
-The comfy-rust extension's own parameter, shown when the backend lists Ideogram 4.6's nodes:
+The comfy-rust extension's own parameter, shown when the backend lists Ideogram 4.6's nodes (the step that removes the
+text encodes' pictures has none):
 
 | Parameter | Nodes added | Notes |
 |---|---|---|

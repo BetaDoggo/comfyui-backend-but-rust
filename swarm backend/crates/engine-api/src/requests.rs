@@ -705,6 +705,46 @@ pub struct TextReply {
     pub ended: bool,
 }
 
+/// How long a [`TipoRequest`]'s result should be: TIPO's length tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TipoLength {
+    VeryShort,
+    Short,
+    Long,
+    VeryLong,
+}
+
+/// `POST /tipo`: an image prompt's tags expanded, and a caption written after them, by TIPO v2.1, a small language model
+/// made for that. Its defaults are those of KGen, which runs TIPO in ComfyUI and the WebUIs.
+#[derive(Clone, Debug)]
+pub struct TipoRequest {
+    /// `text_encoders`: a file [`crate::Engine::is_tipo`] takes
+    pub model: ModelFile,
+    /// Tags, and sentences, which the model reads as a caption to start from
+    pub prompt: String,
+    /// Write a caption after the tags, in place of any the prompt has
+    pub caption: bool,
+    pub length: TipoLength,
+    /// Width over height, which the model is told
+    pub aspect_ratio: Option<f64>,
+    pub sampling: TextSampling,
+    pub max_tokens: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct TipoReply {
+    /// The expanded prompt: the prompt's tags, the new ones, then the caption
+    pub text: String,
+    /// The new tags alone
+    pub tags: Vec<String>,
+    /// Empty unless one was asked for
+    pub caption: String,
+    pub prompt_tokens: u32,
+    pub tokens: u32,
+    /// False when `max_tokens` cut it short
+    pub ended: bool,
+}
+
 /// `TripoSplatImageToSplat` (the gaussian splat node of the Pixal3D SwarmUI extension): an image and its object mask to
 /// a 3D gaussian splat, following Comfy-Org's Idol example workflow from `TripoSplatPreprocessImage` to
 /// `VAEDecodeTripoSplat`. Works for TripoSplat and its fine-tune Idol.

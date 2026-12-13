@@ -342,6 +342,11 @@ pub(crate) fn writes_text(file: &ModelFile) -> bool {
     diffusion::st::SafeTensors::open(&file.path).is_ok_and(|s| diffusion::textgen::writes_text(&s))
 }
 
+/// True for TIPO v2.1's checkpoint.
+pub(crate) fn is_tipo(file: &ModelFile) -> bool {
+    diffusion::st::SafeTensors::open(&file.path).is_ok_and(|s| diffusion::tipo::is_tipo(&s))
+}
+
 /// True for those of [`writes_text`]'s that can think first: Qwen3.5.
 pub(crate) fn thinks(file: &ModelFile) -> bool {
     diffusion::st::SafeTensors::open(&file.path).is_ok_and(|s| diffusion::qwen35gen::writes_text(&s))

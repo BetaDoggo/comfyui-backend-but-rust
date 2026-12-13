@@ -123,6 +123,7 @@ fn main() {
         Unit { src: csrc.join("beers.cu"), fast_math: false, quiet: false, arch_specific: false },
         Unit { src: csrc.join("wegen2.cu"), fast_math: false, quiet: false, arch_specific: false },
         Unit { src: csrc.join("textgen.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("tipo.cu"), fast_math: false, quiet: false, arch_specific: false },
         Unit { src: csrc.join("ming.cu"), fast_math: false, quiet: false, arch_specific: false },
         Unit { src: csrc.join("seedvr.cu"), fast_math: false, quiet: false, arch_specific: false },
         Unit { src: csrc.join("relayvsr.cu"), fast_math: false, quiet: false, arch_specific: false },

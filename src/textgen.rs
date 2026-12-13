@@ -69,7 +69,7 @@ impl Sampling {
 
     /// The next token from its scores, in which the tokens already `seen`, each listed once, are penalized first. `draw` is
     /// from 0 to 1.
-    fn pick(&self, logits: &mut [f32], seen: &[u32], draw: f32) -> u32 {
+    pub(crate) fn pick(&self, logits: &mut [f32], seen: &[u32], draw: f32) -> u32 {
         match self.choices(logits, seen) {
             Choices::Greedy(id) => id,
             Choices::Weighted(top, p) => draw_from(&top, &p, draw),
@@ -220,10 +220,10 @@ fn greatest(v: &[f32]) -> f32 {
 }
 
 /// SplitMix64, as a draw from 0 to 1 (excluded).
-struct Rng(u64);
+pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
-    fn draw(&mut self) -> f32 {
+    pub(crate) fn draw(&mut self) -> f32 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

@@ -229,8 +229,9 @@ that can write text (the Qwen3-VL 4B and 8B and the Qwen3.5 9B), and `POST /v1/c
 ([Models](../docs/MODELS.md#text-generation) has speeds and limits). A reply waits for the prompt that is running, not for
 those queued after it, and stops if the client disconnects.
 
-In SwarmUI, the [Expand Prompt extension](promptexpand-extension/README.md) adds a button that rewrites the prompt and a
-Text Chat tab. It finds the server by itself. Other OpenAI clients need this server's address: `http://127.0.0.1:8188` for
+In SwarmUI, the [Expand Prompt extension](promptexpand-extension/README.md) adds a button that rewrites the prompt, an
+**Auto Expand Prompt** switch in the sidebar that has SwarmUI do the same for every image before it is made, and a Text
+Chat tab. It finds the server by itself. Other OpenAI clients need this server's address: `http://127.0.0.1:8188` for
 `start-backend.bat`, or the port SwarmUI's log gives for a self-starting backend, which may change when it restarts. Pick
 the encoder your image model uses, `qwen3vl_4b` for Krea 2 or the 8B for Qwen Image 2.1: switching between those two reads
 the other file again. The Qwen3.5 9B, MOSS Image's, is held beside either in RAM.
@@ -241,6 +242,21 @@ has the Qwen3.5 9B think first, with 6144 tokens unless the request says; `/v1/m
 others refuse it. The reply leaves the thinking out, so one cut off inside it is empty with `finish_reason` `length`. Refused, with an error naming it: `stream`,
 pictures, `tools`, `stop`, `n` above 1, `frequency_penalty`, JSON `response_format`, and any parameter the server doesn't
 know.
+
+## TIPO
+
+`POST /tipo` expands an image prompt's booru tags with [TIPO v2.1](../docs/MODELS.md#tipo), and writes a caption after them
+if asked. The model is the `model.safetensors` of its Hugging Face repository, with that repository's `tokenizer.json` beside
+it, in a folder of the text encoder folder. `GET /tipo` lists it, as `{"models": [...]}`; it isn't a chat model, so
+`GET /v1/models` leaves it out and `/v1/chat/completions` refuses it. The [Expand Prompt
+extension](promptexpand-extension/README.md) uses it when TIPO is its model. It runs on the worker between prompts, as a
+chat reply does.
+
+It takes `model` and `prompt`, and `caption` (false), `length` (`very_short`, `short`, `long` or `very_long`; `long`),
+`aspect_ratio` (width over height), `max_tokens` (512), `seed` (random), `temperature` (0.5), `top_k` (80), `top_p` (0.95),
+`min_p` (0.05) and `repetition_penalty` (1.17), KGen's defaults. Anything else is refused. It answers with `text`, the
+expanded prompt, `tags`, the new tags alone, `caption`, `finish_reason` (`stop`, or `length` when `max_tokens` cut it) and
+`usage`.
 
 ## Idle memory
 

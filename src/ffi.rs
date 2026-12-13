@@ -131,6 +131,15 @@ extern "C" {
     pub fn gpu_tg_rows(token: P, rows: i32, s: PM) -> i32;
     /// The same for Qwen3.5's layers; `token` is a `qwen35gen::Token`.
     pub fn gpu_tg35_token(token: P, s: PM) -> i32;
+    // TIPO v2.1, one token at a time (csrc/tipo.cu)
+    pub fn gpu_tipo_embed(table: P, id: i32, x: PM, s: PM) -> i32;
+    /// `out[n] (+)= W[n, :] . x`, `x` RMS-normed by `norm` first unless it is null.
+    pub fn gpu_tipo_gemv(w: P, x: P, norm: P, eps: f32, out: PM, n: i32, k: i32, accumulate: i32, s: PM) -> i32;
+    pub fn gpu_tipo_attn(qkv: P, qn: P, kn: P, eps: f32, keys: PM, values: PM, pos: i32, out: PM, s: PM) -> i32;
+    /// The norm into `xn`, then the router's choice, unless `gate` is null.
+    pub fn gpu_tipo_route(x: P, norm: P, eps: f32, gate: P, bias: P, xn: PM, chosen: PM, weights: PM, s: PM) -> i32;
+    pub fn gpu_tipo_ffn(xn: P, gate: P, up: P, down: P, chosen: P, weights: P, nchosen: i32, fgate: P, fup: P, fdown: P, fw: i32, hid: PM,
+        x: PM, s: PM) -> i32;
     /// Attention of a few query rows over cached keys, `offset` as `gpu_attn_small`'s `causal`. Heads 128 wide
     /// (csrc/nemotron.cu).
     pub fn gpu_nm_attn_rows(q: P, q_stride: i64, k: P, v: P, kv_stride: i64, hq: i32, hk: i32, d: i32, lq: i32, lk: i32, out: PM,

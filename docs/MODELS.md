@@ -2067,3 +2067,62 @@ so a seed repeats here but doesn't give ComfyUI's text.
 Refused: pictures in the conversation, prompt and reply past 8192 tokens together, and files that aren't a whole Qwen3-VL
 4B or 8B, or Qwen3.5 9B, in int8 with int8 embeddings and head. Not timed: the 8B next to a loaded diffusion model. Not tried:
 fine-tunes of these models, and the 9B in SwarmUI.
+
+## TIPO
+
+TIPO v2.1 ([KBlueLeaf/TIPO-v2.1-1B-A200M](https://huggingface.co/KBlueLeaf/TIPO-v2.1-1B-A200M)) is a small
+mixture-of-experts language model that expands an image prompt's booru tags, and writes a caption after them.
+[`src/tipo.rs`](../src/tipo.rs) runs it from its fp16 `model.safetensors`, with the `tokenizer.json` from the same repository
+beside it, in a folder of the text encoder folder (such as `clip/TIPO-v2.1-1B-A200M/`). It runs from the CLI (`--tipo`) and
+through the server's [`POST /tipo`](../swarm%20backend/README.md#tipo), which the Expand Prompt extension's button uses
+when TIPO is its model. It is a completion model, not a chat one, so `/v1/chat/completions` refuses it.
+
+The prompt is in the format of the KohakUwULLM renderer that trained it, which KGen (TIPO's runner in ComfyUI and the WebUIs)
+also builds:
+
+```
+quality: masterpiece, newest
+rating: safe
+aspect ratio: 0.7
+target: <|long|> <|tag_to_long|>
+tag: no humans, scenery, lighthouse, coast,
+```
+
+* `quality` and `rating` are the prompt's own tags of TIPO v2.1's vocabulary (`worst quality` to `masterpiece`, the eras
+  `old` to `newest`; `safe`, `sensitive`, `nsfw`, `explicit`), and are left out when it has none. `aspect ratio` is the
+  image's width over height.
+* The task is `tag_to_long` with a caption, or `short_to_tag_to_long` when the prompt has sentences, which go on a
+  `short:` line; without a caption, none, or `short_to_tag`.
+* The tags keep their order, with person counts (`1girl`, `2boys`, `multiple girls`) first, as v2.1 was trained.
+  Underscores in tags of four characters or more read as spaces, and `\(` as `(`.
+* The tag line is left open after a comma. Without the comma the model sometimes went on with the last tag's word, as in
+  "mountain" into "mountainous horizon".
+
+The model writes until `<|eos|>`, or until the last section asked for has ended. New tags that repeat the prompt's are
+dropped, and brackets in them come out escaped (`\(`), as SwarmUI's prompt needs them. The expanded prompt is the
+prompt's tags as written, the new tags, then the caption (or the prompt's own sentences, without one).
+
+A line or sentence is read as caption text when a piece of it between commas has five words or more, or when it ends a
+sentence and its pieces average three words or more or it opens with a capital letter and two words. Short lowercase pieces
+at its start stay tags, as in `scenery, A cabin in the snow.`
+
+KGen does more, which this doesn't: it runs up to three passes and retries one until the tag count reaches the length's
+target, shuffles the new tags, drops tags on a ban list, and sorts artists, characters and copyrights onto their own lines
+with a tag database. Here those stay on the tag line, and there is one pass.
+
+Sampling is KGen's TIPO node's: temperature 0.5, top-k 80, top-p 0.95, min-p 0.05, and a repetition penalty of 1.17 that
+counts the prompt's tokens too, as transformers does. The filters run in ComfyUI's order, min-p before top-p, where
+transformers runs top-p first.
+
+The model's weights are read into VRAM for each request and let go after it. Measured on an RTX 5070, warm: prompts of 33 to
+40 tokens in 0.05 s, then 1.65 to 1.70 ms a token. Through the server, a request with a caption wrote 119 to 158 tokens in
+1.25 to 1.30 s, about 1 s of it reading the 2 GB of weights into VRAM.
+
+Against the model's own code (`tools/tipo_ref.py`, its `modeling_kohaku.py` under transformers 5.15), on two prompts of 40
+and 55 tokens: in f32, every position's scores within 2.0e-6 relative and the same likeliest token at all of them. The
+model's own fp16 run is within 2.2% and also has the same likeliest token at every position. Under transformers 5, the
+model's RoPE frequencies, a buffer the checkpoint doesn't hold, load uninitialized, so `tools/tipo_ref.py` computes them
+again; without that, its scores past the first position are wrong.
+
+Not tried: images next to a TIPO request (whether they stay byte-identical), the button in SwarmUI, TIPO v2 and earlier
+versions, and the GGUF files. Refused: other checkpoints, and prompt and reply past TIPO's 4096-token context.

@@ -278,6 +278,18 @@ struct Args {
     /// 9B one. --seed and --count apply
     #[arg(long, group = "mode")]
     generate_text: bool,
+    /// Expand --prompt (or each line of --prompt-file) with TIPO v2.1: --te is its model.safetensors, with tokenizer.json
+    /// beside it. --width and --height give the aspect ratio; --seed, --count, --max-tokens [512] and the sampling flags
+    /// apply, with KGen's defaults (temperature 0.5, top-k 80, top-p 0.95, min-p 0.05, repetition penalty 1.17). With
+    /// --dump, writes the prompt's ids and the scores after each instead
+    #[arg(long, group = "mode")]
+    tipo: bool,
+    /// --tipo: write a caption after the tags
+    #[arg(long)]
+    tipo_caption: bool,
+    /// --tipo: very_short, short, long or very_long
+    #[arg(long, default_value = "long")]
+    tipo_length: String,
     /// --generate-text: the system turn, in place of the one that asks for a detailed image prompt; empty for none
     #[arg(long)]
     system: Option<String>,
@@ -1615,6 +1627,64 @@ fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     Ok(())
 }
 
+fn run_tipo(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+    use diffusion::tipo;
+    let unused = [
+        (!args.image.is_empty() || !args.ref_image.is_empty(), "--image / --ref-image"),
+        (args.init_image.is_some() || args.style_image.is_some() || args.snapref.is_some(), "--init-image / --style-image / --snapref"),
+        (args.dit.is_some() || args.vae.is_some(), "--dit / --vae"),
+        (args.sampler.is_some() || args.steps.is_some() || args.cfg.is_some() || args.shift.is_some(), "--sampler / --steps / --cfg / --shift"),
+        (args.system.is_some() || args.thinking, "--system / --thinking"),
+        (!args.lora.is_empty(), "--lora"),
+        (args.batch > 1, "--batch"),
+    ];
+    if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
+        bail!("--tipo doesn't take {flag}");
+    }
+    let length = tipo::Length::parse(&args.tipo_length).with_context(|| format!("--tipo-length is one of {}", tipo::Length::NAMES.join(", ")))?;
+    let d = tipo::sampling(args.seed);
+    let sampling = diffusion::textgen::Sampling {
+        temperature: args.temperature.unwrap_or(d.temperature),
+        top_k: args.top_k.unwrap_or(d.top_k),
+        top_p: args.top_p.unwrap_or(d.top_p),
+        min_p: args.min_p.unwrap_or(d.min_p),
+        repetition_penalty: args.repetition_penalty.unwrap_or(d.repetition_penalty),
+        presence_penalty: args.presence_penalty.unwrap_or(d.presence_penalty),
+        seed: args.seed,
+    };
+    let mut gen = pipeline::Generator::new(&load)?;
+    for prompt in args.prompts()? {
+        for i in 0..args.count {
+            let req = tipo::Request {
+                prompt: prompt.clone(),
+                caption: args.tipo_caption,
+                length,
+                aspect_ratio: Some(args.width as f64 / args.height as f64),
+                sampling: diffusion::textgen::Sampling { seed: args.seed.wrapping_add(i as u64), ..sampling },
+                max_tokens: args.max_tokens.unwrap_or(tipo::MAX_TOKENS),
+            };
+            if let Some(p) = &args.dump {
+                let (text, ids, scores) = gen.tipo_scores(&load.te, &req)?;
+                let mut dump = pipeline::Dump::new();
+                dump.insert("prompt".into(), ("U8".into(), vec![text.len()], text.into_bytes()));
+                dump.insert("ids".into(), ("I32".into(), vec![ids.len()], ids.iter().flat_map(|t| (*t as i32).to_le_bytes()).collect()));
+                let flat: Vec<u8> = scores.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+                dump.insert("logits".into(), ("F32".into(), vec![scores.len(), scores[0].len()], flat));
+                write_safetensors(p, &dump)?;
+                eprintln!("{} prompt tokens' scores written to {}", ids.len(), p.display());
+                return Ok(());
+            }
+            let r = gen.tipo(&load.te, &req, |_| true)?;
+            eprintln!("--- written:{}", r.raw);
+            println!("{}", r.text);
+            if !r.ended {
+                eprintln!("cut short at {} tokens (--max-tokens)", r.tokens);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_h3(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::h3;
     let t_all = Instant::now();
@@ -2188,6 +2258,9 @@ fn main() -> Result<()> {
     }
     if args.generate_text {
         return run_generate_text(&args, load);
+    }
+    if args.tipo {
+        return run_tipo(&args, load);
     }
     if args.nemotron {
         return run_nemotron(&args, load);

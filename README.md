@@ -168,6 +168,13 @@ MOSS Image's text encoder ([Text generation](docs/MODELS.md#text-generation)); t
 target/release/diffusion.exe --generate-text -p "a lighthouse on a rocky coast"
 ```
 
+`--tipo` expands booru tags, and writes a caption with `--tipo-caption`, with [TIPO v2.1](docs/MODELS.md#tipo), a small
+model made for that; the Expand Prompt button can use it too:
+
+```bash
+target/release/diffusion.exe --tipo --te clip/TIPO-v2.1-1B-A200M/model.safetensors -p "no humans, scenery, lighthouse, coast" --tipo-caption
+```
+
 Add `--lora path/to/lora.safetensors:0.8` to any of them but Ming-Image, Ideogram 4.6, SD 1.x and SDXL. H3 has its own [example](docs/MODELS.md#minimax-h3).
 
 ### Generate from SwarmUI

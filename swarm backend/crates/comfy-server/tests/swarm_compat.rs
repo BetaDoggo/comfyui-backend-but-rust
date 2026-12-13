@@ -36,6 +36,7 @@ const MODEL_FILES: &[&str] = &[
     "diffusion_models/qwen_image_2.1_fp8.safetensors",
     "text_encoders/qwen3.5_9b_int8_convrot.safetensors",
     "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+    "text_encoders/TIPO-v2.1-1B-A200M/model.safetensors",
     "diffusion_models/ming_image_0.2_design_int8_convrot.safetensors",
     "text_encoders/ming_image_0.1_ling_mini_2.0_int8_convrot.safetensors",
     "VAE/MingImage/ming_image_vae_bf16.safetensors",
@@ -1966,6 +1967,7 @@ async fn chat_completions_answer_between_prompts() {
     let s = TestServer::start(20).await;
     let models = s.get("v1/models").await["data"].as_array().unwrap().clone();
     let models: Vec<(&str, bool)> = models.iter().map(|m| (m["id"].as_str().unwrap(), m["thinking"].as_bool().unwrap())).collect();
+    // TIPO isn't a chat model, so OpenAI clients aren't offered it
     assert_eq!(models, [("qwen3.5_9b_int8_convrot.safetensors", true), ("qwen3vl_4b.safetensors", false), ("qwen3vl_8b_int8_convrot.safetensors", false)]);
 
     let ask = |text: &str, extra: Value| {
@@ -1994,9 +1996,37 @@ async fn chat_completions_answer_between_prompts() {
     let think = json!({ "chat_template_kwargs": { "enable_thinking": true } });
     let r = s.post("v1/chat/completions", ask("a lake", json!({ "model": "qwen3.5_9b_int8_convrot.safetensors", "chat_template_kwargs": think["chat_template_kwargs"] }))).await;
     assert_eq!(r.json::<Value>().await.unwrap()["choices"][0]["message"]["content"], "a lake");
-    for (extra, status) in [(think, 400), (json!({ "stream": true }), 400), (json!({ "model": "qwen_3_600m.safetensors" }), 404), (json!({ "model": "../x" }), 404)] {
+    for (extra, status) in [
+        (think, 400),
+        (json!({ "stream": true }), 400),
+        (json!({ "model": "qwen_3_600m.safetensors" }), 404),
+        (json!({ "model": "../x" }), 404),
+        (json!({ "model": "TIPO-v2.1-1B-A200M/model.safetensors" }), 400),
+    ] {
         let r = s.post("v1/chat/completions", ask("x", extra.clone())).await;
         assert_eq!(r.status().as_u16(), status, "{extra}");
+        assert!(r.json::<Value>().await.unwrap()["error"]["message"].is_string());
+    }
+}
+
+/// The Expand Prompt extension's TIPO mode: tags in, tags and a caption out.
+#[tokio::test(flavor = "multi_thread")]
+async fn tipo_expands_a_prompt() {
+    let s = TestServer::start(0).await;
+    let tipo = "TIPO-v2.1-1B-A200M/model.safetensors";
+    assert_eq!(s.get("tipo").await, json!({ "models": [tipo] }));
+    let r: Value = s.post("tipo", json!({ "model": tipo, "prompt": "scenery, lake", "caption": true, "length": "short", "aspect_ratio": 1.5 })).await.json().await.unwrap();
+    assert_eq!(r["text"], "scenery, lake, tag 1, tag 2, tag 3\n\nA caption.", "{r}");
+    assert_eq!((&r["tags"], &r["caption"], &r["finish_reason"]), (&json!(["tag 1", "tag 2", "tag 3"]), &json!("A caption."), &json!("stop")));
+    let r: Value = s.post("tipo", json!({ "model": tipo, "prompt": "scenery", "max_tokens": 2 })).await.json().await.unwrap();
+    assert_eq!((&r["text"], &r["finish_reason"]), (&json!("scenery, tag 1, tag 2"), &json!("length")));
+    for (b, status) in [
+        (json!({ "model": "qwen3vl_4b.safetensors", "prompt": "x" }), 404),
+        (json!({ "model": tipo, "prompt": "x", "length": "medium" }), 400),
+        (json!({ "model": tipo }), 400),
+    ] {
+        let r = s.post("tipo", b.clone()).await;
+        assert_eq!(r.status().as_u16(), status, "{b}");
         assert!(r.json::<Value>().await.unwrap()["error"]["message"].is_string());
     }
 }

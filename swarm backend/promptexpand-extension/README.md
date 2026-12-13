@@ -1,8 +1,9 @@
 # Expand Prompt for SwarmUI
 
-A SwarmUI extension that adds an **Expand Prompt** button above the prompt box, and a **Text Chat** tab. The button rewrites
-the prompt in more detail with a text encoder the **comfy-rust** backend already has, so it needs no other program, model
-or API key. The tab is a plain chat with the same models, for testing them.
+A SwarmUI extension that adds an **Expand Prompt** button above the prompt box, an **Auto Expand Prompt** switch in the
+sidebar, and a **Text Chat** tab. The button rewrites the prompt in more detail with a text encoder the **comfy-rust**
+backend already has, so it needs no other program, model or API key, or expands its booru tags with [TIPO](#tipo). The
+switch does the same for every image, as it is made. The tab is a plain chat with the text encoders, for testing them.
 
 ## Install
 
@@ -12,7 +13,7 @@ or API key. The tab is a plain chat with the same models, for testing them.
    extension that isn't its own git repository, delete `SwarmUI/src/bin/extensions/SwarmExtensionpromptexpand-extension`
    before restarting.
 2. Use comfy-rust built with the native engine, with a Qwen3-VL 4B (Krea 2's) or 8B, or a Qwen3.5 9B (MOSS
-   Image's), text encoder in the text encoder folder.
+   Image's), text encoder in the text encoder folder, or TIPO v2.1 there (see [TIPO](#tipo)).
 
 There is no address to set: the extension finds the running backend, either the self-starting one or a **ComfyUI API By
 URL** one that points at `comfy-server`.
@@ -41,6 +42,44 @@ The model sees only the prompt's words:
 
 Nothing is changed if the model's reply is cut off at 1024 tokens (6144 with **Think first**) or anything fails. The permission is **Expand Prompts**.
 
+## Auto Expand Prompt
+
+**Auto Expand Prompt**, in the sidebar's **Expand Prompt** group, expands the prompt of every image just before it is made,
+with the model and settings chosen in the button's cog. The prompt box keeps what you wrote.
+
+* Each image's seed is the expansion's seed, so the images of a batch each get their own expansion, and the same seed gives
+  the same one again. With TIPO, two requests with the same seed gave the same text and another seed different text,
+  through the server.
+* SwarmUI reads the prompt's tags first, so wildcards and `<random:...>` are filled in before the model sees the text, and
+  `<lora:...>` and the like are applied as usual. `<embed:...>` goes after the new text. From the first `<segment:...>`,
+  `<region:...>`, `<bbox>` or other section on, the prompt is left as it is.
+* The image's metadata has the expanded prompt as its prompt, the prompt as written as its original, which **Reuse
+  parameters** brings back, and the model as `prompt_expand_model`.
+* If the expansion fails, or the reply is cut off, the image fails with the reason. **Interrupt** stops the expansion too.
+* Each expansion runs before the image takes a backend: about 1.3 s with TIPO, and a reply's length with a text encoder.
+
+The page sends the cog's settings with each generation, in the hidden **Expand Prompt Settings** parameter, as JSON
+(`model`, `instruction`, `thinking`, `tipo_caption`, `tipo_new_only`, `tipo_length`). API callers can send it themselves; without it, the
+first model and the default instruction are used.
+
+## TIPO
+
+[TIPO v2.1](https://huggingface.co/KBlueLeaf/TIPO-v2.1-1B-A200M) is a small model made to expand booru tags. Put its
+`model.safetensors` and `tokenizer.json` together in a folder of the text encoder folder, such as
+`clip/TIPO-v2.1-1B-A200M/`, and choose it in the cog. It is listed after the text encoders, and the Text Chat tab doesn't
+offer it.
+
+With TIPO chosen, the cog has **Write a caption** and **Length** (very short to very long) in place of the instruction and
+**Think first**. The button keeps the prompt's tags as written, adds TIPO's after them, and with **Write a caption** a
+caption after a blank line, which replaces any sentences the prompt had. **Leave out the prompt's own tags** keeps only
+what TIPO added: its new tags, and its caption if one is written. It applies to Auto Expand Prompt too. Quality and rating tags of TIPO's vocabulary
+(`masterpiece`, `newest`, `safe` and the like) and the image's width and height are passed to the model. Each click writes
+different tags. SwarmUI's own tags are handled as for the text encoders: `<lora:...>` and the like go after the result, and
+the sections are left alone.
+
+A click took about 1.3 s through the server alone, most of it reading TIPO's 2 GB of weights into VRAM, which it lets go
+after. [Models](../../docs/MODELS.md#tipo) says how the prompt is read and what KGen does that this doesn't.
+
 ## Text Chat
 
 The whole chat is sent with each message, after the system message if there is one. Enter sends, Shift+Enter starts a new
@@ -66,3 +105,6 @@ button's. The permissions are **View Extension Tab Text Chat** and **Expand Prom
 * The Qwen3.5 9B was run through the server, but not through SwarmUI. **Think first** was checked with it on SwarmUI's own
   markup outside it, in the cog, the button and the chat.
 * Not tried by the maintainer yet.
+* Auto Expand Prompt: the C# compiles against SwarmUI and the page's script parses. It hasn't run in SwarmUI.
+* TIPO: the C# compiles against SwarmUI, the page's script parses, and the server's `/tipo` ran on the real engine over
+  HTTP. The button and cog with TIPO haven't run in SwarmUI.

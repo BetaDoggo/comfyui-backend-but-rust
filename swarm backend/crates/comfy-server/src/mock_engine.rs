@@ -691,6 +691,33 @@ impl Engine for MockEngine {
         Ok(TextReply { text: words[..n].join(" "), prompt_tokens: prompt as u32, tokens: n as u32, ended: n == words.len() })
     }
 
+    fn is_tipo(&self, model: &ModelFile) -> bool {
+        model.name.to_lowercase().contains("tipo")
+    }
+
+    /// Adds "tag 1" and on, one a token, up to `max_tokens`, and a caption if asked.
+    fn tipo(&self, req: &TipoRequest, progress: &mut dyn ProgressSink) -> EngineResult<TipoReply> {
+        tracing::info!("[mock] tipo {} {:?} caption {} {:?} {:?} max {} {:?}", req.model.name, req.prompt, req.caption, req.length, req.aspect_ratio,
+            req.max_tokens, req.sampling);
+        let n = req.max_tokens.min(3);
+        let mut tags = Vec::new();
+        for i in 0..n {
+            if progress.interrupted() {
+                return Err(EngineError::Interrupted);
+            }
+            progress.progress(i + 1, req.max_tokens);
+            std::thread::sleep(self.step_delay);
+            tags.push(format!("tag {}", i + 1));
+        }
+        let caption = if req.caption { "A caption.".to_string() } else { String::new() };
+        let mut text = [req.prompt.trim().to_string()].into_iter().chain(tags.iter().cloned()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(", ");
+        if !caption.is_empty() {
+            text = format!("{text}\n\n{caption}");
+        }
+        let prompt_tokens = req.prompt.split_whitespace().count() as u32;
+        Ok(TipoReply { text, tags, caption, prompt_tokens, tokens: n, ended: n == 3 })
+    }
+
     fn nemotron_load(&self, model: &ModelFile) -> EngineResult<()> {
         tracing::info!("[mock] nemotron_load {}", model.name);
         Ok(())

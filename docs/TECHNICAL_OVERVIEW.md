@@ -492,6 +492,13 @@ token kernel of its own. Three layers of four are linear attention, which keep a
 three inputs instead of keys and values. So these layers cost the same at any length, and only every fourth one grows with the
 conversation.
 
+TIPO ([`src/tipo.rs`](../src/tipo.rs)) is its own small model, not an encoder: 16 layers 768 wide, a dense MLP in the first
+and 8 of 64 experts plus a shared one in the others. Its fp16 weights go to VRAM for a request, and a token is about six
+launches a layer in [`csrc/tipo.cu`](../csrc/tipo.cu), each a warp per output row reading fp16 and working in f32: q, k and v
+from the normed row; QK-norm, RoPE and attention over the cache, a block per head; the output projection; the router, whose
+choice stays on the GPU; the chosen experts' gate and up rows; their weighted down rows. A token took about 1.7 ms; how much
+of that is launches wasn't measured.
+
 An encoder normally runs once per prompt and is streamed, because giving it VRAM would push out a model that runs every
 step. Writing text turns that round: for the run, the set is prioritized as the diffusion model would be, its units fault
 into VRAM over the diffusion model's, and they go when the next image needs the room. Under `--legacy-offload` the
@@ -513,6 +520,7 @@ csrc/h3.cu          MiniMax H3 kernels
 csrc/qwen21.cu      Qwen Image 2.1: VAE shortcuts, prefix attention for text and reference tokens
 csrc/ming.cu        Ming-Image: the text encoder's grouped router and int8 experts, the DiT's patches and sandwich norms
 csrc/textgen.cu     text generation: one token (or up to four, drafted) through int8 ConvRot weights
+csrc/tipo.cu        TIPO: one token through fp16 weights, routed experts chosen on the GPU
 csrc/sensenova.cu   SenseNova U1.6: q/k norm and rope, patch embedding (GELU, 2D rope, space to depth), pixel shuffle, the denoised pixels
 csrc/seedvr.cu      SeedVR2: patch embedding input, window attention reordering, VAE pixel shuffle and temporal taps
 csrc/relayvsr.cu    RelayVSR: tensor-core sliding-window attention over several planes, int8 key cache, LQ projection, Flash output

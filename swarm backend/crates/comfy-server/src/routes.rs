@@ -48,6 +48,7 @@ pub fn router(state: AppState) -> Router {
         .route("/upload/image", post(upload_image))
         .route("/v1/models", get(crate::chat::models))
         .route("/v1/chat/completions", post(crate::chat::chat_completions))
+        .route("/tipo", get(crate::chat::tipo_models).post(crate::chat::tipo))
         .with_state(state);
     Router::new().route("/", get(index)).merge(api.clone()).nest("/api", api).layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024))
 }

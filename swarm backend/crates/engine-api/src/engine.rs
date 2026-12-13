@@ -215,6 +215,16 @@ pub trait Engine: Send + Sync + 'static {
         Err(EngineError::Unsupported("text generation".into()))
     }
 
+    /// Whether [`Self::tipo`] takes this text encoder file, read as [`Self::writes_text`] is. Default: none.
+    fn is_tipo(&self, _model: &ModelFile) -> bool {
+        false
+    }
+
+    /// See [`TipoRequest`]. Default: unsupported.
+    fn tipo(&self, _req: &TipoRequest, _progress: &mut dyn ProgressSink) -> EngineResult<TipoReply> {
+        Err(EngineError::Unsupported("TIPO".into()))
+    }
+
     /// See [`ImageToSplatRequest`]: the gaussian splat as a 3DGS `.ply` file. Default: unsupported.
     fn image_to_splat(&self, _req: &ImageToSplatRequest, _progress: &mut dyn ProgressSink) -> EngineResult<Vec<u8>> {
         Err(EngineError::Unsupported("image to gaussian splat (TripoSplatImageToSplat)".into()))

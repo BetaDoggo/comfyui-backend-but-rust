@@ -1,7 +1,9 @@
 //! `/v1/models` and `/v1/chat/completions`: the part of OpenAI's API that prompt-expanding clients use, such as the
 //! Expand Prompt extension, over [`swarm_engine_api::Engine::generate_text`]. The models are the text encoder files that
-//! can write text. A request runs on the worker thread between prompts, ahead of the queued ones, and stops when its
-//! client goes away.
+//! can write text. `/tipo` is this server's own, over [`swarm_engine_api::Engine::tipo`], for TIPO, which expands a
+//! prompt's tags and is no chat model: `GET /tipo` lists its files, and `/v1/models` leaves them out, so that OpenAI clients
+//! don't offer them for a chat. A request runs on the worker thread between prompts, ahead of the queued ones, and stops
+//! when its client goes away.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -13,7 +15,9 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json as AxJson;
 use serde_json::{json, Value as Json};
-use swarm_engine_api::{ChatRole, ChatTurn, Engine, EngineError, ModelFile, ModelFolder, PreviewImage, ProgressSink, TextGenerateRequest, TextSampling};
+use swarm_engine_api::{
+    ChatRole, ChatTurn, Engine, EngineError, ModelFile, ModelFolder, PreviewImage, ProgressSink, TextGenerateRequest, TextSampling, TipoLength, TipoRequest,
+};
 
 use crate::env::ServerEnv;
 use crate::routes::AppState;
@@ -35,21 +39,30 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, AxJson(json!({ "error": { "message": message.into(), "type": kind, "param": null, "code": null } }))).into_response()
 }
 
-/// The text encoders that can write text, by the names SwarmUI shows.
-fn text_models(env: &ServerEnv, engine: &dyn Engine) -> Vec<ModelFile> {
+/// The text encoder folder's files that `keep` takes, by the names SwarmUI shows.
+fn text_models(env: &ServerEnv, keep: impl Fn(&ModelFile) -> bool) -> Vec<ModelFile> {
     let names = env.models.list(ModelFolder::TextEncoders);
-    names.iter().filter_map(|n| env.models.resolve(ModelFolder::TextEncoders, n)).filter(|f| engine.writes_text(f)).collect()
+    names.iter().filter_map(|n| env.models.resolve(ModelFolder::TextEncoders, n)).filter(|f| keep(f)).collect()
 }
 
+/// `GET /v1/models`: the text encoders that can write text. TIPO's files aren't among them: see [`tipo_models`].
 pub async fn models(State(s): State<AppState>) -> AxJson<Json> {
     let found = tokio::task::spawn_blocking(move || -> Vec<(ModelFile, bool)> {
-        text_models(&s.env, s.engine.as_ref()).into_iter().map(|f| { let thinks = s.engine.thinks(&f); (f, thinks) }).collect()
+        let engine = s.engine.as_ref();
+        text_models(&s.env, |f| engine.writes_text(f)).into_iter().map(|f| { let thinks = engine.thinks(&f); (f, thinks) }).collect()
     });
     let found = found.await.unwrap_or_default();
     // "thinking" isn't OpenAI's: whether the model takes enable_thinking
     let list: Vec<Json> =
         found.iter().map(|(f, thinks)| json!({ "id": f.name, "object": "model", "created": 0, "owned_by": "comfy-rust", "thinking": thinks })).collect();
     AxJson(json!({ "object": "list", "data": list }))
+}
+
+/// `GET /tipo`: TIPO's model files, for `POST /tipo`.
+pub async fn tipo_models(State(s): State<AppState>) -> AxJson<Json> {
+    let found = tokio::task::spawn_blocking(move || text_models(&s.env, |f| s.engine.is_tipo(f)));
+    let names: Vec<String> = found.await.unwrap_or_default().into_iter().map(|f| f.name).collect();
+    AxJson(json!({ "models": names }))
 }
 
 /// A message's text. Pictures and other parts are refused: the engine would answer without them.
@@ -169,10 +182,15 @@ pub async fn chat_completions(State(s): State<AppState>, body: Bytes) -> Respons
     let name = model.clone();
     let file = tokio::task::spawn_blocking(move || {
         let f = env.models.resolve(ModelFolder::TextEncoders, &name);
-        f.filter(|f| engine.writes_text(f))
+        f.map(|f| (engine.writes_text(&f), engine.is_tipo(&f), f))
     });
     match file.await {
-        Ok(Some(f)) => req.model = f,
+        Ok(Some((true, _, f))) => req.model = f,
+        Ok(Some((false, true, _))) => {
+            let why = "TIPO isn't a chat model: it only adds tags (and a caption) to a prompt, through POST /tipo, as the Expand Prompt button sends it \
+                (an Expand Prompt extension from before TIPO sends it here instead: update it)";
+            return error(StatusCode::BAD_REQUEST, format!("'{model}' is {why}"));
+        }
         _ => return error(StatusCode::NOT_FOUND, format!("'{model}' isn't a text encoder this server can write text with (GET /v1/models lists them)")),
     }
     let gone = Gone(Arc::new(AtomicBool::new(false)));
@@ -213,6 +231,108 @@ pub async fn chat_completions(State(s): State<AppState>, body: Bytes) -> Respons
     .into_response()
 }
 
+/// Tokens TIPO writes when the request doesn't say: KGen's.
+const TIPO_MAX_TOKENS: u64 = 512;
+/// TIPO's context, prompt included.
+const TIPO_CONTEXT: u64 = 4096;
+
+/// A `/tipo` request's model name and the rest of it. `seed` is used when the request has none. The sampling defaults are
+/// KGen's TIPO node's.
+fn parse_tipo(body: &Json, seed: u64) -> Result<(String, TipoRequest), String> {
+    let o = body.as_object().ok_or("the body isn't a JSON object")?;
+    let mut sampling = TextSampling { temperature: 0.5, top_k: 80, top_p: 0.95, min_p: 0.05, repetition_penalty: 1.17, presence_penalty: 0.0, seed };
+    let (mut model, mut prompt, mut caption, mut length, mut aspect_ratio, mut max_tokens) = (None, None, false, TipoLength::Long, None, TIPO_MAX_TOKENS);
+    for (key, v) in o {
+        if v.is_null() {
+            continue;
+        }
+        let number = || v.as_f64().ok_or(format!("{key} must be a number"));
+        let whole = || v.as_u64().ok_or(format!("{key} must be a whole number, 0 or more"));
+        match key.as_str() {
+            "model" => model = Some(v.as_str().ok_or("model must be a name")?.to_string()),
+            "prompt" => prompt = Some(v.as_str().ok_or("prompt must be text")?.to_string()),
+            "caption" => caption = v.as_bool().ok_or("caption must be true or false")?,
+            "length" => {
+                length = match v.as_str() {
+                    Some("very_short") => TipoLength::VeryShort,
+                    Some("short") => TipoLength::Short,
+                    Some("long") => TipoLength::Long,
+                    Some("very_long") => TipoLength::VeryLong,
+                    _ => return Err("length must be very_short, short, long or very_long".into()),
+                }
+            }
+            "aspect_ratio" => {
+                let r = number()?;
+                if !(r.is_finite() && r > 0.0) {
+                    return Err("aspect_ratio must be above 0".into());
+                }
+                aspect_ratio = Some(r);
+            }
+            "max_tokens" => max_tokens = whole()?,
+            "seed" => sampling.seed = v.as_i64().map(|s| s as u64).or(v.as_u64()).ok_or("seed must be a whole number")?,
+            "temperature" => sampling.temperature = number()?,
+            "top_p" => sampling.top_p = number()?,
+            "top_k" => sampling.top_k = u32::try_from(whole()?).map_err(|_| "top_k is too large")?,
+            "min_p" => sampling.min_p = number()?,
+            "repetition_penalty" => sampling.repetition_penalty = number()?,
+            _ => return Err(format!("{key} isn't something /tipo takes")),
+        }
+    }
+    let model = model.ok_or("model is needed")?;
+    let prompt = prompt.ok_or("prompt is needed")?;
+    if max_tokens == 0 || max_tokens >= TIPO_CONTEXT {
+        return Err(format!("max_tokens must be from 1 to {}", TIPO_CONTEXT - 1));
+    }
+    let model_file = ModelFile { folder: ModelFolder::TextEncoders, name: model.clone(), path: Default::default() };
+    Ok((model, TipoRequest { model: model_file, prompt, caption, length, aspect_ratio, sampling, max_tokens: max_tokens as u32 }))
+}
+
+/// `POST /tipo`: TIPO's expansion of an image prompt (see [`TipoRequest`]). Takes `model` and `prompt`, and `caption`,
+/// `length`, `aspect_ratio`, `max_tokens`, `seed`, `temperature`, `top_k`, `top_p`, `min_p` and `repetition_penalty`.
+pub async fn tipo(State(s): State<AppState>, body: Bytes) -> Response {
+    let body: Json = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(e) => return error(StatusCode::BAD_REQUEST, format!("the body isn't JSON: {e}")),
+    };
+    let (model, mut req) = match parse_tipo(&body, uuid::Uuid::new_v4().as_u64_pair().0) {
+        Ok(r) => r,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    };
+    let (env, engine) = (s.env.clone(), s.engine.clone());
+    let name = model.clone();
+    let file = tokio::task::spawn_blocking(move || env.models.resolve(ModelFolder::TextEncoders, &name).filter(|f| engine.is_tipo(f)));
+    match file.await {
+        Ok(Some(f)) => req.model = f,
+        _ => return error(StatusCode::NOT_FOUND, format!("'{model}' isn't a TIPO model file (GET /tipo lists them)")),
+    }
+    let gone = Gone(Arc::new(AtomicBool::new(false)));
+    let flag = gone.0.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    s.queue.call(Box::new(move |engine| {
+        let r = if flag.load(Ordering::SeqCst) { Err(EngineError::Interrupted) } else { engine.tipo(&req, &mut CallSink(flag)) };
+        let _ = tx.send(r);
+    }));
+    let reply = match rx.await {
+        Ok(Ok(r)) => r,
+        Ok(Err(EngineError::Interrupted)) => return error(StatusCode::SERVICE_UNAVAILABLE, "interrupted"),
+        Ok(Err(e @ (EngineError::Unsupported(_) | EngineError::InvalidInput(_)))) => return error(StatusCode::BAD_REQUEST, e.to_string()),
+        Ok(Err(e)) => {
+            tracing::error!("TIPO failed: {e:?}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"));
+        }
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "TIPO stopped without a reply"),
+    };
+    AxJson(json!({
+        "model": model,
+        "text": reply.text,
+        "tags": reply.tags,
+        "caption": reply.caption,
+        "finish_reason": if reply.ended { "stop" } else { "length" },
+        "usage": { "prompt_tokens": reply.prompt_tokens, "completion_tokens": reply.tokens },
+    }))
+    .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +341,29 @@ mod tests {
         let mut b = json!({ "model": "qwen3vl_4b.safetensors", "messages": [{ "role": "user", "content": "a lake" }] });
         b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         parse(&b, 7)
+    }
+
+    #[test]
+    fn tipo_requests_are_read() {
+        let (model, r) = parse_tipo(&json!({ "model": "TIPO/model.safetensors", "prompt": "scenery, lake" }), 7).unwrap();
+        assert_eq!((model.as_str(), r.prompt.as_str(), r.caption, r.length, r.aspect_ratio, r.max_tokens), ("TIPO/model.safetensors", "scenery, lake", false,
+            TipoLength::Long, None, 512));
+        assert_eq!((r.sampling.temperature, r.sampling.top_k, r.sampling.repetition_penalty, r.sampling.seed), (0.5, 80, 1.17, 7));
+        let b = json!({ "model": "t", "prompt": "", "caption": true, "length": "very_short", "aspect_ratio": 0.75, "seed": 3, "max_tokens": 100, "temperature": 1 });
+        let (_, r) = parse_tipo(&b, 7).unwrap();
+        assert_eq!((r.caption, r.length, r.aspect_ratio, r.sampling.seed, r.max_tokens, r.sampling.temperature), (true, TipoLength::VeryShort, Some(0.75), 3,
+            100, 1.0));
+        for (b, named) in [
+            (json!({ "prompt": "x" }), "model"),
+            (json!({ "model": "t" }), "prompt"),
+            (json!({ "model": "t", "prompt": "x", "length": "medium" }), "length"),
+            (json!({ "model": "t", "prompt": "x", "aspect_ratio": 0 }), "aspect_ratio"),
+            (json!({ "model": "t", "prompt": "x", "max_tokens": 5000 }), "max_tokens"),
+            (json!({ "model": "t", "prompt": "x", "ban_tags": "a" }), "ban_tags"),
+        ] {
+            let e = parse_tipo(&b, 7).expect_err(&b.to_string());
+            assert!(e.contains(named), "{b}: {e}");
+        }
     }
 
     #[test]

@@ -115,6 +115,34 @@ fn weights(ws: &WeightSet) -> usize {
 }
 
 impl Generator {
+    /// TIPO's expansion of an image prompt (see [`crate::tipo`]), with the checkpoint at `path`. Its weights are read into
+    /// VRAM for the request and let go after it. `on_token(tokens)` stops the run with [`super::Cancelled`] by returning false.
+    pub fn tipo(&mut self, path: &Path, r: &crate::tipo::Request, on_token: impl FnMut(usize) -> bool) -> Result<crate::tipo::Reply> {
+        let model = crate::tipo::Model::load(path, &self.env.st)?;
+        let out = model.expand(r, &self.env.st, on_token);
+        self.tipo_done(model)?;
+        out
+    }
+
+    /// TIPO's prompt for `r`, its ids, and the scores after each, to check the model against a reference.
+    pub fn tipo_scores(&mut self, path: &Path, r: &crate::tipo::Request) -> Result<(String, Vec<u32>, Vec<Vec<f32>>)> {
+        let model = crate::tipo::Model::load(path, &self.env.st)?;
+        let p = crate::tipo::read_prompt(&r.prompt);
+        let (prompt, _) = crate::tipo::build(&p, r.caption, r.length, r.aspect_ratio);
+        let out = model.encode(&prompt).and_then(|ids| Ok((prompt, ids.clone(), model.scores(&ids, &self.env.st)?)));
+        self.tipo_done(model)?;
+        out
+    }
+
+    fn tipo_done(&mut self, model: crate::tipo::Model) -> Result<()> {
+        self.env.st.sync()?;
+        drop(model);
+        if self.env.comfy {
+            crate::comfy_memory::node_done()?;
+        }
+        Ok(())
+    }
+
     /// The model's reply. `progress(piece, tokens)` hears the text as it is written, and stops the run with
     /// [`super::Cancelled`] by returning false; it hears empty pieces while the model thinks. Text encoder LoRAs are taken off first, so the model is the file's.
     pub fn generate_text(&mut self, r: &TextRequest, dump: Option<&mut Dump>, progress: impl FnMut(&str, usize) -> bool) -> Result<TextReply> {

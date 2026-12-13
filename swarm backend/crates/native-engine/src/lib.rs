@@ -795,6 +795,14 @@ impl Engine for NativeEngine {
         self.run_text(req, progress)
     }
 
+    fn is_tipo(&self, model: &ModelFile) -> bool {
+        is_tipo(model)
+    }
+
+    fn tipo(&self, req: &TipoRequest, progress: &mut dyn ProgressSink) -> EngineResult<TipoReply> {
+        self.run_tipo(req, progress)
+    }
+
     fn nemotron_load(&self, model: &ModelFile) -> EngineResult<()> {
         self.load_nemotron(model)
     }

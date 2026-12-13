@@ -1,4 +1,4 @@
-// Expand Prompt: rewrites the prompt with a text model on the comfy-rust backend.
+// Expand Prompt: rewrites the prompt with a text model on the comfy-rust backend, or expands its tags with TIPO.
 
 /** The tags of a prompt, which the model shouldn't see. */
 class PromptExpandText {
@@ -44,15 +44,19 @@ class PromptExpandText {
 
 /** The calls to SwarmUI, which passes them on to comfy-rust. */
 class PromptExpandServer {
-    /** The models there are, the one to use (the saved one, or the first), and those that can think before they reply. */
-    static models(savedKey) {
+    /** The models there are, the one to use (the saved one, or the first), those that can think before they reply, and, with
+     * `withTipo`, the TIPO ones, which are listed last. */
+    static models(savedKey, withTipo = false) {
         return new Promise((resolve, reject) => genericRequest('PromptExpandModels', {}, data => {
-            if (data.models.length == 0) {
-                reject(new Error('comfy-rust found no text encoder that can write text. It needs a Qwen3-VL 4B or 8B or a Qwen3.5 9B file in the text encoder folder.'));
+            let tipo = withTipo ? data.tipo || [] : [];
+            let models = [...data.models, ...tipo];
+            if (models.length == 0) {
+                reject(new Error('comfy-rust found no text encoder that can write text. It needs a Qwen3-VL 4B or 8B or a Qwen3.5 9B file in the text encoder folder'
+                    + (withTipo ? ', or TIPO v2.1 (its model.safetensors and tokenizer.json, in a folder there).' : '.')));
                 return;
             }
             let saved = localStorage.getItem(savedKey);
-            resolve([data.models, data.models.includes(saved) ? saved : data.models[0], data.thinking]);
+            resolve([models, models.includes(saved) ? saved : models[0], data.thinking, tipo]);
         }, 0, e => reject(new Error(`${e}`))));
     }
 
@@ -71,9 +75,10 @@ class PromptExpandServer {
         };
     }
 
-    /** A model's reply. genericRequest can't be stopped, so this is its own request. Calling models() first renews the session. */
-    static async write(request, signal) {
-        let response = await fetch('API/PromptExpandWrite', {
+    /** A model's reply, or with `call` 'PromptExpandTipo', TIPO's. genericRequest can't be stopped, so this is its own request.
+     * Calling models() first renews the session. */
+    static async write(request, signal, call = 'PromptExpandWrite') {
+        let response = await fetch(`API/${call}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ session_id: session_id, ...request }),
@@ -114,9 +119,23 @@ class PromptExpand {
             <div class="modal-body">
                 <label for="promptexpand_model" class="translate">Model</label>
                 <select id="promptexpand_model" class="auto-dropdown"></select>
-                <label><input type="checkbox" id="promptexpand_thinking" autocomplete="off"> <span class="translate">Think first</span></label>
-                <br><br><label for="promptexpand_instruction" class="translate">Instruction</label>
-                <textarea id="promptexpand_instruction" class="auto-text"></textarea>
+                <div id="promptexpand_chat_settings">
+                    <label><input type="checkbox" id="promptexpand_thinking" autocomplete="off"> <span class="translate">Think first</span></label>
+                    <br><br><label for="promptexpand_instruction" class="translate">Instruction</label>
+                    <textarea id="promptexpand_instruction" class="auto-text"></textarea>
+                </div>
+                <div id="promptexpand_tipo_settings" style="display: none">
+                    <p class="translate">TIPO adds booru tags after the prompt's own, and can write a caption after them.</p>
+                    <label><input type="checkbox" id="promptexpand_tipo_caption" autocomplete="off"> <span class="translate">Write a caption</span></label>
+                    <br><label title="The result is TIPO's new tags alone, and its caption if one is written: the prompt's own tags and sentences are left out."><input type="checkbox" id="promptexpand_tipo_new_only" autocomplete="off"> <span class="translate">Leave out the prompt's own tags</span></label>
+                    <br><br><label for="promptexpand_tipo_length" class="translate">Length</label>
+                    <select id="promptexpand_tipo_length" class="auto-dropdown">
+                        <option value="very_short">Very short</option>
+                        <option value="short">Short</option>
+                        <option value="long">Long</option>
+                        <option value="very_long">Very long</option>
+                    </select>
+                </div>
             </div>
             <div class="modal-footer">
                 <button type="button" class="btn btn-secondary basic-button translate" id="promptexpand_reset">Default Instruction</button>
@@ -125,11 +144,21 @@ class PromptExpand {
         this.modelSelect = getRequiredElementById('promptexpand_model');
         this.instructionBox = getRequiredElementById('promptexpand_instruction');
         this.thinking = [];
+        this.tipo = [];
         this.setThinking = PromptExpandServer.thinkingBox(getRequiredElementById('promptexpand_thinking'), 'promptexpand_thinking');
         this.modelSelect.onchange = () => {
             localStorage.setItem('promptexpand_model', this.modelSelect.value);
-            this.setThinking(this.thinking.includes(this.modelSelect.value));
+            this.showModel(this.modelSelect.value);
         };
+        let caption = getRequiredElementById('promptexpand_tipo_caption');
+        caption.checked = localStorage.getItem('promptexpand_tipo_caption') == 'true';
+        caption.onchange = () => localStorage.setItem('promptexpand_tipo_caption', caption.checked);
+        let newOnly = getRequiredElementById('promptexpand_tipo_new_only');
+        newOnly.checked = localStorage.getItem('promptexpand_tipo_new_only') == 'true';
+        newOnly.onchange = () => localStorage.setItem('promptexpand_tipo_new_only', newOnly.checked);
+        let length = getRequiredElementById('promptexpand_tipo_length');
+        length.value = localStorage.getItem('promptexpand_tipo_length') || 'long';
+        length.onchange = () => localStorage.setItem('promptexpand_tipo_length', length.value);
         this.instructionBox.onchange = () => this.saveInstruction();
         getRequiredElementById('promptexpand_reset').onclick = () => {
             this.instructionBox.value = PromptExpand.DefaultInstruction;
@@ -160,14 +189,36 @@ class PromptExpand {
         return localStorage.getItem('promptexpand_instruction') || PromptExpand.DefaultInstruction;
     }
 
+    /** The cog's settings, for Auto Expand Prompt, with which the server expands each image's prompt. An empty model is the first one. */
+    settings() {
+        return JSON.stringify({
+            model: localStorage.getItem('promptexpand_model') || '',
+            instruction: this.instruction(),
+            thinking: localStorage.getItem('promptexpand_thinking') == 'true',
+            tipo_caption: localStorage.getItem('promptexpand_tipo_caption') == 'true',
+            tipo_new_only: localStorage.getItem('promptexpand_tipo_new_only') == 'true',
+            tipo_length: localStorage.getItem('promptexpand_tipo_length') || 'long'
+        });
+    }
+
+    /** Shows the settings of the chosen model: a chat model's, or TIPO's. */
+    showModel(model) {
+        let tipo = this.tipo.includes(model);
+        getRequiredElementById('promptexpand_chat_settings').style.display = tipo ? 'none' : '';
+        getRequiredElementById('promptexpand_reset').style.display = tipo ? 'none' : '';
+        getRequiredElementById('promptexpand_tipo_settings').style.display = tipo ? '' : 'none';
+        this.setThinking(this.thinking.includes(model));
+    }
+
     showSettings() {
         this.instructionBox.value = this.instruction();
         this.modelSelect.replaceChildren();
         this.setThinking(false);
-        PromptExpandServer.models('promptexpand_model').then(([models, chosen, thinking]) => {
+        PromptExpandServer.models('promptexpand_model', true).then(([models, chosen, thinking, tipo]) => {
             this.modelSelect.replaceChildren(...models.map(m => new Option(m, m, false, m == chosen)));
             this.thinking = thinking;
-            this.setThinking(thinking.includes(chosen));
+            this.tipo = tipo;
+            this.showModel(chosen);
         }).catch(e => showError(e.message));
         $('#promptexpand_modal').modal('show');
     }
@@ -199,7 +250,10 @@ class PromptExpand {
     }
 
     async write(prompt, signal) {
-        let [_, model, thinking] = await PromptExpandServer.models('promptexpand_model');
+        let [_, model, thinking, tipo] = await PromptExpandServer.models('promptexpand_model', true);
+        if (tipo.includes(model)) {
+            return await this.writeTipo(model, prompt, signal);
+        }
         let request = { model: model, messages: [{ role: 'system', content: this.instruction() }, { role: 'user', content: prompt }] };
         if (thinking.includes(model) && localStorage.getItem('promptexpand_thinking') == 'true') {
             PromptExpandServer.think(request);
@@ -209,6 +263,35 @@ class PromptExpand {
             throw new Error("The model's reply was cut off at its longest length, so the prompt was left alone. Try again, or ask for less in the instruction.");
         }
         return reply.text;
+    }
+
+    /** TIPO's expansion: the prompt's tags, the new ones, then the caption if one is asked for. With "Leave out the prompt's own
+     * tags", the new tags and the caption alone. */
+    async writeTipo(model, prompt, signal) {
+        let request = {
+            model: model,
+            prompt: prompt,
+            caption: localStorage.getItem('promptexpand_tipo_caption') == 'true',
+            length: localStorage.getItem('promptexpand_tipo_length') || 'long'
+        };
+        // the image's shape, which the model is told
+        let width = parseFloat(document.getElementById('input_width')?.value), height = parseFloat(document.getElementById('input_height')?.value);
+        if (width > 0 && height > 0) {
+            request.aspect_ratio = width / height;
+        }
+        let reply = await PromptExpandServer.write(request, signal, 'PromptExpandTipo');
+        if (reply.cut_off) {
+            throw new Error("TIPO's reply was cut off at its longest length, so the prompt was left alone. Try again, or ask for a shorter length.");
+        }
+        if (localStorage.getItem('promptexpand_tipo_new_only') != 'true') {
+            return reply.text;
+        }
+        // as the server joins them in reply.text
+        let added = [(reply.tags || []).join(', '), reply.caption || ''].filter(p => p).join('\n\n');
+        if (!added) {
+            throw new Error("TIPO added nothing to the prompt, so it was left alone. Try again, or keep the prompt's own tags.");
+        }
+        return added;
     }
 
     /** Types the new prompt over the old one, so that the browser's own undo takes it back. */
@@ -226,4 +309,13 @@ class PromptExpand {
 let promptExpand = null;
 sessionReadyCallbacks.push(() => {
     promptExpand = new PromptExpand();
+    // every generation sends the cog's settings as they are then, in the hidden Expand Prompt Settings parameter
+    let genInput = getGenInput;
+    getGenInput = function (...args) {
+        let box = document.getElementById('input_expandpromptsettings');
+        if (box) {
+            box.value = promptExpand.settings();
+        }
+        return genInput(...args);
+    };
 });

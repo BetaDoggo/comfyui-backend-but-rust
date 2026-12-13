@@ -36,19 +36,36 @@ pub fn is_moss(has: impl Fn(&str) -> bool) -> bool {
 /// The block projections, as the file names them after `layers.{i}.proj.`.
 const PROJ: [(&str, &str); 4] = [("qkv", "qkv"), ("o", "o"), ("ug", "ffn_up_gate"), ("d", "ffn_down")];
 
-/// True if the blocks hold int8 ConvRot weights with their row scales.
-pub fn is_int8(st: &SafeTensors) -> bool {
-    st.has("layers.0.proj.qkv.weight_scale")
+/// The name after `layers.{i}.proj.` of the file's first q/k/v tensor, given `has` finds its keys: `qkv` when they
+/// are fused, `q` when q, k and v are stored apart. Apart ones are stacked into the fused weight as the blocks load:
+/// they share one input, so one ConvRot rotation, and each row keeps its own scale, so the stack is exact.
+pub fn first_qkv(has: impl Fn(&str) -> bool) -> &'static str {
+    if has("layers.0.proj.qkv.weight") { "qkv" } else { "q" }
 }
 
-/// True if the blocks hold bf16 weights with fused q/k/v, which run as stored or quantize at load.
+/// The file's tensors for block `i`'s projection `name` (from [`PROJ`]), in the order they stack.
+fn proj_stems(st: &SafeTensors, i: usize, name: &str) -> Vec<String> {
+    let parts: &[&str] = match (name, first_qkv(|k| st.has(k))) {
+        ("qkv", "q") => &["q", "k", "v"],
+        _ => &[name],
+    };
+    parts.iter().map(|p| format!("layers.{i}.proj.{p}")).collect()
+}
+
+/// True if the blocks hold int8 ConvRot weights with their row scales.
+pub fn is_int8(st: &SafeTensors) -> bool {
+    st.has(&format!("layers.0.proj.{}.weight_scale", first_qkv(|k| st.has(k))))
+}
+
+/// True if the blocks hold bf16 weights, which run as stored or quantize at load.
 pub fn is_bf16(st: &SafeTensors) -> bool {
-    st.info("layers.0.proj.qkv.weight").is_ok_and(|i| i.dtype == Dt::BF16) && !is_int8(st)
+    st.info(&format!("layers.0.proj.{}.weight", first_qkv(|k| st.has(k)))).is_ok_and(|i| i.dtype == Dt::BF16) && !is_int8(st)
 }
 
 /// Quantize the block projections of a bf16 file to int8 ConvRot in RAM ([`crate::quantize`]).
 pub fn quantize_blocks(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
-    let names: Vec<String> = (0..n_blocks(st)).flat_map(|i| PROJ.map(|(_, name)| format!("layers.{i}.proj.{name}"))).collect();
+    let ro: &SafeTensors = st;
+    let names: Vec<String> = (0..n_blocks(ro)).flat_map(|i| PROJ.iter().flat_map(move |(_, name)| proj_stems(ro, i, name))).collect();
     crate::quantize::to_int8(st, "moss", &names, s0)
 }
 
@@ -88,11 +105,19 @@ pub fn block_layout(st: &SafeTensors, i: usize) -> Result<Layout> {
     let mut l = Layout::new();
     let int8 = is_int8(st);
     for (key, name) in PROJ {
+        let stems = proj_stems(st, i, name);
+        let names = |suffix: &str| stems.iter().map(|s| format!("{s}.{suffix}")).collect::<Vec<_>>();
+        if key == "qkv" {
+            let rows = names("weight").iter().map(|w| Ok(st.info(w)?.shape[0])).sum::<Result<usize>>()?;
+            if rows != QKV {
+                bail!("layers.{i}: q/k/v hold {rows} rows, not {QKV}");
+            }
+        }
         if int8 {
-            l.raw(st, &format!("w_{key}"), &[n(&format!("proj.{name}.weight"))])?;
-            l.raw(st, &format!("s_{key}"), &[n(&format!("proj.{name}.weight_scale"))])?;
+            l.raw(st, &format!("w_{key}"), &names("weight"))?;
+            l.raw(st, &format!("s_{key}"), &names("weight_scale"))?;
         } else {
-            l.bf16(st, &format!("w_{key}"), &[n(&format!("proj.{name}.weight"))])?;
+            l.bf16(st, &format!("w_{key}"), &names("weight"))?;
         }
     }
     l.bf16(st, "n1", &[n("norm1.weight")])?;
@@ -127,7 +152,8 @@ pub fn globals_layout(st: &SafeTensors) -> Result<Layout> {
 }
 
 pub fn n_blocks(st: &SafeTensors) -> usize {
-    (0..).take_while(|i| st.has(&format!("layers.{i}.proj.qkv.weight"))).count()
+    let qkv = first_qkv(|k| st.has(k));
+    (0..).take_while(|i| st.has(&format!("layers.{i}.proj.{qkv}.weight"))).count()
 }
 
 /// Rough activation footprint of one denoising step (bytes) for `l` tokens, with int8 or bf16 blocks (the larger).

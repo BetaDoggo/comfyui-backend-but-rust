@@ -287,7 +287,7 @@ impl Generator {
         let mut dst = st::SafeTensors::open(path)?;
         if !moss::is_int8(&dst) {
             if !moss::is_bf16(&dst) {
-                return Err(lora::Unsupported(format!("{}: MOSS Image blocks that are neither int8 ConvRot nor bf16 with fused q/k/v",
+                return Err(lora::Unsupported(format!("{}: MOSS Image blocks that are neither int8 ConvRot nor bf16",
                     path.display())).into());
             }
             if env.int8_weights {

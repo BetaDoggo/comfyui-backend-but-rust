@@ -80,6 +80,18 @@ fn families() -> Vec<(Family, &'static str, Tensors)> {
             ("layers.0.proj.ffn_up_gate.weight", "BF16", &[1]),
             ("layers.0.proj.qkv.weight", "BF16", &[1]),
         ]),
+        // q, k and v stored apart, as MossRAEL is
+        (Family::Moss, "moss-apart-int8", vec![
+            ("shared_block_modulation.weight", "BF16", &[1]),
+            ("layers.0.proj.ffn_up_gate.weight", "I8", &[1]),
+            ("layers.0.proj.q.weight", "I8", &[1]),
+            ("layers.0.proj.q.weight_scale", "F32", &[1]),
+        ]),
+        (Family::Moss, "moss-apart-bf16", vec![
+            ("shared_block_modulation.weight", "BF16", &[1]),
+            ("layers.0.proj.ffn_up_gate.weight", "BF16", &[1]),
+            ("layers.0.proj.q.weight", "BF16", &[1]),
+        ]),
         (Family::H3, "h3", vec![
             ("video_patch_proj.weight", "BF16", &[1]),
             ("audio_patch_proj.weight", "BF16", &[1]),
@@ -204,7 +216,7 @@ fn weights_in_another_format_are_refused() {
         // without its scales; SD's fp16 and the bf16 files have none
         let other: Tensors = match (family, name) {
             (Family::Sd, _) => tensors.iter().map(|(k, _, s)| (*k, "I8", *s)).collect(),
-            (_, "moss-bf16" | "anima-bf16") => tensors.iter().map(|(k, _, s)| (*k, "F32", *s)).collect(),
+            (_, "moss-bf16" | "moss-apart-bf16" | "anima-bf16") => tensors.iter().map(|(k, _, s)| (*k, "F32", *s)).collect(),
             _ => tensors.iter().filter(|(k, ..)| !k.ends_with("weight_scale") && !k.ends_with("weight_s_rel")).copied().collect(),
         };
         let m = refusal(&files.file(name, &other));

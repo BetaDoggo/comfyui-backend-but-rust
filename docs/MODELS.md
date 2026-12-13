@@ -7,7 +7,7 @@ PCIe 5.0 and 64 GB of RAM. The files each family reads are listed in the [README
 |---|---|---|---|
 | Krea 2 Turbo | Images | `euler`, `simple` | W8A8 int8 only |
 | Anima | Images | `er_sde`, `simple` | int8 ConvRot or bf16 |
-| MOSS Image | Images | `euler`, `simple` | int8 ConvRot or bf16, with fused q/k/v |
+| MOSS Image | Images | `euler`, `simple` | int8 ConvRot or bf16 |
 | Qwen Image 2.1 | Images with alpha, and edits | `euler`, `simple` | int8 ConvRot only |
 | Ming-Image 0.2 Design | Images with alpha | `euler`, `simple`, 12 steps, CFG 1 | int8 ConvRot only |
 | SD 1.x and SDXL | Images | `euler`, `simple`, 20 steps, CFG 7 on the CLI | fp16 base checkpoints with their CLIP and VAE |
@@ -33,7 +33,7 @@ shows, and never drops the setting. **Not tested** means the code accepts it but
 | | Krea 2 Turbo | Anima | MOSS Image | Qwen Image 2.1 | SD 1.x and SDXL | MiniMax H3 | Pixal3D |
 |---|---|---|---|---|---|---|---|
 | Makes | Images | Images | Images | Images with alpha | Images | Video with audio | A mesh from one image |
-| Checkpoint | W8A8 int8 | int8 ConvRot | int8 ConvRot, fused q/k/v | int8 ConvRot | fp16 with its CLIP and VAE, linears quantized to int8 at load | `w6a8` | int8 ConvRot |
+| Checkpoint | W8A8 int8 | int8 ConvRot | int8 ConvRot | int8 ConvRot | fp16 with its CLIP and VAE, linears quantized to int8 at load | `w6a8` | int8 ConvRot |
 | Other file formats (bf16, fp8, ...) | Refused | Refused | Refused | Refused | bf16 and fp32 not tested; int8 and fp8 refused | Refused | Refused |
 | Run through SwarmUI itself | Yes | Yes | Yes | Yes | Yes | Yes | Not yet (CLI and `comfy-server` only) |
 | Every sampler and scheduler | Yes | Yes | Yes | Yes | `euler` on the models; all match ComfyUI's EPS code on a mock | Yes | Fixed to the example's four `euler` |
@@ -424,11 +424,16 @@ other modes were tested through `comfy-server` over HTTP and through the CLI, no
 
 ## MOSS Image
 
-Runs int8 ConvRot MOSS Image checkpoints with fused q/k/v, the Qwen3.5 9B text encoder and the Flux 2 VAE. Both
+Runs int8 ConvRot MOSS Image checkpoints, the Qwen3.5 9B text encoder and the Flux 2 VAE. Both
 published key layouts of that VAE load, with its encoder, whose latents have a cosine similarity of 0.99984 with ComfyUI's on a 768x512 picture. Every sampler and scheduler works, at any CFG (see [Samplers](USAGE.md#samplers)); SwarmUI's default is `euler`.
 Prompts are literal: like ComfyUI, this encoder has no `(word:1.2)` emphasis.
 
-bf16 checkpoints with fused q/k/v (such as MossYume) load too. By default their blocks are quantized to int8 ConvRot as
+Files that store q, k and v apart (`proj.q`, `proj.k`, `proj.v`, such as MossRAEL preview) load too: each block stacks
+them into its fused q/k/v weight as it loads, with their row scales, which is exact, since one input feeds all three and
+so shares one ConvRot rotation. MossRAEL preview's int8 file gave a clean 1024x1024 image in 20 steps from the CLI, at
+532 ms/evaluation with every block in VRAM; it hasn't been compared with ComfyUI or tried in SwarmUI.
+
+bf16 checkpoints (such as MossYume) load too. By default their blocks are quantized to int8 ConvRot as
 they load, in RAM; the file is only read. The arithmetic is convert_to_quant's `--int8 --scaling_mode row --convrot
 --simple`, which most published int8 ConvRot files use: float32, rotated in groups of 256, row absmax scales, rounded to
 nearest. Against a torch reproduction of it on layer 0's q/k/v, 1 of 28.3 million values differs, by one. The

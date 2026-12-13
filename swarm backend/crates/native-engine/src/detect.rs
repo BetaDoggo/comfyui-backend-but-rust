@@ -117,7 +117,7 @@ pub(crate) fn has_bf16_blocks(file: &ModelFile, family: Family) -> EngineResult<
     let h = read_header(&file.path).map_err(internal)?;
     let scale = match diffusion::anima::key_prefix(|k| h.get(k).is_some()) {
         Some(p) => format!("{p}blocks.0.mlp.layer1.weight_scale"),
-        None => "layers.0.proj.qkv.weight_scale".into(),
+        None => format!("layers.0.proj.{}.weight_scale", diffusion::moss::first_qkv(|k| h.get(k).is_some())),
     };
     Ok(h.get(scale).is_none())
 }
@@ -170,9 +170,10 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         return Ok(Family::Anima);
     }
     if diffusion::moss::is_moss(|k| h.get(k).is_some()) {
-        let bf16 = h.get("layers.0.proj.qkv.weight").and_then(|t| t.get("dtype")).is_some_and(|d| d == "BF16");
-        if h.get("layers.0.proj.qkv.weight_scale").is_none() && !bf16 {
-            return Err(unsupported(format!("{}: this backend only runs int8 ConvRot or bf16 MOSS Image checkpoints with fused q/k/v", file.name)));
+        let qkv = format!("layers.0.proj.{}", diffusion::moss::first_qkv(|k| h.get(k).is_some()));
+        let bf16 = h.get(format!("{qkv}.weight")).and_then(|t| t.get("dtype")).is_some_and(|d| d == "BF16");
+        if h.get(format!("{qkv}.weight_scale")).is_none() && !bf16 {
+            return Err(unsupported(format!("{}: this backend only runs int8 ConvRot or bf16 MOSS Image checkpoints", file.name)));
         }
         return Ok(Family::Moss);
     }

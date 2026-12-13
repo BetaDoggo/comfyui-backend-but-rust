@@ -38,7 +38,7 @@ The model sees only the prompt's words:
 * From the first `<segment:...>`, `<region:...>`, `<object:...>`, `<break>`, `<base>`, `<refiner>`, `<video>` or other
   section on, the prompt is left as it is.
 * Tags that stand for words, such as `<random:...>` and `<wildcard:...>`, are refused with an error, because the model
-  can't keep them.
+  can't keep them. TIPO with **Ignore @ tags** keeps them as written (see [TIPO](#tipo)).
 
 Nothing is changed if the model's reply is cut off at 1024 tokens (6144 with **Think first**) or anything fails. The permission is **Expand Prompts**.
 
@@ -59,7 +59,7 @@ with the model and settings chosen in the button's cog. The prompt box keeps wha
 * Each expansion runs before the image takes a backend: about 1.3 s with TIPO, and a reply's length with a text encoder.
 
 The page sends the cog's settings with each generation, in the hidden **Expand Prompt Settings** parameter, as JSON
-(`model`, `instruction`, `thinking`, `tipo_caption`, `tipo_new_only`, `tipo_length`). API callers can send it themselves; without it, the
+(`model`, `instruction`, `thinking`, `tipo_caption`, `tipo_new_only`, `tipo_ignore_at`, `tipo_length`). API callers can send it themselves; without it, the
 first model and the default instruction are used.
 
 ## TIPO
@@ -72,7 +72,14 @@ offer it.
 With TIPO chosen, the cog has **Write a caption** and **Length** (very short to very long) in place of the instruction and
 **Think first**. The button keeps the prompt's tags as written, adds TIPO's after them, and with **Write a caption** a
 caption after a blank line, which replaces any sentences the prompt had. **Leave out the prompt's own tags** keeps only
-what TIPO added: its new tags, and its caption if one is written. It applies to Auto Expand Prompt too. Quality and rating tags of TIPO's vocabulary
+what TIPO added: its new tags, and its caption if one is written. It applies to Auto Expand Prompt too.
+
+**Ignore @ tags** keeps tags that start with `@`, such as `@artist` or `(@artist:1.2)`, away from TIPO, and puts them at the
+start of the result, also with **Leave out the prompt's own tags**. An `@` tag starts at the start of a line or after a
+space or comma, and runs to the next comma or line end, so `girl reading @artist name, scenery` keeps `@artist name`. On
+the button, a `<wildcard:...>` or `<random:...>` is kept the same way, as written, so each generation picks its own: for
+example `<wildcard:artists>, scenery, lake`. Auto Expand Prompt sees the prompt after SwarmUI has filled in the wildcards, so the
+`@` tags they picked are kept. A prompt of `@` tags alone is expanded from nothing. Quality and rating tags of TIPO's vocabulary
 (`masterpiece`, `newest`, `safe` and the like) and the image's width and height are passed to the model. Each click writes
 different tags. SwarmUI's own tags are handled as for the text encoders: `<lora:...>` and the like go after the result, and
 the sections are left alone.
@@ -105,6 +112,9 @@ button's. The permissions are **View Extension Tab Text Chat** and **Expand Prom
 * The Qwen3.5 9B was run through the server, but not through SwarmUI. **Think first** was checked with it on SwarmUI's own
   markup outside it, in the cog, the button and the chat.
 * Not tried by the maintainer yet.
-* Auto Expand Prompt: the C# compiles against SwarmUI and the page's script parses. It hasn't run in SwarmUI.
+* Auto Expand Prompt with TIPO, **Leave out the prompt's own tags** and **Ignore @ tags** ran in SwarmUI: an Anima image
+  of `no humans, scenery, quiet library reading room @tsukumizu yuu,` was made from `@tsukumizu yuu` and TIPO's tags, and
+  the metadata had both prompts. The button kept the `@` tag the same way. Auto Expand with a Qwen encoder hasn't run
+  there.
 * TIPO: the C# compiles against SwarmUI, the page's script parses, and the server's `/tipo` ran on the real engine over
   HTTP. The button and cog with TIPO haven't run in SwarmUI.

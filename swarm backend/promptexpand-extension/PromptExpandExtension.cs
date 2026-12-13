@@ -1,4 +1,5 @@
 using System.Net.Http;
+using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Http;
 using Newtonsoft.Json.Linq;
@@ -29,7 +30,7 @@ public class PromptExpandExtension : Extension
     public static T2IRegisteredParam<bool> AutoExpand;
 
     /// <summary>The cog's settings, as JSON, which the page fills in for <see cref="AutoExpand"/>: "model" (empty for the first
-    /// one), "instruction", "thinking", "tipo_caption", "tipo_new_only" and "tipo_length".</summary>
+    /// one), "instruction", "thinking", "tipo_caption", "tipo_new_only", "tipo_ignore_at" and "tipo_length".</summary>
     public static T2IRegisteredParam<string> ExpandSettings;
 
     public override void OnPreInit()
@@ -69,6 +70,37 @@ public class PromptExpandExtension : Extension
 
     /// <summary>The embeddings SwarmUI has read from a prompt's &lt;embed:...&gt; tags.</summary>
     static readonly Regex Embed = new("\0swarmembed:.*?\0end", RegexOptions.Compiled | RegexOptions.Singleline);
+
+    /// <summary>The start of a tag that starts with @, such as <c>@artist</c> or <c>(@artist:1.2)</c>.</summary>
+    static readonly Regex AtTag = new(@"^\(*@", RegexOptions.Compiled);
+
+    /// <summary>For TIPO's "Ignore @ tags": takes the tags that start with @ out of the text. Each starts after a space or comma,
+    /// or at the start of a line, and runs to the next comma or line end, so <c>girl reading @artist name, scenery</c> keeps
+    /// <c>@artist name</c>. Returns them, in order, and the text left, its comma lists tidied. Wildcards are filled in by then,
+    /// so those that picked @ tags are among them. As the page's.</summary>
+    static (List<string>, string) TakeAtTags(string text)
+    {
+        List<string> kept = [];
+        StringBuilder left = new();
+        int at = 0;
+        while (at < text.Length)
+        {
+            if (!((at == 0 || char.IsWhiteSpace(text[at - 1]) || text[at - 1] == ',') && AtTag.IsMatch(text[at..])))
+            {
+                left.Append(text[at++]);
+                continue;
+            }
+            int end = at;
+            while (end < text.Length && text[end] != ',' && text[end] != '\n')
+            {
+                end++;
+            }
+            kept.Add(text[at..end].Trim());
+            at = end;
+        }
+        IEnumerable<string> lines = left.ToString().Split('\n').Select(line => string.Join(", ", line.Split(',').Select(p => p.Trim()).Where(p => p.Length > 0)));
+        return (kept, string.Join("\n", lines.Where(line => line.Length > 0)));
+    }
 
     /// <summary>With <see cref="AutoExpand"/> on, replaces the image's prompt with the model's expansion of it, made with the image's
     /// seed. Runs on each image's own copy of the input, after SwarmUI has read the prompt's tags, wildcards included, so only
@@ -137,6 +169,11 @@ public class PromptExpandExtension : Extension
         }
         if (tipo.Contains(model))
         {
+            List<string> kept = [];
+            if (settings.Value<bool?>("tipo_ignore_at") == true)
+            {
+                (kept, text) = TakeAtTags(text);
+            }
             request["prompt"] = text;
             request["caption"] = settings.Value<bool?>("tipo_caption") ?? false;
             request["length"] = settings.Value<string>("tipo_length") ?? "long";
@@ -154,18 +191,23 @@ public class PromptExpandExtension : Extension
             {
                 throw new SwarmReadableErrorException("Auto Expand Prompt: TIPO's reply was cut off at its longest length. Try again, or choose a shorter length in the cog.");
             }
+            List<string> tags = [.. (reply["tags"] as JArray ?? []).Select(t => $"{t}")];
+            string caption = $"{reply["caption"]}".Trim();
             if (settings.Value<bool?>("tipo_new_only") != true)
             {
-                return (model, $"{reply["text"]}".Trim());
+                // the kept tags go in front of the first line, of tags
+                string full = $"{reply["text"]}".Trim();
+                int cut = full.IndexOf("\n\n");
+                string line = cut < 0 ? full : full[..cut], after = cut < 0 ? "" : full[cut..];
+                return (model, string.Join(", ", ((List<string>)[.. kept, line]).Where(p => p.Length > 0)) + after);
             }
-            // the new tags and the caption alone, joined as the server joins them in "text"
-            List<string> added = [string.Join(", ", (reply["tags"] as JArray ?? []).Select(t => $"{t}")), $"{reply["caption"]}".Trim()];
-            string onlyNew = string.Join("\n\n", added.Where(p => p.Length > 0));
-            if (onlyNew.Length == 0)
+            if (tags.Count == 0 && caption.Length == 0)
             {
                 throw new SwarmReadableErrorException("Auto Expand Prompt: TIPO added nothing to the prompt. Try again, or keep the prompt's own tags in the cog.");
             }
-            return (model, onlyNew);
+            // the new tags and the caption alone, joined as the server joins them in "text"
+            List<string> added = [string.Join(", ", [.. kept, .. tags]), caption];
+            return (model, string.Join("\n\n", added.Where(p => p.Length > 0)));
         }
         string instruction = settings.Value<string>("instruction");
         request["messages"] = new JArray(new JObject() { ["role"] = "system", ["content"] = string.IsNullOrWhiteSpace(instruction) ? DefaultInstruction : instruction },

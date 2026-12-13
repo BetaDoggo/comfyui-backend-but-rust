@@ -8,7 +8,12 @@ class PromptExpandText {
     /** Tags whose place in the text doesn't matter, put after the new text. Any other tag stands for words of the prompt. */
     static Movable = ['lora', 'embed', 'embedding', 'preset', 'p', 'trigger', 'comment'];
 
-    /** Splits a prompt into the text to rewrite, its tags, and the sections after it. Throws on tags that stand for words. */
+    /** Tags that pick words, left in the text: TIPO with "Ignore @ tags" keeps them as written, as they often pick @ tags. Any
+     * other model refuses them (see wordTag). */
+    static Picking = ['wildcard', 'wc', 'random'];
+
+    /** Splits a prompt into the text to rewrite, its tags, and the sections after it. Throws on tags that stand for words, but
+     * those of Picking, which stay in the text. */
     static split(prompt) {
         let text = '', tags = [], at = 0;
         while (at < prompt.length) {
@@ -27,6 +32,11 @@ class PromptExpandText {
                 end++;
             } while (depth > 0 && end < prompt.length);
             let tag = prompt.substring(at, end);
+            if (this.Picking.includes(name)) {
+                text += tag;
+                at = end;
+                continue;
+            }
             // <param[x]:y> sets a parameter, <param:x> is replaced by one's value
             if (!this.Movable.includes(name) && !(name == 'param' && match[2])) {
                 throw new Error(`The model can't rewrite a prompt with ${tag} in it. Take it out first, and add it to the result.`);
@@ -35,6 +45,44 @@ class PromptExpandText {
             at = end;
         }
         return { text: text.trim(), tags: tags, rest: prompt.substring(at) };
+    }
+
+    /** The first tag left in text to rewrite, a tag of Picking, or null. */
+    static wordTag(text) {
+        let match = /<[a-z]+(\[[^\]]*\])?:[^>]*>?/i.exec(text);
+        return match ? match[0] : null;
+    }
+
+    /** For "Ignore @ tags": takes the tags that start with @, such as `@artist` or `(@artist:1.2)`, and the tags of Picking out of
+     * the text. Each starts after a space or comma, or at the start of a line, and runs to the next comma or line end, so
+     * `girl reading @artist name, scenery` keeps `@artist name`. Returns them, in order, and the text left, its comma lists
+     * tidied. */
+    static takeAtTags(text) {
+        let kept = [], out = '', at = 0;
+        while (at < text.length) {
+            let rest = text.substring(at);
+            let starts = (at == 0 || /[\s,]/.test(text[at - 1])) && (/^\(*@/.test(rest) || this.Picking.some(n => new RegExp(`^<${n}(\\[[^\\]]*\\])?:`, 'i').test(rest)));
+            if (!starts) {
+                out += text[at++];
+                continue;
+            }
+            let end = at, depth = 0;
+            while (end < text.length && !(depth == 0 && (text[end] == ',' || text[end] == '\n'))) {
+                depth = Math.max(0, depth + (text[end] == '<' ? 1 : text[end] == '>' ? -1 : 0));
+                end++;
+            }
+            kept.push(text.substring(at, end).trim());
+            at = end;
+        }
+        let lines = out.split('\n').map(line => line.split(',').map(p => p.trim()).filter(p => p).join(', ')).filter(line => line);
+        return { kept: kept, text: lines.join('\n') };
+    }
+
+    /** Puts kept tags in front of a TIPO result's first line of tags. */
+    static withKept(kept, text) {
+        let cut = text.indexOf('\n\n');
+        let line = cut < 0 ? text : text.substring(0, cut), after = cut < 0 ? '' : text.substring(cut);
+        return [kept.join(', '), line].filter(p => p).join(', ') + after;
     }
 
     static join(text, parts) {
@@ -128,6 +176,7 @@ class PromptExpand {
                     <p class="translate">TIPO adds booru tags after the prompt's own, and can write a caption after them.</p>
                     <label><input type="checkbox" id="promptexpand_tipo_caption" autocomplete="off"> <span class="translate">Write a caption</span></label>
                     <br><label title="The result is TIPO's new tags alone, and its caption if one is written: the prompt's own tags and sentences are left out."><input type="checkbox" id="promptexpand_tipo_new_only" autocomplete="off"> <span class="translate">Leave out the prompt's own tags</span></label>
+                    <br><label title="Tags that start with @, such as artists, aren't shown to TIPO and are kept at the start of the result, also when the prompt's own tags are left out. Wildcard and random tags in the comma list are kept the same way, so each image can pick its own @ tag."><input type="checkbox" id="promptexpand_tipo_ignore_at" autocomplete="off"> <span class="translate">Ignore @ tags</span></label>
                     <br><br><label for="promptexpand_tipo_length" class="translate">Length</label>
                     <select id="promptexpand_tipo_length" class="auto-dropdown">
                         <option value="very_short">Very short</option>
@@ -156,6 +205,9 @@ class PromptExpand {
         let newOnly = getRequiredElementById('promptexpand_tipo_new_only');
         newOnly.checked = localStorage.getItem('promptexpand_tipo_new_only') == 'true';
         newOnly.onchange = () => localStorage.setItem('promptexpand_tipo_new_only', newOnly.checked);
+        let ignoreAt = getRequiredElementById('promptexpand_tipo_ignore_at');
+        ignoreAt.checked = localStorage.getItem('promptexpand_tipo_ignore_at') == 'true';
+        ignoreAt.onchange = () => localStorage.setItem('promptexpand_tipo_ignore_at', ignoreAt.checked);
         let length = getRequiredElementById('promptexpand_tipo_length');
         length.value = localStorage.getItem('promptexpand_tipo_length') || 'long';
         length.onchange = () => localStorage.setItem('promptexpand_tipo_length', length.value);
@@ -197,6 +249,7 @@ class PromptExpand {
             thinking: localStorage.getItem('promptexpand_thinking') == 'true',
             tipo_caption: localStorage.getItem('promptexpand_tipo_caption') == 'true',
             tipo_new_only: localStorage.getItem('promptexpand_tipo_new_only') == 'true',
+            tipo_ignore_at: localStorage.getItem('promptexpand_tipo_ignore_at') == 'true',
             tipo_length: localStorage.getItem('promptexpand_tipo_length') || 'long'
         });
     }
@@ -254,6 +307,10 @@ class PromptExpand {
         if (tipo.includes(model)) {
             return await this.writeTipo(model, prompt, signal);
         }
+        let tag = PromptExpandText.wordTag(prompt);
+        if (tag) {
+            throw new Error(`The model can't rewrite a prompt with ${tag} in it. Take it out first, and add it to the result.`);
+        }
         let request = { model: model, messages: [{ role: 'system', content: this.instruction() }, { role: 'user', content: prompt }] };
         if (thinking.includes(model) && localStorage.getItem('promptexpand_thinking') == 'true') {
             PromptExpandServer.think(request);
@@ -266,8 +323,16 @@ class PromptExpand {
     }
 
     /** TIPO's expansion: the prompt's tags, the new ones, then the caption if one is asked for. With "Leave out the prompt's own
-     * tags", the new tags and the caption alone. */
+     * tags", the new tags and the caption alone. With "Ignore @ tags", the prompt's @ tags and wildcards come first, unseen by TIPO. */
     async writeTipo(model, prompt, signal) {
+        let kept = [];
+        if (localStorage.getItem('promptexpand_tipo_ignore_at') == 'true') {
+            ({ kept, text: prompt } = PromptExpandText.takeAtTags(prompt));
+        }
+        let tag = PromptExpandText.wordTag(prompt);
+        if (tag) {
+            throw new Error(`TIPO can't expand a prompt with ${tag} in it. Take it out first and add it to the result, or, if it picks @ tags, give it its own place in the comma list and turn on Ignore @ tags in the cog.`);
+        }
         let request = {
             model: model,
             prompt: prompt,
@@ -284,14 +349,13 @@ class PromptExpand {
             throw new Error("TIPO's reply was cut off at its longest length, so the prompt was left alone. Try again, or ask for a shorter length.");
         }
         if (localStorage.getItem('promptexpand_tipo_new_only') != 'true') {
-            return reply.text;
+            return PromptExpandText.withKept(kept, reply.text);
         }
-        // as the server joins them in reply.text
-        let added = [(reply.tags || []).join(', '), reply.caption || ''].filter(p => p).join('\n\n');
-        if (!added) {
+        if (!reply.tags?.length && !reply.caption) {
             throw new Error("TIPO added nothing to the prompt, so it was left alone. Try again, or keep the prompt's own tags.");
         }
-        return added;
+        // as the server joins them in reply.text
+        return [[...kept, ...reply.tags || []].join(', '), reply.caption || ''].filter(p => p).join('\n\n');
     }
 
     /** Types the new prompt over the old one, so that the browser's own undo takes it back. */

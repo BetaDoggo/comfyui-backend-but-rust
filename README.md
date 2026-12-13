@@ -89,7 +89,8 @@ Ming-Image 0.2 Design takes `diffusion_models/ming_image_0.2_design_int8_convrot
 [Comfy-Org/Ming-Image](https://huggingface.co/Comfy-Org/Ming-Image). Its text encoder is 19.5 GB; the 0.1 one is another file.
 
 Ideogram 4.6 takes `Stable-diffusion/ideogram_4.6_int8_convrot.safetensors` (or the bf16 file, quantized as it loads),
-`clip/qwen3vl_8b_int8_convrot.safetensors` and `VAE/flux2-vae.safetensors`, from
+`clip/qwen3vl_8b_int8_convrot.safetensors` (or Comfy-Org's fp8 `clip/qwen3vl_8b.safetensors`, SwarmUI's default,
+quantized as it loads) and `VAE/flux2-vae.safetensors`, from
 [ideogram-ai/Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy). See
 [Ideogram 4.6](docs/MODELS.md#ideogram-46) for what has and hasn't run.
 

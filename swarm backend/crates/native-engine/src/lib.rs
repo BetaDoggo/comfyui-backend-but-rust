@@ -313,7 +313,7 @@ impl Engine for NativeEngine {
             }
             // Qwen Image 1's encoder (Qwen2.5-VL 7B) goes by the same type
             "qwen_image" if is_qwen3vl_8b(file) => {
-                check_qwen3vl_8b_int8(file)?;
+                check_qwen3vl_8b(file)?;
                 self.gen().ensure_te(&file.path).map_err(internal)?;
                 QWEN21_ENCODER
             }
@@ -321,7 +321,7 @@ impl Engine for NativeEngine {
             "qwen_image" if is_ming_te(file) => MING_ENCODER,
             "qwen_image" => return Err(unsupported("Qwen Image 1's text encoder (this backend runs Qwen Image 2.1 and Ming-Image)")),
             IDEOGRAM_ENCODER if is_qwen3vl_8b(file) => {
-                check_qwen3vl_8b_int8(file)?;
+                check_qwen3vl_8b(file)?;
                 self.gen().ensure_te(&file.path).map_err(internal)?;
                 IDEOGRAM_ENCODER
             }

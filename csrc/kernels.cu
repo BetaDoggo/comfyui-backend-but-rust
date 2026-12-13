@@ -1012,6 +1012,17 @@ GPU_API int gpu_bf16_to_f32(const void* in, float* out, int64_t n, void* stream)
     return 0;
 }
 
+// float8_e4m3fn values times one scale, as comfy_kitchen's dequantize_per_tensor_fp8 multiplies them in float32.
+__global__ void e4m3_to_f32_kernel(const uint8_t* in, float* out, int64_t n, float scale) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __half2float(__half(__nv_cvt_fp8_to_halfraw(in[i], __NV_E4M3))) * scale;
+}
+GPU_API int gpu_e4m3_to_f32(const void* in, float* out, int64_t n, float scale, void* stream) {
+    e4m3_to_f32_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((const uint8_t*)in, out, n, scale);
+    KCHECK();
+    return 0;
+}
+
 // out[i] = c[0] * x[0][i] + ... + c[nx-1] * x[nx-1][i]; out may alias any input. Every sampler
 // update and CFG is one or two of these.
 struct LincombArgs {

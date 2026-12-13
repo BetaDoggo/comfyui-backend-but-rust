@@ -306,7 +306,7 @@ extension sends `SkipLayerGuidanceDiTSimple` with SnapRef Moss, which the server
 | Role | Node | File SwarmUI asks for | Notes |
 |---|---|---|---|
 | Diffusion model | `UNETLoader` | user's model (`Comfy-Org/Qwen-Image-2.1`, regular or Turbo) | `fp8_e4m3fn` default |
-| Text encoder | `CLIPLoader` | `qwen3vl_8b_int8_convrot.safetensors` | `type = "qwen_image"`, the same type string as Qwen Image 1. Tell them apart by the file |
+| Text encoder | `CLIPLoader` | `qwen3vl_8b_int8_convrot.safetensors` | `type = "qwen_image"`, the same type string as Qwen Image 1. Tell them apart by the file. Comfy-Org's fp8 `qwen3vl_8b.safetensors` is also taken, quantized to int8 ConvRot as it loads (not tried on this model) |
 | VAE | `VAELoader` | `QwenImage/qwen_image_2.1_vae_bf16.safetensors` (or `DefaultQwen21VAE`, e.g. the texture-fix VAE) | 64-ch latent, /16, decodes **RGBA** |
 
 **Text-to-image graph** (`tests/fixtures/qwen21_t2i_alpha.json`):
@@ -609,7 +609,7 @@ of that shape ran through `comfy-server`.
 | Input | Node | Default file | Notes |
 |---|---|---|---|
 | Diffusion model | `CheckpointLoaderSimple` or `UNETLoader` | user's model | 4.0 files are refused |
-| Text encoder | `CLIPLoader` | `qwen3vl_8b.safetensors` | `type = "ideogram4"`. Choose the full Qwen3-VL 8B, such as `qwen3vl_8b_int8_convrot.safetensors`, in the Qwen Model parameter. SwarmUI's default is Comfy-Org's fp8 file, which it downloads when missing: refused, as is a file without the vision tower |
+| Text encoder | `CLIPLoader` | `qwen3vl_8b.safetensors` | `type = "ideogram4"`. SwarmUI's default is Comfy-Org's fp8 file, which it downloads when missing; the int8 ConvRot `qwen3vl_8b_int8_convrot.safetensors` can be chosen in the Qwen Model parameter. The fp8 file is quantized to int8 ConvRot as it loads. A file without the vision tower is refused |
 | VAE | `VAELoader` | `flux2-vae.safetensors` | Flux 2's, as MOSS Image |
 
 **Graph:** `ModelSamplingAuraFlow` (Sigma Shift, 5 by default), an `EmptyFlux2LatentImage`, and `SwarmTextEncodeAdvanced`

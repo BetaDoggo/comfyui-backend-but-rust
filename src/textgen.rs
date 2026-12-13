@@ -484,7 +484,8 @@ pub fn writes_text(st: &crate::st::SafeTensors) -> bool {
 fn qwen3vl_writes_text(st: &crate::st::SafeTensors) -> bool {
     let Ok(spec) = Spec::detect(st) else { return false };
     let has = |x: &str| st.has(&format!("{}{x}", spec.pre));
-    has("layers.35.self_attn.q_proj.weight_scale") && has("layers.0.self_attn.q_norm.weight") && has("embed_tokens.weight_scale") && has("norm.weight")
+    // an fp8 file's embedding is quantized as it loads
+    has("layers.35.self_attn.q_proj.weight_scale") && has("layers.0.self_attn.q_norm.weight") && (has("embed_tokens.weight_scale") || spec.is_fp8(st)) && has("norm.weight")
         && !has("layers.36.input_layernorm.weight")
 }
 
@@ -549,7 +550,7 @@ impl TextEncoder {
             return Ok(());
         }
         let d = self.spec.d;
-        ensure!(qwen3vl_writes_text(&self.st), "this text encoder file can't write text: it isn't a whole Qwen3-VL 4B or 8B in int8");
+        ensure!(qwen3vl_writes_text(&self.st), "this text encoder file can't write text: it isn't a whole Qwen3-VL 4B or 8B in int8 or fp8");
         let t0 = Instant::now();
         let pack = |l: &Layout| -> Result<PinnedBuf> {
             let mut b = PinnedBuf::alloc(l.size)?;

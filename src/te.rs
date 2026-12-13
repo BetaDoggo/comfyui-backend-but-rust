@@ -49,6 +49,27 @@ impl Spec {
         Ok(l)
     }
 
+    /// Comfy-Org's fp8 layout of this encoder: float8_e4m3fn layers with one scale each, the embedding and output head in
+    /// bf16.
+    pub fn is_fp8(&self, st: &SafeTensors) -> bool {
+        let q = format!("{}layers.0.self_attn.q_proj.weight", self.pre);
+        st.info(&q).is_ok_and(|i| i.dtype == crate::st::Dt::F8) && st.has(&format!("{q}_scale"))
+            && st.info(&format!("{}embed_tokens.weight", self.pre)).is_ok_and(|i| i.dtype == crate::st::Dt::BF16)
+    }
+
+    /// An fp8 file's weights as the int8 ConvRot file holds them, quantized in RAM: every layer's projections, the
+    /// embedding and the output head. The encoder, LoRAs and text generation then read them as they read that file.
+    pub fn fp8_to_int8(&self, st: &mut SafeTensors, s0: &Stream) -> Result<()> {
+        const PROJ: [&str; 7] = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"];
+        let layers = (0..).take_while(|i| st.has(&format!("{}layers.{i}.input_layernorm.weight", self.pre))).count();
+        let mut names: Vec<String> = (0..layers).flat_map(|i| PROJ.map(|m| format!("{}layers.{i}.{m}", self.pre))).collect();
+        names.push(format!("{}embed_tokens", self.pre));
+        if st.has("lm_head.weight") {
+            names.push("lm_head".into());
+        }
+        crate::quantize::to_int8(st, "text encoder", &names, s0)
+    }
+
     /// The encoder in `st`, told apart by where its layers are and how wide.
     pub fn detect(st: &SafeTensors) -> Result<Spec> {
         for spec in [KREA2, QWEN21] {
@@ -292,8 +313,11 @@ pub fn rope_table(pos: &[[f32; 3]]) -> Vec<f32> {
 
 impl TextEncoder {
     pub fn load(path: &Path, vram_budget: usize, threads: usize, s0: &Stream) -> Result<Self> {
-        let st = SafeTensors::open(path)?;
+        let mut st = SafeTensors::open(path)?;
         let spec = Spec::detect(&st)?;
+        if spec.is_fp8(&st) {
+            spec.fp8_to_int8(&mut st, s0)?;
+        }
         let n_layers = *spec.taps.last().unwrap(); // the last tap is the state after that many layers
         let mut layouts = Vec::new();
         for i in 0..n_layers {

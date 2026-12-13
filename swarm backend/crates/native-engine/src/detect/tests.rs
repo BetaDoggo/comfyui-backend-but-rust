@@ -379,16 +379,23 @@ fn text_encoders_that_share_a_type_are_told_apart() {
 }
 
 #[test]
-fn only_the_int8_qwen3vl_8b_loads() {
+fn the_int8_and_fp8_qwen3vl_8b_load() {
     let files = Files::new("qwen3vl-formats");
     let int8 = files.file("int8", &[
         ("model.layers.0.self_attn.q_proj.weight", "I8", &[1]),
         ("model.embed_tokens.weight_scale", "F32", &[1]),
     ]);
-    assert!(check_qwen3vl_8b_int8(&int8).is_ok());
-    // Comfy-Org's fp8 file, SwarmUI's default: fp8 layers, a bf16 embedding
-    let fp8 = files.file("fp8", &[("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[1]), ("model.embed_tokens.weight", "BF16", &[1])]);
-    let Err(EngineError::Unsupported(m)) = check_qwen3vl_8b_int8(&fp8) else { panic!("the fp8 file was taken") };
+    assert!(check_qwen3vl_8b(&int8).is_ok());
+    // Comfy-Org's fp8 file, SwarmUI's default: fp8 layers with a scale each, a bf16 embedding
+    let fp8 = files.file("fp8", &[
+        ("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[1]),
+        ("model.layers.0.self_attn.q_proj.weight_scale", "F32", &[]),
+        ("model.embed_tokens.weight", "BF16", &[1]),
+    ]);
+    assert!(check_qwen3vl_8b(&fp8).is_ok());
+    // bf16 throughout
+    let bf16 = files.file("bf16", &[("model.layers.0.self_attn.q_proj.weight", "BF16", &[1]), ("model.embed_tokens.weight", "BF16", &[1])]);
+    let Err(EngineError::Unsupported(m)) = check_qwen3vl_8b(&bf16) else { panic!("the bf16 file was taken") };
     assert!(m.contains("qwen3vl_8b_int8_convrot"), "{m}");
 }
 

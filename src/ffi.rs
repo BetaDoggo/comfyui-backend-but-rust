@@ -158,6 +158,8 @@ extern "C" {
     pub fn gpu_steer_axpy(x: PM, xs: i64, a: P, b: P, ys: i64, rows: i32, cols: i32, alpha: f32, s: PM) -> i32;
     pub fn gpu_f32_to_bf16(inp: P, out: PM, n: i64, s: PM) -> i32;
     pub fn gpu_bf16_to_f32(inp: P, out: PM, n: i64, s: PM) -> i32;
+    /// float8_e4m3fn bytes times `scale`, to f32.
+    pub fn gpu_e4m3_to_f32(inp: P, out: PM, n: i64, scale: f32, s: PM) -> i32;
     /// f32 rows of stride `rs` holding h heads of d -> bf16 [n, h, dp], zero past d (flash attention at a head size it
     /// has no kernel for)
     pub fn gpu_pad_heads_bf16(inp: P, rs: i64, out: PM, n: i64, h: i32, d: i32, dp: i32, s: PM) -> i32;

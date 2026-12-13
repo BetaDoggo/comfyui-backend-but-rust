@@ -761,7 +761,32 @@ shift apply only while sampling. So VAE nodes, latent operations and reference l
 `--override-attention` puts int8 on every block.
 
 **Text encoder.** The full Qwen3-VL 8B (Qwen Image 2.1's file layout), as ComfyUI's `ideogram4` CLIP type loads it. Its
-13 taps are raw layer outputs, as the PR now reads them.
+13 taps are raw layer outputs, as the PR now reads them. Either of two files: the int8 ConvRot one, or Comfy-Org's fp8
+`qwen3vl_8b.safetensors`, SwarmUI's default; see [The fp8 Qwen3-VL 8B](#the-fp8-qwen3-vl-8b).
+
+#### The fp8 Qwen3-VL 8B
+
+Comfy-Org's `qwen3vl_8b.safetensors` holds the language model's projections in float8_e4m3fn with one scale each, and
+the embedding and output head in bf16. As it loads, the encoder quantizes them to int8 ConvRot in RAM, as the int8 file
+holds them (rotated in groups of 256, a scale per row), from the fp8 values times their scale, as comfy_kitchen
+dequantizes them. The vision tower is bf16 in both files and is read as it is. So encoding, LoRAs and text generation
+run as they do on the int8 file; the file itself is only read. On this machine the conversion took 10 s, and the
+converted weights take about 9 GB of RAM while it is loaded.
+
+ComfyUI runs the fp8 file in fp8. On a 28-token prompt, 13 taps against ComfyUI on the same file:
+
+| | Taps 1 to 12 | Last tap |
+|---|---|---|
+| This engine, fp8 file | 0.7% relative error | 3.8% |
+| ComfyUI, int8 file (for scale) | 1.9% | 7.9% |
+
+The model's first evaluation at 768x768 was 1.74% from ComfyUI's on the fp8 file, and 1.83% with this engine on the
+int8 file. The pictures after 12 steps were 24.6 dB and 30.8 dB from ComfyUI's, the same scene composed differently: one
+seed's composition moves with small differences in the conditioning. Text generation from the fp8 file, with and without
+Ideogram's magic prompt LoRA (all 252 of its language-model modules baked), wrote sensible text on the CLI. Through
+`comfy-server`, on a graph shaped as SwarmUI builds it, two 768x768 edits with the fp8 file took (a snowy restyle, and a
+sign's new text through Magic Prompt, whose caption ran at 15.2 ms a token); not yet in SwarmUI. Qwen Image 2.1 reads
+the same encoder and should take the fp8 file too; not tried.
 
 Refused: Ideogram 4.0 (no reference projection), LoRAs on the diffusion model, prompt weights (ComfyUI's tokenizer drops
 them), `<break>`, a prompt template with pictures (SwarmUI sends none), and files that are neither int8 ConvRot nor bf16.

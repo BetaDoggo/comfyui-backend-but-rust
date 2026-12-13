@@ -275,15 +275,19 @@ pub(crate) fn is_qwen3vl_8b(file: &ModelFile) -> bool {
     })
 }
 
-/// The Qwen3-VL 8B as the encoder loads it: int8 ConvRot, embeddings included. SwarmUI's own default for Qwen Image 2.1
-/// and Ideogram, `qwen3vl_8b.safetensors`, is Comfy-Org's fp8 file, refused here before any weights are read.
-pub(crate) fn check_qwen3vl_8b_int8(file: &ModelFile) -> EngineResult<()> {
+/// The Qwen3-VL 8B as the encoder loads it: int8 ConvRot, embeddings included, or Comfy-Org's fp8 file
+/// (`qwen3vl_8b.safetensors`, SwarmUI's own default for Qwen Image 2.1 and Ideogram), which is quantized to int8 ConvRot as
+/// it loads. Anything else is refused here before any weights are read.
+pub(crate) fn check_qwen3vl_8b(file: &ModelFile) -> EngineResult<()> {
     let h = read_header(&file.path).map_err(internal)?;
-    if h["model.layers.0.self_attn.q_proj.weight"]["dtype"] == "I8" && h.get("model.embed_tokens.weight_scale").is_some() {
+    let q = &h["model.layers.0.self_attn.q_proj.weight"]["dtype"];
+    let int8 = q == "I8" && h.get("model.embed_tokens.weight_scale").is_some();
+    let fp8 = q == "F8_E4M3" && h.get("model.layers.0.self_attn.q_proj.weight_scale").is_some() && h["model.embed_tokens.weight"]["dtype"] == "BF16";
+    if int8 || fp8 {
         return Ok(());
     }
     Err(unsupported(format!(
-        "{}: this backend runs the int8 ConvRot Qwen3-VL 8B (qwen3vl_8b_int8_convrot.safetensors); choose it in SwarmUI's Qwen Model parameter",
+        "{}: this backend runs the Qwen3-VL 8B as int8 ConvRot (qwen3vl_8b_int8_convrot.safetensors) or Comfy-Org's fp8 (qwen3vl_8b.safetensors); choose one in SwarmUI's Qwen Model parameter",
         file.name
     )))
 }

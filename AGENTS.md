@@ -11,7 +11,11 @@ models folder instead of downloading checkpoints.
 
 ## Rules
 
-* **Never move, copy, convert or redownload model files.** They're read in place, and disk space is tight.
+* **Never move, copy, convert or redownload model files.** They're read in place, and disk space is tight. The
+  converters in `tools/` write a new file, and run only when the maintainer asks; they never replace a file in the
+  models folder.
+* **Ask before heavy runs.** A series of runs on the largest models, such as MiniMax H3 or WeGen2, can lock up the
+  maintainer's machine. Keep them few, and after an interrupted run end any `diffusion.exe` left running.
 * **Test images must be safe.** Use scenery or objects with no people, such as `no humans, scenery, ...`. If a test really
   needs a person, make them clearly adult and describe modest, appropriate clothing. Never use school-themed or youthful
   characters. This covers reference dumps, benchmarks, SwarmUI tests and tool defaults. Anima can drift explicit on
@@ -32,14 +36,16 @@ models folder instead of downloading checkpoints.
 | Path | What it is |
 |---|---|
 | `src/`, `csrc/`, `build.rs` | The `diffusion` library and CLI, and the CUDA kernels |
-| `tests/` | Sampler, latent and prompt checks against ComfyUI's recorded output, with their golden files |
+| `tests/` | Sampler, latent and prompt checks against ComfyUI's recorded output, with their golden files, and kernel checks (Sol³ and sparse attention, text generation GEMV) |
+| `examples/` | Benchmarks and kernel checks, run with `cargo run --release --example <name>` |
 | `assets/` | Tokenizer files copied from ComfyUI, under their upstream licenses |
 | `docs/` | User and design documentation, see [Keeping the docs true](#keeping-the-docs-true) |
-| `tools/` | Comparisons with real ComfyUI |
+| `tools/` | Comparisons with real ComfyUI; converters that write the engine's checkpoint files (`*_convert.py`); Anima's steering builders (`steer_build.py`, `steer_fit.py`); small helpers such as `psnr.py` and `st_header.py` |
 | `swarm backend/crates/engine-api` | The `Engine` trait and typed requests |
 | `swarm backend/crates/comfy-server` | ComfyUI protocol, node graph, mock engine |
 | `swarm backend/crates/native-engine` | `Engine` on top of the `diffusion` library |
-| `swarm backend/swarm-extension` | comfy-rust backend: SwarmUI extension that starts the server |
+| `swarm backend/start-backend.bat`, `swarm backend/selfstart.bat` | Start scripts: `start-backend.bat` builds and runs the server; `selfstart.bat` is what the comfy-rust Self-Starting backend runs, and doesn't build |
+| `swarm backend/swarm-extension` | comfy-rust backend: SwarmUI extension that starts the server, and adds Ideogram 4.6's graph and Magic Prompt, the RIFLEx setting and Ming-Image's text encoder choice. Documented in [swarm backend/README.md](swarm%20backend/README.md#let-swarmui-start-it), as it has no README of its own |
 | `swarm backend/pixal3d-extension` | Pixal3D tab: SwarmUI extension, meant to become its own repository |
 | `swarm backend/relayvsr-extension` | RelayVSR stage: SwarmUI extension that adds video upscaling |
 | `swarm backend/nemotron-extension` | Nemotron-Labs-Image: SwarmUI extension that replaces the workflow for that model |
@@ -50,7 +56,8 @@ models folder instead of downloading checkpoints.
 | `swarm backend/yabbe-extension` | Yet Another Bounding Box Extension (YABBE): SwarmUI extension that draws `<bbox>` prompt tags over the Generate tab's image, and sends MOSS Image its layout prompt |
 | `swarm backend/docs/` | Server documentation: input mapping, compatibility, adding models |
 | `swarm backend/tools/` | Node catalog and COMPATIBILITY.md generators |
-| `ref/`, `refout/`, `prof/`, `data/`, `swarm backend/reference/`, `swarm backend/scratch/`, `swarm backend/data/` | Local and gitignored; may not exist |
+| `ref/comfy-kitchen` | Gitignored, but the build needs it: CUTLASS and FlashAttention-2 at the pinned commit, see the [README](README.md#quick-start). Set `CUTLASS_DIR` and `FLASH_ATTN_DIR` to use checkouts elsewhere |
+| `ref/` (the rest), `refout/`, `prof/`, `data/`, `swarm backend/reference/`, `swarm backend/scratch/`, `swarm backend/data/` | Local and gitignored; may not exist |
 
 The repository is one Cargo workspace: the `diffusion` crate at the root and the server crates under
 `swarm backend/crates`. Cargo commands work from any folder in it, and everything builds into the root's `target/`.
@@ -58,7 +65,8 @@ The repository is one Cargo workspace: the `diffusion` crate at the root and the
 ## Commands
 
 Build the CLI, and run every crate's tests: the samplers against ComfyUI's recorded output, the server on the mock
-engine, and the native engine's request mapping. They need the CUDA toolkit and a GPU, but no checkpoint:
+engine, and the native engine's request mapping. They need the CUDA toolkit, a GPU and the `ref/comfy-kitchen` checkout,
+but no checkpoint:
 
 ```bash
 cargo build --release
@@ -130,22 +138,17 @@ and [Testing](docs/TESTING.md#which-comfyui-each-script-uses) says which ComfyUI
 * Attention defaults to `int8` for every model, H3 included. Flash is only an explicit choice. The exceptions are
   Ming-Image, which follows its checkpoint's per-block marks unless `--override-attention` is given, and WeGen2, which
   takes flash unless `--attention int8` is given, because its edits amplify int8's rounding.
+* The engine keeps latents at the sampler's scale, but ComfyUI's `LATENT` values are the VAE's raw output: Krea 2, Anima
+  and Qwen Image 2.1 normalize per channel only inside the sampler (`process_latent_in`). Any new op that does arithmetic
+  on latents converts to ComfyUI's scale first, as `swarm backend/crates/native-engine/src/latent.rs` does.
+* SwarmUI caches each extension's compiled DLL under `src/bin/extensions`, keyed by a hash. Where an extension is a copy
+  rather than a junction, a change to it has no effect until the old DLL is moved aside and SwarmUI rebuilds it.
 
 ## Testing against SwarmUI
 
-Only run live tests when asked. To avoid touching a real install's configuration, start a separate instance from the
-SwarmUI folder:
-
-```bash
-dotnet src/bin/live_release/SwarmUI.dll --data_dir <tmp> --settings_file <tmp>/Settings.fds --backends_file <tmp>/Backends.fds --port 7872 --launch_mode none
-```
-
-[Testing](docs/TESTING.md#testing-in-swarmui) shows what to put in those two files.
-
-* Start it after `comfy-server` is listening, or call `RestartBackends`.
-* While another SwarmUI is running, set `ModelMetadataPerFolder: false` in its `Settings.fds`, or models lose their class.
-* Write `.fds` files without a BOM: a BOM makes SwarmUI reset them. In them, `\s` is a backslash.
-* Keep `AutoUpdate` false on any self-start ComfyUI backend used for testing.
+Only run live tests when asked, and then on a separate SwarmUI instance, so the real install's settings and backends are
+never touched. [Testing](docs/TESTING.md#testing-in-swarmui) has the steps: the server command, the two `.fds` files
+(no BOM, `ModelMetadataPerFolder: false` while another SwarmUI runs), the instance's start command and its API.
 
 ## Keeping the docs true
 

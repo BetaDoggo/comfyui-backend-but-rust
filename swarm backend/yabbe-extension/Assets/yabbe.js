@@ -8,17 +8,11 @@ class YabbeBox {
         this.y1 = y1;
         this.x2 = x2;
         this.y2 = y2;
-        /** object, character or text. Only MOSS Image tells them apart; Ideogram has objects and text. */
-        this.label = 'object';
-        /** The words a text box writes. */
-        this.text = '';
-        /** #rrggbb colors, at most 5. */
-        this.palette = [];
         this.caption = '';
     }
 
     clone() {
-        return Object.assign(new YabbeBox(), this, { palette: [...this.palette] });
+        return Object.assign(new YabbeBox(), this);
     }
 
     contains(x, y) {
@@ -38,19 +32,6 @@ class YabbeBox {
 
 /** Reads and writes the tags in the prompt. */
 class YabbeTags {
-    /** Where a JSON string that opens at `start` ends, or -1. */
-    static stringEnd(text, start) {
-        for (let i = start + 1; i < text.length; i++) {
-            if (text[i] == '\\') {
-                i++;
-            }
-            else if (text[i] == '"') {
-                return i + 1;
-            }
-        }
-        return -1;
-    }
-
     /** The valid tags in a prompt, in order: [{start, end, box}]. Others are left alone. */
     static find(prompt) {
         let found = [];
@@ -76,61 +57,10 @@ class YabbeTags {
                 continue;
             }
             let box = new YabbeBox(...nums);
-            this.readMarks(prompt.substring(start + match[0].length, end - 1), box);
+            box.caption = prompt.substring(start + match[0].length, end - 1).trim();
             found.push({ start: start, end: end, box: box });
         }
         return found;
-    }
-
-    /** The same marks as YabbeExtension.Marks reads on the server. */
-    static readMarks(description, box) {
-        let rest = description.trimStart();
-        while (rest.startsWith('[')) {
-            let low = rest.toLowerCase();
-            if (low.startsWith('[character]') || low.startsWith('[object]')) {
-                let close = rest.indexOf(']');
-                box.label = low.substring(1, close);
-                rest = rest.substring(close + 1);
-            }
-            else if (low.startsWith('[text ')) {
-                let after = rest.substring(6).trimStart();
-                let quoteEnd = after.startsWith('"') ? this.stringEnd(after, 0) : -1;
-                if (quoteEnd == -1) {
-                    break;
-                }
-                let words;
-                try {
-                    words = JSON.parse(after.substring(0, quoteEnd));
-                }
-                catch {
-                    break;
-                }
-                after = after.substring(quoteEnd).trimStart();
-                if (!after.startsWith(']')) {
-                    break;
-                }
-                box.label = 'text';
-                box.text = words;
-                rest = after.substring(1);
-            }
-            else if (low.startsWith('[palette ')) {
-                let close = rest.indexOf(']');
-                if (close == -1) {
-                    break;
-                }
-                let colors = rest.substring(9, close).split(' ').filter(c => c);
-                if (colors.some(c => !/^#[0-9a-f]{6}$/i.test(c))) {
-                    break;
-                }
-                box.palette = colors.map(c => c.toLowerCase());
-                rest = rest.substring(close + 1);
-            }
-            else {
-                break;
-            }
-            rest = rest.trimStart();
-        }
-        box.caption = rest.trim();
     }
 
     static coord(v) {
@@ -143,17 +73,7 @@ class YabbeTags {
     }
 
     static write(box) {
-        let marks = '';
-        if (box.label == 'character') {
-            marks += '[character] ';
-        }
-        else if (box.label == 'text') {
-            marks += `[text ${JSON.stringify(box.text).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e')}] `;
-        }
-        if (box.palette.length > 0) {
-            marks += `[palette ${box.palette.join(' ')}] `;
-        }
-        return `<bbox[${this.coord(box.x1)},${this.coord(box.y1)},${this.coord(box.x2)},${this.coord(box.y2)}]:${marks}${this.cleanCaption(box.caption).trim()}>`;
+        return `<bbox[${this.coord(box.x1)},${this.coord(box.y1)},${this.coord(box.x2)},${this.coord(box.y2)}]:${this.cleanCaption(box.caption).trim()}>`;
     }
 
     /** The prompt with its tags (`slots`, from find) replaced by `boxes` in order: extra boxes go at the end, one to a line, and
@@ -191,10 +111,7 @@ const YabbeIcons = (() => {
         back: svg('<path d="M8 2.5v8M4.5 7 8 10.5 11.5 7M3 13.5h10"/>'),
         front: svg('<path d="M8 13.5v-8M4.5 9 8 5.5 11.5 9M3 2.5h10"/>'),
         copy: svg('<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 3V2.5h-8v8H3"/>'),
-        trash: svg('<path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 9h6.6l.7-9"/>'),
-        object: svg('<rect x="2.5" y="2.5" width="11" height="11" rx="2"/>', 11),
-        character: svg('<circle cx="8" cy="5" r="2.6"/><path d="M3 14c.6-3 2.6-4.5 5-4.5s4.4 1.5 5 4.5"/>', 11),
-        text: svg('<path d="M3 4V2.5h10V4M8 2.5v11M6 13.5h4"/>', 11)
+        trash: svg('<path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 9h6.6l.7-9"/>')
     };
 })();
 
@@ -219,8 +136,6 @@ class YabbeCanvas {
         this.area = getRequiredElementById('current_image');
         /** Compat class ID to bounding box format ID, from the server. */
         this.formats = {};
-        /** Bounding box format ID to its name in the YABBE Box Format parameter. */
-        this.labels = {};
         this.active = false;
         this.boxes = [];
         this.slots = [];
@@ -244,15 +159,8 @@ class YabbeCanvas {
         this.promptBox.addEventListener('input', () => this.readPrompt());
         this.promptBox.addEventListener('change', () => this.readPrompt());
         document.addEventListener('keydown', e => this.onKey(e), true);
-        // The parameter list is rebuilt now and then, so listen on the document.
-        document.addEventListener('change', e => {
-            if (e.target.id == 'input_yabbeboxformat') {
-                this.render(true);
-            }
-        });
         genericRequest('YabbeFormats', {}, data => {
             this.formats = data.formats;
-            this.labels = data.labels;
             this.render();
         });
         let tick = () => {
@@ -280,7 +188,7 @@ class YabbeCanvas {
         this.stage.addEventListener('dblclick', e => {
             e.stopPropagation();
             if (this.active && this.selected >= 0) {
-                (this.boxes[this.selected].label == 'text' ? this.wordsInput : this.captionInput).focus();
+                this.captionInput.focus();
             }
         });
         this.stage.addEventListener('pointerleave', () => {
@@ -328,26 +236,14 @@ class YabbeCanvas {
         editor.innerHTML = `
             <div class="yabbe-editor-head">
                 <span class="yabbe-editor-num"></span>
-                <div class="yabbe-kinds" role="radiogroup">
-                    <button type="button" data-kind="object" title="Anything that isn't a character or text">${YabbeIcons.object}Object</button>
-                    <button type="button" data-kind="character" title="A person, creature or mascot">${YabbeIcons.character}Character</button>
-                    <button type="button" data-kind="text" title="Words written in the image">${YabbeIcons.text}Text</button>
-                </div>
             </div>
-            <textarea class="yabbe-words" rows="1" placeholder="Words to write, exactly. Shift+Enter for a new line" spellcheck="false"></textarea>
             <textarea class="yabbe-caption" rows="2" placeholder="What's in this box"></textarea>
             <div class="yabbe-warn"></div>
             <div class="yabbe-editor-foot">
-                <span class="yabbe-palette-label">Colors</span>
-                <div class="yabbe-palette" title="Colors for this box, up to 5. Click one to remove it."></div>
                 <span class="yabbe-spacer"></span>
             </div>`;
-        this.kinds = editor.querySelector('.yabbe-kinds');
-        this.wordsInput = editor.querySelector('.yabbe-words');
         this.captionInput = editor.querySelector('.yabbe-caption');
         this.warn = editor.querySelector('.yabbe-warn');
-        this.paletteLabel = editor.querySelector('.yabbe-palette-label');
-        this.paletteRow = editor.querySelector('.yabbe-palette');
         this.numLabel = editor.querySelector('.yabbe-editor-num');
         editor.querySelector('.yabbe-editor-head').append(this.button('yabbe-close', '&times;', 'Close (Esc)', () => this.select(-1)));
         this.backButton = this.button('', YabbeIcons.back, 'Send back: earlier in the prompt, behind later boxes', () => this.reorder(-1));
@@ -356,55 +252,28 @@ class YabbeCanvas {
             this.button('', YabbeIcons.copy, 'Duplicate (Ctrl+D)', () => this.duplicate()),
             this.button('yabbe-delete', YabbeIcons.trash, 'Delete (Del)', () => this.remove()));
         editor.addEventListener('pointerdown', e => e.stopPropagation());
-        for (let kind of this.kinds.querySelectorAll('button')) {
-            kind.addEventListener('click', () => this.edit(box => {
-                box.label = kind.dataset.kind;
-            }));
-        }
-        this.wordsInput.addEventListener('input', () => {
-            this.autoGrow(this.wordsInput);
-            this.edit(box => {
-                box.text = this.wordsInput.value;
-            }, `words ${this.selected}`);
-        });
         this.captionInput.addEventListener('input', () => {
             this.autoGrow(this.captionInput);
             this.edit(box => {
                 box.caption = this.captionInput.value;
             }, `caption ${this.selected}`);
         });
-        for (let input of [this.wordsInput, this.captionInput]) {
-            input.addEventListener('keydown', e => {
-                if (e.key == 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    this.select(-1);
-                }
-            });
-        }
+        this.captionInput.addEventListener('keydown', e => {
+            if (e.key == 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                this.select(-1);
+            }
+        });
         return editor;
     }
 
-    /** The format the YABBE Box Format parameter chose, null for the model's own. */
-    chosenFormat() {
-        let value = document.getElementById('input_yabbeboxformat')?.value;
-        return value && value != 'default' ? value : null;
-    }
-
-    /** The format the boxes are written in, null if the model reads none and none was chosen. */
+    /** The format the model reads boxes in, null if SwarmUI doesn't know it reads any. */
     format() {
-        return this.chosenFormat() ?? this.formats[currentModelHelper.curCompatClass] ?? null;
+        return this.formats[currentModelHelper.curCompatClass] ?? null;
     }
 
-    isMoss() {
-        return this.format() == 'moss-image-layout';
-    }
-
-    isIdeogram() {
-        return this.format() == 'ideogram-4-caption';
-    }
-
-    colorOf(box, i) {
-        return box.palette[0] || YabbeCanvas.Colors[i % YabbeCanvas.Colors.length];
+    colorOf(i) {
+        return YabbeCanvas.Colors[i % YabbeCanvas.Colors.length];
     }
 
     // ---- the prompt ----
@@ -875,8 +744,8 @@ class YabbeCanvas {
             return;
         }
         let count = this.boxes.length;
-        let format = this.format(), chosen = this.chosenFormat(), formatName = this.labels[format] ?? format;
-        let noFormat = "SwarmUI doesn't know this model reads boxes. If it does, choose a YABBE Box Format for it.";
+        let format = this.format();
+        let noFormat = "SwarmUI doesn't know this model reads boxes, so it gets SwarmUI's generic box format.";
         this.toggleButton.innerHTML = this.active ? '&#x2713; Done' : `<span class="yabbe-icon"></span>Boxes${count ? ` <b>${count}</b>` : ''}`;
         this.toggleButton.classList.toggle('yabbe-toggle-on', this.active);
         this.toggleButton.classList.toggle('yabbe-toggle-has', count > 0);
@@ -890,8 +759,8 @@ class YabbeCanvas {
         this.status.innerHTML = '';
         this.status.append(Object.assign(document.createElement('b'), { textContent: 'YABBE' }),
             ` ${count} box${count == 1 ? '' : 'es'} · ${this.targetSize().join(' × ')} · `,
-            Object.assign(document.createElement('span'), { textContent: !format ? `${model} doesn't read boxes` : chosen ? `${model} · ${formatName}` : model, className: format ? '' : 'yabbe-warn-text' }));
-        this.status.title = !format ? noFormat : chosen ? `The boxes are written as ${formatName}, the chosen YABBE Box Format.` : `${model} reads the boxes as ${formatName}.`;
+            Object.assign(document.createElement('span'), { textContent: !format ? `${model} doesn't read boxes` : model, className: format ? '' : 'yabbe-warn-text' }));
+        this.status.title = !format ? noFormat : `${model} reads the boxes.`;
         this.hint.textContent = count == 0 ? 'Drag on the image to draw a box. Put the background first, then what stands in front of it.'
             : this.selected >= 0 ? 'Drag the box to move it · Arrows nudge · Del removes · Ctrl+D duplicates · Esc deselects'
             : 'Drag to draw, even inside a box · Click a box to pick it · Shift: square · Alt: no snapping · Esc when done';
@@ -902,27 +771,21 @@ class YabbeCanvas {
         }
         while (this.boxLayer.children.length < count) {
             let elem = createDiv(null, 'yabbe-box');
-            elem.innerHTML = `<div class="yabbe-chip"><span class="yabbe-num"></span><span class="yabbe-kind"></span><span class="yabbe-label"></span></div>`
+            elem.innerHTML = `<div class="yabbe-chip"><span class="yabbe-num"></span><span class="yabbe-label"></span></div>`
                 + YabbeCanvas.Handles.map(h => `<div class="yabbe-handle yabbe-handle-${h}" data-handle="${h}"></div>`).join('');
             this.boxLayer.append(elem);
         }
         this.boxes.forEach((box, i) => {
             let elem = this.boxLayer.children[i];
-            let color = this.colorOf(box, i);
+            let color = this.colorOf(i);
             elem.dataset.index = i;
             elem.classList.toggle('yabbe-selected', i == this.selected);
-            elem.classList.toggle('yabbe-empty', !box.caption.trim() && !(box.label == 'text' && box.text));
+            elem.classList.toggle('yabbe-empty', !box.caption.trim());
             Object.assign(elem.style, { left: `${box.x1 * 100}%`, top: `${box.y1 * 100}%`, width: `${(box.x2 - box.x1) * 100}%`, height: `${(box.y2 - box.y1) * 100}%` });
             elem.style.setProperty('--yabbe-color', color);
             elem.style.setProperty('--yabbe-ink', yabbeInk(color));
             elem.querySelector('.yabbe-num').textContent = i + 1;
-            let kind = elem.querySelector('.yabbe-kind');
-            if (kind.dataset.label != box.label) {
-                kind.dataset.label = box.label;
-                kind.innerHTML = box.label == 'object' ? '' : YabbeIcons[box.label];
-            }
-            let label = box.label == 'text' && box.text ? `\u201c${box.text.replaceAll('\n', ' ')}\u201d ${box.caption}` : box.caption;
-            elem.querySelector('.yabbe-label').textContent = label.trim() || 'no description';
+            elem.querySelector('.yabbe-label').textContent = box.caption.trim() || 'no description';
         });
         this.renderEditor(rebuildEditor);
     }
@@ -934,71 +797,20 @@ class YabbeCanvas {
         if (!show) {
             return;
         }
-        let moss = this.isMoss(), ideogram = this.isIdeogram(), rich = moss || ideogram;
         this.numLabel.textContent = this.selected + 1;
-        this.numLabel.style.background = this.colorOf(box, this.selected);
-        this.numLabel.style.color = yabbeInk(this.colorOf(box, this.selected));
-        this.kinds.style.display = rich || box.label != 'object' ? '' : 'none';
-        for (let kind of this.kinds.querySelectorAll('button')) {
-            kind.classList.toggle('yabbe-kind-on', kind.dataset.kind == box.label);
-            // Ideogram has no characters: the button stays only for a box that is one, to turn it into another kind
-            kind.style.display = ideogram && kind.dataset.kind == 'character' && box.label != 'character' ? 'none' : '';
-        }
-        this.wordsInput.style.display = box.label == 'text' ? '' : 'none';
-        this.captionInput.placeholder = box.label == 'text' ? 'How the words look: lettering, color, surface' : box.label == 'character' ? 'Who this is and how they look' : "What's in this box";
-        if (rebuild || document.activeElement != this.wordsInput) {
-            this.wordsInput.value = box.text;
-        }
+        this.numLabel.style.background = this.colorOf(this.selected);
+        this.numLabel.style.color = yabbeInk(this.colorOf(this.selected));
         if (rebuild || document.activeElement != this.captionInput) {
             this.captionInput.value = box.caption;
         }
-        // after the editor is shown, so the heights are real
-        this.autoGrow(this.wordsInput);
+        // after the editor is shown, so the height is real
         this.autoGrow(this.captionInput);
-        let warnings = [];
-        if (/[<>]/.test(box.caption)) {
-            warnings.push('< and > are left out of the prompt.');
-        }
-        if (box.label == 'text' && !box.text) {
-            warnings.push('A text box needs the words to write.');
-        }
-        if (!rich && (box.label != 'object' || box.palette.length > 0)) {
-            warnings.push('Only MOSS Image and Ideogram read text and colors, and only MOSS Image characters. Other models refuse them.');
-        }
-        if (ideogram && box.label == 'character') {
-            warnings.push("Ideogram has no character boxes: make this an object.");
-        }
-        this.warn.textContent = warnings.join(' ');
-        this.warn.style.display = warnings.length ? '' : 'none';
-        this.renderPalette(box, rich);
+        let angled = /[<>]/.test(box.caption);
+        this.warn.textContent = angled ? '< and > are left out of the prompt.' : '';
+        this.warn.style.display = angled ? '' : 'none';
         this.backButton.disabled = this.selected == 0;
         this.frontButton.disabled = this.selected == this.boxes.length - 1;
         this.positionEditor(box);
-    }
-
-    renderPalette(box, moss) {
-        this.paletteRow.style.display = moss || box.palette.length > 0 ? '' : 'none';
-        this.paletteLabel.style.display = this.paletteRow.style.display;
-        this.paletteRow.innerHTML = '';
-        box.palette.forEach((color, i) => {
-            let swatch = document.createElement('button');
-            swatch.type = 'button';
-            swatch.className = 'yabbe-swatch';
-            swatch.style.background = color;
-            swatch.title = `${color}: click to remove`;
-            swatch.addEventListener('click', () => this.edit(b => b.palette.splice(i, 1)));
-            this.paletteRow.append(swatch);
-        });
-        if (box.palette.length < 5) {
-            let add = document.createElement('label');
-            add.className = 'yabbe-swatch yabbe-swatch-add';
-            add.title = 'Add a color';
-            add.innerHTML = '+<input type="color">';
-            let input = add.querySelector('input');
-            input.value = box.palette.at(-1) || '#808080';
-            input.addEventListener('change', () => this.edit(b => b.palette.push(input.value.toLowerCase())));
-            this.paletteRow.append(add);
-        }
     }
 
     autoGrow(input) {

@@ -626,8 +626,7 @@ with `llama_template = null` on both prompts. With Prompt Images:
   `Ideogram46Snapback` against the first Prompt Image as it was loaded.
 
 Scheduler `ideogram4` by default, which SwarmKSampler gives 4.6's values (mu 1.25, std 2.25, alpha 0.25) on a 4.6 model;
-the engine does the same, as it runs no other Ideogram. With the YABBE extension, `<bbox>` tags become the elements of
-Ideogram's JSON caption.
+the engine does the same, as it runs no other Ideogram.
 
 The comfy-rust extension's own parameter, shown when the backend lists Ideogram 4.6's nodes (the step that removes the
 text encodes' pictures has none):

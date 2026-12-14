@@ -61,7 +61,7 @@
 }
 
 /* outside drawing, hovering the button shows the boxes faintly over SwarmUI's own image, which is often small: numbers
-   and kinds only */
+   only */
 .yabbe-peek.yabbe-has:not(.yabbe-active) .yabbe-stage {
     visibility: visible;
     opacity: 0.85;
@@ -130,12 +130,6 @@
     text-align: center;
     font-weight: 700;
     background: rgba(0, 0, 0, 0.18);
-}
-.yabbe-kind:empty {
-    display: none;
-}
-.yabbe-kind svg {
-    display: block;
 }
 .yabbe-label {
     overflow: hidden;
@@ -356,33 +350,6 @@
     line-height: 1.3rem;
     text-align: center;
 }
-.yabbe-kinds {
-    display: flex;
-    flex: 1;
-    border: 1px solid var(--yabbe-ui-border);
-    border-radius: 0.35rem;
-    overflow: hidden;
-}
-.yabbe-kinds button {
-    flex: 1;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0.25rem;
-    padding: 0.1rem 0;
-    border: none;
-    background: transparent;
-    color: var(--text-soft, #aaa);
-    font-size: 0.75rem;
-    cursor: pointer;
-}
-.yabbe-kinds button + button {
-    border-left: 1px solid var(--yabbe-ui-border);
-}
-.yabbe-kinds button.yabbe-kind-on {
-    background: var(--emphasis, #7855e1);
-    color: var(--emphasis-text, #fff);
-}
 .yabbe-editor button.yabbe-close {
     margin-left: auto;
     border: none;
@@ -392,7 +359,7 @@
     line-height: 1;
     cursor: pointer;
 }
-.yabbe-words, .yabbe-caption {
+.yabbe-caption {
     width: 100%;
     box-sizing: border-box;
     padding: 0.3rem 0.45rem;
@@ -403,46 +370,13 @@
     font-size: 0.85rem;
     resize: none;
 }
-.yabbe-words:focus, .yabbe-caption:focus {
+.yabbe-caption:focus {
     outline: none;
     border-color: var(--emphasis, #7855e1);
 }
 .yabbe-warn {
     font-size: 0.72rem;
     color: var(--yabbe-warn);
-}
-.yabbe-palette-label {
-    font-size: 0.72rem;
-    color: var(--text-soft, #aaa);
-}
-.yabbe-palette {
-    display: flex;
-    gap: 0.25rem;
-}
-.yabbe-swatch {
-    position: relative;
-    width: 1.2rem;
-    height: 1.2rem;
-    padding: 0;
-    border: 1px solid rgba(255, 255, 255, 0.35);
-    border-radius: 50%;
-    cursor: pointer;
-}
-.yabbe-swatch-add {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    margin: 0;
-    border-style: dashed;
-    color: var(--text-soft, #aaa);
-    font-size: 0.85rem;
-    line-height: 1;
-}
-.yabbe-swatch-add input {
-    position: absolute;
-    inset: 0;
-    opacity: 0;
-    cursor: pointer;
 }
 .yabbe-spacer {
     flex: 1;

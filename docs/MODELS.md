@@ -724,11 +724,6 @@ tower (`--lossy`) is as far from ComfyUI. The same edit through `comfy-server`, 
 server's edit is byte-identical to the CLI's with `--image` alone. At CFG 2, with the empty negative prompt carrying the picture but no reference as in
 SwarmUI's graph, ComfyUI and this engine both wash the lower half of the picture out in the same way: the model does it.
 
-**Boxes.** Ideogram reads a JSON caption, whose elements can carry boxes. With the
-[YABBE extension](../swarm%20backend/yabbe-extension/README.md), SwarmUI's `<bbox>` tags become that caption's elements,
-objects or text with colors, and the rest of the prompt its description. On an edit they're sent the same way, though
-Ideogram's edit prompt, the instruction caption, has no boxes and the model wasn't trained on them there. Not run yet.
-
 **Magic Prompt.** The PR's `Ideogram46MagicPrompt` node, in `comfy-server`: Qwen3-VL 8B with the magic prompt LoRA
 (`qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16.safetensors`, from Ideogram's Hugging Face repository) writes the JSON
 caption from a short prompt, in two turns (a brief, then the caption), or with reference images one turn that writes an

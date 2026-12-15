@@ -87,14 +87,25 @@ constexpr int kMaxGroupsPerWarp = 4;
 // Floats of a warp's ConvRot buffer: 256 values, one pad after every 8.
 constexpr int kRotPad = 288;
 
-template <typename T, int PRO, bool H3 = false>
-__global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p, bf16* activation = nullptr) {
+template <typename T, int PRO, bool H3 = false, int Width = 0>
+__global__ void __launch_bounds__(Width ? Width / 32 : 1024) quant_rows_kernel(QuantParams p, bf16* activation = nullptr) {
     extern __shared__ float wbuf[];  // [nwarps][kRotPad]
     __shared__ float red[33];
     constexpr int G = kMaxGroupsPerWarp;
+    // Anima's contiguous int8 projections have four groups per warp. Specialize
+    // their widths without changing the LayerNorm reduction or rounding order.
+    if constexpr (Width) {
+        p.K = Width;
+        p.x_stride = Width;
+        p.rotate = 1;
+        p.idx = nullptr;
+        p.smooth = nullptr;
+        p.sf = nullptr;
+        p.out_f = nullptr;
+    }
     const int K = p.K;
     const int ngroups = K >> 8;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarps = blockDim.x >> 5;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarps = Width ? Width / 1024 : blockDim.x >> 5;
     const int64_t m = blockIdx.x;
     const T* x = (const T*)p.x + (PRO == PRO_PLAIN && p.idx ? (int64_t)p.idx[m] : m) * p.x_stride;
     float v[G][8];
@@ -175,7 +186,7 @@ __global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p, bf16* a
             if (g >= ngroups) break;
             const int c = (g << 8) + lane * 8;
             float msv[8], shv[8];
-            if (ms) {
+            if (Width ? PRO == PRO_LAYERNORM : ms != nullptr) {
                 load8(ms + c, msv);
                 load8(sh + c, shv);
             }
@@ -192,7 +203,7 @@ __global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p, bf16* a
                 }
                 if (p.norm_w) n *= p.norm_w[c + j];
                 n = rnd<T>(n);
-                if (ms) {
+                if (Width ? PRO == PRO_LAYERNORM : ms != nullptr) {
                     const float a = rnd<T>(1.f + msv[j]);
                     n = rnd<T>(a * n);
                     n = rnd<T>(n + shv[j]);
@@ -328,6 +339,24 @@ __global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p, bf16* a
         }
         *reinterpret_cast<uint2*>(q + c) = *reinterpret_cast<uint2*>(o);
     }
+}
+
+template <int PRO, int Width>
+static int anima_quant(const QuantParams& p, int rows, cudaStream_t st) {
+    constexpr int warps = Width / (256 * kMaxGroupsPerWarp);
+    quant_rows_kernel<bf16, PRO, false, Width><<<rows, warps * 32, warps * kRotPad * sizeof(float), st>>>(p);
+    KCHECK();
+    return 0;
+}
+
+GPU_API int gpu_anima_quant(int pro, const void* x, const void* scale, const void* shift, float eps,
+                            int8_t* q, float* scales, int rows, int width, void* stream) {
+    QuantParams p{x, width, nullptr, 0, 0, nullptr, eps, scale, shift, q, scales, width, 1, nullptr};
+    auto st = (cudaStream_t)stream;
+    if (pro == PRO_LAYERNORM && width == 2048 && scale && shift) return anima_quant<PRO_LAYERNORM, 2048>(p, rows, st);
+    if (pro == PRO_PLAIN && width == 2048) return anima_quant<PRO_PLAIN, 2048>(p, rows, st);
+    if (pro == PRO_GELU && width == 8192) return anima_quant<PRO_GELU, 8192>(p, rows, st);
+    return -1;
 }
 
 template <typename T, int PRO>

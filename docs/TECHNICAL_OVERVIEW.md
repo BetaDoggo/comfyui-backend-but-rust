@@ -79,6 +79,13 @@ the delta-rule recursion for Qwen3.5, GroupNorm, the VAE helpers, and the exact 
 towers and DINOv3: one block per query row for short prompts, and 64-row tiles with an online softmax from 64 queries up. `csrc/gemm.cu` and `csrc/attn*.cu` wrap the libraries above
 behind a C ABI, and instantiate only the variants the pipelines need.
 
+Anima specializes the int8 ConvRot kernel for 2,048-column LayerNorm and attention outputs and
+8,192-column GELU inputs. Its MLP reuses the QKV buffer after attention, and the projection input
+shares storage with attention scratch. For dense int8 cross-attention with fused query normalization,
+images sharing a prompt can submit their queries together when each image fills whole 128-row tiles.
+This preserves quantization groups and lets the batch quantize the shared keys and values once per
+call. Partial tiles and sink attention keep the per-image calls.
+
 `csrc/attn_fp4.cu` is Anima's FP4 attention test, written here in the manner of SageAttention3. Its quantizers write q,
 k and v as NVFP4 in the exact fragment order of the block-scaled `mma ... kind::mxf4nvf4` instruction, so the attention
 kernel loads whole tiles and the softmax's probabilities go from the S accumulators straight into an A fragment. The

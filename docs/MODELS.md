@@ -157,6 +157,45 @@ Differences to know about:
 
 ## Anima
 
+On an RTX 5070 (12 GB), the CLI's default turbo V11 int8 file with 8 steps and CFG 1 took 0.28 s at 512x512
+and 1.03 s at 1024x1024 for the second of two identical prompts in each process (seed 42, `PROFILE=1`).
+Sampling took 0.24 and 0.90 s respectively. Both pairs of PNGs matched byte for byte.
+Setup was separate. At 512x512 the initial VAE, DiT and encoder timers summed to 31.1 s. Two later fresh
+CLI processes using the same files reached encoder readiness in 1.21 and 1.22 s from launch. Windows can
+retain mapped file pages after the process exits.
+
+A repeat at 1024x1024 reproduced the same PNG and took 1.03 s warm, including 0.89 s sampling.
+All blocks were resident. Across eight warm evaluations, self-attention took 25–26 ms per evaluation,
+the two MLP stages together 39–42 ms, and cross-attention 5–6 ms excluding projections.
+
+Isolated experiments on the same GPU, with synthetic inputs and the existing int8 precision:
+
+- A fixed-width GELU and ConvRot quantizer at 4,096 rows took 187–189 µs against 213–215 µs.
+  The int8 codes and scales matched byte for byte.
+- Combining four images' cross-attention queries against one shared 512-token context took 189 µs
+  against 303 µs at 1,024 rows per image. Output matched at 1,024, 2,304 and 4,096 rows per image
+  but differed at 4,095. Combining unaligned rows can change the quantization groups.
+- Capturing one resident block with CUDA Graphs, including setup for eight passes, saved 4–5% at
+  1,024 rows and under 2% at 4,096. This used fixed addresses and precomputed modulation.
+
+These isolated timings exclude the rest of image generation. The engine now uses fixed-width
+quantizers and combines aligned cross-attention queries. CUDA Graphs remain experimental.
+
+With those changes and shared temporary buffers, the same RTX 5070 ran the default turbo V11 int8
+file at CFG 1, eight steps, seed 42 and `PROFILE=1`. Each CLI process ran the same scenery prompt
+three times. The table gives medians of the four warm timings per build and size, with the build
+order reversed for the second pair of processes. All processes ran sequentially.
+
+| Images per batch | Sampling before | Sampling after | Whole warm batch before | Whole warm batch after |
+|---|---:|---:|---:|---:|
+| 1 at 1024×1024 | 0.925 s | 0.870 s | 1.065 s | 0.995 s |
+| 4 at 512×512 | 0.840 s | 0.775 s | 0.965 s | 0.900 s |
+
+Every PNG matched the previous build byte for byte, including a separate two-image batch at
+544×544 where the query tiles don't align. These checks covered the default dense int8 path.
+The maintainer confirmed the optimized Anima path works in SwarmUI. SnapRef, steering, other
+attention backends and bf16 checkpoints weren't retested.
+
 Runs int8 ConvRot Anima checkpoints with the Qwen3 0.6B text encoder and the Qwen-Image VAE. Files are read in
 place. Every sampler and scheduler works (see [Samplers](USAGE.md#samplers); SwarmUI's default is `er_sde`), at any CFG, with
 negative prompts and `(word:1.2)` emphasis.

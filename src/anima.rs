@@ -319,10 +319,10 @@ pub fn n_blocks(st: &SafeTensors) -> Result<usize> {
 
 /// Rough activation footprint of one denoising step (bytes) for `l` image tokens.
 pub fn step_activation_bytes(l: usize, int8: bool) -> usize {
-    // bf16 blocks hold a projection's input in bf16, and its product before it is added
-    let bf16_blocks = if int8 { 0 } else { MLP + F * 2 };
-    l * (bf16_blocks + F * 2 /*x*/ + QKV * 2 + F * 2 /*q*/ + F * 2 /*attn*/ + MLP * 2 + MLP /*int8*/ + TOK * 2 + 8) + 2 * l * 2 * F * 2 /*int8 attn*/
-        + (128 << 20)
+    // The MLP reuses QKV storage. Attention scratch and projection inputs share a buffer too.
+    let input = MLP * if int8 { 1 } else { 2 };
+    let product = if int8 { 0 } else { F * 2 };
+    l * (product + F * 2 /*x*/ + F * 2 /*attn*/ + MLP * 2 + input.max(4 * F * 2) + TOK * 2 + 8) + (128 << 20)
 }
 
 /// Rope table [L][64][(cos, sin)] for a ht x wt grid: 22 temporal, 21 height and 21 width pairs.
@@ -570,8 +570,10 @@ impl Dit {
         if !sink && qn.is_null() {
             return self.attention(q, kv, off(kv, F * 2), out, ws, batch, lq, c.len, F, KV, true, st);
         }
+        // Every image reads the same prompt. Flatten only whole 128-row query tiles so
+        // quantization groups never cross image boundaries. Leave sink attention unchanged.
+        let (batch, lq) = if !sink && lq % 128 == 0 { (1, batch * lq) } else { (batch, lq) };
         let (hi, hs, sc, ib, fi) = (H as i32, HD as i64, 1.0 / (HD as f32).sqrt(), (lq * F) as i64, F as i64);
-        // one image at a time, as `attention` takes the shared keys
         for i in 0..batch {
             let at = i * lq * F * 2;
             if sink {
@@ -790,13 +792,12 @@ impl Dit {
             return Err(crate::lora::Unsupported("SnapRef's LoRAs on Anima's FP4 weights".into()).into());
         }
         let rpad = rows.div_ceil(128) * 128;
-        let a8 = DevBuf::alloc_async(rows * MLP * if int8 { 1 } else { 2 }, st)?;
         let sf = DevBuf::alloc_async(if fp4 { rpad * MLP / 16 } else { 0 }, st)?;
         let y = DevBuf::alloc_async(if int8 { 0 } else { rows * F * 2 }, st)?;
         let asc = DevBuf::alloc_async(rows * 4, st)?;
-        let qkv = DevBuf::alloc_async(rows * QKV * 2, st)?;
         let attn = DevBuf::alloc_async(rows * F * 2, st)?;
-        let hid = DevBuf::alloc_async(rows * MLP * 2, st)?;
+        // All attention reads finish on this stream before the MLP writes its hidden rows.
+        let hid = DevBuf::alloc_async(rows * MLP.max(QKV) * 2, st)?;
         let a8y = DevBuf::alloc_async(3 * ADALN, st)?;
         let asy = DevBuf::alloc_async(3 * 4, st)?;
         let y256 = DevBuf::alloc_async(3 * ADALN * 2, st)?;
@@ -860,12 +861,16 @@ impl Dit {
         } else {
             H * rows * 4
         };
-        let ws = DevBuf::alloc_async(ws_bytes, st)?;
+        // Each projection consumes its input before attention starts. The next input
+        // is quantized only after attention has finished using its workspace.
+        let input_bytes = rows * MLP * if int8 { 1 } else { 2 };
+        let a8 = DevBuf::alloc_async(ws_bytes.max(input_bytes), st)?;
+        let ws = &a8;
         // concept steering's two cross-attention reads
         let concept_rows = if self.concept.is_some() && sigma.is_some() { rows } else { 1 };
         let (cpt, nul) = (DevBuf::alloc_async(concept_rows * F * 2, st)?, DevBuf::alloc_async(concept_rows * F * 2, st)?);
         let xp = x.ptr();
-        let q = qkv.ptr();
+        let q = hid.ptr();
 
         // a bf16 projection of every image's rows: cuBLAS picks its algorithm by the rows, so each keeps its own GEMM
         let float_proj = |a: PM, w: PM, out: PM, n: usize, kk: usize| -> Result<()> {
@@ -917,8 +922,7 @@ impl Dit {
                     return k!(gpu_quant_rows_fp4(DT_BF16, PRO_LAYERNORM, xp, fi, null(), EPS, scale(j), shift(j), a8.ptr(), sf.ptr(),
                         asc.ptr(), m, F as i32, rpad as i32, 1, s(st)));
                 }
-                k!(gpu_quant_rows(DT_BF16, PRO_LAYERNORM, xp, fi, null(), 0, 0, null(), EPS, scale(j), shift(j), a8.ptr(), asc.ptr(), m,
-                    F as i32, 1, s(st)))
+                k!(gpu_anima_quant(PRO_LAYERNORM, xp, scale(j), shift(j), EPS, a8.ptr(), asc.ptr(), m, F as i32, s(st)))
             };
             let in_proj = |w: &str, sc: &str, out: PM, n: usize| -> Result<()> {
                 if !int8 {
@@ -956,8 +960,7 @@ impl Dit {
                         xp, fi, rows as i64, fi, wi, s(st)));
                 }
                 if int8 {
-                    k!(gpu_quant_rows(DT_BF16, pro, input, wi, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), m,
-                        width as i32, 1, s(st)))?;
+                    k!(gpu_anima_quant(pro, input, null(), null(), 0.0, a8.ptr(), asc.ptr(), m, width as i32, s(st)))?;
                     let Some(((a, mm), (xn, lt, dl, yb))) = lora else {
                         return k!(gpu_int8_gemm_residual(a8.ptr(), wp(w), asc.ptr(), wp(sc), null(), gate(j), xp, xp, rows as i64, fi, wi,
                             DT_BF16, s(st)));

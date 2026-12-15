@@ -573,7 +573,7 @@ const HFC_LOW_RANK: [&[&str]; 4] = [&["attn.q_proj", "attn.k_proj", "attn.v_proj
 /// input already `[gate; value]`), or low-rank pairs.
 /// A block of tela's NVFP4 file, after [`prepare`]: each linear's codes, block scales by tiles, global scale per row,
 /// SmoothQuant scales, and its rank-32 pair with the smoothing folded into `down`.
-fn nvfp4_block_layout(st: &SafeTensors, i: usize) -> Result<(Layout, Unit)> {
+fn nvfp4_block_layout(st: &SafeTensors, i: usize, replaced: [bool; 4]) -> Result<(Layout, Unit)> {
     let n = |x: &str| format!("blocks.{i}.{x}");
     let mut l = Layout::new();
     let mut u = Unit { lins: [Lin::Nvfp4; 4], ranks: [0; 6] };
@@ -581,6 +581,9 @@ fn nvfp4_block_layout(st: &SafeTensors, i: usize) -> Result<(Layout, Unit)> {
         let x = n(module);
         let slot = RANK_SLOT[m];
         u.ranks[slot] = st.info(&format!("{x}.lora_up"))?.shape[1];
+        if replaced[m] {
+            continue;
+        }
         for (to, from) in [(format!("w_{key}"), "weight"), (format!("sf_{key}"), "weight_scale_tiles"), (format!("ws_{key}"), "weight_scale_rows"),
             (format!("sm_{key}"), "smooth_scale"), (format!("dn{slot}"), "lora_down_folded"), (format!("up{slot}"), "lora_up")]
         {
@@ -1379,7 +1382,7 @@ impl Dit {
             let n = n_blocks(st);
             block_ids = (0..n).collect();
             gl = hfc_globals_layout(st, n)?;
-            (layouts, units) = (0..n).map(|i| nvfp4_block_layout(st, i)).collect::<Result<Vec<_>>>()?.into_iter().unzip();
+            (layouts, units) = (0..n).map(|i| nvfp4_block_layout(st, i, [false; 4])).collect::<Result<Vec<_>>>()?.into_iter().unzip();
             ref_layouts = (0..REFINER).map(|i| bf16_refiner_layout(st, i)).collect::<Result<Vec<_>>>()?;
             dense_refiner = true;
             table = st.f32_vec("adaln_t_table", false)?;
@@ -1698,15 +1701,21 @@ impl Dit {
 
     /// The widest LoRA branch.
     fn branch_rank(&self) -> usize {
-        self.branches.iter().flatten().flatten().map(|b| b.rank).max().unwrap_or(0)
+        // The fused output tile reads both the base and adapter intermediates.
+        self.branches.iter().flatten().flatten().map(|b| if b.rank == 64 { 96 } else { b.rank }).max().unwrap_or(0)
     }
 
     /// Run `pairs` beside the NVFP4 linears, in place of any before: [`crate::lora::branch_pairs`]' LoRA pairs on
     /// `blocks.<i>.<module>.weight`.
     pub fn set_branches(&mut self, pairs: &[crate::lora::BranchPair], replaced: &[crate::lora::Replacement], st: &Stream) -> Result<()> {
+        self.update_branches(pairs, replaced, st).map(|_| ())
+    }
+
+    /// Return whether a change of replacement slots rebuilt the base blocks.
+    pub(crate) fn update_branches(&mut self, pairs: &[crate::lora::BranchPair], replaced: &[crate::lora::Replacement], st: &Stream) -> Result<bool> {
         st.sync()?;
-        self.branches.clear();
-        self.replaced.clear();
+        let mut branches = Vec::new();
+        let mut replacements: Vec<[Option<Replaced>; 4]> = Vec::new();
         let nb = self.blocks.len();
         // each linear's output width and input width
         let dims = [(QKV, F), (F, INNER), (2 * FFN, F), (F, FFN)];
@@ -1716,7 +1725,7 @@ impl Dit {
             found.filter(|(i, _)| *i < nb).with_context(|| format!("a LoRA on {tensor}, which isn't an NVFP4 linear"))
         };
         if !replaced.is_empty() {
-            self.replaced = (0..nb).map(|_| Default::default()).collect();
+            replacements = (0..nb).map(|_| Default::default()).collect();
             let mut files: Vec<(std::path::PathBuf, SafeTensors)> = Vec::new();
             for r in replaced {
                 let (i, m) = linear(&r.tensor)?;
@@ -1733,14 +1742,12 @@ impl Dit {
                 w.as_mut_slice().copy_from_slice(f.bytes(&r.weight)?);
                 let sc = DevBuf::alloc(n * 4)?;
                 sc.upload(0, &f32_bytes(&scale), st)?;
-                self.replaced[i][m] = Some(Replaced { w, scale: sc });
+                replacements[i][m] = Some(Replaced { w, scale: sc });
             }
         }
-        if pairs.is_empty() {
-            return st.sync();
-        }
         // per block and linear: the pairs on it
-        let mut by: Vec<[Vec<&crate::lora::BranchPair>; 4]> = (0..nb).map(|_| Default::default()).collect();
+        let count = if pairs.is_empty() { 0 } else { nb };
+        let mut by: Vec<[Vec<&crate::lora::BranchPair>; 4]> = (0..count).map(|_| Default::default()).collect();
         for p in pairs {
             let (i, m) = linear(&p.tensor)?;
             by[i][m].push(p);
@@ -1772,9 +1779,25 @@ impl Dit {
                 };
                 out[m] = Some(Branch { down: dev(&down)?, up: dev(&up)?, rank });
             }
-            self.branches.push(out);
+            branches.push(out);
         }
-        st.sync()
+        st.sync()?;
+        let mask = |block: &[Option<Replaced>; 4]| block.each_ref().map(Option::is_some);
+        let changed = replacements.iter().map(mask).ne(self.replaced.iter().map(mask));
+        if changed {
+            // Recreate the lazy readers and residency map together. Removing an adapter restores
+            // the original layout, including its low-rank pair and smoothing scales.
+            let file = self.blocks.lazy_file()?;
+            let layouts = (0..nb).map(|i| {
+                let skip = replacements.get(i).map_or([false; 4], mask);
+                Ok(nvfp4_block_layout(&file, i, skip)?.0)
+            }).collect::<Result<Vec<_>>>()?;
+            self.blocks.quiesce()?;
+            self.blocks = WeightSet::lazy("h3 blocks", file, layouts, Plan { resident: 0, slots: 0 }, 1)?;
+        }
+        self.replaced = replacements;
+        self.branches = branches;
+        Ok(changed)
     }
 
     /// Bytes `--ref-kv-refresh` holds in page-locked memory for `rows` conditioning rows of one prompt side.
@@ -2147,11 +2170,18 @@ impl Dit {
                     Ok(wp(&format!("w_{key}")))
                 }
             };
-            // the normed and modulated rows of every segment: int8 for an int8 linear, else bf16 in `attn`
+            let replaced = self.replaced.get(b);
+            let pi_fp4 = |m: usize| self.nvfp4 && self.dwd.is_some() && replaced.is_none_or(|a| a[m].is_none());
+            // Keep the bf16 activation for the low-rank pairs while quantizing the same rows.
             let modulate = |m: usize, j: usize| -> Result<()> {
                 for (i, seg) in segs.iter().enumerate() {
                     let (xs, rows, (sc, sh)) = (off(xp, seg.0 * F * 2), seg.1 as i32, (fold(i, j), vecs(seg, 3 * j)));
-                    if matches!(u.lins[m], Lin::LowRank | Lin::Nvfp4) {
+                    if pi_fp4(m) {
+                        let smooth = wp(&format!("sm_{}", MODULES[m].0));
+                        k!(gpu_h3_quant(PRO_ADALN, xs, sc, sh, EPS, smooth, off(attn.ptr(), seg.0 * F * 2),
+                            off(a8.ptr(), seg.0 * F / 2), off(sfa.ptr(), seg.0 * 8), off(asc.ptr(), seg.0 * 4),
+                            rows, F as i32, lpad as i32, s(st)))?;
+                    } else if matches!(u.lins[m], Lin::LowRank | Lin::Nvfp4) {
                         k!(gpu_prologue_rows(DT_BF16, PRO_ADALN, xs, fi, null(), 0, 0, null(), EPS, sc, sh, off(attn.ptr(), seg.0 * F * 2), fi, rows, F as i32, s(st)))?;
                     } else {
                         k!(gpu_quant_rows(DT_BF16, PRO_ADALN, xs, fi, null(), 0, 0, null(), EPS, sc, sh, off(a8.ptr(), seg.0 * F), off(asc.ptr(), seg.0 * 4), rows, F as i32, 1, s(st)))?;
@@ -2170,9 +2200,9 @@ impl Dit {
             // an NVFP4 linear `m` of bf16 rows `x` (`k` wide) into `n` columns of `out`: the smoothed rows in NVFP4 times the
             // weight, then the rank-32 pair, or a LakonLab adapter's int8 replacement in their place; and any LoRA branch added on
             let branch = self.branches.get(b);
-            let replaced = self.replaced.get(b);
             let mut nvfp4 = |m: usize, x: PM, k: usize, n: usize, out: PM, ldo: usize| -> Result<()> {
                 let (key, slot) = (MODULES[m].0, RANK_SLOT[m]);
+                let adapter = branch.and_then(|a| a[m].as_ref());
                 if let Some(rp) = replaced.and_then(|a| a[m].as_ref()) {
                     // a LakonLab adapter's int8 ConvRot weight in its place, at full strength, W8A8 behind the rotation
                     anyhow::ensure!(ldo == n, "a replaced linear into a strided output");
@@ -2186,13 +2216,31 @@ impl Dit {
                         gemm(wdec.ptr())?;
                     }
                 } else {
-                    k!(gpu_quant_rows_fp4_smooth(x, k as i64, wp(&format!("sm_{key}")), a8.ptr(), sfa.ptr(), asc.ptr(), l as i32, k as i32, lpad as i32, s(st)))?;
+                    // Attention output is already bf16. The other pi-H3 prologues also wrote FP4.
+                    if !pi_fp4(m) || m == 1 {
+                        k!(gpu_quant_rows_fp4_smooth(x, k as i64, wp(&format!("sm_{key}")), a8.ptr(), sfa.ptr(), asc.ptr(), l as i32, k as i32, lpad as i32, s(st)))?;
+                    }
+                    if pi_fp4(m) && ldo == n && r[slot] == 32 && adapter.is_none_or(|br| br.rank == 64) {
+                        // Preserve cuBLAS's original down-projection shapes. A single 96-wide
+                        // product changes the reduction order. Both up projections share the FP4 tile.
+                        let down = |w: PM, rank: i64, dst: PM| {
+                            k!(gpu_gemm(x, k as i64, w, k as i64, dst, rank, null(), l as i64, rank, k as i64, 1,
+                                DT_BF16, DT_BF16, 1.0, 0.0, s(st)))
+                        };
+                        down(dn(slot), 32, mid)?;
+                        if let Some(br) = adapter {
+                            down(br.down.ptr(), 64, off(mid, l * 32 * 2))?;
+                        }
+                        return k!(gpu_h3_fp4_gemm(a8.ptr(), sfa.ptr(), asc.ptr(), wp(&format!("w_{key}")),
+                            wp(&format!("sf_{key}")), wp(&format!("ws_{key}")), mid, up(slot),
+                            adapter.map_or(null(), |br| br.up.ptr()), out, l as i32, n as i32, k as i32, s(st)));
+                    }
                     k!(gpu_fp4_gemm(a8.ptr(), sfa.ptr(), asc.ptr(), wp(&format!("w_{key}")), wp(&format!("sf_{key}")), wp(&format!("ws_{key}")), null(), null(), null(), out,
                         ldo as i64, l as i64, n as i64, k as i64, s(st)))?;
                     let rk = r[slot];
                     low_rank(x, k, k, dn(slot), rk, &[Up { col: 0, rank: rk, w: up(slot), first: 0, rows: n, out, ldo, acc: true }], mid, l, st)?;
                 }
-                if let Some(br) = branch.and_then(|a| a[m].as_ref()) {
+                if let Some(br) = adapter {
                     low_rank(x, k, k, br.down.ptr(), br.rank, &[Up { col: 0, rank: br.rank, w: br.up.ptr(), first: 0, rows: n, out, ldo, acc: true }], mid, l, st)?;
                 }
                 Ok(())
@@ -2289,8 +2337,13 @@ impl Dit {
             }
             if u.lins[3] == Lin::Nvfp4 {
                 let lrin = lrin.as_ref().context("NVFP4 layers without their buffers")?;
-                k!(gpu_prologue_rows(DT_BF16, PRO_SWIGLU, hid.ptr(), (2 * FFN) as i64, null(), 0, FFN as i64, null(), 0.0, null(), null(), lrin.ptr(), FFN as i64, l as i32,
-                    FFN as i32, s(st)))?;
+                if pi_fp4(3) {
+                    k!(gpu_h3_quant(PRO_SWIGLU, hid.ptr(), null(), null(), 0.0, wp("sm_d"), lrin.ptr(), a8.ptr(),
+                        sfa.ptr(), asc.ptr(), l as i32, FFN as i32, lpad as i32, s(st)))?;
+                } else {
+                    k!(gpu_prologue_rows(DT_BF16, PRO_SWIGLU, hid.ptr(), (2 * FFN) as i64, null(), 0, FFN as i64, null(), 0.0, null(), null(), lrin.ptr(), FFN as i64, l as i32,
+                        FFN as i32, s(st)))?;
+                }
                 nvfp4(3, lrin.ptr(), FFN, F, hid.ptr(), F)?;
                 add_gated(hid.ptr(), 5)?;
                 self.prof.mark("fp4", st)?;

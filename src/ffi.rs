@@ -85,6 +85,13 @@ extern "C" {
     /// `gpu_quant_rows_fp4` of plain bf16 rows each divided by `smooth` (bf16 [k]) column by column, unrotated: the
     /// activations of an SVDQuant NVFP4 linear.
     pub fn gpu_quant_rows_fp4_smooth(x: P, x_stride: i64, smooth: P, q: PM, sf: PM, scales: PM, m: i32, k: i32, sf_rows: i32, s: PM) -> i32;
+    /// H3 AdaLN or SwiGLU, writing both the unsmoothed bf16 rows and their smoothed FP4 representation.
+    pub fn gpu_h3_quant(pro: i32, x: P, scale: P, shift: P, eps: f32, smooth: P, activation: PM, q: PM, sf: PM, scales: PM,
+        m: i32, k: i32, sf_rows: i32, s: PM) -> i32;
+    /// FP4 GEMM with bf16 corrections. mid holds [m,32] followed by [m,64] when adapter is non-null.
+    /// up and adapter hold [n,32] and [n,64] respectively. Output is contiguous [m,n].
+    pub fn gpu_h3_fp4_gemm(a: P, sfa: P, xs: P, w: P, sfw: P, ws: P, mid: P, up: P, adapter: P, d: PM,
+        m: i32, n: i32, k: i32, s: PM) -> i32;
     pub fn gpu_fp4_attn_workspace(b: i32, h: i32, hk: i32, lq: i32, lk: i32) -> i64;
     /// `gpu_int8_attn` in NVFP4 (q, k, P and v), on sm_120a's FP4 tensor cores: a test option. bf16, head dim 128, rows
     /// and heads on 16 bytes.

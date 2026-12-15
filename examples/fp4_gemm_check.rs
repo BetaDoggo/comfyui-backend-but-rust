@@ -98,6 +98,73 @@ impl Fp4 {
     }
 }
 
+// Check both outputs of each fused activation against the two separate kernels.
+#[test]
+fn h3_activations() {
+    diffusion::cuda::init(0).unwrap();
+    let s = Stream::new().unwrap();
+    let null = std::ptr::null();
+    let mut rng = Rng(632);
+    let m = 128;
+    for (pro, k, stride) in [(ffi::PRO_ADALN, 5376, 5376), (ffi::PRO_SWIGLU, 14336, 28672)] {
+        let mut input = |n| upload(&(0..n).map(|_| rng.normal()).collect::<Vec<_>>(), &s);
+        let (x, scale, shift) = (input(m * stride), input(k), input(k));
+        let smooth = upload(&(0..k).map(|_| 0.5 + rng.next()).collect::<Vec<_>>(), &s);
+        let (a, b) = (Fp4::alloc(m, k), Fp4::alloc(m, k));
+        let (u, v) = (DevBuf::alloc(m * k * 2).unwrap(), DevBuf::alloc(m * k * 2).unwrap());
+        let (sc, sh) = if pro == ffi::PRO_ADALN { (p(&scale), p(&shift)) } else { (null, null) };
+        unsafe {
+            assert_eq!(ffi::gpu_prologue_rows(DT_BF16, pro, p(&x), stride as i64, null, 0, k as i64, null, 1e-6, sc, sh,
+                u.ptr(), k as i64, m as i32, k as i32, s.raw()), 0);
+            assert_eq!(ffi::gpu_quant_rows_fp4_smooth(p(&u), k as i64, p(&smooth), a.q.ptr(), a.sf.ptr(), a.sc.ptr(),
+                m as i32, k as i32, m as i32, s.raw()), 0);
+            assert_eq!(ffi::gpu_h3_quant(pro, p(&x), sc, sh, 1e-6, p(&smooth), v.ptr(), b.q.ptr(), b.sf.ptr(), b.sc.ptr(),
+                m as i32, k as i32, m as i32, s.raw()), 0);
+        }
+        for (old, fused) in [(&u, &v), (&a.q, &b.q), (&a.sf, &b.sf), (&a.sc, &b.sc)] {
+            assert!(bytes(old, old.size(), &s) == bytes(fused, fused.size(), &s), "prologue {pro}, {} bytes", old.size());
+        }
+    }
+}
+
+// Exercise both correction paths, including a partial group of row tiles and a single-row tail.
+#[test]
+fn h3_corrections() {
+    diffusion::cuda::init(0).unwrap();
+    if unsafe { ffi::gpu_fp4_gemm_supported() } != 1 {
+        return;
+    }
+    let s = Stream::new().unwrap();
+    let (m, n, k) = (1281, 256, 256);
+    let mut rng = Rng(927);
+    let mut values = |len| (0..len).map(|_| (rng.next() * 9.).floor() - 4.).collect::<Vec<_>>();
+    let (a, w) = (Fp4::alloc(m, k), Fp4::alloc(n, k));
+    a.quant(DT_BF16, p(&upload(&values(m * k), &s)), m, k, &s);
+    w.quant(DT_BF16, p(&upload(&values(n * k), &s)), n, k, &s);
+    let (mid, up, adapter) = (values(m * 96), values(n * 32), values(n * 64));
+    let (dm, du, da) = (upload(&mid, &s), upload(&up, &s), upload(&adapter, &s));
+    let out = DevBuf::alloc(m * n * 2).unwrap();
+    let null = std::ptr::null();
+    let rc = unsafe {
+        ffi::gpu_fp4_gemm(p(&a.q), p(&a.sf), p(&a.sc), p(&w.q), p(&w.sf), p(&w.sc), null, null, null,
+            out.ptr(), n as i64, m as i64, n as i64, k as i64, s.raw())
+    };
+    assert_eq!(rc, 0);
+    let mut expected = download(&out, m * n, &s);
+    for (rank, x, y, branch) in [(32, &mid[..], &up, null), (64, &mid[m * 32..], &adapter, p(&da))] {
+        let rc = unsafe {
+            ffi::gpu_h3_fp4_gemm(p(&a.q), p(&a.sf), p(&a.sc), p(&w.q), p(&w.sf), p(&w.sc), p(&dm), p(&du), branch,
+                out.ptr(), m as i32, n as i32, k as i32, s.raw())
+        };
+        assert_eq!(rc, 0);
+        for (i, got) in download(&out, m * n, &s).into_iter().enumerate() {
+            let delta: f32 = (0..rank).map(|j| x[i / n * rank + j] * y[i % n * rank + j]).sum();
+            expected[i] = bf16::from_f32(expected[i] + delta).to_f32();
+            assert_eq!(got, expected[i], "rank {rank}, element {i}");
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let m: usize = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(4096);

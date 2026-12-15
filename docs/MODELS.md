@@ -1058,11 +1058,28 @@ audio. The lighthouse and shoreline stayed consistent across the frames. The fir
 With [overlapped replacement copies](TECHNICAL_OVERVIEW.md), both evaluations used the copy stream and the
 MP4 matched byte for byte. The second evaluation took 414 ms against 458 ms before, with 39 blocks resident
 against 40. The full job took longer (156.4 s, including 111.53 s encoding text). These are single runs in
-separate processes. No warm repeat, audio listening test, SwarmUI run or ComfyUI comparison for this combination.
+separate processes.
 
 In isolation, the adapter's twelve copies and int8 GEMMs with synthetic inputs at 1,451 rows took 41.1 and
 40.9 ms overlapped against 51.7 ms serial in both runs (medians of 12 alternating pairs each). All output
 buffers matched. This excludes the rest of the model and competing transfers of base weights.
+
+With the same settings, the fused pi-H3 kernels and compact block layouts gave these CLI timings.
+The control used the Rust code from `90ae76b` with the same CUDA library and reproduced the earlier
+overlapped MP4 byte for byte. Each row started a separate process, in run order.
+
+| Run | Text encoding | Sampling | Second evaluation | FP4 in second evaluation | Whole job |
+|---|---:|---:|---:|---:|---:|
+| Fused, first run | 76.02 s | 26.56 s | 516 ms | 273 ms | 123.0 s |
+| Fused, warm file cache | 2.76 s | 4.13 s | 318 ms | 211 ms | 11.5 s |
+| Control, warm file cache | 2.97 s | 5.29 s | 442 ms | 332 ms | 12.9 s |
+
+Staged block data fell from 10,636 to 10,040 MiB. The warm runs had 41 blocks resident with fusion
+and 39 in the control. The first fused run spent 124 ms in quantization on the second evaluation,
+against 13 ms on the repeat. The two fused MP4s matched each other. Against the control the lighthouse
+and shoreline remained consistent, but details changed (decoded video PSNR 25.24 dB, SSIM 0.912)
+and decoded audio differed. The maintainer confirmed the optimized path works in SwarmUI.
+No listening test, same-process repeat or ComfyUI comparison for this combination.
 
 Not done: the audio encoder.
 

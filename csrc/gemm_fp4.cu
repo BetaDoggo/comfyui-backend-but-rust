@@ -69,15 +69,78 @@ struct Args {
     bf16* d;
     int64_t ldd;
     int M, N, K;
+    const bf16 *mid, *up, *adapter;
 };
 
-template <bool RESID>
+// The main loop has finished using shared memory. Stage the low-rank operands in
+// 32-column panels, then apply each correction with the original bf16 rounding.
+template <int R>
+__device__ __forceinline__ void correct(float (&acc)[4][4][4], const bf16* mid, int stride, const bf16* up,
+                                       int m0, int n0, int rows, uint32_t base) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __syncthreads();
+#pragma unroll
+    for (int panel = 0; panel < R / 32; ++panel) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int row = tid / 4 + i * 64, col = tid % 4;
+            int k = panel * 32 + col * 8;
+            bool valid = m0 + row < rows;
+            uint32_t dst = base + panel * 2 * TILE + swz(row, col);
+            cp16(dst, mid + (int64_t)(valid ? m0 + row : 0) * stride + k, valid);
+            cp16(dst + TILE, up + (n0 + row) * R + k, true);
+        }
+    }
+    commit();
+    wait<0>();
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float delta[4][4] = {};
+#pragma unroll
+        for (int k = 0; k < R / 16; ++k) {
+            const uint32_t panel = base + k / 2 * 2 * TILE;
+            const int col = (k % 2) * 2 + lane / 16;
+            uint32_t a[4];
+            ldsm4(a, panel + swz((warp & 1) * 64 + i * 16 + lane % 16, col));
+#pragma unroll
+            for (int j = 0; j < 4; j += 2) {
+                uint32_t b[4];
+                ldsm4(b, panel + TILE + swz((warp >> 1) * 32 + j * 8 + lane % 16, col));
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    float* d = delta[j + h];
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[h]), "r"(b[h + 2]));
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e)
+                acc[i][j][e] = rnd<bf16>(acc[i][j][e] + delta[j][e]);
+    }
+}
+
+template <bool RESID, bool H3 = false>
 __global__ void __launch_bounds__(THREADS, 1) fp4_gemm_kernel(Args p) {
     extern __shared__ __align__(128) uint8_t sm[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int wm = warp & 1, wn = warp >> 1;
     const int g = lane >> 2, mat = lane >> 3, mr = lane & 7, t0 = lane & 3;
-    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    if (H3) {
+        // Reuse a weight tile across eight row tiles before advancing along N.
+        constexpr int group = 8;
+        const int start = blockIdx.y / group * group;
+        const int height = min(group, int(gridDim.y) - start);
+        const int id = (blockIdx.y - start) * gridDim.x + blockIdx.x;
+        m0 = (start + id % height) * BM;
+        n0 = (id / height) * BN;
+    }
     const int kb = p.K / 2, KT = p.K / 128, mpad = (p.M + BM - 1) / BM * BM;
 
     // this thread's copies of k-tile kt: two 16-byte chunks each of A and W, and for threads 0-127 16 bytes of A's or
@@ -210,6 +273,18 @@ __global__ void __launch_bounds__(THREADS, 1) fp4_gemm_kernel(Args p) {
     }
     wait<0>();
 
+    if (H3) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e)
+                    acc[i][j][e] = rnd<bf16>(acc[i][j][e] * xr[i][e / 2] * wc[j][e % 2]);
+        correct<32>(acc, p.mid, 32, p.up, m0, n0, p.M, sbase);
+        if (p.adapter) correct<64>(acc, p.mid + (int64_t)p.M * 32, 64, p.adapter, m0, n0, p.M, sbase);
+    }
+
     // the C layout: c0, c1 at row g, columns 2 t0 and 2 t0 + 1; c2, c3 at row g + 8
 #pragma unroll
     for (int j = 0; j < 4; j++) {
@@ -232,8 +307,8 @@ __global__ void __launch_bounds__(THREADS, 1) fp4_gemm_kernel(Args p) {
                 const int m = m0 + wm * 64 + i * 16 + g + 8 * h;
                 if (m >= p.M) continue;
                 const float x = xr[i][h];
-                float y0 = rnd<bf16>(acc[i][j][2 * h] * x * wc[j][0] + bc[0]);
-                float y1 = rnd<bf16>(acc[i][j][2 * h + 1] * x * wc[j][1] + bc[1]);
+                float y0 = H3 ? acc[i][j][2 * h] : rnd<bf16>(acc[i][j][2 * h] * x * wc[j][0] + bc[0]);
+                float y1 = H3 ? acc[i][j][2 * h + 1] : rnd<bf16>(acc[i][j][2 * h + 1] * x * wc[j][1] + bc[1]);
                 if (RESID) {
                     const float2 f = __bfloat1622float2(res[j][i][h]);
                     y0 = f.x + rc[0] * y0;
@@ -245,6 +320,24 @@ __global__ void __launch_bounds__(THREADS, 1) fp4_gemm_kernel(Args p) {
 }
 
 }  // namespace
+
+GPU_API int gpu_h3_fp4_gemm(const void* a, const void* sfa, const float* xs, const void* w, const void* sfw,
+                            const float* ws, const void* mid, const void* up, const void* adapter, void* d,
+                            int M, int N, int K, void* stream) {
+#if defined(FP4_ATTN)
+    if (M <= 0 || N % BN || K % 128 || !mid || !up) return -401;
+    static const auto status = cudaFuncSetAttribute(fp4_gemm_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
+    if (status != cudaSuccess) return -403;
+    Args p{(const uint8_t*)a, (const uint8_t*)sfa, (const uint8_t*)w, (const uint8_t*)sfw, xs, ws,
+           nullptr, nullptr, nullptr, (bf16*)d, N, M, N, K, (const bf16*)mid, (const bf16*)up, (const bf16*)adapter};
+    dim3 grid(N / BN, (M + BM - 1) / BM);
+    fp4_gemm_kernel<false, true><<<grid, THREADS, SMEM, (cudaStream_t)stream>>>(p);
+    KCHECK();
+    return 0;
+#else
+    return -400;
+#endif
+}
 
 // 1 where this build has the FP4 GEMM and the GPU runs it (compute capability 12.x).
 GPU_API int gpu_fp4_gemm_supported() {

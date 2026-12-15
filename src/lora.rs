@@ -100,6 +100,23 @@ pub struct State {
     baked: HashMap<String, String>,
 }
 
+impl State {
+    pub(crate) fn matches(&self, loras: &[Lora]) -> bool {
+        self.stack == loras
+    }
+
+    /// A failed change must not make a retry look like a cache hit, even for an empty stack.
+    pub(crate) fn invalidate_stack(&mut self) {
+        self.stack = vec![Lora { path: PathBuf::new(), strength: f32::NAN }];
+    }
+
+    /// A new weight set starts from the file. Other stores still carry their baked patches.
+    pub(crate) fn forget_store(&mut self, prefix: &str) {
+        self.baked.retain(|name, _| !name.starts_with(prefix));
+        self.invalidate_stack();
+    }
+}
+
 /// A model tensor, optionally only rows `.0 .. .0 + .1` of it.
 #[derive(Clone, Debug, PartialEq)]
 struct Target {
@@ -834,7 +851,7 @@ pub fn apply(arch: Arch, st: &SafeTensors, prefix: &str, stores: Vec<Store>, sta
 #[allow(clippy::too_many_arguments)]
 pub fn apply_except(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<Store>, state: &mut State, loras: &[Lora], skip: &dyn Fn(&str) -> bool,
     s0: &Stream) -> Result<bool> {
-    if state.stack == loras {
+    if state.matches(loras) {
         return Ok(false);
     }
     let t0 = Instant::now();
@@ -893,7 +910,7 @@ pub fn apply_except(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<
             continue;
         }
         // a failure part way leaves the tensor unknown: forget the stack, keep what is baked for a retry
-        state.stack = vec![Lora { path: PathBuf::new(), strength: f32::NAN }];
+        state.invalidate_stack();
         m.bake(tensor, patches, &files, s0)?;
         s0.sync()?;
         state.baked.insert(tensor.clone(), sig);
@@ -941,6 +958,17 @@ fn file_label(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rebuilding_h3_blocks_keeps_refiner_patches() {
+        let mut state = State::default();
+        state.baked.insert("blocks.4.norm1.weight".into(), "a".into());
+        state.baked.insert("refiner.blocks.0.norm1.weight".into(), "b".into());
+        state.forget_store("blocks.");
+        assert!(!state.matches(&[]));
+        assert_eq!(state.baked.len(), 1);
+        assert_eq!(state.baked["refiner.blocks.0.norm1.weight"], "b");
+    }
 
     /// A safetensors file of one-element bf16 tensors with these names.
     fn tiny_safetensors(name: &str, tensors: &[&str]) -> PathBuf {

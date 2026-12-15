@@ -282,6 +282,15 @@ impl FamilyState for H3 {
         if m.dit.is_image() && !loras.is_empty() {
             bail!("LoRAs on MiniMax-H3-Image (not supported yet)");
         }
+        if m.dit.is_nvfp4() {
+            // Swarm submits the stack on every job. Keep the pinned replacements and device
+            // branches until it changes. Only apply_except records a successful change.
+            if m.lora.matches(loras) {
+                return Ok(());
+            }
+            m.lora.invalidate_stack();
+            self.contexts.clear();
+        }
         // a LakonLab adapter (pi-H3) also replaces small tensors and may bring a DWD pixel head
         let mut adapters = Vec::new();
         for l in loras {
@@ -305,10 +314,10 @@ impl FamilyState for H3 {
             // the NVFP4 block linears take their LoRAs as branches beside them; anything else bakes as usual
             let linear = |t: &str| t.starts_with("blocks.") && ["attn.qkv_proj.weight", "attn.out_proj.weight", "mlp.fc1.weight", "mlp.fc2.weight"].iter().any(|x| t.ends_with(x));
             let (pairs, replaced) = lora::branch_pairs(lora::Arch::H3, &m.st, "", loras, &linear)?;
-            m.dit.set_branches(&pairs, &replaced, st)?;
-            if lora::apply_except(lora::Arch::H3, &m.st, "", m.dit.stores(), &mut m.lora, loras, &linear, st)? || !pairs.is_empty() || !replaced.is_empty() {
-                self.clear_prompts();
+            if m.dit.update_branches(&pairs, &replaced, st)? {
+                m.lora.forget_store("blocks.");
             }
+            lora::apply_except(lora::Arch::H3, &m.st, "", m.dit.stores(), &mut m.lora, loras, &linear, st)?;
             return Ok(());
         }
         if lora::apply(lora::Arch::H3, &m.st, "", m.dit.stores(), &mut m.lora, loras, st)? {

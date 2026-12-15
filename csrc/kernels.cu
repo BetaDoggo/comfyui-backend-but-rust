@@ -87,8 +87,8 @@ constexpr int kMaxGroupsPerWarp = 4;
 // Floats of a warp's ConvRot buffer: 256 values, one pad after every 8.
 constexpr int kRotPad = 288;
 
-template <typename T, int PRO>
-__global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p) {
+template <typename T, int PRO, bool H3 = false>
+__global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p, bf16* activation = nullptr) {
     extern __shared__ float wbuf[];  // [nwarps][kRotPad]
     __shared__ float red[33];
     constexpr int G = kMaxGroupsPerWarp;
@@ -126,7 +126,7 @@ __global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p) {
             for (int j = 0; j < 8; ++j) v[gi][j] = PRO == PRO_SITU ? situ_f(a[j], u[j]) : situ_fast_f(a[j], u[j]);
         } else {
             load8(x + c, v[gi]);
-            if (PRO == PRO_RMS || PRO == PRO_ADALN) {
+            if (PRO == PRO_RMS || (PRO == PRO_ADALN && !H3)) {
 #pragma unroll
                 for (int j = 0; j < 8; ++j) ss += v[gi][j] * v[gi][j];
             } else if (is_ln<PRO>()) {
@@ -142,6 +142,13 @@ __global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p) {
 #pragma unroll
                 for (int j = 0; j < 8; ++j) v[gi][j] = rnd<T>(gelu_tanh_f(v[gi][j]));
             }
+        }
+    }
+    if (H3 && PRO == PRO_ADALN) {
+        // Match the 512-thread reduction of prologue_rows_kernel.
+        for (int k = threadIdx.x; k < K; k += blockDim.x) {
+            const float a = ldf(x, k);
+            ss += a * a;
         }
     }
     if (is_ln<PRO>()) {
@@ -201,7 +208,17 @@ __global__ void __launch_bounds__(1024) quant_rows_kernel(QuantParams p) {
             const int g = warp + gi * nwarps;
             if (g >= ngroups) break;
             float sv[8];
-            load8(p.smooth + (g << 8) + lane * 8, sv);
+            const int c = (g << 8) + lane * 8;
+            load8(p.smooth + c, sv);
+            if (H3) {
+                // The low-rank projection consumes the rounded, unsmoothed activation.
+                uint4 pack;
+                auto* pairs = reinterpret_cast<__nv_bfloat162*>(&pack);
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    pairs[j] = __floats2bfloat162_rn(v[gi][2 * j], v[gi][2 * j + 1]);
+                *reinterpret_cast<uint4*>(activation + m * K + c) = pack;
+            }
 #pragma unroll
             for (int j = 0; j < 8; ++j) v[gi][j] /= sv[j];
         }
@@ -378,6 +395,21 @@ GPU_API int gpu_quant_rows_fp4_smooth(const void* x, int64_t x_stride, const voi
     QuantParams p{x, x_stride, nullptr, 0, 0, nullptr, 0.f, nullptr, nullptr, (int8_t*)q, scales, K, 0, nullptr,
                   nullptr, nullptr, (uint8_t*)sf, sf_rows, (const bf16*)smooth};
     return launch_quant<bf16, PRO_PLAIN>(p, M, (cudaStream_t)stream);
+}
+
+// Produce the bf16 input to both low-rank corrections and the FP4 input to the base GEMM.
+GPU_API int gpu_h3_quant(int pro, const void* x, const void* scale, const void* shift, float eps, const void* smooth,
+                         void* activation, void* q, void* sf, float* scales, int M, int K, int sf_rows, void* stream) {
+    if (K % 256 || sf_rows < M || !smooth || !activation) return -1;
+    QuantParams p{x, pro == PRO_SWIGLU ? 2 * K : K, nullptr, 0, K, nullptr, eps, scale, shift, (int8_t*)q, scales, K, 0,
+                  nullptr, nullptr, nullptr, (uint8_t*)sf, sf_rows, (const bf16*)smooth};
+    if (pro == PRO_ADALN && K == 5376 && scale && shift)
+        quant_rows_kernel<bf16, PRO_ADALN, true><<<M, 512, 0, (cudaStream_t)stream>>>(p, (bf16*)activation);
+    else if (pro == PRO_SWIGLU && K == 14336)
+        quant_rows_kernel<bf16, PRO_SWIGLU, true><<<M, 448, 0, (cudaStream_t)stream>>>(p, (bf16*)activation);
+    else return -2;
+    KCHECK();
+    return 0;
 }
 
 // gpu_quant_rows with PRO_PLAIN of the bf16 rows x[idx[m]].

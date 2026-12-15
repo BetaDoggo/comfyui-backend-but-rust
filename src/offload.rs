@@ -581,6 +581,10 @@ pub fn plan(layouts: &[Layout], budget: usize, slots: usize) -> Plan {
 }
 
 impl WeightSet {
+    pub(crate) fn lazy_file(&self) -> Result<Arc<SafeTensors>> {
+        self.lazy.as_ref().map(|l| l.st.clone()).context("expected a lazy weight set")
+    }
+
     /// Pack all units from `st` (multi-threaded; disk/page-cache bound), uploading resident ones.
     pub fn load(name: &str, st: &SafeTensors, layouts: Vec<Layout>, plan: Plan, threads: usize) -> Result<Self> {
         let t0 = Instant::now();

@@ -448,6 +448,17 @@ Events make the GEMM wait for its weight and the next copy wait for that GEMM. I
 doesn't fit the memory budget, the compute stream copies each weight into the first buffer just before use.
 With `PROFILE=1` the CLI reports which path each evaluation took.
 
+The NVFP4 block layouts omit the base weights, scales and low-rank pairs for replaced linears. Changing
+which linears are replaced rebuilds the lazy layouts and invalidates the blocks' baked patches. The refiner
+keeps its patches. Repeated requests with the same LoRA paths and strengths reuse the device branches
+and pinned replacements.
+
+For pi-H3 with a DWD head, AdaLN and SwiGLU each write both the bf16 activation for the low-rank
+projections and the smoothed FP4 input for the main GEMM. The GEMM groups eight row tiles per weight
+tile and reuses shared memory for the rank-32 SVDQuant correction and optional rank-64 adapter correction.
+It rounds to bf16 after the base product and each addition. The two down projections stay separate to
+preserve their cuBLAS reduction shapes. Other ranks use separate correction GEMMs.
+
 The text encoder decodes its nvfp4 weights to float32 for cuBLAS only for prompts longer than 128 tokens. Shorter ones go
 through `gpu_nvfp4_gemm`, which decodes the weights in shared memory as it multiplies them, to the same values, with q, k
 and v, and gate and up, each one launch: writing and reading back 100 GB of float32 weights per prompt cost more than

@@ -244,7 +244,7 @@ GPU_API int gpu_nvfp4_gemm(const float* A, int64_t lda, int M, int K, const void
 // A warp per head: each lane loads and stores its D / 32 adjacent values at once, and `ew` stages the head for the pair
 // partners and for the sum of squares, which reduces values 32 apart lane by lane.
 template <int D>
-__global__ void rope_bf16_kernel(bf16* x, int64_t stride, int64_t hs, const float* w, float eps, const float* rope, int L, int H, int pairs) {
+__global__ void rope_bf16_kernel(bf16* x, int64_t stride, int64_t hs, const float* w, float eps, const float* rope, int L, int H, int pairs, const float* kw = nullptr) {
     constexpr int EPL = D / 32;
     typedef typename std::conditional<EPL == 2, unsigned, uint2>::type Vec;
     __shared__ float ew[8][D];
@@ -252,6 +252,7 @@ __global__ void rope_bf16_kernel(bf16* x, int64_t stride, int64_t hs, const floa
     const int64_t head = (int64_t)blockIdx.x * (blockDim.x >> 5) + wi;
     if (head >= (int64_t)L * H) return;
     const int t = (int)(head / H), h = (int)(head % H);
+    if (kw && h >= H / 2) w = kw;
     Vec* v = reinterpret_cast<Vec*>(x + (int64_t)t * stride + (int64_t)h * hs) + lane;
     float* e = ew[wi];
     const Vec raw = *v;
@@ -293,6 +294,14 @@ __global__ void rope_bf16_kernel(bf16* x, int64_t stride, int64_t hs, const floa
         }
     }
     *v = ov;
+}
+// H3 packs Q and K consecutively. Each warp keeps the same head and reduction order.
+GPU_API int gpu_h3_qk_rope(void* x, const float* qw, const float* kw, float eps, const float* rope, int rows, void* stream) {
+    constexpr int heads = 56, dim = 128;
+    rope_bf16_kernel<dim><<<rows * (2 * heads / 8), 256, 0, (cudaStream_t)stream>>>(
+        (bf16*)x, 3 * heads * dim, dim, qw, eps, rope, rows, 2 * heads, 48, kw);
+    KCHECK();
+    return 0;
 }
 // d 64 or 128; x and its strides aligned to 4 elements.
 GPU_API int gpu_rope_bf16(void* x, int64_t stride, int64_t hs, const float* w, float eps, const float* rope, int L, int H, int d, int pairs, void* stream) {
@@ -343,6 +352,7 @@ GPU_API int gpu_dwd_unpatch(const void* out, int h, int w, int bf, void* clip, i
 // (gpu_int8_gemm_residual) after a plain GEMM of every row, when the rows' gates differ. Rounded as that epilogue rounds:
 // y is the plain GEMM's bf16 output, the product and the sum stay f32, then bf16.
 // ---------------------------------------------------------------------------------------------
+template<bool RoundProduct>
 __global__ void add_gated_rows_kernel(bf16* x, const bf16* y, const bf16* gates, const int* sel, int64_t rows, int cols) {
     const int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
     if (i >= rows * cols) return;
@@ -355,13 +365,25 @@ __global__ void add_gated_rows_kernel(bf16* x, const bf16* y, const bf16* gates,
     const bf16* gb = reinterpret_cast<const bf16*>(&gv);
     bf16* xb = reinterpret_cast<bf16*>(&xv);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) xb[j] = __float2bfloat16_rn(__fadd_rn(__fmul_rn(__bfloat162float(gb[j]), __bfloat162float(yb[j])), __bfloat162float(xb[j])));
+    for (int j = 0; j < 8; ++j) {
+        float v = __fmul_rn(__bfloat162float(gb[j]), __bfloat162float(yb[j]));
+        if (RoundProduct) v = rnd<bf16>(v);
+        xb[j] = __float2bfloat16_rn(__fadd_rn(v, __bfloat162float(xb[j])));
+    }
     *reinterpret_cast<uint4*>(x + i) = xv;
+}
+// Match gpu_add_gated_bf16, including the bf16 rounding before the residual addition.
+GPU_API int gpu_h3_gated(void* x, const void* y, const void* gates, const int* sel, int rows, int cols, void* stream) {
+    if (cols % 8) return -1;
+    const int64_t n = (int64_t)rows * cols / 8;
+    add_gated_rows_kernel<true><<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((bf16*)x, (const bf16*)y, (const bf16*)gates, sel, rows, cols);
+    KCHECK();
+    return 0;
 }
 GPU_API int gpu_add_gated_rows_bf16(void* x, const void* y, const void* gates, const int* sel, int rows, int cols, void* stream) {
     if (cols % 8) return -1;
     const int64_t n = (int64_t)rows * cols / 8;
-    add_gated_rows_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((bf16*)x, (const bf16*)y, (const bf16*)gates, sel, rows, cols);
+    add_gated_rows_kernel<false><<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((bf16*)x, (const bf16*)y, (const bf16*)gates, sel, rows, cols);
     KCHECK();
     return 0;
 }

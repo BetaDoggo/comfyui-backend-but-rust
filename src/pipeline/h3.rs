@@ -888,7 +888,7 @@ impl Generator {
         };
         let largest = shapes.iter().map(|s| 2 * s.audio_t + s.t * (s.h / 2) * (s.w / 2)).max().unwrap_or(0);
         let tokens = encoded.iter().zip(&packs).map(|((_, len, _), (extra, _))| len + extra.rows(&r.shape)).max().unwrap_or(0) + largest;
-        let budget = (cuda::device_free()? + m.dit.blocks_vram()).saturating_sub(env.reserve + (1 << 29) + m.dit.step_activation_bytes(tokens) + m.dit.attn_workspace(tokens));
+        let budget = (cuda::device_free()? + m.dit.blocks_vram()).saturating_sub(env.reserve + (1 << 29) + m.dit.step_activation_bytes(tokens));
         m.dit.reserve(budget, env.slots)?;
         // a rope table per text length, packed extras and window shape: windows can differ by an audio latent
         let mut ropes: Vec<(usize, &h3::Extra, h3::Shape, DevBuf)> = Vec::new();

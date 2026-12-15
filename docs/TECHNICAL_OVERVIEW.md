@@ -459,6 +459,12 @@ tile and reuses shared memory for the rank-32 SVDQuant correction and optional r
 It rounds to bf16 after the base product and each addition. The two down projections stay separate to
 preserve their cuBLAS reduction shapes. Other ranks use separate correction GEMMs.
 
+For NVFP4 with DWD, one launch applies normalization and RoPE to both Q and K, using each head's
+original reduction order. The residual kernel selects the gate per row and rounds the product to
+bf16 before adding it. The H3 attention workspace shares storage with the quantized activations.
+The attention output and the low-rank SwiGLU input also share a buffer. Each pair is used at
+different points on the same compute stream.
+
 The text encoder decodes its nvfp4 weights to float32 for cuBLAS only for prompts longer than 128 tokens. Shorter ones go
 through `gpu_nvfp4_gemm`, which decodes the weights in shared memory as it multiplies them, to the same values, with q, k
 and v, and gate and up, each one launch: writing and reading back 100 GB of float32 weights per prompt cost more than

@@ -98,6 +98,47 @@ impl Fp4 {
     }
 }
 
+#[test]
+fn h3_packed_rows() {
+    diffusion::cuda::init(0).unwrap();
+    let s = Stream::new().unwrap();
+    let mut rng = Rng(791);
+    let mut values = |n| (0..n).map(|_| rng.normal()).collect::<Vec<_>>();
+    let floats = |v: Vec<f32>| {
+        let d = DevBuf::alloc(v.len() * 4).unwrap();
+        d.upload(0, &v.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>(), &s).unwrap();
+        d
+    };
+    let rows = 7;
+    let stride = 3 * 56 * 128;
+    let qkv = values(rows * stride);
+    let (a, b) = (upload(&qkv, &s), upload(&qkv, &s));
+    let (q, k, table) = (floats(values(128)), floats(values(128)), floats(values(rows * 96)));
+    unsafe {
+        for (offset, weight) in [(0, &q), (56 * 128, &k)] {
+            assert_eq!(ffi::gpu_rope_bf16(a.at(offset * 2), stride as i64, 128, p(weight), 1e-6, p(&table),
+                rows as i32, 56, 128, 48, s.raw()), 0);
+        }
+        assert_eq!(ffi::gpu_h3_qk_rope(b.ptr(), p(&q), p(&k), 1e-6, p(&table), rows as i32, s.raw()), 0);
+    }
+    assert!(bytes(&a, a.size(), &s) == bytes(&b, b.size(), &s));
+
+    let cols = 5376;
+    let y = upload(&values(rows * cols), &s);
+    let gates = upload(&values(13 * cols), &s);
+    let sel = [6i32, 6, 12, 0, 0, 0, 6];
+    let ids = DevBuf::alloc(rows * 4).unwrap();
+    ids.upload(0, &sel.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<_>>(), &s).unwrap();
+    unsafe {
+        for (i, &gate) in sel.iter().enumerate() {
+            assert_eq!(ffi::gpu_add_gated_bf16(a.at(i * cols * 2), cols as i64, y.at(i * cols * 2), cols as i64,
+                gates.at(gate as usize * cols * 2), 1, cols as i32, s.raw()), 0);
+        }
+        assert_eq!(ffi::gpu_h3_gated(b.ptr(), p(&y), p(&gates), p(&ids), rows as i32, cols as i32, s.raw()), 0);
+    }
+    assert!(bytes(&a, a.size(), &s) == bytes(&b, b.size(), &s));
+}
+
 // Check both outputs of each fused activation against the two separate kernels.
 #[test]
 fn h3_activations() {

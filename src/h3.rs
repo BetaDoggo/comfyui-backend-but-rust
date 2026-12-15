@@ -1521,7 +1521,8 @@ impl Dit {
     /// Rough activation footprint of one evaluation (bytes) for `l` tokens.
     pub fn step_activation_bytes(&self, l: usize) -> usize {
         step_activation_bytes(l)
-            + if self.hyper.is_some() || self.nvfp4 { l * (FFN + self.mid_width.max(self.branch_rank())) * 2 } else { 0 }
+            + self.attn_workspace(l).saturating_sub(l * FFN)
+            + if self.hyper.is_some() || self.nvfp4 { l * (FFN - INNER + self.mid_width.max(self.branch_rank())) * 2 } else { 0 }
             + if self.nvfp4 { FFN / 16 * l.next_multiple_of(128) } else { 0 }
             + self.sparse.as_ref().filter(|sp| l >= sp.min_tokens).map_or(0, |sp| sp.bytes(l, self.int8_attn))
     }
@@ -2077,18 +2078,21 @@ impl Dit {
         }
         self.prof.mark("embed", st)?;
 
-        let a8 = DevBuf::alloc_async(l * FFN, st)?;
+        // Attention consumes QKV after the input GEMM and finishes before the next quantization.
+        let a8 = DevBuf::alloc_async((l * FFN).max(self.attn_workspace(lk)), st)?;
+        let ws = &a8;
         let asc = DevBuf::alloc_async(l * 4, st)?;
-        let attn = DevBuf::alloc_async(l * INNER * 2, st)?;
+        // The attention output is dead by the time SwiGLU writes its low-rank input.
+        let low_rank_input = self.hyper.is_some() || self.nvfp4;
+        let attn = DevBuf::alloc_async(l * (if low_rank_input { FFN } else { INNER }) * 2, st)?;
         let wdec = DevBuf::alloc_async(2 * FFN * F, st)?;
-        let ws = DevBuf::alloc_async(self.attn_workspace(lk), st)?;
         let sparse = self.sparse_work(l, sigma, (sh.t, th, tw), st)?;
         let modf = DevBuf::alloc_async(trows * MODS * 4, st)?;
         let modb = DevBuf::alloc_async(trows * MODS * 2, st)?;
         // HyperFlow's low-rank pairs and the NVFP4 linears' rank-32 ones and LoRA branches: the SwiGLU output in bf16,
         // and the rank-wide middle
-        let (lrin, mid) = match self.hyper.is_some() || self.nvfp4 {
-            true => (Some(DevBuf::alloc_async(l * FFN * 2, st)?), Some(DevBuf::alloc_async(l * self.mid_width.max(self.branch_rank()).max(8) * 2, st)?)),
+        let (lrin, mid) = match low_rank_input {
+            true => (Some(&attn), Some(DevBuf::alloc_async(l * self.mid_width.max(self.branch_rank()).max(8) * 2, st)?)),
             false => (None, None),
         };
         // the NVFP4 activations' block scales, by tiles of 128 columns over the rows rounded up to 128
@@ -2191,6 +2195,9 @@ impl Dit {
             };
             // x += gate * y, segment by segment, for a low-rank output in `y`
             let add_gated = |y: PM, j: usize| -> Result<()> {
+                if self.nvfp4 && self.dwd.is_some() {
+                    return k!(gpu_h3_gated(xp, y, off(modb.ptr(), j * F * 2), sel_d.ptr(), l as i32, F as i32, s(st)));
+                }
                 for seg in &segs {
                     k!(gpu_add_gated_bf16(off(xp, seg.0 * F * 2), fi, off(y, seg.0 * F * 2), fi, vecs(seg, j), seg.1 as i32, F as i32, s(st)))?;
                 }
@@ -2270,6 +2277,10 @@ impl Dit {
             let parts: &[(usize, usize, usize)] = if skip > 0 { &[(0, text, 0), (text, l - text, text + skip)] } else { &[(0, l, 0)] };
             for &(first, rows, at) in parts.iter().filter(|p| p.1 > 0) {
                 let table = off(rope.ptr(), at * ROPE_PAIRS * 8);
+                if self.nvfp4 && self.dwd.is_some() {
+                    k!(gpu_h3_qk_rope(off(q, first * QKV * 2), wp("qn"), wp("kn"), EPS, table, rows as i32, s(st)))?;
+                    continue;
+                }
                 k!(gpu_rope_bf16(off(q, first * QKV * 2), QKV as i64, HD as i64, wp("qn"), EPS, table, rows as i32, H as i32, HD as i32, ROPE_PAIRS as i32, s(st)))?;
                 k!(gpu_rope_bf16(off(q, (first * QKV + INNER) * 2), QKV as i64, HD as i64, wp("kn"), EPS, table, rows as i32, H as i32, HD as i32, ROPE_PAIRS as i32,
                     s(st)))?;

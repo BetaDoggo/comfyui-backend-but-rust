@@ -138,8 +138,10 @@ __global__ void __launch_bounds__(THREADS, 1) fp4_gemm_kernel(Args p) {
         const int start = blockIdx.y / group * group;
         const int height = min(group, int(gridDim.y) - start);
         const int id = (blockIdx.y - start) * gridDim.x + blockIdx.x;
-        m0 = (start + id % height) * BM;
-        n0 = (id / height) * BN;
+        // Full groups only need a shift and mask. The final group can have any height.
+        const int col = height == group ? id / group : id / height;
+        m0 = (start + id - col * height) * BM;
+        n0 = col * BN;
     }
     const int kb = p.K / 2, KT = p.K / 128, mpad = (p.M + BM - 1) / BM * BM;
 

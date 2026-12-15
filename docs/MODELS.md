@@ -1081,6 +1081,28 @@ and shoreline remained consistent, but details changed (decoded video PSNR 25.24
 and decoded audio differed. The maintainer confirmed the optimized path works in SwarmUI.
 No listening test, same-process repeat or ComfyUI comparison for this combination.
 
+A subsequent CLI run with shared scratch buffers, combined Q/K normalization and RoPE, and vectorized
+residuals reproduced the fused MP4 byte for byte. The second evaluation took 317 ms with 41 blocks
+resident. The full run took 17.8 s including 2.12 s for the DWD head. This gives no clear overall
+speedup. In isolation at 1,451 rows, applying the residual gates to three segments took 16–24 µs
+against 55–56 µs before (three runs of alternating timings, median of nine batches per run).
+This revision hasn't been tested in SwarmUI.
+
+CUDA Graphs were benchmarked on the RTX 5070 with synthetic data for one resident NVFP4 block.
+The 36-node graph included activation quantization, the four projections with low-rank corrections,
+dense int8 attention, Q/K normalization and RoPE, and residual gates. Replay matched ordinary
+execution byte for byte on two inputs at each size. Timings below cover two passes, including
+capture, instantiation and destruction for graphs (medians of 21 alternating pairs after warmup).
+
+| Rows | Ordinary launches | CUDA Graph |
+|---:|---:|---:|
+| 256 | 1.823 ms | 1.767 ms |
+| 1,451 | 9.572–9.644 ms | 9.583–9.643 ms |
+| 4,097 | 30.495–30.516 ms | 30.529–30.586 ms |
+
+These measurements exclude weight streaming, modulation setup and decoding. They use fixed buffer
+addresses across both passes. The engine keeps ordinary launches for pi-H3.
+
 Not done: the audio encoder.
 
 ### Sparse attention

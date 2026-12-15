@@ -217,6 +217,8 @@ extern "C" {
     pub fn gpu_sn_denoise(y: P, x: P, den: PM, h: i32, w: i32, sigma: f32, denom: f32, s: PM) -> i32;
     pub fn gpu_lora_add(dtype: i32, w: PM, d: P, scale: f32, n: i64, s: PM) -> i32;
     pub fn gpu_w6_decode(q: P, s_rel: P, out: PM, n: i64, k: i32, g: i32, s: PM) -> i32;
+    pub fn gpu_h3_qk_rope(x: PM, qw: P, kw: P, eps: f32, rope: P, rows: i32, s: PM) -> i32;
+    pub fn gpu_h3_gated(x: PM, y: P, gates: P, sel: P, rows: i32, cols: i32, s: PM) -> i32;
     pub fn gpu_add_gated_rows_bf16(x: PM, y: P, gates: P, sel: P, rows: i32, cols: i32, s: PM) -> i32;
     /// `gpu_int8_attn_d` at head dim 64 over `b` windows of the rows `idx[b][lk]` of q, k and v, without a gather; with a
     /// rope table, q first goes through `gpu_rope_bf16` (no weight) in the quantizer. Bit-identical to the separate passes.

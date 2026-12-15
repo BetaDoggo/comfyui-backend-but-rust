@@ -390,6 +390,18 @@ pub fn alloc(size: usize, s: Option<&Stream>) -> Result<DevBuf> {
     with(|st| st.alloc(size, if s.is_none() { CUDA_MALLOC_HEADROOM } else { 0 }, s))
 }
 
+/// Optional overlap scratch. Never lower a model's watermark to make room for it.
+pub(crate) fn spare_async(size: usize, s: &Stream) -> Result<Option<DevBuf>> {
+    if enabled() && with(|st| Ok(st.deficit(size) > 0))? {
+        return Ok(None);
+    }
+    match DevBuf::try_alloc_raw(size, Some(s)) {
+        Ok(b) => Ok(Some(b)),
+        Err(OOM) => Ok(None),
+        Err(e) => bail!("allocating {} MB: {}", size / MB, cuda::err_str(e)),
+    }
+}
+
 /// Add a model with units of `sizes` bytes, in run order, at the top of the priority list (aimdo's `vbar_allocate`).
 pub fn register(name: &str, sizes: Vec<usize>) -> Result<u64> {
     with(|st| {

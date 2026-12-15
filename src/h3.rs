@@ -3,7 +3,7 @@
 //! weights, decoded to int8 just before each GEMM so VRAM holds the packed form, and modulation is
 //! per segment from a small basis of the time curve. bf16 activations like ComfyUI.
 
-use crate::cuda::{DevBuf, Stream};
+use crate::cuda::{DevBuf, Event, PinnedBuf, Stream};
 use crate::ffi::{k, null, off, s, DT_BF16, DT_F32, PM, PRO_ADALN, PRO_LN_MOD, PRO_PLAIN, PRO_RMS, PRO_SWIGLU};
 use crate::offload::{plan, Layout, Plan, Store, WeightSet};
 use crate::st::{f32_bytes, Dt, SafeTensors};
@@ -1248,6 +1248,76 @@ struct Replaced {
     scale: DevBuf,
 }
 
+/// On NVFP4 the w6 decoder's scratch is unused. Give it to fc1 and share a smaller slot
+/// between the other replacements. Each slot's next copy can run during the other one's GEMM.
+struct ReplacementSlot<'a> {
+    dst: &'a DevBuf,
+    pending: Vec<&'a PinnedBuf>,
+    ready: Event,
+    free: Event,
+}
+
+impl<'a> ReplacementSlot<'a> {
+    fn new(dst: &'a DevBuf) -> Result<Self> {
+        Ok(Self { dst, pending: Vec::new(), ready: Event::new()?, free: Event::new()? })
+    }
+
+    fn prefetch(&self, compute: &Stream, copy: &Stream) -> Result<()> {
+        if let Some(w) = self.pending.last() {
+            anyhow::ensure!(w.size() <= self.dst.size(), "H3 replacement exceeds its staging slot");
+            // First use waits for cudaMallocAsync. Later uses wait for the previous GEMM.
+            self.free.record(compute)?;
+            copy.wait(&self.free)?;
+            // SAFETY: ReplacementCopies borrows both buffers and drains unfinished copies on error.
+            unsafe { crate::cuda::memcpy_h2d(self.dst.ptr(), w.ptr(), w.size(), copy)? };
+            self.ready.record(copy)?;
+        }
+        Ok(())
+    }
+}
+
+struct ReplacementCopies<'a> {
+    slots: [ReplacementSlot<'a>; 2],
+    copy: Stream,
+}
+
+impl<'a> ReplacementCopies<'a> {
+    fn new(blocks: &'a [[Option<Replaced>; 4]], large: &'a DevBuf, small: &'a DevBuf, st: &Stream) -> Result<Self> {
+        let mut copies = Self { slots: [ReplacementSlot::new(large)?, ReplacementSlot::new(small)?], copy: Stream::new()? };
+        // Pop in block and projection order, including adapters that skip some linears.
+        for block in blocks.iter().rev() {
+            for (m, r) in block.iter().enumerate().rev() {
+                if let Some(r) = r {
+                    copies.slots[usize::from(m != 2)].pending.push(&r.w);
+                }
+            }
+        }
+        for slot in &copies.slots {
+            slot.prefetch(st, &copies.copy)?;
+        }
+        Ok(copies)
+    }
+
+    fn use_weight(&mut self, m: usize, w: &PinnedBuf, st: &Stream, gemm: impl FnOnce(crate::ffi::P) -> Result<()>) -> Result<()> {
+        let slot = &mut self.slots[usize::from(m != 2)];
+        anyhow::ensure!(slot.pending.last().is_some_and(|next| std::ptr::eq(*next, w)), "H3 replacement out of order");
+        st.wait(&slot.ready)?;
+        gemm(slot.dst.ptr())?;
+        slot.pending.pop();
+        slot.prefetch(st, &self.copy)
+    }
+}
+
+impl Drop for ReplacementCopies<'_> {
+    fn drop(&mut self) {
+        // Normally every copy has a matching wait on the compute stream, which also frees
+        // the scratch. An early return can leave a prefetched weight with no consumer.
+        if self.slots.iter().any(|slot| !slot.pending.is_empty()) {
+            let _ = self.copy.sync();
+        }
+    }
+}
+
 /// The LoRAs on one NVFP4 linear, `x . downᵀ . upᵀ` added to its output: every LoRA's pair side by side, `rank` columns
 /// in all, each one's strength and alpha folded into its columns of `up`.
 struct Branch {
@@ -2046,6 +2116,14 @@ impl Dit {
         };
         let pdd_head = self.pdd_head(sigma, sigma_next, st)?;
 
+        let extra = self.replaced.iter().flat_map(|block| block.iter().enumerate())
+            .filter_map(|(m, r)| r.as_ref().filter(|_| m != 2).map(|r| r.w.size())).max().unwrap_or(0);
+        let spare = if extra > 0 { crate::comfy_memory::spare_async(extra, st)? } else { None };
+        let mut copies = spare.as_ref().map(|small| ReplacementCopies::new(&self.replaced, &wdec, small, st)).transpose()?;
+        if self.prof.on() && !self.replaced.is_empty() {
+            eprintln!("[prof] H3 replacement copies: {}", if copies.is_some() { "overlapped" } else { "serial" });
+        }
+
         for b in 0..self.blocks.len() {
             let u = self.units[b];
             k!(gpu_gemm(cd.ptr(), td as i64, self.g(&format!("a{b}_w")), td as i64, modf.ptr(), MODS as i64, self.g(&format!("a{b}_b")), trows as i64, MODS as i64, td as i64, 1,
@@ -2093,16 +2171,20 @@ impl Dit {
             // weight, then the rank-32 pair, or a LakonLab adapter's int8 replacement in their place; and any LoRA branch added on
             let branch = self.branches.get(b);
             let replaced = self.replaced.get(b);
-            let nvfp4 = |m: usize, x: PM, k: usize, n: usize, out: PM, ldo: usize| -> Result<()> {
+            let mut nvfp4 = |m: usize, x: PM, k: usize, n: usize, out: PM, ldo: usize| -> Result<()> {
                 let (key, slot) = (MODULES[m].0, RANK_SLOT[m]);
                 if let Some(rp) = replaced.and_then(|a| a[m].as_ref()) {
                     // a LakonLab adapter's int8 ConvRot weight in its place, at full strength, W8A8 behind the rotation
                     anyhow::ensure!(ldo == n, "a replaced linear into a strided output");
-                    let w = DevBuf::alloc_async(n * k, st)?;
-                    // SAFETY: the page-locked weight stays in `self.replaced` while `st` runs this evaluation
-                    unsafe { crate::cuda::memcpy_h2d(w.ptr(), rp.w.ptr(), n * k, st)? };
                     k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, x, k as i64, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), l as i32, k as i32, 1, s(st)))?;
-                    k!(gpu_int8_gemm(a8.ptr(), w.ptr(), asc.ptr(), rp.scale.ptr(), null(), out, l as i64, n as i64, k as i64, DT_BF16, s(st)))?;
+                    let gemm = |w| k!(gpu_int8_gemm(a8.ptr(), w, asc.ptr(), rp.scale.ptr(), null(), out, l as i64, n as i64, k as i64, DT_BF16, s(st)));
+                    if let Some(c) = &mut copies {
+                        c.use_weight(m, &rp.w, st, gemm)?;
+                    } else {
+                        // SAFETY: the largest replacement fits wdec and set_branches waits for st.
+                        unsafe { crate::cuda::memcpy_h2d(wdec.ptr(), rp.w.ptr(), n * k, st)? };
+                        gemm(wdec.ptr())?;
+                    }
                 } else {
                     k!(gpu_quant_rows_fp4_smooth(x, k as i64, wp(&format!("sm_{key}")), a8.ptr(), sfa.ptr(), asc.ptr(), l as i32, k as i32, lpad as i32, s(st)))?;
                     k!(gpu_fp4_gemm(a8.ptr(), sfa.ptr(), asc.ptr(), wp(&format!("w_{key}")), wp(&format!("sf_{key}")), wp(&format!("ws_{key}")), null(), null(), null(), out,
@@ -2323,6 +2405,41 @@ impl Dit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_copies_follow_the_linears_and_reuse_both_slots() -> Result<()> {
+        crate::cuda::init(0)?;
+        let st = Stream::new()?;
+        let mut blocks: Vec<[Option<Replaced>; 4]> = (0..5).map(|_| Default::default()).collect();
+        let mut expected = Vec::new();
+        for (b, m) in [(0, 1), (0, 2), (0, 3), (2, 0), (2, 2), (3, 2), (4, 1), (4, 2), (4, 3)] {
+            let mut w = PinnedBuf::alloc(if m == 2 { 65536 } else { 16384 })?;
+            w.as_mut_slice().fill((4 * b + m + 1) as u8);
+            expected.extend_from_slice(w.as_mut_slice());
+            blocks[b][m] = Some(Replaced { w, scale: DevBuf::alloc(4)? });
+        }
+        let large = DevBuf::alloc_async(65536, &st)?;
+        let small = DevBuf::alloc_async(16384, &st)?;
+        let out = DevBuf::alloc_async(expected.len(), &st)?;
+        // Abandon a pass with both slots prefetched, then immediately reuse the buffers.
+        drop(ReplacementCopies::new(&blocks, &large, &small, &st)?);
+        let mut copies = ReplacementCopies::new(&blocks, &large, &small, &st)?;
+        let mut at = 0;
+        for block in &blocks {
+            for (m, r) in block.iter().enumerate() {
+                if let Some(r) = r {
+                    copies.use_weight(m, &r.w, &st, |p| crate::cuda::memcpy_d2d(out.at(at), p, r.w.size(), &st))?;
+                    at += r.w.size();
+                }
+            }
+        }
+        assert!(copies.slots.iter().all(|slot| slot.pending.is_empty()));
+        drop(copies);
+        let mut actual = vec![0; expected.len()];
+        out.download(0, &mut actual, &st)?;
+        assert!(actual == expected);
+        Ok(())
+    }
 
     #[test]
     fn frames_snap_to_the_grid() {

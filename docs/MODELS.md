@@ -11,9 +11,9 @@ PCIe 5.0 and 64 GB of RAM. The files each family reads are listed in the [README
 | Qwen Image 2.1 | Images with alpha, and edits | `euler`, `simple` | int8 ConvRot only |
 | Ming-Image 0.2 Design | Images with alpha | `euler`, `simple`, 12 steps, CFG 1 | int8 ConvRot only |
 | SD 1.x and SDXL | Images | `euler`, `simple`, 20 steps, CFG 7 on the CLI | fp16 base checkpoints with their CLIP and VAE |
-| MiniMax H3 | Video with audio | `res_multistep`, `simple` | `w6a8` only |
+| MiniMax H3 | Video with audio | `res_multistep`, `simple` | `w6a8` or NVFP4 |
 | HyperFlow H3 Flash | Video with audio, with reference pictures on `ref2va` | `euler` or `res_multistep`, `hyperflow`, 6 steps | int8 ConvRot, ComfyUI's single file of either task |
-| pi-H3 (2- and 4-step DWD adapters) | Video with audio, frames from the adapter's pixel head | `euler`, `piflow` (`piflow_1_5` for 1.5's adapters), the adapter's steps, CFG 1 | the adapter on H3's `w6a8` checkpoint |
+| pi-H3 (2- and 4-step DWD adapters) | Video with audio, frames from the adapter's pixel head | `euler`, `piflow` (`piflow_1_5` for 1.5's adapters), the adapter's steps, CFG 1 | the adapter on H3's `w6a8` or NVFP4 checkpoint |
 | MiniMax-H3-Image | Images | `euler`, `simple`, 6 steps | int8 ConvRot (`minimax_h3_image_pruned_int8_convrot`) only |
 | SenseNova U1.6 | Images in pixel space, and edits | `euler`, `normal`; 8 steps at CFG 1 with its LoRA | int8 ConvRot (`sensenova_u1.6_8b_mot_int8_convrot`) only |
 | Pixal3D | A 3D mesh from one image | the example workflow's four `euler` samplers | int8 ConvRot (`pixal3d_int8_convrot`) only |
@@ -1051,7 +1051,18 @@ on any other tensor bake as usual. A LakonLab adapter such as pi-H3's DWD adapte
 - its LoRA pairs run as branches;
 - its int8 ConvRot replacements of four blocks' linears run in place of the NVFP4 ones, W8A8, from page-locked RAM.
 
-W4A8 isn't built. Added 2026-12-05 and untested: no clip has been made with it, so there is no speed or quality number.
+W4A8 isn't built. On an RTX 5070 (12 GB), one CLI run of NVFP4 with pi-H3 1.5's 2-step DWD adapter,
+`euler`, `piflow_1_5`, CFG 1, seed 42 and `PROFILE=1` made a 512x384 clip of 22 frames at 24 fps with stereo
+audio. The lighthouse and shoreline stayed consistent across the frames. The first job took 136.4 s including
+89.70 s encoding text, 26.42 s sampling (25.97 and 0.46 s per evaluation) and 2.23 s for the DWD head.
+With [overlapped replacement copies](TECHNICAL_OVERVIEW.md), both evaluations used the copy stream and the
+MP4 matched byte for byte. The second evaluation took 414 ms against 458 ms before, with 39 blocks resident
+against 40. The full job took longer (156.4 s, including 111.53 s encoding text). These are single runs in
+separate processes. No warm repeat, audio listening test, SwarmUI run or ComfyUI comparison for this combination.
+
+In isolation, the adapter's twelve copies and int8 GEMMs with synthetic inputs at 1,451 rows took 41.1 and
+40.9 ms overlapped against 51.7 ms serial in both runs (medians of 12 alternating pairs each). All output
+buffers matched. This excludes the rest of the model and competing transfers of base weights.
 
 Not done: the audio encoder.
 
@@ -1293,7 +1304,7 @@ own checkpoint. The int8 ConvRot DWD adapters, `pi_h3_2step_dwd_adapter_int8_con
 `pi_h3_4step_dwd_adapter_int8_convrot.safetensors`, run here; the full-precision files, which use diffusers names, are
 refused. pi-H3 1.5's, `pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` and
 `pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors`, have the same tensors (names, shapes and types) and metadata as
-1.0's and load the same way, but take their own schedule, `piflow_1_5`; they haven't been run here yet. Put one in
+1.0's and load the same way, but take their own schedule, `piflow_1_5`. Only the 2-step 1.5 adapter has been run here. Put one in
 `Lora/` and load it like a LoRA on `minimax_h3_fl2va_pruned_w6a8`: `--lora` on the CLI, a LoRA in SwarmUI, or
 `LoraLoaderModelOnly` or ComfyUI-piFlow's `Load LakonLab Adapter` in a workflow. A file is read as a LakonLab adapter by
 its `policy_config` metadata or its `dwd_` tensors, and the whole file applies, as `Load LakonLab Adapter` applies it:

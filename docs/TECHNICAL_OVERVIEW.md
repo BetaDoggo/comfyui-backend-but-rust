@@ -441,6 +441,13 @@ A bake packs each block's pinned copy from the file on several threads, since a 
 page faults, and reads the weights it patches from that copy rather than from the mapping; that took the pi-H3 adapter's
 bake from 9.4 s to 5.2 s with the file cached.
 
+On tela's NVFP4 base, pi-H3's int8 replacement weights stay in pinned RAM. A copy stream stages two weights
+at a time. The MLP input projection uses the 147 MiB buffer normally used to decode w6a8. The other
+projections share a second buffer sized to the largest of them (73.5 MiB for pi-H3 1.5's 2-step adapter).
+Events make the GEMM wait for its weight and the next copy wait for that GEMM. If the second buffer
+doesn't fit the memory budget, the compute stream copies each weight into the first buffer just before use.
+With `PROFILE=1` the CLI reports which path each evaluation took.
+
 The text encoder decodes its nvfp4 weights to float32 for cuBLAS only for prompts longer than 128 tokens. Shorter ones go
 through `gpu_nvfp4_gemm`, which decodes the weights in shared memory as it multiplies them, to the same values, with q, k
 and v, and gate and up, each one launch: writing and reading back 100 GB of float32 weights per prompt cost more than

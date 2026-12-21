@@ -206,9 +206,13 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
     if h3::is_nvfp4(|k| h.get(k).is_some()) {
         return Ok(Family::H3);
     }
-    if h3::is_h3(|k| h.get(k).is_some()) {
-        if h.get("blocks.0.attn.qkv_proj.weight_s_rel").is_none() {
-            return Err(unsupported(format!("{}: this backend only runs w6a8 MiniMax H3 checkpoints", file.name)));
+    if let Some(p) = h3::key_prefix(|k| h.get(k).is_some()) {
+        let qkv = format!("{p}blocks.0.attn.qkv_proj");
+        let int8 = h[format!("{qkv}.weight")]["dtype"] == "I8"
+            && h[format!("{qkv}.weight_scale")]["dtype"] == "F32"
+            && h[format!("{qkv}.comfy_quant")]["dtype"] == "U8";
+        if !int8 && h.get(format!("{qkv}.weight_s_rel")).is_none() {
+            return Err(unsupported(format!("{}: expected w6a8 MiniMax H3, int8 ConvRot or tela's NVFP4 release", file.name)));
         }
         return Ok(Family::H3);
     }

@@ -769,13 +769,20 @@ fn refiner_layout(st: &SafeTensors, i: usize) -> Result<Layout> {
     Ok(l)
 }
 
-/// A MiniMax-H3-Image block: ComfyUI's int8 ConvRot, run like HyperFlow's int8 linears.
+/// A MiniMax H3 video or image block: ComfyUI's int8 ConvRot, run like HyperFlow's int8 linears.
 fn int8_block_layout(st: &SafeTensors, i: usize) -> Result<Layout> {
     let n = |x: &str| format!("blocks.{i}.{x}");
     let mut l = Layout::new();
-    for (key, m) in MODULES {
-        l.raw(st, &format!("w_{key}"), &[n(&format!("{m}.weight"))])?;
-        l.raw(st, &format!("c_{key}"), &[n(&format!("{m}.weight_scale"))])?;
+    for ((key, m), (rows, cols)) in MODULES.into_iter().zip([(QKV, F), (F, INNER), (2 * FFN, F), (F, FFN)]) {
+        let w = n(&format!("{m}.weight"));
+        let scale = n(&format!("{m}.weight_scale"));
+        let (wi, si) = (st.info(&w)?, st.info(&scale)?);
+        if wi.dtype != Dt::I8 || wi.shape != [rows, cols] || si.dtype != Dt::F32 || si.numel() != rows
+            || !is_convrot256(st, &n(&format!("{m}.comfy_quant"))) {
+            bail!("{w}: expected {rows}x{cols} int8 ConvRot with groups of 256 and one float32 scale per row");
+        }
+        l.raw(st, &format!("w_{key}"), &[w])?;
+        l.raw(st, &format!("c_{key}"), &[scale])?;
     }
     l.bf16(st, "n1", &[n("norm1.weight")])?;
     l.bf16(st, "n2", &[n("norm2.weight")])?;
@@ -784,7 +791,7 @@ fn int8_block_layout(st: &SafeTensors, i: usize) -> Result<Layout> {
     Ok(l)
 }
 
-/// MiniMax-H3-Image's token refiner is plain bf16, under ComfyUI's names.
+/// The int8 ConvRot releases' token refiner is plain bf16, under ComfyUI's names.
 fn bf16_refiner_layout(st: &SafeTensors, i: usize) -> Result<Layout> {
     let n = |x: &str| format!("token_refiner.blocks.{i}.{x}");
     let mut l = Layout::new();
@@ -881,7 +888,7 @@ impl Pdd {
 
 /// The small tensors of the w6a8 checkpoint, with those a LakonLab adapter replaces taken from `ad`. A replaced video
 /// head is float32, like HyperFlow's; returns whether it is.
-/// `float_base`: the checkpoint's own head is float32 (tela's NVFP4 file).
+/// `float_base`: the checkpoint has a floating-point head (NVFP4 or int8 ConvRot).
 fn globals_layout(st: &SafeTensors, blocks: usize, ad: Option<&SafeTensors>, float_base: bool) -> Result<(Layout, bool)> {
     let mut g = Layout::new();
     let from = |name: &str| ad.filter(|a| a.has(name));
@@ -896,6 +903,7 @@ fn globals_layout(st: &SafeTensors, blocks: usize, ad: Option<&SafeTensors>, flo
     for &(key, name) in heads.iter().chain(video) {
         match from(name) {
             Some(a) => g.bytes(key, row_bytes(a, name)?),
+            None if float_base => g.f32(st, key, name, 0.0)?,
             None => g.raw(st, key, &[name.to_string()])?,
         }
     }
@@ -1346,6 +1354,8 @@ impl Dit {
     pub fn load(st: &Arc<SafeTensors>, threads: usize, s0: &Stream) -> Result<Self> {
         let (gl, layouts, units, ref_layouts, table, inv_freq, tdim, hyper, block_ids);
         let (mut pdd, mut dense_refiner) = (None, false);
+        let int8_video = is_h3(|k| st.has(k)) && st.has("blocks.0.attn.qkv_proj.comfy_quant")
+            && !st.has("blocks.0.attn.qkv_proj.weight_s_rel") && !st.has("blocks.0.attn.qkv_proj.smooth_scale");
         if is_hyperflow(|k| st.has(k)) {
             dense_refiner = true;
             let cfg = hyperflow_comfy_config(&st.metadata).context("HyperFlow H3 Flash: no `hyperflow` metadata in the file")?;
@@ -1389,23 +1399,22 @@ impl Dit {
             inv_freq = st.f32_vec("rope.inv_freq", false)?;
             tdim = 8;
             hyper = None;
-        } else if is_h3_image(|k| st.has(k)) {
-            let quant = st.bytes("blocks.0.attn.qkv_proj.comfy_quant").ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
-            match &quant {
-                Some(q) if q["format"] == "int8_tensorwise" && q["convrot"] == true && q["convrot_groupsize"] == 256 => {}
-                _ => bail!("MiniMax-H3-Image: only the int8 ConvRot release runs here (minimax_h3_image_pruned_int8_convrot), not {quant:?}"),
-            }
-            let grid = image_sigmas(st)?;
-            let steps = grid.len() - 1;
-            let (w, b) = (st.f32_vec("final_layer.video_out.weight", false)?, st.f32_vec("final_layer.video_out.bias", false)?);
-            if w.len() != steps * PATCH * F || b.len() != steps * PATCH {
-                bail!("MiniMax-H3-Image: {steps} PDD heads don't fit the head's {} values", w.len());
-            }
-            pdd = Some(Pdd { grid, w, b, head: None });
+        } else if is_h3_image(|k| st.has(k)) || int8_video {
             dense_refiner = true;
             let n = n_blocks(st);
             block_ids = (0..n).collect();
-            gl = image_globals_layout(st, n)?;
+            if is_h3_image(|k| st.has(k)) {
+                let grid = image_sigmas(st)?;
+                let steps = grid.len() - 1;
+                let (w, b) = (st.f32_vec("final_layer.video_out.weight", false)?, st.f32_vec("final_layer.video_out.bias", false)?);
+                if w.len() != steps * PATCH * F || b.len() != steps * PATCH {
+                    bail!("MiniMax-H3-Image: {steps} PDD heads don't fit the head's {} values", w.len());
+                }
+                pdd = Some(Pdd { grid, w, b, head: None });
+                gl = image_globals_layout(st, n)?;
+            } else {
+                gl = globals_layout(st, n, None, true)?.0;
+            }
             layouts = (0..n).map(|i| int8_block_layout(st, i)).collect::<Result<Vec<_>>>()?;
             units = vec![Unit { lins: [Lin::Int8; 4], ranks: [0; 6] }; n];
             ref_layouts = (0..REFINER).map(|i| bf16_refiner_layout(st, i)).collect::<Result<Vec<_>>>()?;
@@ -1432,8 +1441,7 @@ impl Dit {
         s0.sync()?;
         let mid_width = units.iter().map(Unit::mid_width).max().unwrap_or(0);
         let nvfp4 = units.iter().any(|u| u.lins.contains(&Lin::Nvfp4));
-        // HyperFlow's head and tela's NVFP4 file's are float32
-        let float_video_head = hyper.is_some() || nvfp4;
+        let float_video_head = hyper.is_some() || nvfp4 || int8_video;
         let blocks = WeightSet::lazy("h3 blocks", st.clone(), layouts, Plan { resident: 0, slots: 0 }, threads)?;
         let refiner = WeightSet::lazy("h3 refiner", st.clone(), ref_layouts, Plan { resident: 0, slots: 0 }, threads)?;
         refiner.once_per_prompt();
@@ -1452,7 +1460,7 @@ impl Dit {
         if let Some(a) = ad {
             check_adapter(a, n)?;
         }
-        let (gl, float) = globals_layout(st, n, ad, self.nvfp4)?;
+        let (gl, float) = globals_layout(st, n, ad, self.dense_refiner)?;
         let mut host = vec![0u8; gl.size];
         gl.pack(st, &mut host)?;
         let globals = DevBuf::alloc(gl.size)?;
@@ -2469,6 +2477,26 @@ impl Dit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires H3_INT8_DIT pointing to a ComfyUI int8 ConvRot video checkpoint"]
+    fn int8_video_layouts() -> Result<()> {
+        let mut st = SafeTensors::open(std::path::Path::new(&std::env::var("H3_INT8_DIT")?))?;
+        prepare(&mut st)?;
+        assert!(is_h3(|k| st.has(k)));
+        let n = n_blocks(&st);
+        assert!(n > 0);
+        let (gl, float) = globals_layout(&st, n, None, true)?;
+        assert!(float);
+        gl.pack(&st, &mut vec![0; gl.size])?;
+        for i in 0..n {
+            int8_block_layout(&st, i)?;
+        }
+        for i in 0..REFINER {
+            bf16_refiner_layout(&st, i)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn replacement_copies_follow_the_linears_and_reuse_both_slots() -> Result<()> {

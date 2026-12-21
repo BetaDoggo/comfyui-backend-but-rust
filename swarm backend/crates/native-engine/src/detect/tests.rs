@@ -178,6 +178,22 @@ fn refusal(file: &ModelFile) -> String {
 }
 
 #[test]
+fn h3_int8_video_with_and_without_checkpoint_prefix() {
+    let files = Files::new("h3_int8");
+    let mut tensors: Tensors = vec![
+        ("video_patch_proj.weight", "BF16", &[5376, 96]),
+        ("audio_patch_proj.weight", "BF16", &[5376, 32]),
+        ("blocks.0.attn.qkv_proj.weight", "I8", &[21504, 5376]),
+        ("blocks.0.attn.qkv_proj.weight_scale", "F32", &[21504, 1]),
+        ("blocks.0.attn.qkv_proj.comfy_quant", "U8", &[72]),
+    ];
+    assert_eq!(check_dit(&prefixed(&files, "checkpoint", &tensors)).unwrap(), Family::H3);
+    assert_eq!(check_dit(&files.file("bare", &tensors)).unwrap(), Family::H3);
+    tensors.pop();
+    assert!(refusal(&prefixed(&files, "missing_quant", &tensors)).contains("int8 ConvRot"));
+}
+
+#[test]
 fn every_family_is_told_by_its_keys() {
     let files = Files::new("families");
     for (family, name, tensors) in families() {

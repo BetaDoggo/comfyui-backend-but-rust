@@ -90,7 +90,7 @@ about 3 s to MOSS Image with the files cached.
 
 | | Krea 2 | Anima | MOSS Image | MiniMax H3 |
 |---|---|---|---|---|
-| Select | The W8A8 checkpoint | An int8 ConvRot checkpoint | A fused int8 ConvRot checkpoint | The `w6a8` checkpoint and the `_comfyui` turbo LoRA |
+| Select | The W8A8 checkpoint | An int8 ConvRot checkpoint | A fused int8 ConvRot checkpoint | The `w6a8` checkpoint and the `_comfyui` turbo LoRA. The loader also accepts int8 ConvRot video checkpoints such as Singularity ref2va v3 (confirmed in SwarmUI). |
 | Turbo settings | CFG 1, Steps 8 | CFG 1, Steps 8 | Steps 8, CFG 1 with a DMD LoRA; otherwise Steps 20, CFG 4 | CFG 1, Steps 4 with the LoRA |
 | Seed, Sigma Shift, cancelling, Free VRAM | Yes | Yes | Yes | Yes |
 | Batch Size | Yes | Yes | Yes | Not tested |

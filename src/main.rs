@@ -390,6 +390,15 @@ struct Args {
     /// "remove" (the same, but refused when no mask can be made) or "keep" (the whole picture)
     #[arg(long, default_value = "auto")]
     snapref_background: String,
+    /// MOSS Image: read artist engrams from this standalone MOSS-TARD safetensors file
+    #[arg(long, requires = "moss")]
+    moss_tard_table: Option<PathBuf>,
+    /// MOSS-TARD: strength of artist engrams, from 0 (off) to 2.5
+    #[arg(long, requires = "moss")]
+    moss_tard_strength: Option<f32>,
+    /// MOSS-TARD: blend multiple artists into four tokens
+    #[arg(long, requires = "moss")]
+    moss_tard_blend: bool,
     /// MOSS Image: skip-layer guidance, ComfyUI's SkipLayerGuidanceDiTSimple: blocks the negative prompt's evaluations
     /// leave out, such as "22", the setting SnapRef Moss was evaluated with
     #[arg(long)]
@@ -973,6 +982,15 @@ fn run_moss(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     let ms = args.model_sampling(fam)?;
     let mut gen = pipeline::Generator::new(&load)?;
     gen.ensure_moss(&dit)?;
+    let tard = diffusion::moss_tard::Options {
+        table: args.moss_tard_table.clone(),
+        strength: args.moss_tard_strength.unwrap_or(1.0),
+        blend: args.moss_tard_blend,
+        ..Default::default()
+    };
+    if (args.moss_tard_blend || args.moss_tard_strength.is_some()) && tard.table.is_none() && !gen.moss_has_engrams() {
+        bail!("MOSS-TARD settings need a checkpoint with embedded engrams or --moss-tard-table");
+    }
     gen.ensure_qwen35(&te)?;
     gen.ensure_flux2_vae(&vae)?;
     apply_loras(&mut gen, args)?;
@@ -1006,6 +1024,7 @@ fn run_moss(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
                 noise: args.noise(group, n)?,
                 snapref: snapref.clone(),
                 skip_layers: skip_layers.clone(),
+                tard: tard.clone(),
             };
             let mut dump = pipeline::Dump::new();
             let t0 = Instant::now();

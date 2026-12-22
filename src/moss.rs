@@ -98,6 +98,19 @@ pub struct Context {
     /// bf16 [len, 3072]
     pub ctx: DevBuf,
     pub len: usize,
+    pub key_bias: Vec<f32>,
+}
+
+/// The joint sequence puts image keys first, with zero bias.
+pub(crate) fn upload_key_bias(image_rows: usize, text_bias: &[f32], st: &Stream) -> Result<Option<DevBuf>> {
+    if text_bias.iter().all(|b| b.abs() <= 1e-6) {
+        return Ok(None);
+    }
+    let mut padded = vec![0.0; image_rows];
+    padded.extend_from_slice(text_bias);
+    let bias = DevBuf::alloc_async(padded.len() * 4, st)?;
+    bias.upload(0, &crate::st::f32_bytes(&padded), st)?;
+    Ok(Some(bias))
 }
 
 pub fn block_layout(st: &SafeTensors, i: usize) -> Result<Layout> {
@@ -303,7 +316,7 @@ impl Dit {
     }
 
     /// The text embedder depends on the prompt alone, so it runs once per prompt.
-    pub fn encode_context(&self, cond: &DevBuf, len: usize, st: &Stream) -> Result<Context> {
+    pub fn encode_context(&self, cond: &DevBuf, len: usize, key_bias: Vec<f32>, st: &Stream) -> Result<Context> {
         let (l, m, fi) = (len, len as i32, F as i64);
         let c16 = DevBuf::alloc_async(l * TXT * 2, st)?;
         k!(gpu_f32_to_bf16(cond.ptr(), c16.ptr(), (l * TXT) as i64, s(st)))?;
@@ -318,14 +331,15 @@ impl Dit {
         let y = DevBuf::alloc_async(l * F * 2, st)?;
         let ug = DevBuf::alloc_async(l * 2 * MLP * 2, st)?;
         let a = DevBuf::alloc_async(l * MLP * 2, st)?;
-        let ws = DevBuf::alloc_async(self.attn_workspace(1, l), st)?;
+        let bias = upload_key_bias(0, &key_bias, st)?;
+        let ws = DevBuf::alloc_async(self.attn_workspace(1, l, bias.is_some()), st)?;
         let xp = x.ptr();
         for i in 0..TXT_BLOCKS {
             let g = |x: &str| self.g(&format!("t{i}_{x}"));
             k!(gpu_prologue_rows(DT_BF16, PRO_RMS, xp, fi, null(), 0, 0, g("norm1"), EPS, null(), null(), h.ptr(), fi, m, F as i32, s(st)))?;
             self.gemm(h.ptr(), g("qkv_w"), g("qkv_b"), qkv.ptr(), l, QKV, F, QKV, st)?;
             let q = qkv.ptr();
-            self.attention(q, attn.ptr(), ws.ptr(), 1, l, (g("q_norm"), g("k_norm"), rope_d.ptr()), st)?;
+            self.attention(q, attn.ptr(), ws.ptr(), 1, l, (g("q_norm"), g("k_norm"), rope_d.ptr()), bias.as_ref(), st)?;
             self.gemm(attn.ptr(), g("proj_w"), g("proj_b"), y.ptr(), l, F, F, F, st)?;
             k!(gpu_add_gated_bf16(xp, fi, y.ptr(), fi, null(), m, F as i32, s(st)))?;
             k!(gpu_prologue_rows(DT_BF16, PRO_RMS, xp, fi, null(), 0, 0, g("norm2"), EPS, null(), null(), h.ptr(), fi, m, F as i32, s(st)))?;
@@ -336,7 +350,7 @@ impl Dit {
             self.gemm(a.ptr(), g("ffn_down_w"), g("ffn_down_b"), y.ptr(), l, F, MLP, F, st)?;
             k!(gpu_add_gated_bf16(xp, fi, y.ptr(), fi, null(), m, F as i32, s(st)))?;
         }
-        Ok(Context { ctx: x, len })
+        Ok(Context { ctx: x, len, key_bias })
     }
 
     pub fn rope(&self, h: usize, w: usize, len: usize, st: &Stream) -> Result<DevBuf> {
@@ -373,8 +387,10 @@ impl Dit {
     }
 
     /// flash attention only needs a softmax scratch; int8 attention quantizes q, k and v into it
-    fn attn_workspace(&self, batch: usize, l: usize) -> usize {
-        if self.int8_attn {
+    fn attn_workspace(&self, batch: usize, l: usize, biased: bool) -> usize {
+        if biased {
+            unsafe { crate::ffi::gpu_int8_attn_key_bias_workspace(batch as i32, H as i32, H as i32, l as i32, l as i32) as usize }
+        } else if self.int8_attn {
             unsafe { crate::ffi::gpu_int8_attn_workspace(batch as i32, H as i32, H as i32, l as i32, l as i32) as usize }
         } else {
             H * batch * l * 4
@@ -385,11 +401,11 @@ impl Dit {
     /// weights) and RoPE (one image's table) of q and k. Plain int8 attention does those in its quantizer; otherwise
     /// they're applied in place first.
     #[allow(clippy::too_many_arguments)]
-    fn attention(&self, q: PM, out: PM, ws: PM, batch: usize, l: usize, (qn, kn, rope): (P, P, P), st: &Stream) -> Result<()> {
+    fn attention(&self, q: PM, out: PM, ws: PM, batch: usize, l: usize, (qn, kn, rope): (P, P, P), bias: Option<&DevBuf>, st: &Stream) -> Result<()> {
         let (kp, vp) = (off(q, F * 2), off(q, 2 * F * 2));
         let (hi, hs, sc, b) = (H as i32, HD as i64, 1.0 / (HD as f32).sqrt(), batch as i32);
         let (bs, rs, ob, or) = ((l * QKV) as i64, QKV as i64, (l * F) as i64, F as i64);
-        if self.int8_attn {
+        if self.int8_attn && bias.is_none() {
             return k!(gpu_int8_attn_norm_rope(q, kp, vp, out, ws, b, l as i32, l as i32, hi, hi, bs, rs, hs, bs, rs, hs, bs, rs, hs, ob, or,
                 hs, sc, qn, kn, EPS, rope, 2, s(st)));
         }
@@ -397,8 +413,9 @@ impl Dit {
             k!(gpu_qk_norm_rope(DT_BF16, HD as i32, off(q, i * l * QKV * 2), QKV as i64, 0, F as i32, hi, hi, qn, kn, EPS, rope, 2, l as i32,
                 s(st)))?;
         }
-        if self.int8_attn {
-            k!(gpu_int8_attn(q, kp, vp, out, ws, b, l as i32, l as i32, hi, hi, bs, rs, hs, bs, rs, hs, bs, rs, hs, ob, or, hs, sc, s(st)))
+        if let Some(bias) = bias {
+            k!(gpu_int8_attn_key_bias(q, kp, vp, out, ws, b, l as i32, l as i32, hi, hi, bs, rs, hs, bs, rs, hs, bs, rs, hs, ob, or,
+                hs, sc, bias.ptr(), s(st)))
         } else {
             k!(gpu_flash_attn(q, kp, vp, out, ws, b, l as i32, l as i32, hi, hi, bs, rs, hs, bs, rs, hs, bs, rs, hs, ob, or, hs, sc,
                 self.attn_variant, s(st)))
@@ -460,7 +477,7 @@ impl Dit {
     /// `read`: SnapRef Moss's references, read by the image tokens ([`Read`]).
     /// `skip`: blocks left out of this evaluation, each passing its input on unchanged (skip-layer guidance's negative).
     pub fn predict(&mut self, latent: &DevBuf, batch: usize, h: usize, w: usize, c: &Context, rope: &DevBuf, sigma: f32, den: &DevBuf,
-        read: Option<&Read>, skip: &[usize], st: &Stream, mut probe: Option<&mut dyn FnMut(&str, &DevBuf, usize)>) -> Result<()> {
+        read: Option<&Read>, skip: &[usize], bias: Option<&DevBuf>, st: &Stream, mut probe: Option<&mut dyn FnMut(&str, &DevBuf, usize)>) -> Result<()> {
         let li = h * w;
         let l = li + c.len;
         let rows = batch * l;
@@ -497,7 +514,7 @@ impl Dit {
         let qkv = DevBuf::alloc_async(rows * QKV * 2, st)?;
         let attn = DevBuf::alloc_async(rows * F * 2, st)?;
         let hid = DevBuf::alloc_async(rows * 2 * MLP * 2, st)?;
-        let ws = DevBuf::alloc_async(self.attn_workspace(batch, l), st)?;
+        let ws = DevBuf::alloc_async(self.attn_workspace(batch, l, bias.is_some()), st)?;
         let (xp, q) = (x.ptr(), qkv.ptr());
         let shared = |j: usize| off(mods.shared.ptr(), j * F * 2);
 
@@ -565,7 +582,7 @@ impl Dit {
                     k!(gpu_add_gated_bf16(qt.ptr(), fi, dl.ptr(), fi, null(), ir as i32, F as i32, s(st)))?;
                 }
             }
-            self.attention(q, attn.ptr(), ws.ptr(), batch, l, (wp("qn"), wp("kn"), rope.ptr()), st)?;
+            self.attention(q, attn.ptr(), ws.ptr(), batch, l, (wp("qn"), wp("kn"), rope.ptr()), bias, st)?;
             // the read: one softmax over the reference keys alone, times the gain, added to the image's attention
             if let (Some(r), Some((_, qt, rr, _, _, kr, _, outs, lses, rws, turn))) = (read, &rd) {
                 let kv = r.kv.block(b);

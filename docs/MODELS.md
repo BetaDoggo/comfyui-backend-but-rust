@@ -546,6 +546,24 @@ layers run as the plain delta-rule recursion on the GPU), and the image embedder
 differs by 0.5%, because torch's bf16 GEMM isn't exact at those sizes. The same seed gives the same picture at about
 34 dB PSNR with int8 attention and 33 dB with flash.
 
+### MOSS-TARD
+
+[LyloGummy's MOSS-TARD v1](https://huggingface.co/lylogummy/MOSS-TARD-v1) uses the MOSS Image Qwen3.5-9B
+text encoder and Flux 2 VAE. The model's embedded artist vectors are read on demand from the checkpoint and prepended
+to the Qwen conditioning. Artist weights become key biases in the text embedder and in the DiT's attention. With no
+artist bias, the selected attention backend applies as usual. The native matcher uses exact bare names and a separate
+typo match for explicit triggers such as `by artist` or `@artist`. Python ComfyUI uses the upstream matcher.
+
+```powershell
+target/release/diffusion.exe --moss --dit MossTard_v1_int8_convrot.safetensors -p "no humans, scenery, a stone lighthouse on a cliff, (@wlop:0.8), by mika pikazo" --moss-tard-blend --steps 20 --cfg 3.2 -o lighthouse.png
+```
+
+The [MOSS-TARD SwarmUI extension](../swarm%20backend/moss-tard-extension/README.md) supports Python ComfyUI
+with the upstream custom node and the native backend. A 384x384 weighted mix from the INT8 checkpoint was 23.25 dB
+from headless ComfyUI's output. Both showed color artifacts on that prompt. The artist vectors matched exactly, and
+the Qwen rows differed by 6.3e-6 in relative norm. A separate 768x768 run exercised the native blend mode.
+The maintainer confirmed MOSS-TARD works in SwarmUI.
+
 ### SnapRef Moss
 
 [SnapRef Moss](https://huggingface.co/0ppxnhximxr/SnapRef-Moss-PRE1) is a reference adapter for MOSS Image: one to four

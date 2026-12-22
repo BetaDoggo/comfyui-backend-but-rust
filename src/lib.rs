@@ -24,6 +24,7 @@ pub mod ming;
 pub mod mingte;
 pub mod ideogram;
 pub mod moss;
+pub mod moss_tard;
 pub mod nemotron;
 pub mod beers;
 pub mod wegen2;

@@ -45,6 +45,7 @@ pub(crate) struct ModelSettings {
     pub(crate) snapref: Option<Box<SnapRefPatch>>,
     /// `SnapRefMossAdvanced`, on MOSS Image.
     pub(crate) snapref_moss: Option<Box<SnapRefMossPatch>>,
+    pub(crate) moss_tard: Option<MossTardPatch>,
     /// `SkipLayerGuidanceDiTSimple`'s blocks, start and end percent, on MOSS Image.
     pub(crate) skip_layers: Option<(Vec<usize>, f64, f64)>,
     /// `BrokeAnimaStyleReference`, on Anima and Krea 2.
@@ -73,7 +74,7 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
         Family::Sd => default_sampling(&diffusion::families::SD1),
         Family::SenseNova => ModelSampling::SenseNova { shift: diffusion::sensenova::SHIFT as f64 },
     };
-    let mut s = ModelSettings { model_sampling, int8_attention: true, fp4_attention: false, attention_chosen: false, loras: Vec::new(), audio_shift: h3::SHIFT_AUDIO, tweaks: CfgTweaks::default(), differential: None, sparse: None, windows: None, riflex: None, snapref: None, snapref_moss: None, skip_layers: None, style: None, v_pred: None, attn_token_weights: None };
+    let mut s = ModelSettings { model_sampling, int8_attention: true, fp4_attention: false, attention_chosen: false, loras: Vec::new(), audio_shift: h3::SHIFT_AUDIO, tweaks: CfgTweaks::default(), differential: None, sparse: None, windows: None, riflex: None, snapref: None, snapref_moss: None, moss_tard: None, skip_layers: None, style: None, v_pred: None, attn_token_weights: None };
     let mut sparse = None;
     for p in &model.patches {
         match p {
@@ -185,6 +186,12 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
                     return Err(unsupported("more than one SnapRef Moss node on a model"));
                 }
                 s.snapref_moss = Some(p.clone());
+            }
+            ModelPatch::MossTard(p) => {
+                if family != Family::Moss {
+                    return Err(unsupported("MOSS-TARD engrams on a model other than MOSS Image"));
+                }
+                s.moss_tard = Some(p.clone());
             }
             ModelPatch::StyleReference(p) => {
                 if !matches!(family, Family::Anima | Family::Krea2) {

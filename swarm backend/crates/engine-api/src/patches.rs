@@ -81,6 +81,8 @@ pub enum ModelPatch {
     /// extension emits): a reference adapter for MOSS Image that takes one to four pictures of a character. See
     /// [`SnapRefMossPatch`].
     SnapRefMoss(Box<SnapRefMossPatch>),
+    /// Artist retrieval settings from the MOSS-TARD loader.
+    MossTard(MossTardPatch),
     /// `BrokeAnimaStyleReference` (Broke Anima Style Reference, the SwarmUI-BrokeAnimaStyleReference extension's node): a training-free art style from a picture,
     /// for Anima. See [`StyleRefPatch`].
     StyleReference(Box<StyleRefPatch>),
@@ -114,6 +116,18 @@ pub enum ModelPatch {
     /// `SwarmModelTiling` (Seamless Tileable): circular padding in the diffusion model so the
     /// output tiles. Pairs with [`VaePatch::Tiling`].
     Tiling { axis: TileAxis },
+}
+
+#[derive(Clone, Debug)]
+pub struct MossTardPatch {
+    pub table: Option<ModelFile>,
+    pub strength: f32,
+    pub blend: bool,
+    pub match_by: bool,
+    pub match_at: bool,
+    pub match_bare: bool,
+    pub strip: bool,
+    pub threshold: f32,
 }
 
 /// The `SnapRef` node's inputs, resolved. The pictures are as the node takes them: one frame per input (every frame

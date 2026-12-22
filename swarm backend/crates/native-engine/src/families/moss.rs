@@ -40,6 +40,19 @@ impl NativeEngine {
         gen.set_loras(&settings.loras).map_err(internal)?;
         gen.set_text_encoder_loras(&cond.loras).map_err(internal)?;
         let snapref = settings.snapref_moss.as_deref().map(|p| snapref_moss(&mut gen, p)).transpose()?;
+        let tard = settings.moss_tard.as_ref().map_or_else(Default::default, |p| diffusion::moss_tard::Options {
+            table: p.table.as_ref().map(|file| file.path.clone()),
+            strength: p.strength,
+            blend: p.blend,
+            match_by: p.match_by,
+            match_at: p.match_at,
+            match_bare: p.match_bare,
+            strip: p.strip,
+            threshold: p.threshold,
+        });
+        if settings.moss_tard.is_some() && tard.table.is_none() && !gen.moss_has_engrams() {
+            return Err(unsupported("MOSS-TARD loader needs a checkpoint with embedded engrams or an engrams_override file"));
+        }
         let r = MossRequest {
             positive,
             negative,
@@ -48,6 +61,7 @@ impl NativeEngine {
             sampling,
             noise: plan.noise(req, batch, (diffusion::moss::CH, lh, lw)),
             snapref,
+            tard,
             skip_layers: settings.skip_layers.as_ref().map(|(blocks, start, end)| diffusion::pipeline::SkipLayers {
                 blocks: blocks.clone(),
                 sigma_start: settings.model_sampling.percent_to_sigma(*start),

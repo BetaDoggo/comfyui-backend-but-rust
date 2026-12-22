@@ -1,7 +1,7 @@
 //! Model loaders and LoRA / hook nodes.
 
 use swarm_engine_api::{
-    AddonKind, LoadAddon, Opaque, VaeHandle, LoadCheckpoint, LoadDiffusionModel, LoadTextEncoder, LoadVae, LoraHook, ModelFile, ModelFolder, ModelPatch,
+    AddonKind, LoadAddon, Opaque, VaeHandle, LoadCheckpoint, LoadDiffusionModel, LoadTextEncoder, LoadVae, LoraHook, ModelFile, ModelFolder, ModelPatch, MossTardPatch,
     TextEncoderPatch, WeightDtype,
 };
 
@@ -76,6 +76,59 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
             Ok(NodeOutput::one(Value::Model(m)))
         },
     );
+
+    const EMBEDDED: &str = "(embedded from loader)";
+    for (class, file_key, folder) in [
+        ("MossTardLoader", "unet_name", ModelFolder::DiffusionModels),
+        ("SwarmMossTardCheckpointLoader", "ckpt_name", ModelFolder::Checkpoints),
+    ] {
+        r.add_cacheable(
+            env,
+            move |env| {
+                let mut tables = vec![EMBEDDED.to_string()];
+                tables.extend(env.models.list(ModelFolder::Embeddings));
+                NodeSchema::new(class, "MOSS-TARD Checkpoint Loader", "MOSS-TARD")
+                    .input(combo(file_key, &env.models.list(folder)))
+                    .input(combo("weight_dtype", &WeightDtype::OPTIONS))
+                    .input(float("engram_strength", 1.0, 0.0, 2.5, 0.05))
+                    .input(combo("mix_mode", &["concat", "blend"]))
+                    .input(boolean("match_by_prefix", true))
+                    .input(boolean("match_at_prefix", true))
+                    .input(boolean("match_normal_bare", true))
+                    .input(boolean("strip_triggers", true))
+                    .input(float("fuzzy_threshold", 0.74, 0.5, 1.0, 0.02))
+                    .input(link("clip", "CLIP"))
+                    .input(combo("engrams_override", &tables).optional())
+                    .output("MODEL", "model")
+                    .output("CLIP", "clip")
+            },
+            move |i, ctx| {
+                let file = resolve(ctx.env, &[folder], i.string(file_key)?)?;
+                let weight_dtype = WeightDtype::parse(i.string("weight_dtype")?).ok_or_else(|| input_err("unsupported MOSS-TARD weight dtype"))?;
+                let table = match i.opt_string("engrams_override")?.unwrap_or(EMBEDDED) {
+                    EMBEDDED => None,
+                    name => Some(resolve(ctx.env, &[ModelFolder::Embeddings], name.trim_start_matches("embeddings/"))?),
+                };
+                let blend = match i.string("mix_mode")? {
+                    "concat" => false,
+                    "blend" => true,
+                    _ => return Err(input_err("MOSS-TARD mix_mode must be concat or blend")),
+                };
+                let patch = MossTardPatch {
+                    table, blend,
+                    strength: i.float("engram_strength")? as f32,
+                    match_by: i.boolean("match_by_prefix")?,
+                    match_at: i.boolean("match_at_prefix")?,
+                    match_bare: i.boolean("match_normal_bare")?,
+                    strip: i.boolean("strip_triggers")?,
+                    threshold: i.float("fuzzy_threshold")? as f32,
+                };
+                let model = ctx.engine.load_diffusion_model(&LoadDiffusionModel { file, weight_dtype })?.with_patch(ModelPatch::MossTard(patch));
+                Ok(NodeOutput::values(vec![Value::Model(model), Value::Clip(i.clip("clip")?.clone())]))
+            },
+        );
+
+    }
 
     r.add_cacheable(
         env,

@@ -298,6 +298,11 @@ extension sends `SkipLayerGuidanceDiTSimple` with SnapRef Moss, which the server
 
 ---
 
+The [MOSS-TARD extension](../moss-tard-extension/README.md) selects `MossTardLoader` for a diffusion model or
+`SwarmMossTardCheckpointLoader` for a checkpoint. The native loader applies `ModelPatch::MossTard` with the strength,
+mix mode, trigger settings, and optional file in `embeddings`. Native sampling resolves artists for each conditioning
+entry. Python ComfyUI uses the upstream CLIP wrapper with stock `CLIPTextEncode` so artist triggers reach it.
+
 ## 6. Qwen Image 2.1 (with alpha)
 
 **Detected as:** compat class `qwen-image-2.1` (VAE family `qwenimage21`), standard res 1024², `ResolutionPrecision = 32`,

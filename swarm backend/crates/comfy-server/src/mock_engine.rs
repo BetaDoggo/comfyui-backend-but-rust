@@ -360,6 +360,7 @@ impl Engine for MockEngine {
                     p.stitch,
                     p.ref_guidance,
                 ),
+                ModelPatch::MossTard(p) => format!("MossTard(strength={}, blend={}, external={})", p.strength, p.blend, p.table.is_some()),
                 ModelPatch::SnapRefMoss(p) => format!(
                     "SnapRefMoss({} references={:?} strength={} fidelity={} background={} matte={})",
                     p.adapter.name,

@@ -3,7 +3,7 @@
 use super::{regions, Side, crop, distinct, nothing_for, remember, run_batches, scale_rows, touch, upload, PLAIN};
 use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, SkipLayers, Stats, Step, TokenKey, CONTEXTS};
 use crate::cuda::{self, DevBuf, Stream};
-use crate::{ffi, flux2vae, lora, moss, offload, qwen35, snapref_moss, st, tokenizer};
+use crate::{ffi, flux2vae, lora, moss, moss_tard, offload, qwen35, snapref_moss, st, tokenizer};
 use anyhow::{bail, Context, Result};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -27,6 +27,7 @@ pub struct MossRequest {
     pub snapref: Option<SnapRefMossRequest>,
     /// `SkipLayerGuidanceDiTSimple`: blocks the negative's evaluations leave out.
     pub skip_layers: Option<SkipLayers>,
+    pub tard: moss_tard::Options,
 }
 
 /// The SnapRef Moss nodes' settings (see [`crate::snapref_moss`]).
@@ -64,6 +65,20 @@ struct Model {
     dit: moss::Dit,
     st: st::SafeTensors,
     lora: lora::State,
+    engrams: Option<moss_tard::Table>,
+}
+
+struct EngramFile {
+    path: PathBuf,
+    file: st::SafeTensors,
+    table: moss_tard::Table,
+}
+
+#[derive(Clone, PartialEq)]
+struct MossKey {
+    tokens: TokenKey,
+    artists: Vec<Option<moss_tard::Prefix>>,
+    prefix_scale: f32,
 }
 
 /// The text encoder, with its file and tokenizer.
@@ -78,7 +93,8 @@ pub(super) struct Moss {
     model: Option<Model>,
     pub(super) te: Option<Te>,
     /// Latest encoded tokens, most recent last.
-    contexts: Vec<(TokenKey, moss::Context)>,
+    contexts: Vec<(MossKey, moss::Context)>,
+    external_engrams: Option<EngramFile>,
     /// SnapRef Moss's weights, loaded by the first request that uses them.
     snapref: Option<snapref_moss::Adapter>,
     /// The references' keys and values, by [`ref_key`]: made with the model's weights as they are, LoRAs included.
@@ -109,9 +125,12 @@ impl FamilyState for Moss {
     }
 
     fn set_int8_attention(&mut self, on: bool) {
-        self.ref_kv = None;
         if let Some(m) = &mut self.model {
-            m.dit.int8_attn = on;
+            if m.dit.int8_attn != on {
+                m.dit.int8_attn = on;
+                self.ref_kv = None;
+                self.clear_prompts();
+            }
         }
     }
 
@@ -153,29 +172,65 @@ pub fn moss_tokens(t: &tokenizer::Tokenizer, segments: &[(String, f32)]) -> Resu
 }
 
 impl Moss {
-    /// The tokens of a prompt, one pair per chunk.
-    fn key(&self, prompt: &Prompt) -> Result<TokenKey> {
+    fn set_engram_file(&mut self, path: Option<&Path>) -> Result<()> {
+        if self.external_engrams.as_ref().map(|e| e.path.as_path()) != path {
+            self.external_engrams = path.map(|p| -> Result<_> {
+                let file = st::SafeTensors::open(p)?;
+                let table = moss_tard::Table::load(&file, true)?.context("MOSS-TARD engram table")?;
+                Ok(EngramFile { path: p.to_owned(), file, table })
+            }).transpose()?;
+            self.clear_prompts();
+        }
+        Ok(())
+    }
+
+    /// The cleaned text tokens and resolved artist rows together identify the cached context.
+    fn key(&self, prompt: &Prompt, options: &moss_tard::Options) -> Result<MossKey> {
         let t = &self.te.as_ref().context("no text encoder loaded")?.tok;
-        prompt.chunks.iter().map(|segments| {
-            let (ids, mut factors) = moss_tokens(t, segments)?;
+        let table = self.external_engrams.as_ref().map(|e| &e.table)
+            .or_else(|| self.model.as_ref().and_then(|m| m.engrams.as_ref()));
+        let mut tokens = Vec::new();
+        let mut artists = Vec::new();
+        for segments in &prompt.chunks {
+            let resolved = table.filter(|_| options.strength != 0.0).map(|table| table.resolve(segments, options));
+            let (text, prefix) = resolved.as_ref().map_or((segments.as_slice(), None), |(text, prefix)| {
+                (text.as_slice(), (!prefix.artists.is_empty()).then(|| prefix.clone()))
+            });
+            let (ids, mut factors) = moss_tokens(t, text)?;
             factors.iter_mut().for_each(|f| *f *= prompt.scale);
-            Ok((ids, factors))
-        }).collect()
+            tokens.push((ids, factors));
+            artists.push(prefix);
+        }
+        Ok(MossKey { tokens, artists, prefix_scale: prompt.scale })
     }
 
     /// Move the context of `key` to the end of the cache, encoding it if needed, and keep at most `keep` contexts.
     /// `dump` sees the first chunk.
-    fn context(&mut self, key: &TokenKey, keep: usize, st: &Stream, mut dump: Option<&mut Dump>) -> Result<()> {
+    fn context(&mut self, key: &MossKey, keep: usize, st: &Stream, mut dump: Option<&mut Dump>) -> Result<()> {
         if touch(&mut self.contexts, |(p, _)| p == key) {
             return Ok(());
         }
         let m = self.model.as_mut().context("no diffusion model loaded")?;
         let te = &mut self.te.as_mut().context("no text encoder loaded")?.enc;
         let t0 = Instant::now();
-        let total: usize = key.iter().map(|(ids, _)| ids.len()).sum();
+        let table = self.external_engrams.as_ref().map(|e| (&e.table, &e.file))
+            .or_else(|| m.engrams.as_ref().map(|t| (t, &m.st)));
+        let prefixes = key.tokens.iter().zip(&key.artists).map(|((ids, _), artists)| {
+            match (table, artists) {
+                (Some((table, file)), Some(artists)) => table.vectors(file, artists, ids.len(), key.prefix_scale),
+                _ => Ok((Vec::new(), Vec::new())),
+            }
+        }).collect::<Result<Vec<_>>>()?;
+        let total = key.tokens.iter().zip(&prefixes).map(|((ids, _), (_, bias))| ids.len() + bias.len()).sum::<usize>();
+        let mut key_bias = Vec::with_capacity(total);
         let hidden = DevBuf::alloc_async(total * qwen35::D * 4, st)?;
         let mut at = 0;
-        for (chunk, (ids, factors)) in key.iter().enumerate() {
+        for (chunk, ((ids, factors), (prefix, bias))) in key.tokens.iter().zip(&prefixes).enumerate() {
+            if !prefix.is_empty() {
+                hidden.upload(at * qwen35::D * 4, &st::f32_bytes(prefix), st)?;
+                at += bias.len();
+                key_bias.extend_from_slice(bias);
+            }
             let mut probes: Vec<(String, Vec<u8>)> = Vec::new();
             let mut probe = |name: &str, b: &DevBuf, bytes: usize| {
                 let mut v = vec![0u8; bytes];
@@ -187,6 +242,7 @@ impl Moss {
             scale_rows(&h, qwen35::D, factors, st)?;
             cuda::memcpy_d2d(ffi::off(hidden.ptr(), at * qwen35::D * 4), h.ptr(), ids.len() * qwen35::D * 4, st)?;
             at += ids.len();
+            key_bias.resize(at, 0.0);
             st.sync()?;
             if let (0, Some(d)) = (chunk, dump.as_deref_mut()) {
                 d.insert("ids".into(), ("I64".into(), vec![ids.len()], ids.iter().flat_map(|&t| (t as i64).to_le_bytes()).collect()));
@@ -195,12 +251,18 @@ impl Moss {
                 }
             }
         }
-        let ctx = m.dit.encode_context(&hidden, total, st)?;
+        if !m.dit.int8_attn && key_bias.iter().any(|b| b.abs() > 1e-6) {
+            return Err(lora::Unsupported("MOSS-TARD artist attention bias requires int8 attention".into()).into());
+        }
+        let ctx = m.dit.encode_context(&hidden, total, key_bias, st)?;
         st.sync()?;
         eprintln!("text: {total} tokens in {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         if let Some(d) = dump {
             let mut b = vec![0u8; hidden.size()];
             hidden.download(0, &mut b, st)?;
+            if ctx.key_bias.iter().any(|b| b.abs() > 1e-6) {
+                d.insert("context_attention_bias".into(), ("F32".into(), vec![total], st::f32_bytes(&ctx.key_bias)));
+            }
             d.insert("cond".into(), ("F32".into(), vec![total, qwen35::D], b));
             let mut b = vec![0u8; ctx.ctx.size()];
             ctx.ctx.download(0, &mut b, st)?;
@@ -212,7 +274,7 @@ impl Moss {
 
     /// Encode every key a run needs. They all stay cached for the run: the cache keeps at least as many as there are,
     /// and drops back to [`CONTEXTS`] on the next run that needs fewer.
-    fn contexts_for(&mut self, keys: &[&TokenKey], st: &Stream, mut dump: Option<&mut Dump>) -> Result<()> {
+    fn contexts_for(&mut self, keys: &[&MossKey], st: &Stream, mut dump: Option<&mut Dump>) -> Result<()> {
         let keep = CONTEXTS.max(distinct(keys));
         while self.contexts.len() > keep {
             self.contexts.remove(0);
@@ -272,6 +334,11 @@ impl super::Family {
 }
 
 impl Generator {
+    /// Whether the loaded MOSS checkpoint has its own artist engrams.
+    pub fn moss_has_engrams(&mut self) -> bool {
+        self.family.moss().and_then(|f| f.model.as_ref()).is_some_and(|m| m.engrams.is_some())
+    }
+
     /// Load a MOSS Image diffusion model unless `path` is loaded.
     pub fn ensure_moss(&mut self, path: &Path) -> Result<()> {
         self.enter(Kind::Moss)?;
@@ -283,8 +350,10 @@ impl Generator {
         env.st.sync()?;
         f.clear_prompts();
         f.model = None;
+        f.ref_kv = None;
         let t0 = Instant::now();
         let mut dst = st::SafeTensors::open(path)?;
+        let engrams = moss_tard::Table::load(&dst, false)?;
         if !moss::is_int8(&dst) {
             if !moss::is_bf16(&dst) {
                 return Err(lora::Unsupported(format!("{}: MOSS Image blocks that are neither int8 ConvRot nor bf16",
@@ -302,7 +371,7 @@ impl Generator {
         dit.int8_attn = env.int8_attn;
         dit.lossy = env.lossy;
         eprintln!("MOSS Image ready in {:.1}s", t0.elapsed().as_secs_f64());
-        f.model = Some(Model { path: path.to_path_buf(), dit, st: dst, lora: lora::State::default() });
+        f.model = Some(Model { path: path.to_path_buf(), dit, st: dst, lora: lora::State::default(), engrams });
         Ok(())
     }
 
@@ -357,6 +426,10 @@ impl Generator {
             bail!("noise has {} values, expected {n}", r.noise.len());
         }
         let f = self.family.moss().context("no diffusion model loaded")?;
+        if !(0.0..=2.5).contains(&r.tard.strength) || !(0.5..=1.0).contains(&r.tard.threshold) {
+            bail!("MOSS-TARD strength must be 0 to 2.5 and the fuzzy threshold must be 0.5 to 1");
+        }
+        f.set_engram_file(r.tard.table.as_deref())?;
         if let Some(sl) = &r.skip_layers {
             let nb = f.model.as_ref().context("no diffusion model loaded")?.dit.blocks.len();
             if let Some(b) = sl.blocks.iter().find(|b| **b >= nb) {
@@ -397,12 +470,6 @@ impl Generator {
                 }
             }
         }
-        let together = {
-            let m = f.model.as_mut().context("no diffusion model loaded")?;
-            let together = env.batch_fit(&m.dit.blocks, images, 0, step_need(r.width, r.height) + snap_need)?;
-            env.plan(&mut m.dit.blocks, &m.st, moss_need(r.width, r.height, together) + together * snap_need)?;
-            together
-        };
         let st = &env.st;
         let mut stats = Stats::default();
         let t0 = Instant::now();
@@ -410,8 +477,21 @@ impl Generator {
         if r.positive.is_empty() || (guided && r.negative.is_empty()) {
             bail!("a prompt without conditioning entries");
         }
-        let pos_keys = r.positive.iter().map(|c| f.key(&c.prompt)).collect::<Result<Vec<_>>>()?;
-        let neg_keys = if guided { r.negative.iter().map(|c| f.key(&c.prompt)).collect::<Result<Vec<_>>>()? } else { Vec::new() };
+        let pos_keys = r.positive.iter().map(|c| f.key(&c.prompt, &r.tard)).collect::<Result<Vec<_>>>()?;
+        let neg_keys = if guided { r.negative.iter().map(|c| f.key(&c.prompt, &r.tard)).collect::<Result<Vec<_>>>()? } else { Vec::new() };
+        let text_rows = pos_keys.iter().chain(&neg_keys).map(|key| {
+            key.tokens.iter().zip(&key.artists).map(|((ids, _), artists)| {
+                ids.len() + artists.as_ref().map_or(0, moss_tard::Prefix::rows)
+            }).sum::<usize>()
+        }).max().unwrap_or(0).max(MOSS_TEXT);
+        let step_bytes = moss::step_activation_bytes(lh * lw + text_rows);
+        let together = {
+            let m = f.model.as_mut().context("no diffusion model loaded")?;
+            let together = env.batch_fit(&m.dit.blocks, images, 0, step_bytes + snap_need)?;
+            let activation = (together * step_bytes).max(flux2vae::Vae::activation_bytes(lh, lw));
+            env.plan(&mut m.dit.blocks, &m.st, activation + together * snap_need)?;
+            together
+        };
         f.contexts_for(&pos_keys.iter().chain(&neg_keys).collect::<Vec<_>>(), st, dump.as_deref_mut())?;
         stats.text_ms = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -429,7 +509,7 @@ impl Generator {
         let read_pos = snap.as_ref().map(|(ad, kv, gains, groups, _)| moss::Read { adapter: ad, kv, gains, groups, share: 1.0 });
         let read_neg = snap.as_ref().filter(|s| s.4 > 0.0).map(|(ad, kv, gains, groups, share)| moss::Read { adapter: ad, kv, gains, groups,
             share: *share });
-        let find = |p: &TokenKey| contexts.iter().find(|(k, _)| k == p).map(|(_, c)| c).unwrap();
+        let find = |p: &MossKey| contexts.iter().find(|(k, _)| k == p).map(|(_, c)| c).unwrap();
         let pos: Vec<&moss::Context> = pos_keys.iter().map(find).collect();
         let neg: Vec<&moss::Context> = neg_keys.iter().map(find).collect();
         // the rope tables by text length
@@ -440,16 +520,18 @@ impl Generator {
             }
         }
         let rope_of = |c: &moss::Context| &ropes.iter().find(|(len, _)| *len == c.len).unwrap().1;
+        let pos_bias = pos.iter().map(|c| moss::upload_key_bias(lh * lw, &c.key_bias, st)).collect::<Result<Vec<_>>>()?;
+        let neg_bias = neg.iter().map(|c| moss::upload_key_bias(lh * lw, &c.key_bias, st)).collect::<Result<Vec<_>>>()?;
         let copied0 = m.dit.blocks.copied_bytes;
         let mut model = |x: &DevBuf, out: &DevBuf, sigma: f32, side: Side, eval: usize, k: usize| -> Result<()> {
             if side.negative {
                 let c = neg[side.entry];
                 let skip = r.skip_layers.as_ref().filter(|s| s.applies(sigma)).map_or(&[][..], |s| &s.blocks[..]);
-                return m.dit.predict(x, k, lh, lw, c, rope_of(c), sigma, out, read_neg.as_ref(), skip, st, None);
+                return m.dit.predict(x, k, lh, lw, c, rope_of(c), sigma, out, read_neg.as_ref(), skip, neg_bias[side.entry].as_ref(), st, None);
             }
             let c = pos[side.entry];
             if eval > 0 {
-                env.relieve(&mut m.dit.blocks, &m.st, k * step_need(r.width, r.height))?;
+                env.relieve(&mut m.dit.blocks, &m.st, k * step_bytes)?;
             }
             let mut probes: Vec<(String, Vec<u8>)> = Vec::new();
             {
@@ -461,7 +543,7 @@ impl Generator {
                     }
                 };
                 let probe_ref: Option<&mut dyn FnMut(&str, &DevBuf, usize)> = if dump.is_some() { Some(&mut probe) } else { None };
-                m.dit.predict(x, k, lh, lw, c, rope_of(c), sigma, out, read_pos.as_ref(), &[], st, probe_ref)?;
+                m.dit.predict(x, k, lh, lw, c, rope_of(c), sigma, out, read_pos.as_ref(), &[], pos_bias[side.entry].as_ref(), st, probe_ref)?;
             }
             if let Some(dm) = dump.as_deref_mut() {
                 for (name, v) in probes {

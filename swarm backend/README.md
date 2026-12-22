@@ -288,3 +288,8 @@ crate's, with no checkpoint needed.
 `crates/comfy-server/tests/swarm_compat.rs` drives the server the way SwarmUI's `ComfyUIAPIAbstractBackend`
 does (websocket handshake, `/prompt`, frame classification, `/history`), using workflows shaped like
 SwarmUI's generator output for the native families (`tests/fixtures/`).
+
+### MOSS-TARD in SwarmUI
+
+The [MOSS-TARD extension](moss-tard-extension/README.md) adds artist engrams and mix settings to the Generate tab.
+It bundles the upstream MOSS-TARD nodes for Python ComfyUI and also supports the loader in this server.

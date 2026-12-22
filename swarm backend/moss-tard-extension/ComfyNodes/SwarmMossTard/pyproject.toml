@@ -1,0 +1,9 @@
+[project]
+name = "ComfyUI-MossTard"
+description = "Self-contained checkpoint loader and fuzzy artist tokenizer for MOSS-TARD (Transformative Artist Retrieval Diffusion — 5,002 Danbooru artist engrams, BF16 & INT8 ConvRot)."
+version = "1.0.0"
+license = {text = "MIT"}
+
+[tool.comfy]
+PublisherId = "lylogummy"
+DisplayName = "ComfyUI-MossTard"

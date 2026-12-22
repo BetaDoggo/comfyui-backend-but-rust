@@ -37,8 +37,14 @@ ComfyUI backend. [Status](docs/STATUS.md) lists what works and what's left, in p
 
 ## Quick start
 
-You need Windows x64, an NVIDIA GPU (the default build targets RTX 50-series, `sm_120`; set `CUDA_ARCH` for others),
-[Rust](https://rustup.rs), the CUDA 13 toolkit (`CUDA_PATH`) and MSVC Build Tools 2022.
+You need Windows x64 or Linux x64, an NVIDIA GPU, [Rust](https://rustup.rs) and the CUDA 13 toolkit (`CUDA_PATH`, or
+`CUDA_HOME` on Linux); on Windows also MSVC Build Tools 2022. The kernels are built for the GPU in the computer, as
+`nvcc -arch=native` would pick it. `CUDA_ARCH` compiles for others instead: `120`, or several such as `75,120`.
+
+On an RTX 20-series GPU (Turing) Anima runs; the other families haven't been tried there, and those whose kernels need
+sm_80 (FP4, RelayVSR, WeGen2, MiniMax H3) are refused. Its int8 GEMM goes through cuBLASLt there, its VAE convolutions
+run in fp16, and `--attention flash` is exact attention, which is slow. On an RTX 2060 (6 GB), Anima turbo at
+1024x1024 takes 0.46 s a step with everything in VRAM, and the same seed gives the same picture again.
 
 The build takes CUTLASS and FlashAttention-2 from a comfy-kitchen checkout, at the commit the kernels are tested
 against. Run these inside this repository:

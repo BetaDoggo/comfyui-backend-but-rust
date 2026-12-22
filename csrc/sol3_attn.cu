@@ -163,6 +163,7 @@ __device__ __forceinline__ void load_qa(uint32_t (&qa)[D / 16][4], const bf16* p
 // Route
 // ---------------------------------------------------------------------------------------------
 
+#if HAS_SM80
 // pool_qkv: per 64-row block, the mean of q (f32), of k and v (bf16), the per-channel variance of k, and
 // log2(rows * rms of v over the block and channels). One CTA per (block, head), a thread per channel.
 __global__ void __launch_bounds__(D) pool_kernel(const bf16* q, const bf16* k, const bf16* v, int64_t rs, int64_t hs, int T, int N,
@@ -204,7 +205,9 @@ __global__ void __launch_bounds__(D) pool_kernel(const bf16* q, const bf16* k, c
         cst[(int64_t)h * N + j] = log2f(fn * fmaxf(rms, 1e-6f));
     }
 }
+#endif  // HAS_SM80
 
+#if HAS_SM80
 // moments_fast: per head and channel, the mean and variance of the key block means over blocks.
 __global__ void __launch_bounds__(D) moments_kernel(const bf16* kc, int N, float* mom) {
     const int h = blockIdx.x, d = threadIdx.x;
@@ -218,7 +221,9 @@ __global__ void __launch_bounds__(D) moments_kernel(const bf16* kc, int N, float
     mom[h * 2 * D + d] = mean;
     mom[h * 2 * D + D + d] = fmaxf(ss / N - mean * mean, 0.f);
 }
+#endif  // HAS_SM80
 
+#if HAS_SM80
 // risk_pool_class + finish_class: each (query block, key block) pair as exact (-1), pure (-2) or mixed (0).
 // CQ query blocks per CTA, 8 threads per query block, each over every 8th key block of a CJ-wide tile. The first pass
 // takes the mean risk of each row (th2), the second recomputes the same scores and classifies.
@@ -306,7 +311,9 @@ __global__ void __launch_bounds__(256) classify_kernel(const float* qb, const bf
         }
     }
 }
+#endif  // HAS_SM80
 
+#if HAS_SM80
 // h3_mu_parallel: scores of the bf16-rounded query block means against every token of the row's mixed blocks.
 // SELECT = false: their count, mean and M2 over this CTA's key blocks, combined by Chan's formula.
 // SELECT = true: the same scores against the row's cut; the mixed pair's flag becomes the count, with the token bits.
@@ -438,7 +445,9 @@ __global__ void __launch_bounds__(128) route_kernel(const float* qb, const bf16*
         }
     }
 }
+#endif  // HAS_SM80
 
+#if HAS_SM80
 // The row's cut, mu + 1.125 sigma over all its mixed tokens, from the splits' partial moments; +inf with none.
 __global__ void cut_kernel(const float* part, int S, int rows, float* cut) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -459,7 +468,9 @@ __global__ void cut_kernel(const float* part, int S, int rows, float* cut) {
     const float sigma = sqrtf(fmaxf(var, 0.f) + 1e-6f);
     cut[i] = amount > 0.f ? mu + BETA3 * sigma : INFINITY;
 }
+#endif  // HAS_SM80
 
+#if HAS_SM80
 // sol3_kv_covariance: sum over the key blocks after the prefix's of (k - block mean of k)^T v, bf16 operands,
 // f32 accumulation; a partial per split of COV_SPLIT blocks. 8 warps, each 16 rows of the 128 x 128 result.
 __global__ void __launch_bounds__(256) cov_kernel(const bf16* k, const bf16* v, int64_t rs, int64_t hs, int T, int N, int first,
@@ -526,7 +537,9 @@ __global__ void __launch_bounds__(256) cov_kernel(const bf16* k, const bf16* v, 
             out[row * D + col] = acc[dn][e];
         }
 }
+#endif  // HAS_SM80
 
+#if HAS_SM80
 // The covariance over the whole sequence length, in bf16.
 __global__ void cov_reduce_kernel(const float* covp, int CS, int T, bf16* cov) {
     const int h = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -535,6 +548,7 @@ __global__ void cov_reduce_kernel(const float* covp, int CS, int T, bf16* cov) {
     for (int c = 0; c < CS; ++c) s += covp[((int64_t)h * CS + c) * D * D + i];
     cov[(int64_t)h * D * D + i] = __float2bfloat16_rn(s / (float)T);
 }
+#endif  // HAS_SM80
 
 // The position of the set bit of rank `rank` (from 0) in x.
 __device__ __forceinline__ int select64(uint64_t x, int rank) {
@@ -551,6 +565,7 @@ __device__ __forceinline__ int select64(uint64_t x, int rank) {
     return pos;
 }
 
+#if HAS_SM80
 // The exact tokens of each (query block, key block) pair as exclusive prefix sums along the row, and each row's
 // total: a whole exact block's rows, a mixed block's selected tokens, none for a pure one.
 __global__ void __launch_bounds__(256) offsets_kernel(const int8_t* flags, int T, int N, int* off, int* tot) {
@@ -590,6 +605,7 @@ __global__ void __launch_bounds__(256) offsets_kernel(const int8_t* flags, int T
     }
     if (tid == 255) tot[(int64_t)h * N + qi] = run;
 }
+#endif  // HAS_SM80
 
 // ---------------------------------------------------------------------------------------------
 // The int8 exact branch's operands, quantized once per call
@@ -597,6 +613,7 @@ __global__ void __launch_bounds__(256) offsets_kernel(const int8_t* flags, int T
 // The V scale of channel d: its absmax over the sequence, as Sage's per-channel V.
 __device__ __forceinline__ float v_scale(const unsigned* vamax, int d) { return fmaxf(__uint_as_float(vamax[d]) / 127.f, 1e-8f); }
 
+#if HAS_SM80
 // k less the mean of the key block means (the route's own moments), per-token absmax scale, channels in
 // sol::perm_d order; v by channel. A warp per token, a lane per 4 channels.
 __global__ void __launch_bounds__(256) quant_kv_kernel(const bf16* k, const bf16* v, int64_t rs, int64_t hs, int T, const float* mom,
@@ -629,6 +646,7 @@ __global__ void __launch_bounds__(256) quant_kv_kernel(const bf16* k, const bf16
     *reinterpret_cast<uint32_t*>(v8 + row + c) = vq;
     if (lane == 0) ks[(int64_t)h * T + t] = sc;
 }
+#endif  // HAS_SM80
 
 // ---------------------------------------------------------------------------------------------
 // Joint attention: one CTA per (64-row query block, head), a warp per 16 query rows
@@ -637,6 +655,7 @@ __global__ void __launch_bounds__(256) quant_kv_kernel(const bf16* k, const bf16
 // the scores and P while V lands, then multiplies by V and starts the next V load.
 constexpr int ATTN_SMEM = 3 * BLK * D * 2 + 3 * BLK * 4 + 4 * 4;
 
+#if HAS_SM80
 // INT8: the exact rows run as int8 Q.K^T and u8 P . int8 V (Sage's scheme, through comfy-kitchen's Sol-Attn tile
 // code), from k8/ks/v8 and the V scales. K is centred there, so the representatives' scores take the same per-row
 // shift, q . kmean, and the softmax sees one consistent set of scores.
@@ -1023,6 +1042,7 @@ __global__ void __launch_bounds__(128, 2) attn_kernel(const bf16* q, const bf16*
         }
     }
 }
+#endif  // HAS_SM80
 
 // ---------------------------------------------------------------------------------------------
 // Workspace
@@ -1081,12 +1101,17 @@ GPU_API int64_t gpu_sol3_workspace(int t, int h, int hc, int int8) {
 // Where the route of the first head chunk sits in the workspace, for tests: the flags (int8 [hc][N][N]: -1 exact,
 // -2 pure, else the selected token count), the token bits (u64, same shape) and the cuts (f32 [hc][N]).
 GPU_API int gpu_sol3_route_offsets(int t, int h, int hc, int int8, int64_t* out) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (gpu_sol3_workspace(t, h, hc, int8) < 0) return -1;
     const Layout L = layout(t, h, hc, int8 != 0);
     out[0] = L.flags;
     out[1] = L.bits;
     out[2] = L.cut;
     return 0;
+#else
+    return -402;
+#endif
 }
 
 // Sol³ attention over post-rope q/k/v (head dim 128, batch 1, element strides `rs` per row and `hs` per head) into
@@ -1096,6 +1121,8 @@ GPU_API int gpu_sol3_route_offsets(int t, int h, int hc, int int8, int64_t* out)
 // otherwise everything is bf16, as upstream.
 GPU_API int gpu_sol3_attn(const void* q, const void* k, const void* v, void* out, void* ws, int t, int h, int hc, int64_t rs,
                           int64_t hs, int64_t ors, int prefix, int int8, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (gpu_sol3_workspace(t, h, hc, int8) < 0 || prefix < 0 || prefix > t) return -1;
     if (prefix == t) return 0;
     cudaStream_t st = (cudaStream_t)stream;
@@ -1161,4 +1188,7 @@ GPU_API int gpu_sol3_attn(const void* q, const void* k, const void* v, void* out
         KCHECK();
     }
     return 0;
+#else
+    return -402;
+#endif
 }

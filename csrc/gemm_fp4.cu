@@ -17,6 +17,9 @@
 #else
 #define FP4G_DEVICE 1
 #endif
+// The kernel loads with cp.async and its low-rank correction multiplies bf16, both sm_80 instructions: HAS_SM80
+// (common.cuh) leaves it, and the launchers' code, out of a build without an sm_80 pass. gpu_fp4_gemm_supported
+// refuses the option on such GPUs.
 
 namespace {
 
@@ -26,6 +29,8 @@ constexpr int TILE = BM * BKB;                 // bytes of A (or W) a stage
 constexpr int SF = BM * 8;                     // bytes of A's (or W's) block scales a stage
 constexpr int STAGE = 2 * TILE + 2 * SF;
 constexpr int SMEM = STAGES * STAGE;
+
+#if HAS_SM80
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 
@@ -321,12 +326,14 @@ __global__ void __launch_bounds__(THREADS, 1) fp4_gemm_kernel(Args p) {
     }
 }
 
+#endif  // HAS_SM80
+
 }  // namespace
 
 GPU_API int gpu_h3_fp4_gemm(const void* a, const void* sfa, const float* xs, const void* w, const void* sfw,
                             const float* ws, const void* mid, const void* up, const void* adapter, void* d,
                             int M, int N, int K, void* stream) {
-#if defined(FP4_ATTN)
+#if defined(FP4_ATTN) && HAS_SM80
     if (M <= 0 || N % BN || K % 128 || !mid || !up) return -401;
     static const auto status = cudaFuncSetAttribute(fp4_gemm_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
     if (status != cudaSuccess) return -403;
@@ -361,6 +368,7 @@ GPU_API int gpu_fp4_gemm(const void* a, const void* sfa, const float* xs, const 
     if (!gpu_fp4_gemm_supported()) return -400;
     if (N % BN || K % 128 || M <= 0 || ldd % 2) return -401;
     if (rscale && !resid) return -402;
+#if HAS_SM80
     static bool attr = false;
     if (!attr) {
         if (cudaFuncSetAttribute(fp4_gemm_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) != cudaSuccess ||
@@ -377,4 +385,8 @@ GPU_API int gpu_fp4_gemm(const void* a, const void* sfa, const float* xs, const 
         fp4_gemm_kernel<false><<<grid, THREADS, SMEM, (cudaStream_t)stream>>>(p);
     KCHECK();
     return 0;
+#else
+    // Not reached: a GPU this was built without the kernel for fails gpu_fp4_gemm_supported above.
+    return -400;
+#endif
 }

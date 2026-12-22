@@ -358,6 +358,7 @@ const STOP: usize = usize::MAX;
 /// RAM left available after a streamed unit of a lazy set is given a pinned image.
 const KEEP_RAM_FREE: u64 = 8 << 30;
 
+#[cfg(windows)]
 #[repr(C)]
 struct MemoryStatusEx {
     length: u32,
@@ -367,15 +368,25 @@ struct MemoryStatusEx {
     rest: [u64; 5],
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
 }
 
 /// Physical memory the system can hand out now, file cache included.
+#[cfg(windows)]
 fn available_ram() -> Option<u64> {
     let mut m = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total_phys: 0, avail_phys: 0, rest: [0; 5] };
     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.avail_phys)
+}
+
+/// Physical memory the system can hand out now, file cache included: the kernel's own estimate.
+#[cfg(not(windows))]
+fn available_ram() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = info.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(kb * 1024)
 }
 
 /// A unit a reader is done with: in its staging buffer, or None when it goes to VRAM from its image.

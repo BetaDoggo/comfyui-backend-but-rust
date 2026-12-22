@@ -7,11 +7,13 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn VirtualUnlock(addr: *const std::ffi::c_void, size: usize) -> i32;
 }
 
+#[cfg(windows)]
 #[link(name = "ntdll")]
 extern "system" {
     fn NtSetInformationThread(thread: isize, class: u32, info: *const std::ffi::c_void, len: u32) -> i32;
@@ -19,15 +21,53 @@ extern "system" {
     fn NtQueryInformationThread(thread: isize, class: u32, info: *mut std::ffi::c_void, len: u32, returned: *mut u32) -> i32;
 }
 
+#[cfg(not(windows))]
+extern "C" {
+    fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+    // glibc has no ioprio_set or ioprio_get to link to: the two are raw syscalls, and the kernel has them on x86 only
+    #[cfg(target_arch = "x86_64")]
+    fn syscall(num: i64, ...) -> i64;
+}
+
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+const SYS_IOPRIO_SET: i64 = 251;
+#[cfg(all(not(windows), target_arch = "x86_64", test))]
+const SYS_IOPRIO_GET: i64 = 252;
+
 /// The calling thread's reads from disk, page faults on a mapping included, wait for everyone else's from now on. A
 /// model is tens of gigabytes, and read at normal priority from the drive that holds the pagefile it freezes the
 /// desktop until it is in. With nothing else reading, it loads as fast.
 pub fn read_in_background() {
-    // ThreadIoPriority, IoPriorityVeryLow: what Windows gives its own background work
-    const THREAD_IO_PRIORITY: u32 = 22;
-    let very_low: u32 = 0;
-    // -2 is the calling thread
-    unsafe { NtSetInformationThread(-2, THREAD_IO_PRIORITY, (&very_low as *const u32).cast(), 4) };
+    #[cfg(windows)]
+    {
+        // ThreadIoPriority, IoPriorityVeryLow: what Windows gives its own background work
+        const THREAD_IO_PRIORITY: u32 = 22;
+        let very_low: u32 = 0;
+        // -2 is the calling thread
+        unsafe { NtSetInformationThread(-2, THREAD_IO_PRIORITY, (&very_low as *const u32).cast(), 4) };
+    }
+    #[cfg(not(windows))]
+    {
+        // Linux: the idle class of the calling thread, 0 (ioprio_set's value is the class above its 13 bits)
+        const IOPRIO_WHO_PROCESS: i32 = 1;
+        const IOPRIO_CLASS_IDLE: i32 = 3;
+        #[cfg(target_arch = "x86_64")]
+        unsafe { syscall(SYS_IOPRIO_SET, IOPRIO_WHO_PROCESS, 0i32, IOPRIO_CLASS_IDLE << 13) };
+    }
+}
+
+/// Take `len` bytes of a file mapping at `ptr` out of this process' working set. They stay in the file cache, and the
+/// pages stay unlocked where the OS needs that.
+///
+/// # Safety
+/// `ptr` must point to `len` mapped bytes.
+unsafe fn release_pages(ptr: *const std::ffi::c_void, len: usize) {
+    #[cfg(windows)]
+    // on pages that aren't locked this reports failure and does what we want, as documented
+    unsafe { VirtualUnlock(ptr, len) };
+    #[cfg(not(windows))]
+    // the pages leave the process' page tables and stay in the page cache
+    unsafe { madvise(ptr as *mut std::ffi::c_void, len, 4 /* MADV_DONTNEED */) };
 }
 
 /// A mapping is page-locked in pieces of this size ([`SafeTensors::pin`]).
@@ -262,8 +302,7 @@ impl SafeTensors {
             drop(held);
             let m = &self.mmaps[i.file];
             let (start, end) = (i.start & !4095, (i.start + i.len).next_multiple_of(4096).min(m.len()));
-            // on pages that aren't locked this reports failure and does what we want, as documented
-            unsafe { VirtualUnlock(m[start..end].as_ptr().cast(), end - start) };
+            unsafe { release_pages(m[start..end].as_ptr().cast(), end - start) };
         }
     }
 
@@ -432,6 +471,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn a_reader_thread_gets_very_low_io_priority() {
         std::thread::spawn(|| {
             let io_priority = || {
@@ -443,6 +483,21 @@ mod tests {
             assert_eq!(io_priority(), 2, "a new thread reads at normal priority");
             super::read_in_background();
             assert_eq!(io_priority(), 0);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    #[cfg(all(not(windows), target_arch = "x86_64"))]
+    fn a_reader_thread_gets_very_low_io_priority() {
+        // Linux: the class is the priority's high bits; the kernel's ioprio may be ignored by the system's scheduler,
+        // but the call itself is what this checks
+        std::thread::spawn(|| {
+            let class = || unsafe { syscall(SYS_IOPRIO_GET, 1i32, 0i32) } >> 13;
+            assert_ne!(class(), 3, "a new thread reads at its process' priority");
+            super::read_in_background();
+            assert_eq!(class(), 3);
         })
         .join()
         .unwrap();

@@ -12,6 +12,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::ffi::{c_char, c_void, CStr};
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -167,6 +168,7 @@ impl Api {
     }
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
@@ -174,31 +176,50 @@ extern "system" {
     fn GetLastError() -> u32;
 }
 /// Resolve the library's own imports from its folder, then the system's.
+#[cfg(windows)]
 const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+#[cfg(windows)]
 const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x1000;
 
 fn load_library(path: &Path) -> Result<*mut c_void> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: a null-terminated path
-    let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
-    if module.is_null() {
-        // SAFETY: no arguments
-        let code = unsafe { GetLastError() };
-        bail!("loading {} failed (Windows error {code})", path.display());
+    // the SDK's libraries are Windows DLLs: nothing elsewhere can load them
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        bail!("NVIDIA's Video Effects SDK runs on Windows only");
     }
-    Ok(module)
+    #[cfg(windows)]
+    {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a null-terminated path
+        let module = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
+        if module.is_null() {
+            // SAFETY: no arguments
+            let code = unsafe { GetLastError() };
+            bail!("loading {} failed (Windows error {code})", path.display());
+        }
+        Ok(module)
+    }
 }
 
 fn symbol<T: Copy>(module: *mut c_void, lib: &str, name: &str) -> Result<T> {
-    let cname = std::ffi::CString::new(name)?;
-    // SAFETY: a valid module and a null-terminated name
-    let p = unsafe { GetProcAddress(module, cname.as_ptr()) };
-    if p.is_null() {
-        bail!("{lib} has no {name}: is it from a different VFX SDK release than the other files?");
+    #[cfg(not(windows))]
+    {
+        let _ = (module, lib, name);
+        bail!("NVIDIA's Video Effects SDK runs on Windows only");
     }
-    assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
-    // SAFETY: T is the function pointer type of `name`, from the SDK's headers
-    Ok(unsafe { std::mem::transmute_copy(&p) })
+    #[cfg(windows)]
+    {
+        let cname = std::ffi::CString::new(name)?;
+        // SAFETY: a valid module and a null-terminated name
+        let p = unsafe { GetProcAddress(module, cname.as_ptr()) };
+        if p.is_null() {
+            bail!("{lib} has no {name}: is it from a different VFX SDK release than the other files?");
+        }
+        assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
+        // SAFETY: T is the function pointer type of `name`, from the SDK's headers
+        Ok(unsafe { std::mem::transmute_copy(&p) })
+    }
 }
 
 /// The SDK, loaded once per process (its libraries are never unloaded), and the folder it came from.

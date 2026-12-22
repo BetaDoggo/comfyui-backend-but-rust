@@ -1,9 +1,11 @@
 // Windows: per-process GPU memory budget from DXCore (what WDDM lets this process keep resident
 // before it starts paging to shared system memory). Host-only code. Loaded dynamically so the
-// binary still runs where DXCore is unavailable.
-#include <windows.h>
+// binary still runs where DXCore is unavailable. Elsewhere gpu_wddm_budget has no answer, and the
+// callers fall back to NVML and CUDA.
 #include <cuda_runtime.h>
 #include <stdint.h>
+#if defined(_WIN32)
+#include <windows.h>
 
 namespace {
 
@@ -86,3 +88,8 @@ extern "C" int gpu_wddm_budget(uint64_t* budget, uint64_t* usage) {
     *usage = b.current_usage;
     return 0;
 }
+#else
+extern "C" int gpu_wddm_budget(uint64_t* budget, uint64_t* usage) {
+    return -1;
+}
+#endif  // _WIN32

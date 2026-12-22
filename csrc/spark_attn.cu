@@ -91,6 +91,7 @@ struct Scratch {
 
 // ---- the metric ----
 
+#if HAS_SM80
 // m[h] = sum over the samples of q q^T / n, for the video's rows `samples` (relative to `video_start`). One CTA per
 // head, 256 threads, each an 8x8 tile of the 128x128 result over 64-sample tiles.
 __global__ void moment_kernel(const bf16* q, int64_t rs, int64_t hs, int video_start, const int* samples, int n, int h0,
@@ -125,7 +126,9 @@ __global__ void moment_kernel(const bf16* q, int64_t rs, int64_t hs, int video_s
 #pragma unroll
         for (int y = 0; y < 8; ++y) out[(ti * 8 + x) * D + tj * 8 + y] = acc[x][y] / (float)n;
 }
+#endif  // HAS_SM80
 
+#if HAS_SM80
 // The ridge (eps times the mean of the diagonal) and the lower Cholesky factor, as bf16 [128, 128] with zeros above
 // the diagonal. One CTA of 128 threads per head, the matrix in 64 KB of shared memory.
 __global__ void cholesky_kernel(const float* m, float eps, bf16* factor) {
@@ -153,10 +156,12 @@ __global__ void cholesky_kernel(const float* m, float eps, bf16* factor) {
     bf16* out = factor + (int64_t)hh * D * D;
     for (int j = 0; j < D; ++j) out[i * D + j] = __float2bfloat16(j <= i ? a[i * P + j] : 0.f);
 }
+#endif  // HAS_SM80
 
 // feat[h][t] = k[video_start + t] @ L, bf16 from f32 sums on tensor cores, as Spark-H3's bf16 bmm. Grid
 // (ceil(video / 64), heads), 256 threads: warp w makes rows 16 (w / 2) .. +16 and columns 64 (w % 2) .. +64.
 constexpr int PROJ_SMEM = (D * D + 64 * D) * 2;  // L and the rows as bf16; the f32 results reuse it
+#if HAS_SM80
 __global__ void __launch_bounds__(256) project_kernel(const bf16* k, int64_t rs, int64_t hs, int video_start, int video,
                                                       int h0, const bf16* factor, bf16* feat) {
     using namespace nvcuda;
@@ -197,9 +202,11 @@ __global__ void __launch_bounds__(256) project_kernel(const bf16* k, int64_t rs,
     for (int i = tid; i < rows * D / 2; i += 256)
         ((__nv_bfloat162*)out)[i] = __floats2bfloat162_rn(o[2 * i], o[2 * i + 1]);
 }
+#endif  // HAS_SM80
 
 // ---- block scan helpers ----
 
+#if HAS_SM80
 // Exclusive prefix sum of `v` over the block, and the block's total.
 __device__ int block_excl_scan(int v, int* tot, int* warp_sums) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
@@ -226,9 +233,11 @@ __device__ int block_excl_scan(int v, int* tot, int* warp_sums) {
     __syncthreads();
     return before;
 }
+#endif  // HAS_SM80
 
 // ---- the remainder ----
 
+#if HAS_SM80
 // Per head (one CTA of 1024 threads): the video's `video % 64` rows of largest squared feature norm (ties to the lower
 // row) go last in row order, the others first in row order, into both cur and nxt.
 __global__ void remainder_kernel(const bf16* feat, int video, uint32_t* norms, int* cur, int* nxt) {
@@ -305,6 +314,7 @@ __global__ void remainder_kernel(const bf16* feat, int video, uint32_t* norms, i
         ex_run += ex_tot;
     }
 }
+#endif  // HAS_SM80
 
 // ---- one level of the tree ----
 
@@ -319,6 +329,7 @@ __device__ __forceinline__ uint64_t score_key(float s, int row) {
     return ((uint64_t)ordered << 32) | (uint32_t)row;
 }
 
+#if HAS_SM80
 // The proxy split of record r by one warp, lane i landmark i: the farthest valid pair seeds the two centres, two
 // rounds assign the landmarks by capacity along the centres' unit difference and move each centre to its weighted
 // raw mean. Writes the record's direction and its children's landmark weights.
@@ -417,7 +428,9 @@ __device__ void proxy_split(int r, const Record* rec, const bf16 (*cen)[D], cons
     wts[2 * r + 1][lane] = lw;
     wts[2 * r + 2][lane] = rw;
 }
+#endif  // HAS_SM80
 
+#if HAS_SM80
 // One level: each CTA splits one node of `budget` blocks starting at block `start` (nodes[i] = (start, budget)) of
 // one head, from cur into nxt; nodes of one block are copied.
 __global__ void __launch_bounds__(LEVEL_THREADS) level_kernel(const bf16* feat, int video, const int2* nodes,
@@ -686,6 +699,7 @@ __global__ void __launch_bounds__(LEVEL_THREADS) level_kernel(const bf16* feat, 
         __syncthreads();
     }
 }
+#endif  // HAS_SM80
 
 }  // namespace spark
 
@@ -704,6 +718,8 @@ GPU_API int64_t gpu_spark_reblock_bytes(int video, int hc) { return (int64_t)Scr
 GPU_API int gpu_spark_reblock(const void* q, const void* k, int64_t rs, int64_t hs, int video_start, int video, int h0,
                               int hc, const int* samples, int n, const int* levels, const int* level_at, int n_levels,
                               float eps, void* scratch, int* perm, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (video < BLK || n < 1 || hc < 1) return -1;
     cudaStream_t st = (cudaStream_t)stream;
     const Scratch s(video, hc);
@@ -734,6 +750,9 @@ GPU_API int gpu_spark_reblock(const void* q, const void* k, int64_t rs, int64_t 
     }
     KCHECK();
     return (int)cudaMemcpyAsync(perm + (int64_t)h0 * video, cur, (size_t)hc * video * 4, cudaMemcpyDeviceToDevice, st);
+#else
+    return -402;
+#endif
 }
 
 // Spark-H3's attention over `t` rows: the prefix's `video_start` rows, then the video's `video`. `perm` [H, video]
@@ -743,6 +762,8 @@ GPU_API int gpu_spark_reblock(const void* q, const void* k, int64_t rs, int64_t 
 GPU_API int gpu_spark_attn(const void* q, const void* k, const void* v, void* out, void* ws, void* aux, int t, int h,
                            int64_t rs, int64_t hs, int video_start, int video, int topk, const int* perm, int reweight,
                            void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (t <= 0 || video <= 0 || video_start + video != t || rs % 8 || hs % 8 || (uintptr_t)q % 16 || (uintptr_t)k % 16 ||
         (uintptr_t)v % 16)
         return -1;
@@ -761,4 +782,7 @@ GPU_API int gpu_spark_attn(const void* q, const void* k, const void* v, void* ou
     }
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }

@@ -6,8 +6,12 @@ requests are served by a Rust server, and the model math runs in Rust and CUDA w
 ComfyUI is the reference for behaviour, not a runtime dependency: its API, model definitions and numerics are what this
 project reproduces. The int8 GEMM and attention kernels come from comfy-kitchen, the library ComfyUI uses for them.
 
-Only Windows x64 and NVIDIA GPUs are supported. `build.rs` targets `x86_64-pc-windows-msvc`, and kernels compile for
-`sm_120` by default (`CUDA_ARCH` changes that).
+Windows x64 and Linux x64 with NVIDIA GPUs are supported. Kernels compile for the GPU nvcc's device query reports
+in the computer by default, and `CUDA_ARCH` changes that. Kernels written for sm_80 and newer (FlashAttention-2, the
+RelayVSR, WeGen2, Sol3 and Spark units) sit behind `HAS_SM80` (`csrc/common.cuh`): a device pass has them for its own
+architecture, and a build with no such pass leaves them out, their launchers returning -402. Below sm_80 the int8 GEMM
+multiplies to int32 through cuBLASLt and applies its epilogue in one more kernel, the VAE convolutions run in fp16 on
+CUTLASS's two-stage sm_75 kernel, and `gpu_flash_attn_d` runs exact attention with FlashAttention's LSE.
 
 ## How the pieces fit
 
@@ -103,7 +107,7 @@ quantizer, rounding to e2m1 in plain code, and the weights at load.
 
 The block-scaled MMA only exists for the arch-specific target, so `build.rs` compiles these two units for `sm_120a` (or
 `sm_121a`) and the others for plain `sm_120`. Built for any other CUDA_ARCH, they compile without their kernels and
-both options are refused.
+both options are refused; below sm_80 they are left out of the build altogether (`HAS_SM80`).
 
 LoRAs ([`src/lora.rs`](../src/lora.rs)) follow ComfyUI's own path for quantized weights: dequantize, patch in bf16, then
 requantize with stochastic rounding. Three kernels at the end of `kernels.cu` do this with comfy-kitchen's arithmetic, so

@@ -1,11 +1,13 @@
 //! Compiles csrc/*.cu with nvcc into a static library.
 //!
 //! Environment overrides:
-//!   CUDA_PATH       CUDA toolkit root (default: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0;
-//!                   the CUDA installer sets it)
+//!   CUDA_PATH       CUDA toolkit root (default: C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0, where the CUDA
+//!                   installer puts it; on Linux $CUDA_HOME, else /usr/local/cuda)
 //!   CUTLASS_DIR     CUTLASS checkout (default: ref/comfy-kitchen/third_party/cutlass)
 //!   FLASH_ATTN_DIR  flash-attention checkout (default: ref/comfy-kitchen/third_party/flash-attention)
-//!   CUDA_ARCH       e.g. "120" (default 120)
+//!   CUDA_ARCH       the compute capabilities to build for, "120", "75" or "75,120" (default: the GPU's own, else 120).
+//!                   Kernels take the paths that GPU has: below sm_80 the int8 GEMM goes through cuBLASLt and a dequant
+//!                   epilogue, convolutions run in fp16 and attention that would be FlashAttention-2 is exact in f32.
 //!
 //!   KERNEL_LINEINFO set: keep source lines in the kernels, for Nsight Compute's source view
 //!
@@ -13,6 +15,9 @@
 //! the local headers it includes. Every profile, `cargo clippy` and the server crates' builds share them, and only a unit
 //! whose inputs changed is compiled again. Objects stay for a week after their last use, so going back to an earlier
 //! source, CUDA_ARCH or KERNEL_LINEINFO finds them again.
+//!
+//! Windows x64 needs MSVC; Linux needs gcc and binutils. Linux also links libstdc++ for CUTLASS's host code, and gives
+//! the binaries an rpath to the toolkit's lib folder, so libcublasLt is found without LD_LIBRARY_PATH.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeSet;
@@ -21,13 +26,21 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
 
-const TARGET: &str = "x86_64-pc-windows-msvc";
-
 /// The comfy-kitchen commit the kernels are built and tested against (README, Quick start), and the CUTLASS and
 /// flash-attention commits it pins as submodules.
 const COMFY_KITCHEN_COMMIT: &str = "f8b7e97a1418d2e529bd5405fbf86312be198ae6";
 const CUTLASS_COMMIT: &str = "d4b4b494c3c51bf6507e7ab09fbafd1e9fa94f39";
 const FLASH_ATTN_COMMIT: &str = "979702c87a8713a8e0a5e9fee122b90d2ef13be5";
+
+/// Whether the build is for Windows: what Cargo tells the build script about the target, which a cross-build keeps
+/// apart from the host this runs on.
+fn windows() -> bool {
+    std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+}
+/// What `CUDA_ARCH` is when there is no GPU to ask and none is given.
+const DEFAULT_ARCH: &str = "120";
+/// The compute capabilities whose block-scaled FP4 MMA attn_fp4.cu and gemm_fp4.cu use.
+const FP4_ARCHS: [&str; 2] = ["120", "121"];
 
 /// The commit checked out in `dir`, when it is a git checkout.
 fn git_head(dir: &Path) -> Option<String> {
@@ -38,6 +51,23 @@ fn git_head(dir: &Path) -> Option<String> {
 fn env_path(var: &str, default: PathBuf) -> PathBuf {
     println!("cargo:rerun-if-env-changed={var}");
     std::env::var_os(var).map(PathBuf::from).unwrap_or(default)
+}
+
+/// The compute capabilities to build for: `CUDA_ARCH`, else the first GPU's as nvcc's own device query reports it
+/// (what `nvcc -arch=native` reads), else the default.
+fn gpu_archs(cuda: &Path, windows: bool) -> Vec<String> {
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    if let Some(a) = std::env::var_os("CUDA_ARCH") {
+        let archs: Vec<String> = a.to_string_lossy().split([',', ' ', ';']).map(str::trim).filter(|s| !s.is_empty())
+            .map(str::to_string).collect();
+        assert!(archs.iter().all(|a| digits(a)), "CUDA_ARCH lists compute capabilities, such as \"120\" or \"75,120\"");
+        return archs;
+    }
+    let query = cuda.join("bin").join(if windows { "__nvcc_device_query.exe" } else { "__nvcc_device_query" });
+    let first = Command::new(&query).output().ok()
+        .and_then(|o| o.status.success().then(|| String::from_utf8_lossy(&o.stdout).lines().next().unwrap_or("").trim().to_string()))
+        .filter(|a| digits(a));
+    first.map_or_else(|| vec![DEFAULT_ARCH.to_string()], |a| vec![a])
 }
 
 /// Adds the headers in `dirs` that `file` includes, and theirs in turn, to `found`. Includes under an `#if` count too,
@@ -73,23 +103,42 @@ fn main() {
     let csrc = root.join("csrc");
     println!("cargo:rerun-if-changed=csrc");
 
-    let cuda = env_path("CUDA_PATH", PathBuf::from(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0"));
+    let windows = windows();
+    let cuda = env_path("CUDA_PATH", if windows {
+        PathBuf::from(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0")
+    } else {
+        std::env::var_os("CUDA_HOME").map_or_else(|| PathBuf::from("/usr/local/cuda"), PathBuf::from)
+    });
     let cutlass = env_path("CUTLASS_DIR", root.join("ref/comfy-kitchen/third_party/cutlass"));
     let flash = env_path("FLASH_ATTN_DIR", root.join("ref/comfy-kitchen/third_party/flash-attention"));
-    let arch = std::env::var("CUDA_ARCH").unwrap_or_else(|_| "120".into());
+    let archs = gpu_archs(&cuda, windows);
+    // the newest of them, as csrc/common.cuh's HAS_SM80 reads it
+    let max_arch = archs.iter().filter_map(|a| a.parse::<u32>().ok()).max().unwrap_or(0);
     println!("cargo:rerun-if-env-changed=CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=CUDA_HOME");
     let flash_src = flash.join("csrc/flash_attn/src");
+    let lib_dir = cuda.join(if windows { "lib/x64" } else { "lib64" });
     assert!(cutlass.join("include/cutlass/cutlass.h").exists(), "CUTLASS not found at {}", cutlass.display());
     assert!(flash_src.join("flash.h").exists(), "flash-attention not found at {}", flash.display());
 
-    let cl = cc::windows_registry::find_tool(TARGET, "cl.exe").expect("MSVC cl.exe not found");
-    let cl_dir = cl.path().parent().unwrap().to_path_buf();
-    let nvcc = cuda.join("bin/nvcc.exe");
+    let (nvcc, host_flags) = if windows {
+        let cl = cc::windows_registry::find_tool("x86_64-pc-windows-msvc", "cl.exe").expect("MSVC cl.exe not found");
+        let cl_dir = cl.path().parent().unwrap().to_path_buf();
+        (
+            (cuda.join("bin/nvcc.exe"), Some(cl), cl_dir),
+            "-Xcompiler=/MD,/O2,/Zc:__cplusplus,/Zc:preprocessor,/EHsc,/bigobj".to_string(),
+        )
+    } else {
+        ((cuda.join("bin/nvcc"), None, PathBuf::new()), "-Xcompiler=-O2,-fPIC".to_string())
+    };
+    let (nvcc, cl, cl_dir) = nvcc;
 
     // Object cache key, with each unit's command, source and local headers added below
     let mut base_hash = DefaultHasher::new();
     nvcc.hash(&mut base_hash);
-    cl.path().hash(&mut base_hash);
+    if let Some(cl) = &cl {
+        cl.path().hash(&mut base_hash);
+    }
     let lineinfo = std::env::var_os("KERNEL_LINEINFO").is_some();
     println!("cargo:rerun-if-env-changed=KERNEL_LINEINFO");
     // A different CUTLASS or flash-attention means different headers, so it rebuilds every unit that uses them; and
@@ -103,11 +152,16 @@ fn main() {
         head.hash(&mut base_hash);
     }
 
+    // The FP4 units take the arch-specific target (`sm_120a`, whose block-scaled FP4 MMA they need) for the
+    // architectures that have one, and compile without their kernels for the others.
+    let any_fp4_arch = archs.iter().any(|a| FP4_ARCHS.contains(&a.as_str()));
+
     struct Unit {
         src: PathBuf,
         fast_math: bool,
         quiet: bool,
-        /// Built for the arch-specific target (sm_120a), whose block-scaled FP4 MMA it needs, when CUDA_ARCH has one
+        /// Built for the arch-specific target (sm_120a), whose block-scaled FP4 MMA it needs, when one of the
+        /// architectures has it
         arch_specific: bool,
     }
     let units = vec![
@@ -166,6 +220,7 @@ fn main() {
     let local_dirs = [csrc.clone(), csrc.join("compat"), csrc.join("vendor"), csrc.join("vendor/sage")];
     let mut includes = local_dirs.to_vec();
     includes.extend([cutlass.join("include"), cutlass.join("tools/util/include"), flash_src.clone()]);
+    let obj_ext = if windows { "obj" } else { "o" };
 
     let mut handles = Vec::new();
     for u in units {
@@ -181,15 +236,15 @@ fn main() {
             let mut args: Vec<String> = vec!["-c".into(), u.src.display().to_string()];
             args.extend(["-O3", "-std=c++17", "--expt-relaxed-constexpr", "--expt-extended-lambda", "-DNDEBUG",
                 "-D_USE_MATH_DEFINES"].map(String::from));
-            // only sm_120 and sm_121 have the FP4 MMA attn_fp4.cu and gemm_fp4.cu use; for any other arch it builds
-            // without it
-            if u.arch_specific && (arch == "120" || arch == "121") {
-                args.push(format!("-gencode=arch=compute_{arch}a,code=sm_{arch}a"));
-                args.push("-DFP4_ATTN".into());
-            } else {
-                args.push(format!("-gencode=arch=compute_{arch},code=sm_{arch}"));
+            for a in &archs {
+                let a_suffix = if u.arch_specific && FP4_ARCHS.contains(&a.as_str()) { "a" } else { "" };
+                args.push(format!("-gencode=arch=compute_{a}{a_suffix},code=sm_{a}{a_suffix}"));
             }
-            args.push("-Xcompiler=/MD,/O2,/Zc:__cplusplus,/Zc:preprocessor,/EHsc,/bigobj".into());
+            if u.arch_specific && any_fp4_arch {
+                args.push("-DFP4_ATTN".into());
+            }
+            args.push(format!("-DCUDA_MAX_ARCH={max_arch}"));
+            args.push(host_flags.clone());
             args.extend(["-DCOMFY_HAVE_CUTLASS", "-U__CUDA_NO_HALF_OPERATORS__", "-U__CUDA_NO_HALF_CONVERSIONS__",
                 "-U__CUDA_NO_HALF2_OPERATORS__", "-U__CUDA_NO_BFLOAT16_CONVERSIONS__"].map(String::from));
             if u.fast_math {
@@ -220,7 +275,7 @@ fn main() {
             if define.is_some() {
                 stem = format!("{stem}.part{part}");
             }
-            let obj = cache.join(format!("{stem}-{key:016x}.obj"));
+            let obj = cache.join(format!("{stem}-{key:016x}.{obj_ext}"));
             if obj.exists() {
                 // last used now, for the pruning below; an object another build has open just keeps its old time
                 let _ = std::fs::File::options().write(true).open(&obj).and_then(|f| f.set_modified(SystemTime::now()));
@@ -229,20 +284,23 @@ fn main() {
             }
             // written under another name, then renamed: a build running beside this one never links half an object
             let tmp = cache.join(format!("{stem}-{key:016x}.{}.tmp", std::process::id()));
-            // nvcc would otherwise run vcvars64.bat, which breaks on unusual PATH entries; a clean,
-            // ready MSVC environment (cl.exe on PATH, INCLUDE/LIB set) skips that step.
+            // On Windows nvcc would otherwise run vcvars64.bat, which breaks on unusual PATH entries; a clean, ready
+            // MSVC environment (cl.exe on PATH, INCLUDE/LIB set) skips that step. Elsewhere it gets the environment as
+            // it is, which is where the driver's libcuda and the host compiler are configured.
             let mut cmd = Command::new(&nvcc);
-            cmd.env_clear();
-            for var in ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "USERPROFILE", "PROGRAMDATA", "ALLUSERSPROFILE",
-                "LOCALAPPDATA", "APPDATA", "NUMBER_OF_PROCESSORS"] {
-                if let Some(v) = std::env::var_os(var) {
-                    cmd.env(var, v);
+            if let Some(cl) = &cl {
+                cmd.env_clear();
+                for var in ["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "USERPROFILE", "PROGRAMDATA", "ALLUSERSPROFILE",
+                    "LOCALAPPDATA", "APPDATA", "NUMBER_OF_PROCESSORS"] {
+                    if let Some(v) = std::env::var_os(var) {
+                        cmd.env(var, v);
+                    }
                 }
-            }
-            cmd.env("PATH", format!(r"{};C:\Windows\System32;{}", cl_dir.display(), cuda.join("bin").display()));
-            for (k, v) in cl.get_envs() {
-                if !k.eq_ignore_ascii_case("PATH") {
-                    cmd.env(k, v);
+                cmd.env("PATH", format!(r"{};C:\Windows\System32;{}", cl_dir.display(), cuda.join("bin").display()));
+                for (k, v) in cl.get_envs() {
+                    if !k.eq_ignore_ascii_case("PATH") {
+                        cmd.env(k, v);
+                    }
                 }
             }
             cmd.args(&args).arg("-o").arg(&tmp);
@@ -283,7 +341,7 @@ fn main() {
         objs.push(obj);
     }
     if failed {
-        panic!("CUDA compilation failed");
+        panic!("CUDA compilation failed (architectures {})", archs.join(", "));
     }
     // Drop objects, and leftovers of killed builds, that no build has used for a week
     let current: std::collections::HashSet<_> = objs.iter().filter_map(|o| o.file_name()).map(|n| n.to_owned()).collect();
@@ -291,7 +349,7 @@ fn main() {
     for e in std::fs::read_dir(&cache).unwrap().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         let keyed = |n: &str| n.rsplit_once('-').is_some_and(|(_, k)| k.len() == 16 && k.chars().all(|c| c.is_ascii_hexdigit()));
-        let ours = name.ends_with(".tmp") || name.strip_suffix(".obj").is_some_and(keyed);
+        let ours = name.ends_with(".tmp") || name.strip_suffix(&obj_ext).is_some_and(keyed);
         let unused = e.metadata().and_then(|m| m.modified()).ok()
             .and_then(|t| SystemTime::now().duration_since(t).ok())
             .is_some_and(|age| age > week);
@@ -300,20 +358,34 @@ fn main() {
         }
     }
 
-    let lib_tool = cc::windows_registry::find_tool(TARGET, "lib.exe").expect("lib.exe not found");
-    let lib = out.join("gpu_kernels.lib");
-    let mut cmd = lib_tool.to_command();
-    cmd.arg("/nologo").arg(format!("/OUT:{}", lib.display()));
-    for o in &objs {
-        cmd.arg(o);
+    let lib = out.join(if windows { "gpu_kernels.lib" } else { "libgpu_kernels.a" });
+    if windows {
+        let lib_tool = cc::windows_registry::find_tool("x86_64-pc-windows-msvc", "lib.exe").expect("lib.exe not found");
+        let mut cmd = lib_tool.to_command();
+        cmd.arg("/nologo").arg(format!("/OUT:{}", lib.display()));
+        for o in &objs {
+            cmd.arg(o);
+        }
+        let st = cmd.status().expect("lib.exe failed to start");
+        assert!(st.success(), "lib.exe failed");
+    } else {
+        // a fresh archive each time: members are named after their sources, and old ones would stay beside the new
+        let _ = std::fs::remove_file(&lib);
+        let ar = std::env::var_os("AR").unwrap_or_else(|| "ar".into());
+        let st = Command::new(&ar).arg("crs").arg(&lib).args(&objs).status().unwrap_or_else(|e| panic!("{} failed to start: {e}", ar.to_string_lossy()));
+        assert!(st.success(), "{} failed", ar.to_string_lossy());
     }
-    let st = cmd.status().expect("lib.exe failed to start");
-    assert!(st.success(), "lib.exe failed");
 
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=gpu_kernels");
-    println!("cargo:rustc-link-search=native={}", cuda.join("lib/x64").display());
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=static=cudart_static");
     println!("cargo:rustc-link-lib=dylib=cublasLt");
     println!("cargo:rustc-link-lib=dylib=cuda");
+    if !windows {
+        // CUTLASS's and the kernels' host code is C++
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+        // libcublasLt from this toolkit, wherever it was unpacked
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+    }
 }

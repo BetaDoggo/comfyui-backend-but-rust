@@ -42,6 +42,7 @@ extern "C" {
     fn cudaDeviceGetPCIBusId(id: *mut c_char, len: c_int, dev: c_int) -> c_int;
     fn cudaGetLastError() -> c_int;
     fn cudaDeviceSynchronize() -> c_int;
+    fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, dev: c_int) -> c_int;
 }
 
 /// cudaErrorMemoryAllocation
@@ -85,6 +86,15 @@ macro_rules! ck {
     };
 }
 
+/// The current device's compute capability times ten: 75 for an RTX 20-series, whose kernels take other paths
+/// ([`crate::ffi`]'s launchers check the same, in C).
+pub fn device_cc() -> Result<i32> {
+    let (mut major, mut minor) = (0, 0);
+    ck!(cudaDeviceGetAttribute(&mut major, 75 /* cudaDevAttrComputeCapabilityMajor */, 0))?;
+    ck!(cudaDeviceGetAttribute(&mut minor, 76 /* cudaDevAttrComputeCapabilityMinor */, 0))?;
+    Ok(major * 10 + minor)
+}
+
 pub fn init(device: i32) -> Result<()> {
     ck!(cudaSetDevice(device))?;
     // Keep freed stream-ordered allocations cached in the pool (fast reuse between steps).
@@ -110,7 +120,16 @@ struct NvmlMemory {
     used: u64,
 }
 
+// NVML is nvml.dll on Windows and the driver's libnvidia-ml.so elsewhere
+#[cfg(windows)]
 #[link(name = "nvml")]
+extern "C" {
+    fn nvmlInit_v2() -> c_int;
+    fn nvmlDeviceGetHandleByPciBusId_v2(id: *const c_char, dev: *mut *mut c_void) -> c_int;
+    fn nvmlDeviceGetMemoryInfo(dev: *mut c_void, mem: *mut NvmlMemory) -> c_int;
+}
+#[cfg(not(windows))]
+#[link(name = "nvidia-ml")]
 extern "C" {
     fn nvmlInit_v2() -> c_int;
     fn nvmlDeviceGetHandleByPciBusId_v2(id: *const c_char, dev: *mut *mut c_void) -> c_int;
@@ -185,6 +204,7 @@ impl Stream {
     pub fn new() -> Result<Self> {
         let mut s = std::ptr::null_mut();
         ck!(cudaStreamCreateWithFlags(&mut s, 1))?; // non-blocking
+        stream_users().insert(s as usize, StreamUsers { live: true, bufs: 0 });
         Ok(Stream(s))
     }
     pub fn sync(&self) -> Result<()> {
@@ -197,9 +217,43 @@ impl Stream {
         self.0
     }
 }
+/// The [`Stream`]s that have stream-ordered [`DevBuf`]s, and how many each has.
+fn stream_users() -> std::sync::MutexGuard<'static, std::collections::HashMap<usize, StreamUsers>> {
+    static USERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, StreamUsers>>> =
+        std::sync::OnceLock::new();
+    USERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct StreamUsers {
+    /// The `Stream` itself still exists.
+    live: bool,
+    /// Stream-ordered buffers not freed yet.
+    bufs: usize,
+}
+
 impl Drop for Stream {
     fn drop(&mut self) {
-        unsafe { cudaStreamDestroy(self.0) };
+        // A buffer allocated on the stream can outlive it (a model's stream drops before its contexts do): the stream
+        // then stays until that buffer is freed on it. cudaFreeAsync on a destroyed stream is undefined, and the Linux
+        // driver crashes on it.
+        let destroy = {
+            let mut users = stream_users();
+            match users.get_mut(&(self.0 as usize)) {
+                Some(u) if u.bufs > 0 => {
+                    u.live = false;
+                    false
+                }
+                Some(_) => {
+                    users.remove(&(self.0 as usize));
+                    true
+                }
+                None => true,
+            }
+        };
+        if destroy {
+            unsafe { cudaStreamDestroy(self.0) };
+        }
     }
 }
 
@@ -282,6 +336,9 @@ impl DevBuf {
             return Err(e);
         }
         USAGE.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        if let Some(u) = stream_users().get_mut(&(stream as usize)) {
+            u.bufs += 1;
+        }
         Ok(DevBuf { ptr: p, size, stream })
     }
     pub fn ptr(&self) -> *mut c_void {
@@ -318,6 +375,19 @@ impl Drop for DevBuf {
                 cudaFree(self.ptr);
             } else {
                 cudaFreeAsync(self.ptr, self.stream);
+                let last = {
+                    let mut users = stream_users();
+                    match users.get_mut(&(self.stream as usize)) {
+                        Some(u) => {
+                            u.bufs -= 1;
+                            u.bufs == 0 && !u.live && users.remove(&(self.stream as usize)).is_some()
+                        }
+                        None => false,
+                    }
+                };
+                if last {
+                    cudaStreamDestroy(self.stream);
+                }
             }
         }
     }

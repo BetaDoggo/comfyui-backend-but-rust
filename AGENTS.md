@@ -96,7 +96,9 @@ use, so switching `CUDA_ARCH` or `KERNEL_LINEINFO` or going back to an earlier c
 compile as several objects (`parts` in `build.rs`), each with a define that picks its share of the kernels. The release
 profile is incremental, so after an edit only the changed Rust compiles again.
 
-The kernels build for `sm_120` unless `CUDA_ARCH` is set. Windows x64 is the only supported platform. `PROFILE=1` prints
+The kernels build for the GPU nvcc's device query finds unless `CUDA_ARCH` is set. Windows x64 and Linux x64 are both
+built, and kernels written for sm_80 and newer sit behind `HAS_SM80` (`csrc/common.cuh`), so a build for an older GPU
+links. `PROFILE=1` prints
 stage timings, and `RUST_LOG=debug` prints per-node server logs.
 
 ## How generation works

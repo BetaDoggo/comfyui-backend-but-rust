@@ -2763,6 +2763,10 @@ mod tests {
     #[test]
     fn spark_attention_follows_dense() {
         crate::cuda::init(0).unwrap();
+        if crate::cuda::device_cc().unwrap() < 80 {
+            eprintln!("skipped: Spark's kernels need sm_80");
+            return;
+        }
         let st = Stream::new().unwrap();
         let (h, hd, prefix) = (4usize, HD, 100usize);
         let grid = (2usize, 20usize, 17usize);

@@ -463,6 +463,10 @@ pub fn ok(code: i32, what: &str) -> Result<()> {
         if code > 0 {
             bail!("{what} failed: {}", crate::cuda::err_str(code));
         }
+        // what a launcher whose kernels need a newer GPU returns, on one it refuses to run on
+        if code == -402 {
+            bail!("{what} failed with code {code}: its kernels need an RTX 30-series or newer GPU (sm_80)");
+        }
         bail!("{what} failed with code {code}");
     }
     Ok(())

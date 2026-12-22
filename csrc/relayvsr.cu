@@ -88,6 +88,7 @@ __device__ __forceinline__ int win_lo(int i, int win, int size, int clamp) {
 }
 __device__ __forceinline__ int win_len(int win, int size, int clamp) { return clamp ? min(win, size) : win; }
 
+#if HAS_SM80
 template <typename T, int HD>
 __global__ void __launch_bounds__(128) win_attn_kernel(WinArgs a) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -353,8 +354,11 @@ __global__ void __launch_bounds__(128) win_attn_kernel(WinArgs a) {
         }
     }
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_win_attn(int dtype, int hd, const WinArgs* args, float scale, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     WinArgs a = *args;
     a.scale_log2 = scale * 1.4426950408889634f;
     if (a.n > WA_MAXP || (a.n == 0 && a.tw > WA_MAXP) || a.heads % a.kv_heads != 0) return -1;
@@ -380,8 +384,12 @@ GPU_API int gpu_win_attn(int dtype, int hd, const WinArgs* args, float scale, vo
     if (dtype == DT_F16 && hd == 64) WA_LAUNCH(half, 64)
 #undef WA_LAUNCH
     return -2;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // ---------------------------------------------------------------------------------------------
 // RMSNorm over `k`-wide groups of each row (`groups` of them, back to back), optionally times a float weight, rounded
 // to T; then plus `add` (T [k]), rounded again. out may alias x.
@@ -408,9 +416,12 @@ __global__ void relay_rms_kernel(const T* x, int64_t x_rs, T* out, int64_t out_r
         stf(orow, i, v);
     }
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_relay_rms(int dtype, const void* x, int64_t x_rs, void* out, int64_t out_rs, const float* w, const void* add, float eps,
                           int64_t rows, int k, int groups, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (rows == 0) return 0;
     const unsigned blocks = (unsigned)(rows * groups);
     const int threads = k >= 1024 ? 256 : 64;
@@ -420,8 +431,12 @@ GPU_API int gpu_relay_rms(int dtype, const void* x, int64_t x_rs, void* out, int
     else return -1;
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // ---------------------------------------------------------------------------------------------
 // Flux-style RoPE (`apply_rope1`) over the heads of each row, three axes: pairs [0, pt) from the plane's row of `tt`,
 // [pt, pt + ph) from the row's `th`, the rest from the column's `tw`. Tables are float (cos, sin) pairs. Row r is
@@ -449,9 +464,12 @@ __global__ void relay_rope_kernel(const T* x, int64_t x_rs, T* out, int64_t out_
     stf(dst, 0, cs[0] * x0 - cs[1] * x1);
     stf(dst, 1, cs[1] * x0 + cs[0] * x1);
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_relay_rope(int dtype, const void* x, int64_t x_rs, void* out, int64_t out_rs, int heads, int hd, int64_t rows, int H, int W,
                            const float* tt, const float* th, const float* tw, int pt, int ph, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const int64_t n = rows * heads * (hd / 2);
     if (n == 0) return 0;
     const unsigned g = (unsigned)((n + 255) / 256);
@@ -461,8 +479,12 @@ GPU_API int gpu_relay_rope(int dtype, const void* x, int64_t x_rs, void* out, in
     else return -1;
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // ---------------------------------------------------------------------------------------------
 // The keyframe model's cache: bf16 rows of 128 (one head of one token) as int8 with a bf16 scale each, as
 // `RelayVSRSelfAttention` stores them, and back.
@@ -489,7 +511,9 @@ __global__ void relay_kv_quant_kernel(const bf16* src, int64_t src_rs, int8_t* q
 #pragma unroll
     for (int j = 0; j < 4; ++j) o[lane * 4 + j] = (int8_t)fminf(127.f, fmaxf(-127.f, nearbyintf(v[j] / scb)));
 }
+#endif  // HAS_SM80
 
+#if HAS_SM80
 __global__ void relay_kv_dequant_kernel(const int8_t* q, const bf16* s, bf16* dst, int64_t dst_rs, int64_t rows, int heads) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * heads * 128) return;
@@ -499,23 +523,34 @@ __global__ void relay_kv_dequant_kernel(const int8_t* q, const bf16* s, bf16* ds
     const int h = (int)(rh % heads);
     dst[r * dst_rs + h * 128 + c] = __float2bfloat16_rn((float)q[i] * __bfloat162float(s[rh]));
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_relay_kv_quant(const void* src, int64_t src_rs, void* q, void* s, int64_t rows, int heads, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const int64_t warps = rows * heads;
     if (warps == 0) return 0;
     relay_kv_quant_kernel<<<(unsigned)((warps * 32 + 255) / 256), 256, 0, (cudaStream_t)stream>>>((const bf16*)src, src_rs, (int8_t*)q, (bf16*)s, rows,
                                                                                                     heads);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
 GPU_API int gpu_relay_kv_dequant(const void* q, const void* s, void* dst, int64_t dst_rs, int64_t rows, int heads, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const int64_t n = rows * heads * 128;
     if (n == 0) return 0;
     relay_kv_dequant_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((const int8_t*)q, (const bf16*)s, (bf16*)dst, dst_rs, rows,
                                                                                             heads);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -529,6 +564,7 @@ __device__ __forceinline__ float lq_px(const float* src, int h, int w, int c, in
     return rnd<bf16>(src[((int64_t)y * w + x) * c + ch] * 2.f - 1.f);
 }
 
+#if HAS_SM80
 __global__ void relay_lq_unshuffle_kernel(const float* src, int h, int w, int c, int hp, int wp, int up, int r, bf16* out) {
     const int ow = wp * up / r, oh = hp * up / r;
     const int cols = 3 * r * r;
@@ -554,15 +590,22 @@ __global__ void relay_lq_unshuffle_kernel(const float* src, int h, int w, int c,
     }
     out[i] = __float2bfloat16_rn(v);
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_relay_lq_unshuffle(const float* src, int h, int w, int c, int hp, int wp, int up, int r, void* out, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const int64_t n = (int64_t)(hp * up / r) * (wp * up / r) * 3 * r * r;
     if (n == 0) return 0;
     relay_lq_unshuffle_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(src, h, w, c, hp, wp, up, r, (bf16*)out);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // ---------------------------------------------------------------------------------------------
 // 3x3 im2col, padding 1, of an NHWC map: out [oh ow][ld], column (ky 3 + kx) c + ch, zeros past 9 c.
 // ---------------------------------------------------------------------------------------------
@@ -581,8 +624,11 @@ __global__ void relay_im2col3_kernel(const T* in, int H, int W, int C, int strid
     }
     stf(out, i, v);
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_relay_im2col3(int dtype, const void* in, int H, int W, int C, int stride, void* out, int ld, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const int oh = (H - 1) / stride + 1, ow = (W - 1) / stride + 1;
     const int64_t n = (int64_t)oh * ow * ld;
     if (n == 0) return 0;
@@ -593,16 +639,23 @@ GPU_API int gpu_relay_im2col3(int dtype, const void* in, int H, int W, int C, in
     else return -1;
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // in-place SiLU, rounded to T
 template <typename T>
 __global__ void relay_silu_kernel(T* x, int64_t n) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) stf(x, i, silu_f(ldf(x, i)));
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_relay_silu(int dtype, void* x, int64_t n, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (n == 0) return 0;
     const unsigned g = (unsigned)((n + 255) / 256);
     cudaStream_t st = (cudaStream_t)stream;
@@ -611,8 +664,12 @@ GPU_API int gpu_relay_silu(int dtype, void* x, int64_t n, void* stream) {
     else return -1;
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // ---------------------------------------------------------------------------------------------
 // The keyframe model's patch embedding input: latent f32 [C][F][lh][lw], frames f0.. f0 + nf, as f32 rows of 2x2 patches
 // [nf (lh/2) (lw/2)][4 C], column c 4 + i 2 + j (the Conv3d's weight order). The values are rounded to bf16 first: the
@@ -628,28 +685,42 @@ __global__ void relay_patchify_kernel(const float* lat, int C, int F, int f0, in
     const int c = col / 4, pi = (col / 2) % 2, pj = col % 2;
     out[i] = rnd<bf16>(lat[(((int64_t)c * F + f0 + f) * lh + 2 * y + pi) * lw + 2 * x + pj]);
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_relay_patchify(const float* lat, int C, int F, int f0, int nf, int lh, int lw, float* out, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const int64_t n = (int64_t)nf * (lh / 2) * (lw / 2) * 4 * C;
     if (n == 0) return 0;
     relay_patchify_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(lat, C, F, f0, nf, lh, lw, out);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // out = bf16(lq + bf16(pe)): the projected low-quality frames plus the patch embedding, as `RelayVSRWanModel` sums them.
 __global__ void relay_embed_add_kernel(const float* pe, const bf16* lq, bf16* out, int64_t n) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __float2bfloat16_rn(__bfloat162float(lq[i]) + rnd<bf16>(pe[i]));
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_relay_embed_add(const float* pe, const void* lq, void* out, int64_t n, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (n == 0) return 0;
     relay_embed_add_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(pe, (const bf16*)lq, (bf16*)out, n);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // The head's patches (bf16 [nf (lh/2) (lw/2)][ld], column (i 2 + j) C + c) back to the latent grid, and the denoised
 // latent x - sigma * out into den (f32 [C][F][lh][lw]) for frames f0.. f0 + nf.
 __global__ void relay_unpatch_denoise_kernel(const bf16* tok, int ld, const float* x, float* den, int C, int F, int f0, int nf, int lh, int lw,
@@ -665,17 +736,24 @@ __global__ void relay_unpatch_denoise_kernel(const bf16* tok, int ld, const floa
     const int64_t o = (((int64_t)c * F + f0 + f) * lh + y) * lw + xx;
     den[o] = x[o] - v * sigma;
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_relay_unpatch_denoise(const void* tok, int ld, const float* x, float* den, int C, int F, int f0, int nf, int lh, int lw, float sigma,
                                       void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const int64_t n = (int64_t)C * nf * lh * lw;
     if (n == 0) return 0;
     relay_unpatch_denoise_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((const bf16*)tok, ld, x, den, C, F, f0, nf, lh, lw,
                                                                                                  sigma);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // ---------------------------------------------------------------------------------------------
 // The Flash decoder's inputs: one latent plane (f32 [C][F][h][w], plane f) as T rows [h w][C]; and one low-quality frame
 // (f32 [h][w][c], 0..1) as `lr` = x * 2 - 1, replicate-padded to [hp][wp]: f32 NHWC [hp][wp][3] and the same in T.
@@ -688,8 +766,11 @@ __global__ void relay_plane_rows_kernel(const float* lat, int C, int F, int f, i
     const int64_t p = i / C;
     stf(out, i, lat[((int64_t)c * F + f) * h * w + p]);
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_relay_plane_rows(int dtype, const float* lat, int C, int F, int f, int h, int w, void* out, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const int64_t n = (int64_t)h * w * C;
     if (n == 0) return 0;
     const unsigned g = (unsigned)((n + 255) / 256);
@@ -699,8 +780,12 @@ GPU_API int gpu_relay_plane_rows(int dtype, const float* lat, int C, int F, int 
     else return -1;
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 template <typename T>
 __global__ void relay_lr_frame_kernel(const float* src, int h, int w, int c, int hp, int wp, float* out_f, T* out_t) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -712,8 +797,11 @@ __global__ void relay_lr_frame_kernel(const float* src, int h, int w, int c, int
     out_f[i] = v;
     stf(out_t, i, v);
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_relay_lr_frame(int dtype, const float* src, int h, int w, int c, int hp, int wp, float* out_f, void* out_t, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const int64_t n = (int64_t)hp * wp * 3;
     if (n == 0) return 0;
     const unsigned g = (unsigned)((n + 255) / 256);
@@ -723,6 +811,9 @@ GPU_API int gpu_relay_lr_frame(int dtype, const float* src, int h, int w, int c,
     else return -1;
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -741,6 +832,7 @@ __device__ __forceinline__ void cubic_coeffs(float t, float* c) {
     c[3] = cubic2(2.f - t, A);
 }
 
+#if HAS_SM80
 template <typename T>
 __global__ void relay_flash_out_kernel(const T* res, const float* lr, int hp, int wp, int up, float detail, float* out, int oh, int ow, int lw) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -771,9 +863,12 @@ __global__ void relay_flash_out_kernel(const T* res, const float* lr, int hp, in
     const float upv = rows[0] * cy[0] + rows[1] * cy[1] + rows[2] * cy[2] + rows[3] * cy[3];
     out[i] = fminf(fmaxf((upv + r + 1.f) / 2.f, 0.f), 1.f);
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_relay_flash_out(int dtype, const void* res, const float* lr, int hp, int wp, int up, float detail, float* out, int oh, int ow, int lw,
                                 void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const int64_t n = (int64_t)oh * ow * 3;
     if (n == 0) return 0;
     const unsigned g = (unsigned)((n + 255) / 256);
@@ -783,4 +878,7 @@ GPU_API int gpu_relay_flash_out(int dtype, const void* res, const float* lr, int
     else return -1;
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }

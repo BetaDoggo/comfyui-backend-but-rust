@@ -128,3 +128,38 @@ __device__ __forceinline__ void fht256_rows_smem(float* row, int K) {
 }
 
 #define KCHECK() do { cudaError_t e__ = cudaGetLastError(); if (e__ != cudaSuccess) return (int)e__; } while (0)
+
+// The current device's compute capability times ten (75 for an RTX 20-series), cached per device; 0 when CUDA can't
+// tell. Kernels written for newer GPUs than this one take another path on it.
+inline int device_cc() {
+    static int cached[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    if (!cached[dev]) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
+                cached[dev] = major * 10 + minor;
+    }
+    return cached[dev];
+}
+
+// Whether this compilation has the kernels written for sm_80 and newer GPUs, whose instructions (bf16 matrix multiply,
+// cp.async) Turing lacks: FlashAttention-2 and the units behind HAS_SM80 guards. A device pass has them for its own
+// architecture. The host pass names their kernels, which only exist when some device pass of the build compiles them,
+// so it goes by the newest architecture build.rs compiles for (CUDA_MAX_ARCH, 75 or 120 for instance): there a unit's
+// launchers are its real ones. Without them the launchers refuse (-402).
+#ifndef CUDA_MAX_ARCH
+#define CUDA_MAX_ARCH 0
+#endif
+#if defined(__CUDA_ARCH__)
+#if __CUDA_ARCH__ >= 800
+#define HAS_SM80 1
+#else
+#define HAS_SM80 0
+#endif
+#elif CUDA_MAX_ARCH >= 80
+#define HAS_SM80 1
+#else
+#define HAS_SM80 0
+#endif

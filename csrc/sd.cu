@@ -13,6 +13,7 @@
 // ---------------------------------------------------------------------------------------------
 namespace {
 
+// CUTLASS's sm_80 kernels: below it (an RTX 20-series) they have no tensor-core code, so the launchers refuse
 template <int TBM, int TBN, int TBK, int WM, int WN, int Stages, cutlass::conv::StrideSupport Stride>
 struct ConvF16 {
     using Element = cutlass::half_t;
@@ -138,6 +139,7 @@ GPU_API int gpu_conv2d_f16_residual(const void* x, const void* w, const void* bi
                                     int C, int Cout, int R, void* stream) {
     if (C % 8 || Cout % 8) return -310;
     if (!bias) return -311;
+    if (device_cc() < 80) return -320;
     cudaStream_t st = (cudaStream_t)stream;
     static int sms = 0;
     if (!sms) {
@@ -161,6 +163,7 @@ GPU_API int gpu_conv2d_f16_residual(const void* x, const void* w, const void* bi
 GPU_API int gpu_conv2d_f16(const void* x, const void* w, const void* bias, void* out, int N, int H, int W, int C, int Cout, int R,
                            int stride, void* stream) {
     if (C % 8 || Cout % 8) return -310;
+    if (device_cc() < 80) return -320;
     cudaStream_t st = (cudaStream_t)stream;
     using cutlass::conv::StrideSupport;
     static int sms = 0;

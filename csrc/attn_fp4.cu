@@ -74,6 +74,8 @@ Ws carve(void* base, int b, int h, int hk, int lq, int lk) {
 #else
 #define FP4_DEVICE 1
 #endif
+// The kernels load k, v and their scales with cp.async, an sm_80 instruction: HAS_SM80 (common.cuh) leaves them, and
+// the launchers' code, out of a build without an sm_80 pass. gpu_fp4_attn_supported refuses the option on such GPUs.
 
 // x (>= 0) rounded to e4m3, as its byte and its value.
 __device__ __forceinline__ uint32_t fp4_e4m3(float x, float& back) {
@@ -125,6 +127,8 @@ __device__ __forceinline__ float fp4_ex2(float x) {
     return y;
 }
 
+#if HAS_SM80
+
 __device__ __forceinline__ void fp4_cp16(void* dst, const void* src) {
     const uint32_t s = (uint32_t)__cvta_generic_to_shared(dst);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(src));
@@ -140,6 +144,8 @@ __device__ __forceinline__ void fp4_bf16x8(uint4 u, float* x) {
     }
 }
 
+#endif  // HAS_SM80
+
 // gpu_qk_norm_rope's per-head RMSNorm (weight w, eps) and split-half RoPE (rope: [rows][64] x (cos, sin)), on the way
 // into a quantizer. A null w or rope skips that part.
 struct Fp4Norm {
@@ -147,6 +153,8 @@ struct Fp4Norm {
     const float* rope;
     float eps;
 };
+
+#if HAS_SM80
 
 // Channels 16 blk .. + 15 of a row (p, at its head), normalized and rotated as gpu_qk_norm_rope does, rounding to bf16
 // where it does; zero when !live. The row's eight threads (blk 0..7, adjacent lanes) call it together.
@@ -494,6 +502,7 @@ __global__ void __launch_bounds__(128, 4) fp4_attn_kernel(const uint8_t* __restr
             *reinterpret_cast<__nv_bfloat162*>(ob + r1 * o_rs + d) = __floats2bfloat162_rn(acc[dt][2] * g0 * f1, acc[dt][3] * g1 * f1);
     }
 }
+#endif  // HAS_SM80
 
 // 1 when this build and GPU run FP4 attention: built for sm_120a or sm_121a (CUDA_ARCH 120 or 121), on such a GPU.
 GPU_API int gpu_fp4_attn_supported() {
@@ -526,6 +535,7 @@ GPU_API int gpu_fp4_attn_norm_rope(const void* q, const void* k, const void* v, 
         o_bs % 2 || o_rs % 2 || o_hs % 2)
         return -404;
     cudaStream_t st = (cudaStream_t)stream;
+#if HAS_SM80
     const Ws w = carve(ws, b, h, hk, lq, lk);
     const int plq = (int)up64(lq), plk = (int)up64(lk), chunks = (lk + STATS_ROWS - 1) / STATS_ROWS;
     const bf16 *qp = (const bf16*)q, *kp = (const bf16*)k, *vp = (const bf16*)v;
@@ -541,6 +551,10 @@ GPU_API int gpu_fp4_attn_norm_rope(const void* q, const void* k, const void* v, 
                                                           (bf16*)o, h, hk, lq, lk, plq, plk, o_bs, o_rs, o_hs,
                                                           scale * 1.4426950408889634f);
     return cudaGetLastError() == cudaSuccess ? 0 : -401;
+#else
+    // Not reached: a GPU this was built without the kernels for fails gpu_fp4_attn_supported above.
+    return -402;
+#endif
 }
 
 // Attention of q over k and v in FP4, as gpu_int8_attn takes them: q/k/v/o bf16 [b, seq, heads, 128] with element

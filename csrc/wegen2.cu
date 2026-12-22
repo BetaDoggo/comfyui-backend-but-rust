@@ -67,6 +67,7 @@ __device__ __forceinline__ uint32_t wg_fp4x2(uint32_t b, float s) {
     return *reinterpret_cast<uint32_t*>(&r);
 }
 
+#if HAS_SM80
 // The router's picks, idx [A] (A = rows * topk), grouped by expert: off [E + 1] where each expert's positions start,
 // tiles [E + 1] where its tiles of `bm` rows start, row [p] the token at position p, and pos [a] the position of pick
 // a. The order within an expert is the atomics' and changes nothing: every row of a GEMM is computed on its own.
@@ -95,14 +96,21 @@ __global__ void wg_moe_sort_kernel(const int* __restrict__ idx, int A, int topk,
         pos[a] = p;
     }
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_wg_moe_sort(const int* idx, int A, int topk, int E, int bm, int* off, int* tiles, int* row, int* pos, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (E > 256 || bm <= 0) return -1;
     wg_moe_sort_kernel<<<1, 1024, 0, (cudaStream_t)stream>>>(idx, A, topk, E, bm, off, tiles, row, pos);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // One BM x WG_BN tile of an expert's GEMM. GATE_UP: the rows are tokens of x (bf16 [tokens][K], picked through `row`)
 // and the tile's weight rows are 64 gate rows and the 64 up rows of the same columns (`gate_up_proj` keeps the gate
 // first, N = 2 * cols); the output is SwiGLU, bf16(bf16(silu(gate)) * up), into h [positions][cols]. DOWN: the rows are
@@ -225,7 +233,9 @@ __global__ void __launch_bounds__(256) wg_moe_gemm_kernel(const bf16* __restrict
             }
         }
 }
+#endif  // HAS_SM80
 
+#if HAS_SM80
 template <bool GATE_UP, int BM>
 static int wg_moe_gemm_launch(dim3 grid, cudaStream_t st, const bf16* x, int64_t ldx, const int* row, const int* off, const int* tiles, int E,
                               const WgWeights& w, int K, int cols, bf16* out) {
@@ -238,6 +248,7 @@ static int wg_moe_gemm_launch(dim3 grid, cudaStream_t st, const bf16* x, int64_t
     wg_moe_gemm_kernel<GATE_UP, BM><<<grid, 256, smem, st>>>(x, ldx, row, off, tiles, E, w, K, cols, out);
     return 0;
 }
+#endif  // HAS_SM80
 
 // gate_up 1: x bf16 [tokens][K], `row` its token at each position, out h [A][cols], from N = 2 * cols weight rows.
 // gate_up 0: x is h [A][K], out y [A][cols], N = cols. `bm` is the sort's tile rows, 16, 32, 64 or 128; `max_tiles`
@@ -245,6 +256,8 @@ static int wg_moe_gemm_launch(dim3 grid, cudaStream_t st, const bf16* x, int64_t
 GPU_API int gpu_wg_moe_gemm(int gate_up, int bm, const void* x, int64_t ldx, const int* row, const int* off, const int* tiles, int E, int max_tiles,
                             const void* q, int64_t q_stride, const void* s, int64_t s_stride, const void* tab, const float* scale2, int K,
                             int cols, void* out, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (K % WG_BK || cols % (gate_up ? WG_BN / 2 : WG_BN) || max_tiles <= 0) return -1;
     WgWeights w{(const uint8_t*)q, q_stride, (const uint8_t*)s, s_stride, (const WgMat*)tab, scale2};
     const dim3 grid(max_tiles, cols / (gate_up ? WG_BN / 2 : WG_BN));
@@ -266,8 +279,12 @@ GPU_API int gpu_wg_moe_gemm(int gate_up, int bm, const void* x, int64_t ldx, con
 #undef WG_GEMM
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // ---------------------------------------------------------------------------------------------
 // The router (`MixtureOfExperts.forward`) from f32 logits [rows, E]: softmax, the top `topk` (largest first, the lower
 // index on ties) and their weights renormalized to sum to one. One warp a row, E <= 256.
@@ -327,12 +344,18 @@ __global__ void wg_route_kernel(const float* __restrict__ logits, int rows, int 
     __syncwarp();
     for (int t = lane; t < topk; t += 32) ow[t] = ow[t] / (picked + 1e-20f);
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_wg_route(const float* logits, int rows, int E, int topk, int* idx, float* wts, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (E > 256 || topk > E || topk < 1) return -1;
     if (rows > 0) wg_route_kernel<<<(rows + 3) / 4, 128, 0, (cudaStream_t)stream>>>(logits, rows, E, topk, idx, wts);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -349,6 +372,7 @@ struct MixSources {
     int n;
 };
 
+#if HAS_SM80
 __global__ void __launch_bounds__(256) wg_mix_kernel(MixSources src, const float* __restrict__ norm_w, const float* __restrict__ proj, float eps,
                                                      bf16* __restrict__ out, int64_t out_stride) {
     constexpr int D = 2048, PER = D / 256;
@@ -400,16 +424,23 @@ __global__ void __launch_bounds__(256) wg_mix_kernel(MixSources src, const float
     for (int j = 0; j < PER; ++j) o[j] = __float2bfloat16_rn(acc[j]);
     *reinterpret_cast<uint4*>(out + (int64_t)row * out_stride + c0) = *reinterpret_cast<uint4*>(o);
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_wg_mix(const void* sources, const float* norm_w, const float* proj, float eps, void* out, int64_t out_stride, int rows, int D,
                        void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const MixSources& s = *reinterpret_cast<const MixSources*>(sources);
     if (D != 2048 || s.n < 1 || s.n > kMixMax) return -1;
     if (rows > 0) wg_mix_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(s, norm_w, proj, eps, (bf16*)out, out_stride);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // ---------------------------------------------------------------------------------------------
 // The experts' sum and the MoE layer's residual, a token a block: its picks' outputs y[pos] times their weights, added
 // in f32 by ascending expert as one expert's rows at a time would add them, then x[t] = partial[t] + (bf16(sum) +
@@ -445,17 +476,24 @@ __global__ void wg_moe_finish_kernel(const bf16* __restrict__ y, const int* __re
         x[t * x_stride + c] = __float2bfloat16_rn(__bfloat162float(partial[t * p_stride + c]) + mlp);
     }
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_wg_moe_finish(const void* y, const int* pos, const int* idx, const float* wts, int topk, const void* shared, const void* partial,
                               int64_t p_stride, void* x, int64_t x_stride, int rows, int D, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (topk > 64) return -1;
     if (rows > 0)
         wg_moe_finish_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>((const bf16*)y, pos, idx, wts, topk, (const bf16*)shared, (const bf16*)partial,
                                                                       p_stride, (bf16*)x, x_stride, D);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // ---------------------------------------------------------------------------------------------
 // The patch convolution's input: tokens of 32 x 32 pixels as the sampler keeps them (f32 [tokens][32][32][3], y, x,
 // channel), to bf16 rows of the 16 x 16 patches in Conv2d's order ([tokens * 4][3][16][16]), the four patches of a
@@ -471,13 +509,20 @@ __global__ void wg_im2col_kernel(const float* __restrict__ tok, int64_t n, bf16*
     const int py = (sub >> 1) * 16 + ky, px = (sub & 1) * 16 + kx;
     out[i] = __float2bfloat16_rn(tok[t * 3072 + (py * 32 + px) * 3 + c]);
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_wg_im2col(const float* tok, int64_t n, void* out, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (n > 0) wg_im2col_kernel<<<(unsigned)((n * 3072 + 255) / 256), 256, 0, (cudaStream_t)stream>>>(tok, n, (bf16*)out);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // ---------------------------------------------------------------------------------------------
 // The sampler: v = (x - clean) / max(t, 1e-5) in f32 (`predict_velocity`), and per-row sums of squares for guidance's
 // rescaling.
@@ -486,13 +531,20 @@ __global__ void wg_velocity_kernel(const float* x, const bf16* clean, float t, f
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) v[i] = (x[i] - __bfloat162float(clean[i])) / fmaxf(t, 1e-5f);
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_wg_velocity(const float* x, const void* clean, float t, float* v, int64_t n, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (n > 0) wg_velocity_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(x, (const bf16*)clean, t, v, n);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 __global__ void wg_row_sumsq_kernel(const float* x, int cols, float* out) {
     __shared__ float red[33];
     const float* r = x + (int64_t)blockIdx.x * cols;
@@ -501,35 +553,55 @@ __global__ void wg_row_sumsq_kernel(const float* x, int cols, float* out) {
     s = block_sum(s, red);
     if (threadIdx.x == 0) out[blockIdx.x] = s;
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_wg_row_sumsq(const float* x, int rows, int cols, float* out, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     if (rows > 0) wg_row_sumsq_kernel<<<rows, 256, 0, (cudaStream_t)stream>>>(x, cols, out);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // x[r, c] -= v[r, c] * ratio[r] * delta (the Euler update on the rescaled, guided velocity)
 __global__ void wg_euler_kernel(float* x, const float* v, const float* ratio, float delta, int cols, int64_t n) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = x[i] - v[i] * ratio[i / cols] * delta;
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_wg_euler(float* x, const float* v, const float* ratio, float delta, int rows, int cols, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const int64_t n = (int64_t)rows * cols;
     if (n > 0) wg_euler_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(x, v, ratio, delta, cols, n);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }
 
+#if HAS_SM80
 // x[r, c] *= ratio[r] (edits' per-token rescale of the text-guided velocity, before image guidance)
 __global__ void wg_scale_rows_kernel(float* x, const float* ratio, int cols, int64_t n) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = x[i] * ratio[i / cols];
 }
+#endif  // HAS_SM80
 
 GPU_API int gpu_wg_scale_rows(float* x, const float* ratio, int rows, int cols, void* stream) {
+#if HAS_SM80
+    if (device_cc() < 80) return -402;
     const int64_t n = (int64_t)rows * cols;
     if (n > 0) wg_scale_rows_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(x, ratio, cols, n);
     KCHECK();
     return 0;
+#else
+    return -402;
+#endif
 }

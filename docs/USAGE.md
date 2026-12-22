@@ -1,7 +1,7 @@
 # Usage
 
 How to run the command line, and how LoRAs and samplers behave. Timings are from one machine: an
-RTX 5070 12 GB with PCIe 5.0 and 64 GB of RAM. To set up, see the [README](../README.md). For each model, see
+RTX 5070 12 GB with PCIe 5.0 and 64 GB of RAM, unless said otherwise. To set up, see the [README](../README.md). For each model, see
 [Models](MODELS.md).
 
 ## Command line flags
@@ -19,6 +19,9 @@ RTX 5070 12 GB with PCIe 5.0 and 64 GB of RAM. To set up, see the [README](../RE
 | `--batch N` | sample up to N of a prompt's `-n` images together, through the model at once. Each image keeps its own seed's noise, and the sampler's own noise is one tensor for the batch, as in ComfyUI, so stochastic samplers give other images than with `--batch 1`. Refused on MiniMax H3 |
 | `--attention flash` | bf16 FlashAttention-2 like ComfyUI's default (closest numerics, ~15% slower per step); the default is `int8`, comfy-kitchen's SageAttention-style INT8 attention, except on WeGen2, which takes `flash` unless `--attention int8` is given. On SD 1.x and SDXL, `flash` is exact fp16 attention as a GEMM and a softmax, about twice as slow as `int8` |
 | `--attention fp4` | Anima only, a test: NVFP4 attention on RTX 50-series FP4 tensor cores, a little faster than `int8` and further from exact attention. Needs a build for CUDA_ARCH 120 or 121 (the default); other models refuse it. See [FP4 attention](MODELS.md#fp4-attention-test) |
+
+On a GPU below sm_80 (RTX 20-series), `flash` is exact fp32 attention, there is no FlashAttention-2 there: on an RTX
+2060 it took 3.3 s a step against 0.46 s for `int8` (Anima turbo, 1024x1024).
 | `--override-attention` | Ming-Image and Ideogram 4.6: int8 attention on every block, rather than on those its checkpoint marks for it; the others use flash. The other families are int8 throughout already. Not with `--attention`. See [Ming-Image](MODELS.md#ming-image) |
 | `--reserve-vram MB` | VRAM left untouched for the desktop (default 256, as ComfyUI's `--reserve-vram`; 512 with `--legacy-offload`) |
 | `--slots N` | cast buffers for streamed blocks (default 2, ComfyUI's offload streams); the streaming ring's slots with `--legacy-offload` |

@@ -58,6 +58,10 @@ fn sparse_attention_matches_comfy_kitchen() {
     let g: Value = serde_json::from_str(include_str!("sparse_golden.json")).unwrap();
     let (t, h, stride) = (g["t"].as_u64().unwrap() as usize, g["h"].as_u64().unwrap() as usize, g["stride"].as_u64().unwrap() as usize);
     cuda::init(0).unwrap();
+    if cuda::device_cc().unwrap() < 80 {
+        eprintln!("skipped: these kernels need sm_80");
+        return;
+    }
     let st = Stream::new().unwrap();
     let input = DevBuf::alloc(t * 3 * h * HD * 2).unwrap();
     input.upload(0, &qkv(t, h), &st).unwrap();

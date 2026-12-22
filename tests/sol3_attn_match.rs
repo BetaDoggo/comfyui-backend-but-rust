@@ -52,6 +52,10 @@ fn sol3_matches_sol3_attn() {
     let g: Value = serde_json::from_str(&text).unwrap();
     let (h, stride) = (g["h"].as_u64().unwrap() as usize, g["stride"].as_u64().unwrap() as usize);
     cuda::init(0).unwrap();
+    if cuda::device_cc().unwrap() < 80 {
+        eprintln!("skipped: these kernels need sm_80");
+        return;
+    }
     let st = Stream::new().unwrap();
     for c in g["cases"].as_array().unwrap() {
         let name = c["name"].as_str().unwrap();

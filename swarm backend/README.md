@@ -26,6 +26,7 @@ docs/
 tools/              scripts that (re)generate the node catalog, third-party schemas and COMPATIBILITY.md from live SwarmUI / ComfyUI
 start-backend.bat   build and start the server by hand
 selfstart.bat       the start script the comfy-rust backend extension runs
+selfstart.sh        the same for Linux
 reference/          (gitignored, local) SwarmUI + ComfyUI clones used as the protocol reference
 ```
 
@@ -142,6 +143,10 @@ Self-Starting type can't be used, because it always runs ComfyUI's Python and pi
 
 3. Start SwarmUI, which builds the extension. It rebuilds it when this repository's commit changes.
 4. Server → Backends → **comfy-rust Self-Starting** → set Start Script to the full path of [`selfstart.bat`](selfstart.bat).
+
+On Linux, link it with `ln -s "<repo>/swarm backend/swarm-extension" src/Extensions/ComfyRustBackend` and give Start
+Script the full path of [`selfstart.sh`](selfstart.sh), which must stay executable. The server needs CUDA 13's
+libraries at run time: the script looks in `$CUDA_HOME/lib64`, then `$CUDA_PATH/lib64`, then `/usr/local/cuda/lib64`.
 
 ExtraArgs takes server flags such as `--ffmpeg <path>` or `--sol3`, Enable Previews is off by default, No Quant keeps bf16 checkpoints in bf16, and Lossy passes `--lossy`. SwarmUI picks the port.
 Running the server by hand with `start-backend.bat` still works, through ComfyUI API By URL.

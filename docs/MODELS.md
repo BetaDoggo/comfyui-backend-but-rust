@@ -157,6 +157,27 @@ Differences to know about:
 
 ## Anima
 
+### Anima-Gem-2.9B
+
+[Anima-Gem-2.9B v3](https://huggingface.co/zamay/Anima-Gem-2.9B) uses 40 transformer blocks with the same
+width and conditioning as base Anima. The BF16 `net.*` checkpoint uses the existing Anima loader, including
+its load-time int8 quantization. Put `Anima-Gem-2.9B-v3.safetensors` in `diffusion_models/` and use the usual
+`qwen_3_600m.safetensors` text encoder and `qwen_image_vae.safetensors` VAE.
+
+The model author recommends Euler with `sgm_uniform`, 30 steps and CFG 4.5 as a starting point. Suggested
+sizes include 1024x1024, 896x1152 and 1152x896. Use lowercase Danbooru tags with spaces and a short natural-language
+description of the scene and lighting. The author's alternative samplers are `er_sde` with `simple` at CFG around 4,
+and `res_multistep` with `linear_quadratic` for composition.
+
+Use LoRAs trained for the 40-block architecture. Standard 28-block Anima LoRAs require a layer-index remap before
+use with this model. The native loader does not perform that remap automatically.
+
+The v3 checkpoint generated a 1024x1024 scenery image through the native server's HTTP API on an RTX 5070 (12 GB)
+with the recommended Euler settings and CFG 4.5. Sampling took 9.79 s (326 ms/evaluation) with all 40 blocks
+resident in VRAM. The maintainer confirmed it works in SwarmUI. LoRAs and parity with ComfyUI were not tested.
+
+### Base Anima measurements
+
 On an RTX 5070 (12 GB), the CLI's default turbo V11 int8 file with 8 steps and CFG 1 took 0.28 s at 512x512
 and 1.03 s at 1024x1024 for the second of two identical prompts in each process (seed 42, `PROFILE=1`).
 Sampling took 0.24 and 0.90 s respectively. Both pairs of PNGs matched byte for byte.

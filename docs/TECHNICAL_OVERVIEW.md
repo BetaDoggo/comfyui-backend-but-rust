@@ -10,8 +10,13 @@ Windows x64 and Linux x64 with NVIDIA GPUs are supported. Kernels compile for th
 in the computer by default, and `CUDA_ARCH` changes that. Kernels written for sm_80 and newer (FlashAttention-2, the
 RelayVSR, WeGen2, Sol3 and Spark units) sit behind `HAS_SM80` (`csrc/common.cuh`): a device pass has them for its own
 architecture, and a build with no such pass leaves them out, their launchers returning -402. Below sm_80 the int8 GEMM
-multiplies to int32 through cuBLASLt and applies its epilogue in one more kernel, the VAE convolutions run in fp16 on
-CUTLASS's two-stage sm_75 kernel, and `gpu_flash_attn_d` runs exact attention with FlashAttention's LSE.
+multiplies to int32 through cuBLASLt and applies its epilogue in one more kernel, and the convolutions (the VAEs' and
+the SD UNet's) run in fp16 on CUTLASS's two-stage sm_75 kernel. On sm_75 `gpu_flash_attn_d` runs `gpu_tiled`
+(`csrc/attn.cu`): FlashAttention's online softmax in f32 on fp16 tensor-core tiles, q, k, v and P rounded to fp16, and
+below sm_75 exact attention in f32. Both write FlashAttention's LSE. A kernel's scratch comes through
+`gpu_set_scratch_allocator` from Rust's [`DevBuf`], so under the VRAM policy it frees model weights to make room, as
+the engine's own allocations do; the delta rule (`csrc/kernels.cu`) keeps its state in registers below sm_80, where
+64 KB of shared memory doesn't hold it at head width 128.
 
 ## How the pieces fit
 

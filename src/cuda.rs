@@ -13,6 +13,7 @@ const D2H: c_int = 2;
 const D2D: c_int = 3;
 
 extern "C" {
+    fn gpu_set_scratch_allocator(alloc: Option<extern "C" fn(i64, cudaStream_t) -> *mut c_void>, free: Option<extern "C" fn(*mut c_void)>);
     fn cudaSetDevice(dev: c_int) -> c_int;
     fn cudaFree(p: *mut c_void) -> c_int;
     fn cudaMalloc(p: *mut *mut c_void, size: usize) -> c_int;
@@ -103,7 +104,36 @@ pub fn init(device: i32) -> Result<()> {
     let mut thresh: u64 = u64::MAX;
     const RELEASE_THRESHOLD: c_int = 4;
     ck!(cudaMemPoolSetAttribute(pool, RELEASE_THRESHOLD, &mut thresh as *mut u64 as *mut c_void))?;
+    unsafe { gpu_set_scratch_allocator(Some(scratch_alloc), Some(scratch_free)) };
     Ok(())
+}
+
+/// The kernel library's scratch (a Turing convolution's fp16 copy of its inputs, as large as they are) through
+/// [`DevBuf`], so under the VRAM policy it makes room by freeing model weights; see `scratch_alloc` in common.cuh.
+/// The C side gets the device pointer and gives it back to free it; the buffer itself waits here for that.
+static SCRATCH: std::sync::Mutex<Vec<(usize, Box<DevBuf>)>> = std::sync::Mutex::new(Vec::new());
+
+extern "C" fn scratch_alloc(bytes: i64, s: cudaStream_t) -> *mut c_void {
+    // a panic must not unwind into C
+    std::panic::catch_unwind(|| -> Option<*mut c_void> {
+        let b = Box::new(DevBuf::alloc_async(bytes as usize, &*Stream::borrowed(s)).ok()?);
+        let p = b.ptr();
+        (*SCRATCH.lock().ok()?).push((p as usize, b));
+        Some(p)
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
+}
+
+extern "C" fn scratch_free(p: *mut c_void) {
+    if !p.is_null() {
+        if let Ok(mut live) = SCRATCH.lock() {
+            if let Some(i) = live.iter().position(|&(q, _)| q == p as usize) {
+                drop(live.swap_remove(i));
+            }
+        }
+    }
 }
 
 /// Return cached-but-unused stream-ordered allocations to the driver so free memory is accurate.
@@ -215,6 +245,11 @@ impl Stream {
     }
     pub fn raw(&self) -> *mut c_void {
         self.0
+    }
+    /// A stream the kernel library hands over for one call. It isn't owned: dropping the value destroys nothing,
+    /// where dropping a `Stream` made from a handle directly would destroy the caller's stream.
+    pub fn borrowed(raw: cudaStream_t) -> std::mem::ManuallyDrop<Self> {
+        std::mem::ManuallyDrop::new(Stream(raw))
     }
 }
 /// The [`Stream`]s that have stream-ordered [`DevBuf`]s, and how many each has.

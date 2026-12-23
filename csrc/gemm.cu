@@ -486,12 +486,13 @@ __global__ void bf16_to_f16_kernel(const __nv_bfloat16* in, half* out, int64_t n
     }
 }
 
-// gpu_conv2d (no resid) and gpu_conv2d_residual below sm_80: x and w as fp16 in scratch, then conv75
+// gpu_conv2d (no resid) and gpu_conv2d_residual below sm_80: x and w as fp16 in scratch, then conv75. The scratch is
+// as large as x, so it comes from the engine's allocator, which makes room for it.
 static int conv_below_sm80(const void* x, const void* w, const void* bias, const void* resid, void* out, int N, int H, int W,
                            int C, int Cout, int R, cudaStream_t st) {
     const int64_t nx = (int64_t)N * H * W * C, nw = (int64_t)Cout * R * R * C;
-    cutlass::half_t* scratch = nullptr;
-    if (cudaMallocAsync(&scratch, (nx + nw) * 2, st) != cudaSuccess) return -303;
+    cutlass::half_t* scratch = (cutlass::half_t*)scratch_alloc((nx + nw) * 2, st);
+    if (!scratch) return -303;
     bf16_to_f16_kernel<<<(unsigned)((nx + 2047) / 2048), 256, 0, st>>>((const bf16*)x, (half*)scratch, nx);
     bf16_to_f16_kernel<<<(unsigned)((nw + 2047) / 2048), 256, 0, st>>>((const bf16*)w, (half*)(scratch + nx), nw);
     const cudaError_t e = cudaGetLastError();
@@ -500,11 +501,20 @@ static int conv_below_sm80(const void* x, const void* w, const void* bias, const
         r = resid ? conv75<true>(scratch, scratch + nx, bias, resid, out, N, H, W, C, Cout, R, st)
                   : conv75<false>(scratch, scratch + nx, bias, nullptr, out, N, H, W, C, Cout, R, st);
     }
-    cudaFreeAsync(scratch, st);
+    scratch_free(scratch, st);
     return r;
 }
 
 }  // namespace
+
+ScratchAlloc g_scratch_alloc = nullptr;
+ScratchFree g_scratch_free = nullptr;
+
+// Rust's allocator for kernels' scratch (see common.cuh), in place of the driver's stream-ordered one
+GPU_API void gpu_set_scratch_allocator(ScratchAlloc alloc, ScratchFree free) {
+    g_scratch_alloc = alloc;
+    g_scratch_free = free;
+}
 
 // x [N,H,W,C], w [Cout,R,R,C], bias [Cout] (nullable), out [N,H,W,Cout]; C and Cout multiples of 8.
 GPU_API int gpu_conv2d(const void* x, const void* w, const void* bias, void* out, int N, int H, int W, int C,

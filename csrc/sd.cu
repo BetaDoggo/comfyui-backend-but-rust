@@ -13,7 +13,35 @@
 // ---------------------------------------------------------------------------------------------
 namespace {
 
-// CUTLASS's sm_80 kernels: below it (an RTX 20-series) they have no tensor-core code, so the launchers refuse
+template <typename Conv>
+static int run_f16(const void* x, const void* w, const void* bias, void* out, int N, int H, int W, int C, int Cout, int R,
+                   int stride, cudaStream_t stream) {
+    using Element = cutlass::half_t;
+    using Layout = cutlass::layout::TensorNHWC;
+    const int pad = R / 2;
+    const int OH = (H + 2 * pad - R) / stride + 1, OW = (W + 2 * pad - R) / stride + 1;
+    cutlass::conv::Conv2dProblemSize problem(cutlass::Tensor4DCoord(N, H, W, C), cutlass::Tensor4DCoord(Cout, R, R, C),
+                                             cutlass::Tensor4DCoord(pad, pad, pad, pad), cutlass::MatrixCoord(stride, stride),
+                                             cutlass::MatrixCoord(1, 1), cutlass::Tensor4DCoord(N, OH, OW, Cout),
+                                             cutlass::conv::Mode::kCrossCorrelation, 1);
+    using TensorRef = cutlass::TensorRef<Element, Layout>;
+    TensorRef a((Element*)x, Layout::packed({N, H, W, C}));
+    TensorRef b((Element*)w, Layout::packed({Cout, R, R, C}));
+    TensorRef d((Element*)out, Layout::packed({N, OH, OW, Cout}));
+    TensorRef c((Element*)bias, Layout(Layout::Stride(0)));
+    typename Conv::Arguments args{problem, a, b, bias ? c : d, d, {1.f, bias ? 1.f : 0.f}};
+    Conv op;
+    if (op.can_implement(args) != cutlass::Status::kSuccess) return -300;
+    const size_t ws = op.get_workspace_size(args);
+    void* wsp = nullptr;
+    if (ws && cudaMallocAsync(&wsp, ws, stream) != cudaSuccess) return -301;
+    cutlass::Status s = op.initialize(args, wsp, stream);
+    if (s == cutlass::Status::kSuccess) s = op(stream);
+    if (wsp) cudaFreeAsync(wsp, stream);
+    return s == cutlass::Status::kSuccess ? 0 : -302;
+}
+
+// CUTLASS's sm_80 kernels (below sm_80, ConvF16_75's)
 template <int TBM, int TBN, int TBK, int WM, int WN, int Stages, cutlass::conv::StrideSupport Stride>
 struct ConvF16 {
     using Element = cutlass::half_t;
@@ -28,29 +56,37 @@ struct ConvF16 {
 
     static int run(const void* x, const void* w, const void* bias, void* out, int N, int H, int W, int C, int Cout, int R,
                    int stride, cudaStream_t stream) {
-        const int pad = R / 2;
-        const int OH = (H + 2 * pad - R) / stride + 1, OW = (W + 2 * pad - R) / stride + 1;
-        cutlass::conv::Conv2dProblemSize problem(cutlass::Tensor4DCoord(N, H, W, C), cutlass::Tensor4DCoord(Cout, R, R, C),
-                                                 cutlass::Tensor4DCoord(pad, pad, pad, pad), cutlass::MatrixCoord(stride, stride),
-                                                 cutlass::MatrixCoord(1, 1), cutlass::Tensor4DCoord(N, OH, OW, Cout),
-                                                 cutlass::conv::Mode::kCrossCorrelation, 1);
-        using TensorRef = cutlass::TensorRef<Element, Layout>;
-        TensorRef a((Element*)x, Layout::packed({N, H, W, C}));
-        TensorRef b((Element*)w, Layout::packed({Cout, R, R, C}));
-        TensorRef d((Element*)out, Layout::packed({N, OH, OW, Cout}));
-        TensorRef c((Element*)bias, Layout(Layout::Stride(0)));
-        typename Conv::Arguments args{problem, a, b, bias ? c : d, d, {1.f, bias ? 1.f : 0.f}};
-        Conv op;
-        if (op.can_implement(args) != cutlass::Status::kSuccess) return -300;
-        const size_t ws = op.get_workspace_size(args);
-        void* wsp = nullptr;
-        if (ws && cudaMallocAsync(&wsp, ws, stream) != cudaSuccess) return -301;
-        cutlass::Status s = op.initialize(args, wsp, stream);
-        if (s == cutlass::Status::kSuccess) s = op(stream);
-        if (wsp) cudaFreeAsync(wsp, stream);
-        return s == cutlass::Status::kSuccess ? 0 : -302;
+        return run_f16<Conv>(x, w, bias, out, N, H, W, C, Cout, R, stride, stream);
     }
 };
+
+// The same with the residual (`Conv`'s epilogue, fp16 [N, H, W, Cout]) added into the output.
+template <typename Conv>
+static int run_f16_residual(const void* x, const void* w, const void* bias, const void* resid, void* out, int N, int H, int W, int C,
+                            int Cout, int R, cudaStream_t stream) {
+    using Element = cutlass::half_t;
+    using Layout = cutlass::layout::TensorNHWC;
+    const int pad = R / 2;
+    cutlass::conv::Conv2dProblemSize problem(cutlass::Tensor4DCoord(N, H, W, C), cutlass::Tensor4DCoord(Cout, R, R, C),
+                                             cutlass::Tensor4DCoord(pad, pad, pad, pad), cutlass::MatrixCoord(1, 1),
+                                             cutlass::MatrixCoord(1, 1), cutlass::Tensor4DCoord(N, H, W, Cout),
+                                             cutlass::conv::Mode::kCrossCorrelation, 1);
+    using TensorRef = cutlass::TensorRef<Element, Layout>;
+    TensorRef a((Element*)x, Layout::packed({N, H, W, C}));
+    TensorRef b((Element*)w, Layout::packed({Cout, R, R, C}));
+    TensorRef c((Element*)resid, Layout::packed({N, H, W, Cout}));
+    TensorRef d((Element*)out, Layout::packed({N, H, W, Cout}));
+    typename Conv::Arguments args(problem, a, b, c, d, {}, cutlass::conv::SplitKMode::kSerial, const_cast<void*>(bias), nullptr, 0, Cout);
+    Conv op;
+    if (op.can_implement(args) != cutlass::Status::kSuccess) return -300;
+    const size_t ws = op.get_workspace_size(args);
+    void* wsp = nullptr;
+    if (ws && cudaMallocAsync(&wsp, ws, stream) != cudaSuccess) return -301;
+    cutlass::Status s = op.initialize(args, wsp, stream);
+    if (s == cutlass::Status::kSuccess) s = op(stream);
+    if (wsp) cudaFreeAsync(wsp, stream);
+    return s == cutlass::Status::kSuccess ? 0 : -302;
+}
 
 // The epilogue of a conv whose output joins a residual: half(half(acc + bias) + residual), the conv's output rounded as
 // ConvF16's epilogue rounds it, then the residual added as gpu_sd_add adds it.
@@ -108,26 +144,43 @@ struct ConvF16Residual {
 
     static int run(const void* x, const void* w, const void* bias, const void* resid, void* out, int N, int H, int W, int C, int Cout,
                    int R, cudaStream_t stream) {
-        const int pad = R / 2;
-        cutlass::conv::Conv2dProblemSize problem(cutlass::Tensor4DCoord(N, H, W, C), cutlass::Tensor4DCoord(Cout, R, R, C),
-                                                 cutlass::Tensor4DCoord(pad, pad, pad, pad), cutlass::MatrixCoord(1, 1),
-                                                 cutlass::MatrixCoord(1, 1), cutlass::Tensor4DCoord(N, H, W, Cout),
-                                                 cutlass::conv::Mode::kCrossCorrelation, 1);
-        using TensorRef = cutlass::TensorRef<Element, Layout>;
-        TensorRef a((Element*)x, Layout::packed({N, H, W, C}));
-        TensorRef b((Element*)w, Layout::packed({Cout, R, R, C}));
-        TensorRef c((Element*)resid, Layout::packed({N, H, W, Cout}));
-        TensorRef d((Element*)out, Layout::packed({N, H, W, Cout}));
-        typename Conv::Arguments args(problem, a, b, c, d, {}, cutlass::conv::SplitKMode::kSerial, const_cast<void*>(bias), nullptr, 0, Cout);
-        Conv op;
-        if (op.can_implement(args) != cutlass::Status::kSuccess) return -300;
-        const size_t ws = op.get_workspace_size(args);
-        void* wsp = nullptr;
-        if (ws && cudaMallocAsync(&wsp, ws, stream) != cudaSuccess) return -301;
-        cutlass::Status s = op.initialize(args, wsp, stream);
-        if (s == cutlass::Status::kSuccess) s = op(stream);
-        if (wsp) cudaFreeAsync(wsp, stream);
-        return s == cutlass::Status::kSuccess ? 0 : -302;
+        return run_f16_residual<Conv>(x, w, bias, resid, out, N, H, W, C, Cout, R, stream);
+    }
+};
+
+// Below sm_80 the same two convolutions run on CUTLASS's two-stage sm_75 kernel (see gemm.cu's ConvFprop75).
+template <int TBM, int TBN, int TBK, int WM, int WN, cutlass::conv::StrideSupport Stride>
+struct ConvF16_75 {
+    using Element = cutlass::half_t;
+    using Layout = cutlass::layout::TensorNHWC;
+    using Epilogue = cutlass::epilogue::thread::LinearCombination<Element, 8, float, float>;
+    using Kernel = typename cutlass::conv::kernel::DefaultConv2dFprop<
+        Element, Layout, Element, Layout, Element, Layout, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm75,
+        cutlass::gemm::GemmShape<TBM, TBN, TBK>, cutlass::gemm::GemmShape<WM, WN, TBK>, cutlass::gemm::GemmShape<16, 8, 8>,
+        Epilogue, cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 2, cutlass::arch::OpMultiplyAdd,
+        cutlass::conv::IteratorAlgorithm::kOptimized, Stride>::Kernel;
+    using Conv = cutlass::conv::device::ImplicitGemmConvolution<Kernel>;
+
+    static int run(const void* x, const void* w, const void* bias, void* out, int N, int H, int W, int C, int Cout, int R,
+                   int stride, cudaStream_t stream) {
+        return run_f16<Conv>(x, w, bias, out, N, H, W, C, Cout, R, stride, stream);
+    }
+};
+
+template <int TBM, int TBN, int TBK, int WM, int WN>
+struct ConvF16Residual75 {
+    using Element = cutlass::half_t;
+    using Layout = cutlass::layout::TensorNHWC;
+    using Kernel = typename cutlass::conv::kernel::DefaultConv2dFpropWithBroadcast<
+        Element, Layout, Element, Layout, Element, Layout, float, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm75,
+        cutlass::gemm::GemmShape<TBM, TBN, TBK>, cutlass::gemm::GemmShape<WM, WN, TBK>, cutlass::gemm::GemmShape<16, 8, 8>,
+        ConvF16BiasResidual<8>, cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 2, cutlass::arch::OpMultiplyAdd,
+        cutlass::conv::IteratorAlgorithm::kOptimized, cutlass::conv::StrideSupport::kUnity>::Kernel;
+    using Conv = cutlass::conv::device::ImplicitGemmConvolution<Kernel>;
+
+    static int run(const void* x, const void* w, const void* bias, const void* resid, void* out, int N, int H, int W, int C, int Cout,
+                   int R, cudaStream_t stream) {
+        return run_f16_residual<Conv>(x, w, bias, resid, out, N, H, W, C, Cout, R, stream);
     }
 };
 
@@ -139,7 +192,6 @@ GPU_API int gpu_conv2d_f16_residual(const void* x, const void* w, const void* bi
                                     int C, int Cout, int R, void* stream) {
     if (C % 8 || Cout % 8) return -310;
     if (!bias) return -311;
-    if (device_cc() < 80) return -320;
     cudaStream_t st = (cudaStream_t)stream;
     static int sms = 0;
     if (!sms) {
@@ -151,7 +203,11 @@ GPU_API int gpu_conv2d_f16_residual(const void* x, const void* w, const void* bi
     const int64_t m = (int64_t)N * H * W;
     const bool small = (m + 127) / 128 * ((Cout + 127) / 128) < 2 * sms;
     int r;
-    if (small) r = ConvF16Residual<64, 64, 32, 32, 32, 4>::run(x, w, bias, resid, out, N, H, W, C, Cout, R, st);
+    if (device_cc() < 80) {
+        if (small) r = ConvF16Residual75<64, 64, 32, 32, 32>::run(x, w, bias, resid, out, N, H, W, C, Cout, R, st);
+        else if (Cout >= 128) r = ConvF16Residual75<128, 128, 32, 64, 64>::run(x, w, bias, resid, out, N, H, W, C, Cout, R, st);
+        else r = ConvF16Residual75<128, 64, 32, 64, 32>::run(x, w, bias, resid, out, N, H, W, C, Cout, R, st);
+    } else if (small) r = ConvF16Residual<64, 64, 32, 32, 32, 4>::run(x, w, bias, resid, out, N, H, W, C, Cout, R, st);
     else if (Cout >= 128) r = ConvF16Residual<128, 128, 32, 64, 64, 4>::run(x, w, bias, resid, out, N, H, W, C, Cout, R, st);
     else r = ConvF16Residual<128, 64, 32, 64, 32, 4>::run(x, w, bias, resid, out, N, H, W, C, Cout, R, st);
     if (r) return r;
@@ -163,9 +219,10 @@ GPU_API int gpu_conv2d_f16_residual(const void* x, const void* w, const void* bi
 GPU_API int gpu_conv2d_f16(const void* x, const void* w, const void* bias, void* out, int N, int H, int W, int C, int Cout, int R,
                            int stride, void* stream) {
     if (C % 8 || Cout % 8) return -310;
-    if (device_cc() < 80) return -320;
     cudaStream_t st = (cudaStream_t)stream;
     using cutlass::conv::StrideSupport;
+    // below sm_80 the same tiles on the sm_75 kernel
+    const bool turing = device_cc() < 80;
     static int sms = 0;
     if (!sms) {
         int dev = 0;
@@ -177,11 +234,18 @@ GPU_API int gpu_conv2d_f16(const void* x, const void* w, const void* bias, void*
     const bool small = (m + 127) / 128 * ((Cout + 127) / 128) < 2 * sms;
     int r;
     if (stride == 1) {
-        if (small) r = ConvF16<64, 64, 32, 32, 32, 4, StrideSupport::kUnity>::run(x, w, bias, out, N, H, W, C, Cout, R, 1, st);
+        if (turing) {
+            if (small) r = ConvF16_75<64, 64, 32, 32, 32, StrideSupport::kUnity>::run(x, w, bias, out, N, H, W, C, Cout, R, 1, st);
+            else if (Cout >= 128) r = ConvF16_75<128, 128, 32, 64, 64, StrideSupport::kUnity>::run(x, w, bias, out, N, H, W, C, Cout, R, 1, st);
+            else r = ConvF16_75<128, 64, 32, 64, 32, StrideSupport::kUnity>::run(x, w, bias, out, N, H, W, C, Cout, R, 1, st);
+        } else if (small) r = ConvF16<64, 64, 32, 32, 32, 4, StrideSupport::kUnity>::run(x, w, bias, out, N, H, W, C, Cout, R, 1, st);
         else if (Cout >= 128) r = ConvF16<128, 128, 32, 64, 64, 4, StrideSupport::kUnity>::run(x, w, bias, out, N, H, W, C, Cout, R, 1, st);
         else r = ConvF16<128, 64, 32, 64, 32, 4, StrideSupport::kUnity>::run(x, w, bias, out, N, H, W, C, Cout, R, 1, st);
     } else if (stride == 2) {
-        if (small) r = ConvF16<64, 64, 32, 32, 32, 4, StrideSupport::kStrided>::run(x, w, bias, out, N, H, W, C, Cout, R, 2, st);
+        if (turing) {
+            if (small) r = ConvF16_75<64, 64, 32, 32, 32, StrideSupport::kStrided>::run(x, w, bias, out, N, H, W, C, Cout, R, 2, st);
+            else r = ConvF16_75<128, 128, 32, 64, 64, StrideSupport::kStrided>::run(x, w, bias, out, N, H, W, C, Cout, R, 2, st);
+        } else if (small) r = ConvF16<64, 64, 32, 32, 32, 4, StrideSupport::kStrided>::run(x, w, bias, out, N, H, W, C, Cout, R, 2, st);
         else r = ConvF16<128, 128, 32, 64, 64, 4, StrideSupport::kStrided>::run(x, w, bias, out, N, H, W, C, Cout, R, 2, st);
     } else {
         return -311;

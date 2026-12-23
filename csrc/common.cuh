@@ -144,6 +144,26 @@ inline int device_cc() {
     return cached[dev];
 }
 
+// Scratch a kernel needs around a call, from the engine's allocator where Rust has registered one
+// (gpu_set_scratch_allocator): its buffers follow the run's VRAM policy, which frees model weights for them. Without
+// one, a stream-ordered allocation of the driver's.
+typedef void* (*ScratchAlloc)(int64_t bytes, cudaStream_t stream);
+typedef void (*ScratchFree)(void* p);
+extern ScratchAlloc g_scratch_alloc;
+extern ScratchFree g_scratch_free;
+
+// `bytes` on `st`, null when there is no memory
+inline void* scratch_alloc(int64_t bytes, cudaStream_t st) {
+    if (g_scratch_alloc) return g_scratch_alloc(bytes, st);
+    void* p = nullptr;
+    return cudaMallocAsync(&p, (size_t)bytes, st) == cudaSuccess ? p : nullptr;
+}
+inline void scratch_free(void* p, cudaStream_t st) {
+    if (!p) return;
+    if (g_scratch_free) g_scratch_free(p);
+    else cudaFreeAsync(p, st);
+}
+
 // Whether this compilation has the kernels written for sm_80 and newer GPUs, whose instructions (bf16 matrix multiply,
 // cp.async) Turing lacks: FlashAttention-2 and the units behind HAS_SM80 guards. A device pass has them for its own
 // architecture. The host pass names their kernels, which only exist when some device pass of the build compiles them,

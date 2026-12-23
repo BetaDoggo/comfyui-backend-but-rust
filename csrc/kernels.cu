@@ -1535,6 +1535,51 @@ __global__ void delta_rule_kernel(const float* mix, const float* a, const float*
     if (!state) return;
     for (int k = 0; k < d; ++k) kept[k * d + c] = sm[k * d + c];
 }
+// The same recursion with the state column a thread owns in registers and only q and k in shared memory: at d 128
+// the state alone is 64 KB, more than a block has on a GPU below sm_80 (sm_80 and newer have 160 KB and up, where
+// delta_rule_kernel runs). Operation for operation the same arithmetic.
+template <int D>
+__global__ void __launch_bounds__(D) delta_rule_reg_kernel(const float* mix, const float* a, const float* b, const float* dt,
+                                                           const float* alog, float* out, int L, int Hv, int Hk, float scale,
+                                                           float* state, int resume) {
+    __shared__ float kq[2 * D];
+    const int h = blockIdx.x, c = threadIdx.x;
+    const int hk = h / (Hv / Hk);
+    const int64_t kdim = (int64_t)Hk * D, row = 2 * kdim + (int64_t)Hv * D;
+    float* kept = state + (int64_t)h * D * D;
+    float col[D];                                    // state[0..D)[c]
+    for (int k = 0; k < D; ++k) col[k] = resume ? kept[k * D + c] : 0.f;
+    const float decay = -expf(alog[h]);
+    for (int s = 0; s < L; ++s) {
+        const float* m = mix + (int64_t)s * row;
+        kq[c] = m[kdim + (int64_t)hk * D + c];
+        kq[D + c] = m[(int64_t)hk * D + c] * scale;
+        __syncthreads();
+        const float aa = a[(int64_t)s * Hv + h] + dt[h];
+        const float g = expf(decay * (aa > 20.f ? aa : log1pf(expf(aa))));
+        const float beta = sigmoid_f(b[(int64_t)s * Hv + h]);
+        float kvm = 0.f;
+#pragma unroll
+        for (int k = 0; k < D; ++k) {
+            const float sv = col[k] * g;
+            col[k] = sv;
+            kvm = fmaf(kq[k], sv, kvm);
+        }
+        const float delta = (m[2 * kdim + (int64_t)h * D + c] - kvm) * beta;
+        float o = 0.f;
+#pragma unroll
+        for (int k = 0; k < D; ++k) {
+            const float sv = fmaf(kq[k], delta, col[k]);
+            col[k] = sv;
+            o = fmaf(kq[D + k], sv, o);
+        }
+        out[((int64_t)s * Hv + h) * D + c] = o;
+        __syncthreads();
+    }
+    if (!state) return;
+    for (int k = 0; k < D; ++k) kept[k * D + c] = col[k];
+}
+
 // mix [L, q | k | v] is normalized in place. a, b [L, Hv]; dt, alog [Hv]; out [L, Hv, d]. state [Hv, d, d], if not null, is
 // where the state goes, and with `resume` where it comes from; otherwise it starts at zero.
 GPU_API int gpu_delta_rule(float* mix, const float* a, const float* b, const float* dt, const float* alog, float* out,
@@ -1544,8 +1589,13 @@ GPU_API int gpu_delta_rule(float* mix, const float* a, const float* b, const flo
     const int64_t row = 2 * (int64_t)Hk * d + (int64_t)Hv * d;
     delta_normalize_kernel<<<L * 2 * Hk, d, 0, st>>>(mix, row, Hk, d);
     const size_t smem = (size_t)(d * d + 2 * d) * sizeof(float);
-    if (smem > 48 * 1024) cudaFuncSetAttribute(delta_rule_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-    delta_rule_kernel<<<Hv, d, smem, st>>>(mix, a, b, dt, alog, out, L, Hv, Hk, d, 1.f / sqrtf((float)d), state, resume);
+    const float scale = 1.f / sqrtf((float)d);
+    if (d == 128 && device_cc() < 80) {
+        delta_rule_reg_kernel<128><<<Hv, d, 0, st>>>(mix, a, b, dt, alog, out, L, Hv, Hk, scale, state, resume);
+    } else {
+        if (smem > 48 * 1024) cudaFuncSetAttribute(delta_rule_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+        delta_rule_kernel<<<Hv, d, smem, st>>>(mix, a, b, dt, alog, out, L, Hv, Hk, d, scale, state, resume);
+    }
     KCHECK();
     return 0;
 }

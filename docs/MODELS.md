@@ -915,7 +915,8 @@ SwarmUI itself.
 ## SD 1.x and SDXL
 
 Runs SD 1.x and SDXL base checkpoints, each one file with the CLIP text encoders and VAE it carries. Tested on SD 1.5
-(`v1-5-pruned-emaonly-fp16`) and SDXL base 1.0 (`sd_xl_base_1.0`), both fp16. As ComfyUI runs them, the UNet computes in
+(`v1-5-pruned-emaonly-fp16`) and SDXL base 1.0 (`sd_xl_base_1.0`), both fp16. On an RTX 2060 (Turing), SD 1.5 at
+512x512 takes 0.11 s a step. As ComfyUI runs them, the UNet computes in
 fp16 with float32 accumulation, CLIP in float32 from fp16-rounded weights and the VAE in bf16. By default the UNet's
 transformer linears are quantized to int8 per row as the file loads, and attention runs int8; `--no-quant` keeps the
 linears in fp16, and `--attention flash` runs exact fp16 attention (a GEMM and a softmax, not FlashAttention).

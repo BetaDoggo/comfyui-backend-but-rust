@@ -1033,11 +1033,13 @@ GPU_API int gpu_tg_gemv_i8(const int8_t* q, const float* s, const float* x, floa
     return 0;
 }
 
-// Whether the device runs gpu_tg_token.
+// Whether the device runs gpu_tg_token: the kernel takes kPart + ff floats of shared memory in every block, more than
+// the 64 KB an RTX 20-series offers, where the token goes through the layers one by one.
 GPU_API int gpu_tg_can_token(int d, int ff) {
-    int ok = 0, dev = 0;
+    int ok = 0, dev = 0, smem = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&ok, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess) return 0;
-    return ok && d % 512 == 0 && ff % 512 == 0 && d <= 16384 && ff >= 8192 && ff <= 16384;
+    if (cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return 0;
+    return ok && d % 512 == 0 && ff % 512 == 0 && d <= 16384 && ff >= 8192 && ff <= 16384 && (kPart + ff) * (int)sizeof(float) <= smem;
 }
 
 GPU_API int gpu_tg_token(const void* token, void* stream) {

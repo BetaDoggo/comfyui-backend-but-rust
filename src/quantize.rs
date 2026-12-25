@@ -1,7 +1,7 @@
 //! bf16 weights quantized to int8 ConvRot, or to NVFP4 with the same rotation, as a model loads.
 
 use crate::cuda::{DevBuf, Stream};
-use crate::ffi::{k, s, DT_F32, PRO_PLAIN};
+use crate::ffi::{k, s, DT_BF16, DT_F32, PRO_PLAIN};
 use crate::st::{Dt, SafeTensors};
 use anyhow::{bail, Result};
 
@@ -77,6 +77,34 @@ pub fn to_int8(st: &mut SafeTensors, label: &str, names: &[String], s0: &Stream)
         Ok(())
     })?;
     eprintln!("[{label}] {} weights quantized to int8 ConvRot in {:.1}s", names.len(), t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// The other way round: the int8 ConvRot weights of these modules as bf16 in RAM, dequantized as ComfyUI does before it
+/// patches them, for layers that run in bf16. The file itself is only read.
+pub fn to_bf16(st: &mut SafeTensors, label: &str, names: &[String], s0: &Stream) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let shapes = names.iter().map(|n| {
+        let (i, sc) = (st.info(&format!("{n}.weight"))?, st.info(&format!("{n}.weight_scale"))?);
+        match i.shape[..] {
+            [rows, cols] if i.dtype == Dt::I8 && cols % 256 == 0 && sc.dtype == Dt::F32 && sc.numel() == rows => Ok((rows, cols)),
+            _ => bail!("{n}.weight: {:?} {:?} with scales {:?}, not int8 ConvRot with a scale per row", i.dtype, i.shape, sc.shape),
+        }
+    }).collect::<Result<Vec<_>>>()?;
+    let tensors = names.iter().zip(&shapes).map(|(n, &(r, c))| (format!("{n}.weight"), Dt::BF16, vec![r, c])).collect();
+    let largest = shapes.iter().map(|(r, c)| r * c).max().unwrap_or(0);
+    let q = DevBuf::alloc(largest)?;
+    let sc = DevBuf::alloc(shapes.iter().map(|s| s.0).max().unwrap_or(0) * 4)?;
+    let w = DevBuf::alloc(largest * 2)?;
+    st.add_memory(tensors, |st, name, dst| {
+        // still the file's int8 weight: the new tensors replace it once all are filled
+        let i = st.info(name)?;
+        q.upload(0, st.bytes(name)?, s0)?;
+        sc.upload(0, st.bytes(&format!("{name}_scale"))?, s0)?;
+        k!(gpu_convrot_dequant(DT_BF16, q.ptr(), sc.ptr(), w.ptr(), i.shape[0] as i64, i.shape[1] as i32, s(s0)))?;
+        w.download(0, dst, s0)
+    })?;
+    eprintln!("[{label}] {} int8 weights read as bf16 in {:.1}s", names.len(), t0.elapsed().as_secs_f64());
     Ok(())
 }
 

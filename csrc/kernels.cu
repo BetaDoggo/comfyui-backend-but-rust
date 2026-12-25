@@ -756,28 +756,30 @@ __global__ void attn_small_kernel(const T* q, int64_t q_stride, const T* kp, con
 // products as attn_small_kernel's, summed in the same order; only the softmax's sums run in another order.
 // q: [lq, hq*d], k and v: [lk, hk*d], out: [lq, hq*d]; d a multiple of 4, up to 64 * DC.
 // ---------------------------------------------------------------------------------------------
-constexpr int TA_BQ = 64, TA_BK = 64, TA_LQ = TA_BQ + 4, TA_LK = TA_BK + 4;
+constexpr int TA_BQ = 64, TA_BK = 64, TA_LK = TA_BK + 4;
 
 __host__ __device__ inline int attn_tiled_kv_floats(int d, int dp) { return d * TA_LK > TA_BK * dp ? d * TA_LK : TA_BK * dp; }
 
-template <int DC>
-__global__ void __launch_bounds__(256) attn_tiled_f32_kernel(const float* q, int64_t q_stride, const float* kp, const float* vp,
+// BQ query rows a block, 4 threads each: TA_BQ, or half of it where the device has too little shared memory. A row's
+// result is the same bits either way.
+template <int DC, int BQ>
+__global__ void __launch_bounds__(BQ * 4) attn_tiled_f32_kernel(const float* q, int64_t q_stride, const float* kp, const float* vp,
                                                              int64_t kv_stride, int hq, int hk, int lq, int lk, float* out,
                                                              int64_t out_stride, float scale, int causal, int d) {
-    constexpr int DP = DC * 64;
+    constexpr int DP = DC * 64, LQ = BQ + 4, THREADS = BQ * 4;
     extern __shared__ __align__(16) float sm[];
-    float* sq = sm;                                       // q tile, transposed: [d][TA_LQ]
-    float* skv = sq + d * TA_LQ;                          // k tile transposed [d][TA_LK], then v [TA_BK][DP]
-    float* sp = skv + attn_tiled_kv_floats(d, DP);        // probabilities [TA_BQ][TA_LK]
+    float* sq = sm;                                       // q tile, transposed: [d][LQ]
+    float* skv = sq + d * LQ;                             // k tile transposed [d][TA_LK], then v [TA_BK][DP]
+    float* sp = skv + attn_tiled_kv_floats(d, DP);        // probabilities [BQ][TA_LK]
     const int tid = threadIdx.x, ty = tid >> 4, tx = tid & 15;
-    const int q0 = blockIdx.x * TA_BQ, h = blockIdx.y, kh = h / (hq / hk);
+    const int q0 = blockIdx.x * BQ, h = blockIdx.y, kh = h / (hq / hk);
 
-    for (int i = tid; i < TA_BQ * d; i += 256) {
+    for (int i = tid; i < BQ * d; i += THREADS) {
         const int r = i / d, e = i % d;
-        sq[e * TA_LQ + r] = q0 + r < lq ? q[(int64_t)(q0 + r) * q_stride + h * d + e] : 0.f;
+        sq[e * LQ + r] = q0 + r < lq ? q[(int64_t)(q0 + r) * q_stride + h * d + e] : 0.f;
     }
     // query row i reads the first min(lk, i + causal) keys
-    const int end = causal ? min(lk, q0 + TA_BQ - 1 + causal) : lk;
+    const int end = causal ? min(lk, q0 + BQ - 1 + causal) : lk;
     float m[4], l[4], o[4][DC * 4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -789,14 +791,14 @@ __global__ void __launch_bounds__(256) attn_tiled_f32_kernel(const float* q, int
 
     for (int k0 = 0; k0 < end; k0 += TA_BK) {
         __syncthreads();  // the previous tile's v and probabilities are read
-        for (int i = tid; i < TA_BK * d; i += 256) {
+        for (int i = tid; i < TA_BK * d; i += THREADS) {
             const int j = i / d, e = i % d;
             skv[e * TA_LK + j] = k0 + j < lk ? kp[(int64_t)(k0 + j) * kv_stride + kh * d + e] : 0.f;
         }
         __syncthreads();
         float s[4][4] = {};
         for (int e = 0; e < d; ++e) {
-            const float4 a = *reinterpret_cast<const float4*>(sq + e * TA_LQ + ty * 4);
+            const float4 a = *reinterpret_cast<const float4*>(sq + e * LQ + ty * 4);
             const float4 b = *reinterpret_cast<const float4*>(skv + e * TA_LK + tx * 4);
             const float av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
 #pragma unroll
@@ -840,7 +842,7 @@ __global__ void __launch_bounds__(256) attn_tiled_f32_kernel(const float* q, int
             *reinterpret_cast<float4*>(sp + (ty * 4 + i) * TA_LK + tx * 4) = make_float4(p[0], p[1], p[2], p[3]);
         }
         __syncthreads();  // the k tile is read and the probabilities are written
-        for (int i = tid; i < TA_BK * DP; i += 256) {
+        for (int i = tid; i < TA_BK * DP; i += THREADS) {
             const int j = i / DP, e = i % DP;
             skv[i] = k0 + j < lk && e < d ? vp[(int64_t)(k0 + j) * kv_stride + kh * d + e] : 0.f;
         }
@@ -881,19 +883,29 @@ __global__ void __launch_bounds__(256) attn_tiled_f32_kernel(const float* q, int
     }
 }
 
-// The tiled kernel, or -1 when d doesn't suit it.
+// The tiled kernel, or -1 when d doesn't suit it or the device's shared memory holds no tile.
 static int attn_tiled_f32(const float* q, int64_t q_stride, const float* k, const float* v, int64_t kv_stride, int hq, int hk,
                           int d, int lq, int lk, float* out, int64_t out_stride, float scale, int causal, cudaStream_t st) {
     if (d % 4 || d > 128 || d <= 0) return -1;
     const int dc = d > 64 ? 2 : 1;
-    const size_t smem = ((size_t)d * TA_LQ + attn_tiled_kv_floats(d, dc * 64) + (size_t)TA_BQ * TA_LK) * sizeof(float);
-    dim3 grid((lq + TA_BQ - 1) / TA_BQ, hq);
-#define TILED(DC)                                                                                                   \
-    cudaFuncSetAttribute(attn_tiled_f32_kernel<DC>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);          \
-    attn_tiled_f32_kernel<DC><<<grid, 256, smem, st>>>(q, q_stride, k, v, kv_stride, hq, hk, lq, lk, out, out_stride, scale, \
+    auto bytes = [&](int bq) { return ((size_t)d * (bq + 4) + attn_tiled_kv_floats(d, dc * 64) + (size_t)bq * TA_LK) * sizeof(float); };
+    // at head dim 128 64 rows take 85 KB, more than an RTX 20-series block has, and 32 rows 60 KB
+    const size_t most = (size_t)device_smem_max();
+    const int bq = bytes(TA_BQ) <= most ? TA_BQ : TA_BQ / 2;
+    const size_t smem = bytes(bq);
+    if (smem > most) return -1;
+    dim3 grid((lq + bq - 1) / bq, hq);
+#define TILED(DC, BQ)                                                                                                   \
+    cudaFuncSetAttribute(attn_tiled_f32_kernel<DC, BQ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);          \
+    attn_tiled_f32_kernel<DC, BQ><<<grid, BQ * 4, smem, st>>>(q, q_stride, k, v, kv_stride, hq, hk, lq, lk, out, out_stride, scale, \
                                                        causal, d)
-    if (dc == 1) { TILED(1); }
-    else { TILED(2); }
+    if (bq == TA_BQ) {
+        if (dc == 1) { TILED(1, TA_BQ); }
+        else { TILED(2, TA_BQ); }
+    } else {
+        if (dc == 1) { TILED(1, TA_BQ / 2); }
+        else { TILED(2, TA_BQ / 2); }
+    }
 #undef TILED
     return 0;
 }

@@ -132,6 +132,8 @@ pub struct SafeTensors {
     pub metadata: HashMap<String, String>,
     /// The pieces of each mapping page-locked for the device, as (file, piece).
     pinned: Mutex<HashSet<(usize, usize)>>,
+    /// The mappings [`SafeTensors::add_memory`] made, which no file backs: letting go of their pages loses them on Linux.
+    in_memory: HashSet<usize>,
 }
 
 impl Drop for SafeTensors {
@@ -182,7 +184,7 @@ pub fn header_len(first: [u8; 8], file_len: u64) -> Result<usize> {
 impl SafeTensors {
     /// One safetensors file.
     pub fn open(path: &Path) -> Result<Self> {
-        let mut st = SafeTensors { mmaps: Vec::new(), tensors: HashMap::new(), metadata: HashMap::new(), pinned: Default::default() };
+        let mut st = SafeTensors { mmaps: Vec::new(), tensors: HashMap::new(), metadata: HashMap::new(), pinned: Default::default(), in_memory: HashSet::new() };
         st.add_file(path).with_context(|| format!("reading {}", path.display()))?;
         Ok(st)
     }
@@ -192,7 +194,7 @@ impl SafeTensors {
     pub fn open_shards(path: &Path) -> Result<Self> {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let Some((stem, width, count)) = shard_name(name) else { return Self::open(path) };
-        let mut st = SafeTensors { mmaps: Vec::new(), tensors: HashMap::new(), metadata: HashMap::new(), pinned: Default::default() };
+        let mut st = SafeTensors { mmaps: Vec::new(), tensors: HashMap::new(), metadata: HashMap::new(), pinned: Default::default(), in_memory: HashSet::new() };
         for i in 1..=count {
             let p = path.with_file_name(format!("{stem}-{i:0width$}-of-{count:0width$}.safetensors"));
             st.add_file(&p).with_context(|| format!("reading {}", p.display()))?;
@@ -256,6 +258,12 @@ impl SafeTensors {
         Ok(())
     }
 
+    /// Name every tensor that starts with `prefix` without it. The others keep their names.
+    pub fn strip_prefix(&mut self, prefix: &str) {
+        self.tensors = std::mem::take(&mut self.tensors).into_iter()
+            .map(|(k, i)| (k.strip_prefix(prefix).map(String::from).unwrap_or(k), i)).collect();
+    }
+
     /// Add tensors held in RAM rather than in a file, each `(name, dtype, shape)`, replacing any of the same name once
     /// all are filled. `fill` writes each one's bytes in order and still sees the tensors it replaces.
     pub fn add_memory(&mut self, tensors: Vec<(String, Dt, Vec<usize>)>, mut fill: impl FnMut(&Self, &str, &mut [u8]) -> Result<()>)
@@ -272,6 +280,7 @@ impl SafeTensors {
         for (name, i) in &infos {
             fill(self, name, &mut m[i.start..i.start + i.len])?;
         }
+        self.in_memory.insert(self.mmaps.len());
         self.mmaps.push(m.make_read_only()?);
         self.tensors.extend(infos);
         Ok(())
@@ -291,9 +300,13 @@ impl SafeTensors {
     }
 
     /// Take a tensor's pages out of this process. They stay in the file cache, so a later read costs
-    /// a soft fault per page rather than a disk read: not for tensors read again on every step.
+    /// a soft fault per page rather than a disk read: not for tensors read again on every step. Tensors held in RAM
+    /// ([`SafeTensors::add_memory`]) stay, except on Windows, which can page them out.
     pub fn evict(&self, name: &str) {
         if let Ok(i) = self.info(name) {
+            if cfg!(not(windows)) && self.in_memory.contains(&i.file) {
+                return;
+            }
             // page-locked pieces are held for the device
             let held = self.pinned.lock().unwrap();
             if i.len == 0 || (i.start / PIN_CHUNK..=(i.start + i.len - 1) / PIN_CHUNK).any(|c| held.contains(&(i.file, c))) {
@@ -458,6 +471,43 @@ mod tests {
         assert!(refusal("no_shape", &file(r#"{"dtype": "F32", "data_offsets": [0, 0]}"#, 0)).contains("no shape"));
         assert!(refusal("no_offsets", &file(r#"{"dtype": "F32", "shape": [], "data_offsets": [0]}"#, 0)).contains("no data offsets"));
         assert!(refusal("backwards", &file(r#"{"dtype": "F32", "shape": [], "data_offsets": [8, 4]}"#, 16)).contains("8 to 4"));
+    }
+
+    #[test]
+    fn tensors_in_memory_survive_eviction() {
+        let path = std::env::temp_dir().join(format!("st_memory_{}.safetensors", std::process::id()));
+        std::fs::write(&path, file(r#"{"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}"#, 16)).unwrap();
+        let mut st = SafeTensors::open(&path).unwrap();
+        st.add_memory(vec![("y".into(), Dt::I8, vec![3, 8192])], |_, _, out| {
+            out.fill(7);
+            Ok(())
+        }).unwrap();
+        // two that share a page: letting one go must not touch the other
+        st.add_memory(vec![("a".into(), Dt::I8, vec![1, 256]), ("b".into(), Dt::I8, vec![1, 256])], |_, _, out| {
+            out.fill(9);
+            Ok(())
+        }).unwrap();
+        st.evict("x");
+        st.evict("y");
+        st.evict("a");
+        assert!(st.bytes("x").unwrap().iter().all(|&b| b == 0));
+        assert!(st.bytes("b").unwrap().iter().all(|&b| b == 9));
+        assert!(st.bytes("y").unwrap().iter().all(|&b| b == 7));
+        drop(st);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_prefix_is_taken_off() {
+        let path = std::env::temp_dir().join(format!("st_prefix_{}.safetensors", std::process::id()));
+        std::fs::write(&path, file(r#"{"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}"#, 16)).unwrap();
+        let mut st = SafeTensors::open(&path).unwrap();
+        st.alias_rows("x", "model.x.y", 1, 2).unwrap();
+        st.strip_prefix("model.");
+        assert!(st.has("x") && st.has("x.y") && !st.has("model.x.y"));
+        assert_eq!(st.info("x.y").unwrap().shape, [2]);
+        drop(st);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

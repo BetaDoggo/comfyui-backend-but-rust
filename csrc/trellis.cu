@@ -542,9 +542,11 @@ GPU_API int gpu_naf_attn(const void* q, const void* k, const void* v, void* out,
     const int threads = (H / h) * (W / w);
     if (threads > 1024 || H % h || W % w) return -1;
     const size_t smem = NA_KK * NA_DQK * sizeof(float) + (size_t)NA_KK * dv * sizeof(half);
+    const int most = min(96 * 1024, device_smem_max());
+    if (smem > (size_t)most) return -1;
     static bool configured = false;
     if (!configured) {
-        cudaFuncSetAttribute(naf_attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+        cudaFuncSetAttribute(naf_attn_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, most);
         configured = true;
     }
     naf_attn_kernel<<<dim3(h * w, 4), ((threads + 31) / 32) * 32, smem, (cudaStream_t)stream>>>(

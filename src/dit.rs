@@ -61,6 +61,29 @@ fn pad_circular(latent: &[f32], h: usize, w: usize) -> (Vec<f32>, usize, usize) 
     (out, ph, pw)
 }
 
+/// The prefix of a Krea 2 file's keys: none, or ComfyUI's for a checkpoint. By the keys SwarmUI's `isKrea2` tests.
+pub fn key_prefix(has: impl Fn(&str) -> bool) -> Option<&'static str> {
+    ["", "model.diffusion_model."].into_iter()
+        .find(|p| ["txtfusion.projector.weight", "blocks.0.attn.gate.weight", "blocks.0.mod.lin"].iter().all(|k| has(&format!("{p}{k}"))))
+}
+
+/// A Krea 2 file as the rest of this module reads it: its keys without a prefix, and the text fusion's weights in bf16,
+/// which some converters quantize to int8 with the blocks.
+pub fn open(path: &std::path::Path, s0: &Stream) -> Result<SafeTensors> {
+    let mut st = SafeTensors::open(path)?;
+    if let Some(p) = key_prefix(|k| st.has(k)).filter(|p| !p.is_empty()) {
+        st.strip_prefix(p);
+    }
+    const LINEAR: [&str; 8] = ["attn.wq", "attn.wk", "attn.wv", "attn.gate", "attn.wo", "mlp.gate", "mlp.up", "mlp.down"];
+    let names: Vec<String> = ["layerwise_blocks.0", "layerwise_blocks.1", "refiner_blocks.0", "refiner_blocks.1"].iter()
+        .flat_map(|b| LINEAR.map(|m| format!("txtfusion.{b}.{m}")))
+        .filter(|n| st.info(&format!("{n}.weight")).is_ok_and(|i| i.dtype == crate::st::Dt::I8)).collect();
+    if !names.is_empty() {
+        crate::quantize::to_bf16(&mut st, "txtfusion", &names, s0)?;
+    }
+    Ok(st)
+}
+
 /// Per-block VRAM image size (bytes) without loading, for planning.
 pub fn block_layout(st: &SafeTensors, i: usize) -> Result<Layout> {
     let n = |x: &str| format!("blocks.{i}.{x}");

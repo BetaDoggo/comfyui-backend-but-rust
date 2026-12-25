@@ -27,6 +27,8 @@ pub struct Spec {
 }
 
 pub const KREA2: Spec = Spec { d: 2560, ff: 9728, pre: "model.language_model.", taps: &TAPS };
+/// The same encoder with its layers named as the 8B's are, as Comfy-Org's fp8 file has them.
+pub const KREA2_MODEL: Spec = Spec { pre: "model.", ..KREA2 };
 pub const QWEN21: Spec = Spec { d: 4096, ff: 12288, pre: "model.", taps: &[36] };
 
 impl Spec {
@@ -72,8 +74,12 @@ impl Spec {
 
     /// The encoder in `st`, told apart by where its layers are and how wide.
     pub fn detect(st: &SafeTensors) -> Result<Spec> {
-        for spec in [KREA2, QWEN21] {
+        for spec in [KREA2, KREA2_MODEL, QWEN21] {
             if st.info(&format!("{}layers.0.input_layernorm.weight", spec.pre)).is_ok_and(|i| i.shape == [spec.d]) {
+                // Qwen3 4B, other models' text encoder, has these names and sizes too, and no vision tower
+                if spec == KREA2_MODEL && !st.has("model.visual.deepstack_merger_list.0.linear_fc1.weight") {
+                    anyhow::bail!("this text encoder is a Qwen3 4B, not the Qwen3-VL 4B Krea 2 needs");
+                }
                 return Ok(spec);
             }
         }

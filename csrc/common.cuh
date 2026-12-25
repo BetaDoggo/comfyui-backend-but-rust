@@ -144,6 +144,20 @@ inline int device_cc() {
     return cached[dev];
 }
 
+// The most shared memory a block can have on the current device, cached per device: 64 KB on an RTX 20-series, more on
+// newer GPUs. Asking cudaFuncSetAttribute for more is an error, even when the launch itself needs less.
+inline int device_smem_max() {
+    static int cached[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 48 * 1024;
+    if (!cached[dev]) {
+        int n = 0;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return 48 * 1024;
+        cached[dev] = n;
+    }
+    return cached[dev];
+}
+
 // Scratch a kernel needs around a call, from the engine's allocator where Rust has registered one
 // (gpu_set_scratch_allocator): its buffers follow the run's VRAM policy, which frees model weights for them. Without
 // one, a stream-ordered allocation of the driver's.

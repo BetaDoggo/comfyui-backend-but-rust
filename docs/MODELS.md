@@ -109,6 +109,21 @@ one DiT evaluation within 0.7% (bf16 rounding level), final image 36–38 dB PSN
 channel). Turbo trajectories amplify rounding differently per prompt: on some prompts fine details
 move, but changing only the attention tile order in this implementation moves them as much.
 
+The text encoder can also be the fp8 `qwen3vl_4b.safetensors` whose layers are named `model.layers.*`. It is quantized to
+int8 ConvRot in RAM as it loads, like [the fp8 Qwen3-VL 8B](#the-fp8-qwen3-vl-8b). On a 19-row conditioning its taps were
+1.9% from ComfyUI's on the same file (1.0% on the first tap, 2.1% on the last). It writes text through `comfy-server` as
+well. LoRAs and reference images on this file weren't tried. A Qwen3 4B without the vision tower is refused.
+
+Int8 ConvRot files saved as a ComfyUI checkpoint are read too: keys under `model.diffusion_model.`, the small tensors in
+fp16 or fp32, and the text fusion's linears in int8, which are dequantized to bf16 in RAM as the file loads and run in
+bf16 (ComfyUI runs them in int8). On `Moody-Krea-Mix-v8_00001__clean-int8_convrot` every layer was laid out as Krea 2
+Turbo's and the weights compared, the dequantized ones included, had a cosine of 0.998 or more with them. It works in
+SwarmUI itself on an RTX 2060, per the maintainer; not timed or compared with ComfyUI.
+
+On an RTX 2060 (6 GB, Linux), `krea2_turbo_int8_convrot` with that encoder took 2.3 s a step at 1024x1024, 24 of its 28
+blocks streamed from RAM, and 19 s an image once loaded. Run through `comfy-server` over HTTP, not in SwarmUI itself, and
+the image wasn't compared with ComfyUI's.
+
 ### Reference images
 
 Krea 2 takes images two ways, both as in ComfyUI, and SwarmUI's Prompt Images use them:

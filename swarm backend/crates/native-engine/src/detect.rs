@@ -228,11 +228,10 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
             file.name
         )));
     }
-    // The keys SwarmUI's `isKrea2` tests.
-    if ["txtfusion.projector.weight", "blocks.0.attn.gate.weight", "blocks.0.mod.lin"].iter().any(|k| h.get(k).is_none()) {
+    let Some(p) = diffusion::dit::key_prefix(|k| h.get(k).is_some()) else {
         return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6, SenseNova U1.6, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image models", file.name)));
-    }
-    if h.get("blocks.0.attn.gate.weight_scale").is_none() {
+    };
+    if h.get(format!("{p}blocks.0.attn.gate.weight_scale")).is_none() {
         return Err(unsupported(format!("{}: this backend only runs W8A8 (ConvRot int8) Krea 2 checkpoints", file.name)));
     }
     Ok(Family::Krea2)

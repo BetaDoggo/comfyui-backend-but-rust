@@ -57,6 +57,14 @@ fn families() -> Vec<(Family, &'static str, Tensors)> {
             ("blocks.0.attn.gate.weight_scale", "F32", &[1]),
             ("blocks.0.mod.lin", "BF16", &[1]),
         ]),
+        // a checkpoint with ComfyUI's prefix, its text fusion quantized too
+        (Family::Krea2, "krea2-prefixed", vec![
+            ("model.diffusion_model.txtfusion.projector.weight", "F32", &[1]),
+            ("model.diffusion_model.txtfusion.refiner_blocks.0.attn.wq.weight", "I8", &[1]),
+            ("model.diffusion_model.blocks.0.attn.gate.weight", "I8", &[1]),
+            ("model.diffusion_model.blocks.0.attn.gate.weight_scale", "F32", &[1]),
+            ("model.diffusion_model.blocks.0.mod.lin", "F16", &[1]),
+        ]),
         (Family::Anima, "anima", vec![
             ("llm_adapter.blocks.0.cross_attn.q_proj.weight", "BF16", &[1]),
             ("blocks.0.mlp.layer1.weight_scale", "F32", &[1]),
@@ -444,6 +452,24 @@ fn only_whole_language_models_write_text() {
         let mut part = whole.clone();
         part.remove(i);
         assert!(!writes_text(&files.file(&format!("without-{i}"), &part)), "without {}", whole[i].0);
+    }
+    // Comfy-Org's fp8 Qwen3-VL 4B, quantized as it loads; without its vision tower it is a Qwen3 4B
+    let whole: Vec<(&str, &str, &[usize])> = vec![
+        ("model.layers.0.input_layernorm.weight", "BF16", &[2560]),
+        ("model.layers.0.self_attn.q_norm.weight", "BF16", &[128]),
+        ("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[4096, 2560]),
+        ("model.layers.0.self_attn.q_proj.weight_scale", "F32", &[]),
+        ("model.layers.35.self_attn.q_proj.weight_scale", "F32", &[]),
+        ("model.embed_tokens.weight", "BF16", &[151936, 2560]),
+        ("model.norm.weight", "BF16", &[2560]),
+        ("model.visual.deepstack_merger_list.0.linear_fc1.weight", "BF16", &[4096, 4096]),
+    ];
+    let file = files.file("whole-fp8", &whole);
+    assert!(writes_text(&file) && !thinks(&file) && !is_qwen3vl_8b(&file));
+    for i in 0..whole.len() {
+        let mut part = whole.clone();
+        part.remove(i);
+        assert!(!writes_text(&files.file(&format!("without-fp8-{i}"), &part)), "without {}", whole[i].0);
     }
     // Qwen3.5 9B
     let whole: Vec<(&str, &str, &[usize])> = vec![

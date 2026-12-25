@@ -583,7 +583,6 @@ mod tests {
     /// The tiled f32 attention against the one-block-per-row kernel, on packed q, k and v rows as the text encoders and
     /// vision towers lay them out, then both timed on a text encoder's picture-sized prompt. Needs a GPU.
     #[test]
-    #[ignore]
     fn tiled_attention_matches_small() {
         crate::cuda::init(0).unwrap();
         let st = Stream::new().unwrap();

@@ -1,7 +1,7 @@
 // Optional INT8 attention (comfy-kitchen's SageAttention-derived kernel, vendor/sage).
 // Q/K are block-Hadamard rotated and quantized per thread-tile, V per channel; softmax state is
 // fp32. Faster than FlashAttention-2 bf16 on GeForce cards, at slightly lower precision.
-#include <cuda_runtime.h>
+#include "common.cuh"
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -45,7 +45,9 @@ static void quant_v(const void* v, int8_t* vi, float* vs, void* vmax, int b, int
         launch_quant_v_int8_kernel(v, vi, vs, b, hk, lk, D, plk, v_bs, v_hs, v_rs, dt, st);
 }
 
-static int cta_k_for(int lk, int d) { return lk > 1024 && d != 64 ? 128 : 64; }
+// Keys a block takes at a time. At head dim 256 128 of them need 96 KB of shared memory, and 64 just fit the 64 KB an
+// RTX 20-series block has.
+static int cta_k_for(int lk, int d) { return lk > 1024 && d != 64 && (d != 256 || device_smem_max() >= 96 * 1024) ? 128 : 64; }
 // The quantizer's query warp: 16 rows at head dim 256, 32 otherwise; each warp keeps 8 scales.
 static int warp_q(int d) { return d == 256 ? 16 : 32; }
 static int q_scales(int64_t d) { return 128 / warp_q((int)d) * 8; }

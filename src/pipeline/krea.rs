@@ -259,7 +259,7 @@ impl Generator {
         k.clear_prompts();
         k.model = None;
         let t0 = Instant::now();
-        let dst = st::SafeTensors::open(path)?;
+        let dst = dit::open(path, &env.st)?;
         let globals = dit::globals_layout(&dst)?.size;
         let txt_slots = 2 * dit::txt_layouts(&dst)?.iter().map(|l| l.size).max().unwrap_or(0);
         let te_slots = 2 * 110 * MB;

@@ -157,6 +157,7 @@ GPU_API int64_t gpu_sol_topk_workspace(int t, int h) {
 // Per-query-block thresholds [H, NB] f32 that keep `kk` key blocks besides the sinks [s0, s1).
 GPU_API int gpu_sol_topk_threshold(const void* q, const void* k, int64_t rs, int64_t hs, int t, int h, int kk, float scale,
                                    int s0, int s1, float* thr, void* scratch, void* stream) {
+    if (device_cc() < 80) return -402;
     const int nb = (t + BLK - 1) / BLK;
     const size_t smem = (size_t)nb * 4;
     if (smem > 96 * 1024) return -1;
@@ -188,6 +189,8 @@ GPU_API int gpu_sol_topk_threshold(const void* q, const void* k, int64_t rs, int
 GPU_API int gpu_sol_attn(const void* q, const void* k, const void* v, void* out, void* ws, int t, int h, int64_t rs,
                          int64_t hs, float tau, float scale, const float* threshold, int s0, int s1, int q0, int q1,
                          int n_tok, void* stream) {
+    // sol_layout.cuh compiles these kernels' bodies out below sm_80 (SOL_SM80): they would leave the output unwritten
+    if (device_cc() < 80) return -402;
     if (!valid_shape(t, h, n_tok) || rs % 8 || hs % 8 || (uintptr_t)q % 16 || (uintptr_t)k % 16 || (uintptr_t)v % 16) return -1;
     try {
         // topk_count -1: the threshold routes, as before Spark-H3's patch

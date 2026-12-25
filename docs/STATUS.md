@@ -153,7 +153,7 @@ What works and what doesn't, by status and priority. P0 comes first in each grou
 
 | Priority | Area | Item | Notes |
 |---|---|---|---|
-| P1 | Engine core | Hardware beyond this card | Everything targets sm_120 on Windows. Other GPUs and Linux are untested. |
+| P1 | Engine core | Hardware beyond this card | Everything targets sm_120 on Windows. On an RTX 2060 (sm_75) under Linux, Anima with LoRAs, Krea 2 Turbo, SD 1.5 and MOSS Image base run; the other families and GPUs are untested. |
 | P1 | Krea 2 | Non-W8A8 Krea 2 files | fp8 and other formats are refused. |
 | P1 | SD family | SD 1.x and SDXL: LoRAs, embeddings and other checkpoints | LoRAs and textual inversion embeddings are refused, as are SD 2.x, the SDXL refiner, inpainting and instruct UNets, int8 and fp8 checkpoint files, and CLIP and VAE files loaded apart from a checkpoint's CLIP. |
 | P2 | SD family | RescaleCFG on SD | Only its flow branch is ported, so it is refused on SD 1.x and SDXL. |

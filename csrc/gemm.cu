@@ -3,6 +3,7 @@
 // CUTLASS's sm_80 kernels have no tensor-core code there (see device_cc()).
 #include "common.cuh"
 #include <cublasLt.h>
+#include <algorithm>
 #include <mutex>
 #include <unordered_map>
 #include <cstring>
@@ -222,24 +223,32 @@ static bool int8_gemm_int32(const int8_t* A, const int8_t* W, int32_t* out, int6
                           g_ws_size, st) == CUBLAS_STATUS_SUCCESS;
 }
 
+// The most int32 accumulators int8_gemm_below_sm80 holds at once
+constexpr int64_t INT8_ACC_BYTES = 32 << 20;
+
 // gpu_int8_gemm (no rscale and resid) and gpu_int8_gemm_residual below sm_80, into rows of stride ldd
 template <typename Out>
 static int int8_gemm_below_sm80(const int8_t* A, const int8_t* W, const float* xs, const float* ws, const Out* bias,
                                 const Out* rscale, const Out* resid, Out* D, int64_t M, int64_t N, int64_t K, int64_t ldd,
                                 cudaStream_t st) {
-    int32_t* acc = nullptr;
+    // The accumulators are twice the size of a bf16 output, so they are held for some rows at a time: the products are
+    // exact integers, the same however the rows are split.
+    const int64_t rows = std::min(M, std::max<int64_t>(INT8_ACC_BYTES / (N * 4), 1));
     // int32 takes the kernel's natural K; anything else goes through the small kernel
-    if (K % 4 == 0 && cudaMallocAsync(&acc, M * N * 4, st) == cudaSuccess) {
-        if (!int8_gemm_int32(A, W, acc, M, N, K, st)) {
-            cudaFreeAsync(acc, st);
-            acc = nullptr;
-        }
+    int32_t* acc = K % 4 == 0 ? (int32_t*)scratch_alloc(rows * N * 4, st) : nullptr;
+    if (K % 4 == 0 && !acc) return (int)cudaErrorMemoryAllocation;
+    int64_t m = 0;
+    for (; acc && m < M; m += rows) {
+        const int64_t r = std::min(rows, M - m);
+        if (!int8_gemm_int32(A + m * K, W, acc, r, N, K, st)) break;
+        int8_dequant_kernel<Out><<<dim3((unsigned)((N + 1023) / 1024), (unsigned)r), 256, 0, st>>>(
+            acc, xs + m, ws, bias, rscale, resid ? resid + m * N : nullptr, D + m * ldd, N, ldd);
     }
-    if (acc) {
-        int8_dequant_kernel<Out><<<dim3((unsigned)((N + 1023) / 1024), (unsigned)M), 256, 0, st>>>(acc, xs, ws, bias, rscale, resid, D, N, ldd);
-        cudaFreeAsync(acc, st);
-    } else {
-        int8_gemm_small_kernel<Out><<<(unsigned)((M * N + 255) / 256), 256, 0, st>>>(A, W, xs, ws, bias, rscale, resid, D, M, N, K, ldd);
+    scratch_free(acc, st);
+    if (m < M) {
+        const int64_t r = M - m;
+        int8_gemm_small_kernel<Out><<<(unsigned)((r * N + 255) / 256), 256, 0, st>>>(A + m * K, W, xs + m, ws, bias, rscale,
+                                                                                     resid ? resid + m * N : nullptr, D + m * ldd, r, N, K, ldd);
     }
     return cudaGetLastError() == cudaSuccess ? 0 : -200;
 }

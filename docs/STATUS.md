@@ -153,7 +153,7 @@ What works and what doesn't, by status and priority. P0 comes first in each grou
 
 | Priority | Area | Item | Notes |
 |---|---|---|---|
-| P1 | Engine core | Hardware beyond this card | Everything targets sm_120 on Windows. On an RTX 2060 (sm_75) under Linux, Anima with LoRAs, Krea 2 Turbo, SD 1.5, SDXL, MOSS Image base, Qwen Image 2.1 (text to image and an edit), SenseNova U1.6 (text to image and an edit) and SeedVR2 3B run; the other families and GPUs are untested. SDXL, Qwen Image 2.1, SenseNova and SeedVR2 work there in SwarmUI itself, per the maintainer; their timings are from `comfy-server` over HTTP. |
+| P1 | Engine core | Hardware beyond this card | Everything targets sm_120 on Windows. On an RTX 2060 (sm_75) under Linux, Anima with LoRAs, Krea 2 Turbo, SD 1.5, SDXL, MOSS Image base, Qwen Image 2.1 (text to image and an edit), SenseNova U1.6 (text to image and an edit), Ideogram 4.6 (text to image and an edit) and SeedVR2 3B run; the other families and GPUs are untested. SDXL, Qwen Image 2.1, SenseNova and SeedVR2 work there in SwarmUI itself, per the maintainer; Ideogram 4.6 has only run there through `comfy-server` over HTTP, which all these timings are from. |
 | P1 | Krea 2 | Non-W8A8 Krea 2 files | fp8 and other formats are refused. |
 | P1 | SD family | SD 1.x and SDXL: LoRAs, embeddings and other checkpoints | LoRAs and textual inversion embeddings are refused, as are SD 2.x, the SDXL refiner, inpainting and instruct UNets, int8 and fp8 checkpoint files, and CLIP and VAE files loaded apart from a checkpoint's CLIP. |
 | P2 | SD family | RescaleCFG on SD | Only its flow branch is ported, so it is refused on SD 1.x and SDXL. |

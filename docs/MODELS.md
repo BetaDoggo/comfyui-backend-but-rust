@@ -836,6 +836,14 @@ samples 12 steps without guidance, which are this family's defaults (CFG 1, `eul
 target/release/diffusion.exe --ideogram -p "no humans, scenery, a stone lighthouse on a rocky coast at sunset, calm sea" -o ideogram.png
 ```
 
+On an RTX 2060 (6 GB, Linux), through `comfy-server` with the int8 ConvRot files at 12 steps, nearly every block streamed
+from RAM: 2.8 s a step at 1024x1024 and 34.5 s for a warm picture; 2.1 s a step for a 768x768 edit of one 1024x1024
+picture, given as a reference only, 27 s warm. At 2048x2048 a step took 24.6 s, over two steps to test memory, and the
+VAE decode ran out of VRAM whole and took 16.5 s in tiles of 1024. The same seed gives the same picture again. The model
+and text encoder take 16 GB of page-locked RAM; from a hard drive the first picture took 3 to 5 minutes more. The pictures
+weren't compared with ComfyUI's there. The VAE in tiles shifts a picture's brightness smoothly: on one of these, tiles of
+512 were 41.6 dB from whole, 41.7 dB in ComfyUI, and the tiled ones 50.3 dB from each other.
+
 **Edits.** Pictures reach the model two ways, both as in ComfyUI, and SwarmUI's Prompt Images use both:
 
 * **As reference latents**, `--image` on the CLI or `ReferenceLatent` in a graph: each picture is VAE-encoded and goes into

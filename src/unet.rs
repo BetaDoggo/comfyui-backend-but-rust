@@ -6,7 +6,7 @@
 //! Hadamard groups of 256, or of 64 where their input width isn't a multiple of 256). Convolutions and everything else stay fp16. The cross-attention keys and
 //! values depend only on the prompt, so they are computed once per prompt ([`Context`]).
 
-use crate::cuda::{memcpy_2d_d2d, DevBuf, Stream};
+use crate::cuda::{memcpy_2d_d2d, DevBuf, Stream, Weights};
 use crate::ffi::{k, null, off, s, DT_F16, DT_F32, P, PM};
 use crate::offload::Layout;
 use crate::st::{f16_bytes, f32_bytes, Dt, SafeTensors};
@@ -41,16 +41,16 @@ enum Op {
 
 /// One input, middle or output block's weights: fp16 and float32 in `main`, the transformers' linears in `lin`.
 struct Part {
-    main: DevBuf,
+    main: Weights,
     lay: Layout,
     lin: Lin,
 }
 
 enum Lin {
     None,
-    F16(DevBuf, Layout),
+    F16(Weights, Layout),
     /// int8 rows, each linear's at (weights, scales) in the buffer, with its rotation's group (0 for none)
-    I8(DevBuf, HashMap<String, (usize, usize, i32)>),
+    I8(Weights, HashMap<String, (usize, usize, i32)>),
 }
 
 /// A linear's shape and where its bias is.
@@ -379,9 +379,9 @@ impl Unet {
                         at = sc + (n * 4).next_multiple_of(256);
                     }
                     s0.sync()?;
-                    Lin::I8(q, offs)
+                    Lin::I8(Weights::new(q), offs)
                 } else {
-                    Lin::F16(f, b.lin)
+                    Lin::F16(Weights::new(f), b.lin)
                 }
             };
             for (key, n, kk) in &b.lins {
@@ -390,13 +390,25 @@ impl Unet {
             for e in b.main.keys() {
                 where_.insert(e, index);
             }
-            parts.push(Part { main, lay: b.main, lin });
+            parts.push(Part { main: Weights::new(main), lay: b.main, lin });
         }
         let widest = linears.values().map(|l| l.n).max().unwrap_or(0).max(1);
         let ones = DevBuf::alloc(widest * 2)?;
         ones.upload(0, &f16_bytes(&vec![1.0; widest]), s0)?;
         s0.sync()?;
         Ok(Unet { parts, linears, where_, input, middle, output, model_channels, adm, context_dim, downsamplings, int8_attn: true, int8, ones })
+    }
+
+    /// Every block's weights, to park in RAM and restore.
+    pub fn weights(&mut self) -> impl Iterator<Item = &mut Weights> {
+        self.parts.iter_mut().flat_map(|p| {
+            let lin = match &mut p.lin {
+                Lin::None => None,
+                Lin::F16(w, _) => Some(w),
+                Lin::I8(w, _) => Some(w),
+            };
+            std::iter::once(&mut p.main).chain(lin)
+        })
     }
 
     fn w(&self, key: &str) -> PM {

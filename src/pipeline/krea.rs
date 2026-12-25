@@ -288,7 +288,7 @@ impl Generator {
         let t0 = Instant::now();
         let mut rgb = Vec::new();
         for image in latent.chunks_exact(dit::CH * lh * lw) {
-            rgb.extend(self.decode_latent(image, r.width, r.height)?);
+            rgb.extend(self.decode_latent(image, r.width, r.height, None)?);
         }
         stats.vae_ms = t0.elapsed().as_secs_f64() * 1e3;
         stats.total_ms = t_img.elapsed().as_secs_f64() * 1e3;

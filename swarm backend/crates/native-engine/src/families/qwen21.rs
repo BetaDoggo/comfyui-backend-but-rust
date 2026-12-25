@@ -1,5 +1,6 @@
 //! Qwen Image 2.1.
 
+use diffusion::tiled::Tiles;
 use diffusion::pipeline::{Cond, Qwen21Request, Reference};
 use diffusion::preview;
 use diffusion::vision::PromptImage;
@@ -77,7 +78,7 @@ impl NativeEngine {
     }
 
     /// Qwen Image 2.1's VAE on `pixels`, RGB or RGBA: the encoder pads RGB with opaque alpha, like ComfyUI.
-    pub(crate) fn encode_qwen21(&self, file: &ModelFile, pixels: &ImageBatch) -> EngineResult<Latent> {
+    pub(crate) fn encode_qwen21(&self, file: &ModelFile, pixels: &ImageBatch, tiles: Option<Tiles>) -> EngineResult<Latent> {
         let c = pixels.channels as usize;
         if c < 3 {
             return Err(unsupported("VAE encoding of a greyscale image"));
@@ -88,7 +89,7 @@ impl NativeEngine {
         let (mut data, mut size) = (Vec::new(), (0, 0));
         for i in 0..pixels.count {
             let rgba: Vec<f32> = pixels.frame_f32(i).chunks_exact(c).flat_map(|px| [px[0], px[1], px[2], if c == 4 { px[3] } else { 1.0 }]).collect();
-            let r = gen.encode_image21(&rgba, w, h).map_err(internal)?;
+            let r = gen.encode_image21(&rgba, w, h, tiles).map_err(internal)?;
             data.extend_from_slice(&r.latent);
             size = (r.height, r.width);
         }
@@ -103,7 +104,7 @@ impl NativeEngine {
     }
 
     /// Qwen Image 2.1's RGBA VAE: the latent `[batch, 64, lh, lw]` to `[batch, 16lh, 16lw, 4]`.
-    pub(crate) fn decode_qwen21(&self, file: &ModelFile, batch: usize, channels: usize, (lh, lw): (usize, usize), latent: &[f32], progress: &mut dyn ProgressSink)
+    pub(crate) fn decode_qwen21(&self, file: &ModelFile, batch: usize, channels: usize, (lh, lw): (usize, usize), latent: &[f32], tiles: Option<Tiles>, progress: &mut dyn ProgressSink)
         -> EngineResult<ImageBatch> {
         if channels != diffusion::qwen21::CH {
             return Err(unsupported(format!("this VAE on a {channels}-channel latent")));
@@ -117,7 +118,7 @@ impl NativeEngine {
             if progress.interrupted() {
                 return Err(EngineError::Interrupted);
             }
-            rgba.extend_from_slice(&gen.decode_qwen21(image, width, height).map_err(internal)?);
+            rgba.extend_from_slice(&gen.decode_qwen21(image, width, height, tiles).map_err(internal)?);
             progress.progress(i as u32 + 1, batch as u32);
         }
         Ok(ImageBatch::from_u8(batch as u32, height as u32, width as u32, 4, rgba))

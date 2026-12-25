@@ -461,7 +461,7 @@ pub struct MergeGroups {
 pub fn ok(code: i32, what: &str) -> Result<()> {
     if code != 0 {
         if code > 0 {
-            bail!("{what} failed: {}", crate::cuda::err_str(code));
+            return Err(crate::cuda::error(code, format!("{what} failed: {}", crate::cuda::err_str(code))));
         }
         // what a launcher whose kernels need a newer GPU returns, on one it refuses to run on
         if code == -402 {

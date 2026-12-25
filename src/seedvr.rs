@@ -738,7 +738,7 @@ pub fn check(dit: &std::path::Path, vae: &std::path::Path, reference: &std::path
     if let Some(t) = std::env::var("SEEDVR_VAE_TILE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|t| *t > 0) {
         if clip {
             let t0 = std::time::Instant::now();
-            let tiled = v.decode_clip(&samples, frames, lh, lw, Some(t), &st)?.0;
+            let tiled = v.decode_clip(&samples, frames, lh, lw, Some((t, t / 4)), &st)?.0;
             eprintln!("tiled clip decode ({t} latents) {:.0} ms: ComfyUI's latent {:.2} dB from ComfyUI's decode", t0.elapsed().as_secs_f64() * 1e3,
                 psnr(&tiled, &r.f32_vec("decoded", false)?));
             let z = v.encode_clip(&pre, pixel_frames, h, w, Some((t * 8, t * 2)), &st)?.0;
@@ -746,7 +746,7 @@ pub fn check(dit: &std::path::Path, vae: &std::path::Path, reference: &std::path
             return Ok(());
         }
         let t0 = std::time::Instant::now();
-        let tiled = v.decode_tiled(&samples, lh, lw, t, &st)?;
+        let tiled = v.decode_tiled(&samples, lh, lw, t, t / 4, &st)?;
         eprintln!("tiled decode ({t} latents) {:.0} ms: ComfyUI's latent {:.2} dB from ComfyUI's decode", t0.elapsed().as_secs_f64() * 1e3,
             psnr(&tiled, &r.f32_vec("decoded", false)?));
         let t0 = std::time::Instant::now();

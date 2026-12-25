@@ -50,7 +50,8 @@ shows, and never drops the setting. **Not tested** means the code accepts it but
 | `<break>` | Yes | Refused | Yes | Refused | Yes | Refused | - |
 | `<alternate>`, `<fromto>` | Refused | Refused | Refused | Refused | Refused | Refused | - |
 | Init images, refiners, inpainting (partial sampling) | Yes | Yes (refiner not tested) | Yes | Yes (refiner not tested) | Init images (`comfy-server`); refiner and inpainting not tested | Refused | - |
-| VAE tiling, Seamless Tileable | Refused | Refused | Refused | Refused | Refused | Only the 256 / 64 tile | - |
+| VAE tiling (VAE Tile Size) | Yes | Yes | Yes | Yes | Yes | Only the 256 / 64 tile | - |
+| Seamless Tileable | Refused | Refused | Refused | Refused | Refused | Refused | - |
 | Background removal | - | - | - | - | - | - | Yes (BiRefNet) |
 
 HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Ideogram 4.6, Idol, SeedVR2, RelayVSR, RTX Video Super Resolution, Nemotron-Labs-Image, Beers-CPT and WeGen2 aren't in this matrix; their own sections below say what they
@@ -727,6 +728,11 @@ The VAE decode, timed on its own with a synthetic latent, took 387 ms before its
 its 144, 288 and 576 channels and its residual adds moved into the convs, 311 to 325 ms after, with the same bytes. Not
 tested through SwarmUI.
 
+On an RTX 2060 (6 GB, Linux) with `qwen_image_2.1_turbo_int8_convrot`, 8 steps through `comfy-server`, nearly every block
+streamed from RAM: 1.44 s a step at 1024x1024 and 15.5 s for a warm picture; 0.91 s a step for a 768x768 edit of one
+1024x1024 picture, 10.8 s warm; 7.7 s a step at 2048x2048, 88 s warm, 24 s of it the VAE decode, which runs out of VRAM
+whole and falls back to tiles of 1024. The same seed gives the same picture again. Not compared with ComfyUI there.
+
 In one step at 1024x1024 the int8 GEMMs take 241 ms (gate and up 110, down 57, qkv 54, o 20) and attention 68 ms.
 
 **Against ComfyUI** (same seed and noise, its own code on the same files):
@@ -976,6 +982,10 @@ Sampling times leave out the text tower: 1.7 s for an edit's 1293 tokens. The fi
 smoothly from ComfyUI's, to 14 to 27% at the last layer, from ComfyUI's bf16 against this engine's f32. The LoRA's 294
 tensors bake in 1.29 s. A cold load after another program pushed the file out of the page cache took about 65 s.
 
+On an RTX 2060 (6 GB, Linux), through `comfy-server` at 1024x1024 with the 8-step LoRA: 0.43 s a step, 3.7 s for a warm
+picture, and 0.46 s a step for an edit of one picture, 9 s with its 5.1 s of text tower. About half of the generation
+tower stays in VRAM. Both towers sit in page-locked RAM, 16.2 GB. The same seed gives the same picture again.
+
 Refused: prompt weights and `<break>`, text tower LoRAs, Prompt Images through SwarmUI's text node (Prompt Images reach
 the model through `HiDreamO1ReferenceImages`), VAE Encode (so init images), pictures under 16 pixels a side, and
 SenseNova Conditioning's text-generating tasks. Not tested: samplers other than `euler`, live previews, and edits in
@@ -985,7 +995,10 @@ SwarmUI itself.
 
 Runs SD 1.x and SDXL base checkpoints, each one file with the CLIP text encoders and VAE it carries. Tested on SD 1.5
 (`v1-5-pruned-emaonly-fp16`) and SDXL base 1.0 (`sd_xl_base_1.0`), both fp16. On an RTX 2060 (Turing), SD 1.5 at
-512x512 takes 0.11 s a step. As ComfyUI runs them, the UNet computes in
+512x512 takes 0.11 s a step, and SDXL at 1024x1024 with CFG 7 0.55 s, 12 s for a 20-step picture through `comfy-server`
+once the checkpoint is loaded; the same seed gives the same picture again. The text encoders and then the UNet move to
+RAM there when the next step needs their VRAM. At 2048x2048 an evaluation took 2.9 s, over two steps to test memory,
+and the VAE decode ran out of VRAM whole and took 15.9 s in tiles of 512. As ComfyUI runs them, the UNet computes in
 fp16 with float32 accumulation, CLIP in float32 from fp16-rounded weights and the VAE in bf16. By default the UNet's
 transformer linears are quantized to int8 per row as the file loads, and attention runs int8; `--no-quant` keeps the
 linears in fp16, and `--attention flash` runs exact fp16 attention (a GEMM and a softmax, not FlashAttention).
@@ -1831,6 +1844,12 @@ picture. Through `comfy-server`, a 1024 picture restored at 4096x4096 took 15.7 
 restore, untiled, took 3.0 s. ComfyUI wasn't timed at these sizes. Above 2900 squared the DiT runs its MLP in chunks of
 32768 rows. Nothing larger than 4096x4096 was tried.
 
+On an RTX 2060 (6 GB, Linux), through `comfy-server` with the VAE in 768 pixel tiles it chose itself: a 768 picture
+restored at 1536x1536 took 5.4 s warm (encode 1.3 s, DiT 1.3 s, decode 2.3 s) and at 3072x3072 22.3 s (5.8, 5.1 and
+9.6 s), and 9 frames at 384x256 3.0 s. The same seed gives the same picture again. Convolutions hold an fp16 copy of
+their input below sm_80, which the estimate counts there, and a tile that still runs out of VRAM is halved, down to 256
+pixels.
+
 The maintainer has run it through SwarmUI, up to 3328x4864.
 
 ### Clips
@@ -1879,7 +1898,7 @@ Each of these is refused with an error SwarmUI shows, unless marked untested:
 | SeedVR Upscale Method `model-*` (ESRGAN and the like) | `ImageUpscaleWithModel` | **Refused**: the engine runs no upscale models yet, for any family |
 | SeedVR Upscale Method `pidmodel-*` | a pixel decoder | **Refused** |
 | SeedVR Upscale Method `latent-*` | `LatentUpscaleBy` | Should work (latent upscale works on the image models); **untested** with SeedVR |
-| VAE Tile Size (`VAEDecodeTiled`, `VAEEncodeTiled`) | tiles at that size | **Refused**; the VAE tiles by itself instead |
+| VAE Tile Size (`VAEDecodeTiled`, `VAEEncodeTiled`) | tiles at that size | The same, 54 dB from ComfyUI's at 512 and 256; without it the VAE tiles by itself when it has to |
 | LoRAs that patch the SeedVR model | apply | **Refused** |
 | LoRAs for another model (SwarmUI puts unconfined LoRAs on the SeedVR loader too) | keys skipped, no effect | Skipped with a log warning; works in SwarmUI with a MOSS Image LoRA on the base stage |
 | SeedVR2 as the Refiner Model | runs the same stage | **Untested** (same code path) |

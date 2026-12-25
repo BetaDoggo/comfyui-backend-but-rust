@@ -1,12 +1,13 @@
 //! SD 1.x and SDXL: a checkpoint's UNet, its CLIP text encoders and its VAE, and the prompts encoded through them.
 
 use super::{regions, Side, crop, nothing_for, remember, run_batches, touch, upload, PLAIN};
-use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, Stats, Step, CONTEXTS};
+use super::{Cond, Dump, Env, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, Stats, Step, CONTEXTS};
 use crate::clip::{self, Clip};
 use crate::cuda::Stream;
 use crate::tokenizer::{clip_chunks, ClipTokenizer, CLIP_CHUNK, CLIP_END, CLIP_START};
 use crate::unet::{self, Unet};
-use crate::{lora, offload, sdvae, st};
+use crate::{cuda, lora, offload, sdvae, st};
+use crate::tiled::{Passes, Tiles};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -176,7 +177,97 @@ fn encode_weighted(enc: &Clip, chunks: &[Vec<(u32, f32)>], pad: u32, layer: (usi
     Ok((hidden, out.pooled))
 }
 
+/// VRAM left over when the text encoders or the UNet go back in, for what runs with them at once.
+const RESTORE_MARGIN: usize = 128 << 20;
+
 impl Sd {
+    /// Free VRAM until `need` bytes fit next to the reserve, by parking in RAM what the next step doesn't read: the text
+    /// encoders, then the UNet when `unet` lets it go and that is enough. The weights are otherwise all resident, as
+    /// they fit together on the cards they were written for.
+    pub(super) fn make_room(&mut self, need: usize, unet: bool, env: &Env) -> Result<()> {
+        let st = &env.st;
+        let goal = need + env.reserve;
+        let short = || -> Result<usize> {
+            if cuda::device_free()? < goal {
+                st.sync()?;
+                cuda::trim_pool()?;
+            }
+            Ok(goal.saturating_sub(cuda::device_free()?))
+        };
+        if short()? == 0 {
+            return Ok(());
+        }
+        if let Some((_, l, g)) = &mut self.te {
+            let t0 = Instant::now();
+            let mut bytes = 0;
+            for w in std::iter::once(l.weights()).chain(g.as_mut().map(|g| g.weights())).filter(|w| !w.parked()) {
+                w.park(st)?;
+                bytes += w.size();
+            }
+            if bytes > 0 {
+                eprintln!("text encoders to RAM: {} MB in {:.0} ms", bytes >> 20, t0.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        if unet && short()? > 0 {
+            self.park_unet(short()?, st)?;
+        }
+        Ok(())
+    }
+
+    /// The UNet to RAM, unless less than `least` bytes of it are in VRAM.
+    fn park_unet(&mut self, least: usize, st: &Stream) -> Result<()> {
+        let Some(m) = &mut self.model else { return Ok(()) };
+        let bytes: usize = m.unet.weights().filter(|w| !w.parked()).map(|w| w.size()).sum();
+        if bytes == 0 || bytes < least {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        for w in m.unet.weights() {
+            w.park(st)?;
+        }
+        eprintln!("UNet to RAM: {} MB in {:.0} ms", bytes >> 20, t0.elapsed().as_secs_f64() * 1e3);
+        Ok(())
+    }
+
+    /// The UNet in VRAM, with `need` bytes free next to it if parking the text encoders gives them.
+    fn unet_in(&mut self, need: usize, env: &Env) -> Result<()> {
+        let parked = match &mut self.model {
+            Some(m) => m.unet.weights().filter(|w| w.parked()).map(|w| w.size()).sum::<usize>(),
+            None => 0,
+        };
+        self.make_room(parked + need, false, env)?;
+        if parked > 0 {
+            for w in self.model.as_mut().unwrap().unet.weights() {
+                w.restore(&env.st)?;
+            }
+            eprintln!("UNet back in VRAM: {} MB", parked >> 20);
+        }
+        Ok(())
+    }
+
+    /// The text encoders in VRAM, in place of the UNet if they don't fit next to it.
+    fn text_encoders_in(&mut self, env: &Env) -> Result<()> {
+        let st = &env.st;
+        let Some((_, l, g)) = &mut self.te else { return Ok(()) };
+        let parked: usize = std::iter::once(l.weights()).chain(g.as_mut().map(|g| g.weights())).filter(|w| w.parked()).map(|w| w.size()).sum();
+        if parked == 0 {
+            return Ok(());
+        }
+        if cuda::device_free()? < parked + RESTORE_MARGIN {
+            st.sync()?;
+            cuda::trim_pool()?;
+            if cuda::device_free()? < parked + RESTORE_MARGIN {
+                self.park_unet(0, st)?;
+            }
+        }
+        let (_, l, g) = self.te.as_mut().unwrap();
+        for w in std::iter::once(l.weights()).chain(g.as_mut().map(|g| g.weights())) {
+            w.restore(st)?;
+        }
+        eprintln!("text encoders back in VRAM: {} MB", parked >> 20);
+        Ok(())
+    }
+
     /// The chunks of a prompt: each `<break>` chunk tokenized apart and their 77-token chunks joined, as ComfyUI
     /// concatenates the conditionings.
     fn chunks(&self, prompt: &Prompt) -> Result<Vec<Vec<(u32, f32)>>> {
@@ -193,11 +284,12 @@ impl Sd {
     }
 
     /// Move the encoding of `key` to the end of the cache, encoding it if needed, and keep at most `keep` encodings.
-    fn encode(&mut self, key: &Key, keep: usize, st: &Stream) -> Result<()> {
+    fn encode(&mut self, key: &Key, keep: usize, env: &Env) -> Result<()> {
         if touch(&mut self.contexts, |(k, _)| k == key) {
             return Ok(());
         }
-        let m = self.model.as_ref().context("no diffusion model loaded")?;
+        let st = &env.st;
+        self.text_encoders_in(env)?;
         let (_, l, g) = self.te.as_ref().context("no text encoder loaded")?;
         let t0 = Instant::now();
         let (chunks, stop, scale) = key;
@@ -227,6 +319,10 @@ impl Sd {
         if scale != 1.0 {
             ctx.iter_mut().for_each(|v| *v *= scale);
         }
+        if self.model.as_mut().is_some_and(|m| m.unet.weights().any(|w| w.parked())) {
+            self.unet_in(0, env)?;
+        }
+        let m = self.model.as_ref().context("no diffusion model loaded")?;
         if ctx.len() / (chunks.len() * CLIP_CHUNK) != m.unet.context_dim {
             bail!("the text encoders give {} wide prompts, the UNet reads {}", ctx.len() / (chunks.len() * CLIP_CHUNK), m.unet.context_dim);
         }
@@ -239,13 +335,13 @@ impl Sd {
 
     /// Encode every key a run needs. They all stay cached for the run: the cache keeps at least as many as there are,
     /// and drops back to [`CONTEXTS`] on the next run that needs fewer.
-    fn encode_all(&mut self, keys: &[&Key], st: &Stream) -> Result<()> {
+    fn encode_all(&mut self, keys: &[&Key], env: &Env) -> Result<()> {
         let keep = CONTEXTS.max((0..keys.len()).filter(|&i| !keys[..i].contains(&keys[i])).count());
         while self.contexts.len() > keep {
             self.contexts.remove(0);
         }
         for key in keys {
-            self.encode(key, keep, st)?;
+            self.encode(key, keep, env)?;
         }
         Ok(())
     }
@@ -348,8 +444,10 @@ impl Generator {
         }
         let pos_keys = r.positive.iter().map(|c| f.key(&c.prompt, r.clip_layer)).collect::<Result<Vec<_>>>()?;
         let neg_keys = if guided { r.negative.iter().map(|c| f.key(&c.prompt, r.clip_layer)).collect::<Result<Vec<_>>>()? } else { Vec::new() };
-        f.encode_all(&pos_keys.iter().chain(&neg_keys).collect::<Vec<_>>(), st)?;
+        f.encode_all(&pos_keys.iter().chain(&neg_keys).collect::<Vec<_>>(), env)?;
         stats.text_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let need = f.model.as_ref().context("no diffusion model loaded")?.unet.activation_bytes(lh, lw) * images;
+        f.unet_in(need, env)?;
         let m = f.model.as_ref().context("no diffusion model loaded")?;
         let find = |k: &Key| f.contexts.iter().find(|(c, _)| c == k).map(|(_, e)| e).unwrap();
         // each entry with its own `adm`, from its pooled output and its size conditioning
@@ -389,27 +487,25 @@ impl Generator {
     }
 
     /// Decode a host SD latent ([4, H/8, W/8] f32, at the sampler's scale) to RGB8 pixels.
-    pub fn decode_sd(&mut self, latent: &[f32], width: usize, height: usize) -> Result<Vec<u8>> {
+    pub fn decode_sd(&mut self, latent: &[f32], width: usize, height: usize, tiles: Option<Tiles>) -> Result<Vec<u8>> {
         let (lh, lw) = (height / 8, width / 8);
         if latent.len() != unet::CH * lh * lw {
             bail!("latent has {} values, expected {}", latent.len(), unet::CH * lh * lw);
         }
-        let st = &self.env.st;
-        let vae = &self.family.sd().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1;
-        vae.decode(&upload(latent, st)?, lh, lw, st)
+        self.vae_decode(tiles, Passes::Three, (latent, unet::CH, lh, lw), (8, 3), sdvae::Vae::activation_bytes,
+            |g, z, h, w| g.family.sd().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1.decode(&upload(z, &g.env.st)?, h, w, &g.env.st))
     }
 
     /// Encode RGB f32 [height, width, 3], 0 to 1, into an SD latent at the sampler's scale. Pixels past a multiple of 8
     /// are cropped evenly from each side, as ComfyUI's VAE does.
-    pub fn encode_sd(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Reference> {
+    pub fn encode_sd(&mut self, rgb: &[f32], width: usize, height: usize, tiles: Option<Tiles>) -> Result<Reference> {
         let (cropped, cw, ch) = crop(rgb, width, height, 3, 8)?;
-        let st = &self.env.st;
-        let vae = &self.family.sd().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1;
-        if !vae.has_encoder() {
+        if !self.family.sd().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1.has_encoder() {
             bail!("this VAE has no encoder");
         }
         let t0 = Instant::now();
-        let latent = vae.encode(&cropped, ch, cw, st)?;
+        let latent = self.vae_encode(tiles, Passes::Three, (&cropped, 3, ch, cw), (8, unet::CH), sdvae::Vae::activation_bytes,
+            |g, px, h, w| g.family.sd().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1.encode(px, h, w, &g.env.st))?;
         eprintln!("VAE encode {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         Ok(Reference { latent, height: ch / 8, width: cw / 8 })
     }

@@ -6,6 +6,7 @@ use super::{Cond, Dump, Env, FamilyState, Generator, Kind, Prompt, Reference, Sa
 use crate::cuda::{DevBuf, Stream};
 use crate::vision::{self, PromptImage};
 use crate::{cuda, lora, offload, qwen21, st, te, vae21};
+use crate::tiled::{Passes, Tiles};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -397,28 +398,24 @@ impl Generator {
 
     /// VAE-encode RGBA f32 [height, width, 4], 0 to 1, into a reference latent. Pixels past a multiple of 16 are
     /// cropped evenly from each side, as ComfyUI's VAE does.
-    pub fn encode_image21(&mut self, rgba: &[f32], width: usize, height: usize) -> Result<Reference> {
+    pub fn encode_image21(&mut self, rgba: &[f32], width: usize, height: usize, tiles: Option<Tiles>) -> Result<Reference> {
         let s = vae21::SCALE;
         let (cropped, cw, ch) = crop(rgba, width, height, 4, s)?;
-        self.make_room(vae21::Vae::activation_bytes(ch / s, cw / s))?;
-        let st = &self.env.st;
-        let vae = &self.family.qwen21().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1;
         let t0 = Instant::now();
-        let latent = vae.encode(&cropped, ch, cw, false, st)?;
+        let latent = self.vae_encode(tiles, Passes::Three, (&cropped, 4, ch, cw), (s, qwen21::CH), vae21::Vae::activation_bytes,
+            |g, px, h, w| g.family.qwen21().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1.encode(px, h, w, false, &g.env.st))?;
         eprintln!("VAE encode {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         Ok(Reference { latent, height: ch / s, width: cw / s })
     }
 
     /// Decode a host Qwen Image 2.1 latent ([64, H/16, W/16] f32) to RGBA8 pixels.
-    pub fn decode_qwen21(&mut self, latent: &[f32], width: usize, height: usize) -> Result<Vec<u8>> {
+    pub fn decode_qwen21(&mut self, latent: &[f32], width: usize, height: usize, tiles: Option<Tiles>) -> Result<Vec<u8>> {
         let (lh, lw) = (height / vae21::SCALE, width / vae21::SCALE);
         if latent.len() != qwen21::CH * lh * lw {
             bail!("latent has {} values, expected {}", latent.len(), qwen21::CH * lh * lw);
         }
-        self.make_room(vae21::Vae::activation_bytes(lh, lw))?;
-        let st = &self.env.st;
-        let vae = &self.family.qwen21().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1;
-        vae.decode(&upload(latent, st)?, lh, lw, st)
+        self.vae_decode(tiles, Passes::Three, (latent, qwen21::CH, lh, lw), (vae21::SCALE, 4), vae21::Vae::activation_bytes,
+            |g, z, h, w| g.family.qwen21().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1.decode(&upload(z, &g.env.st)?, h, w, &g.env.st))
     }
 }
 

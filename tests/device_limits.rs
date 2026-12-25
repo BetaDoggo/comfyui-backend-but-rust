@@ -151,3 +151,57 @@ fn sparse_attention_refuses_older_gpus() {
         assert_eq!(gpu_sol_topk_threshold(p, p, 384, 128, 128, 1, 1, 0.088, 0, 0, p, p, st.raw()), -402);
     }
 }
+
+/// Values past fp16's 65504, which SDXL's VAE has: a GPU without bf16 tensor cores convolves in fp16.
+#[test]
+fn conv_takes_values_past_fp16() {
+    cuda::init(0).unwrap();
+    let st = Stream::new().unwrap();
+    let (h, w, c) = (12usize, 10usize, 16usize);
+    let mut seed = 9;
+    for (cout, r) in [(32usize, 3usize), (64, 3), (128, 1)] {
+        let round = |x: Vec<f32>, s: f32| -> Vec<f32> { x.iter().map(|v| bf16::from_f32(v * s).to_f32()).collect() };
+        let x = round(random(h * w * c, &mut seed), 1e6);
+        let k = round(random(cout * r * r * c, &mut seed), 0.1);
+        let bias = round(random(cout, &mut seed), 100.0);
+        let resid = round(random(h * w * cout, &mut seed), 1e5);
+        let (dx, dk, db, dr) = (upload(&bf16_bytes(&x), &st), upload(&bf16_bytes(&k), &st), upload(&bf16_bytes(&bias), &st), upload(&bf16_bytes(&resid), &st));
+        let out = DevBuf::alloc(h * w * cout * 2).unwrap();
+        for with_resid in [false, true] {
+            let dims = (1i32, h as i32, w as i32, c as i32, cout as i32, r as i32);
+            let rc = unsafe {
+                if with_resid {
+                    gpu_conv2d_residual(dx.ptr(), dk.ptr(), db.ptr(), dr.ptr(), out.ptr(), dims.0, dims.1, dims.2, dims.3, dims.4, dims.5, st.raw())
+                } else {
+                    gpu_conv2d(dx.ptr(), dk.ptr(), db.ptr(), out.ptr(), dims.0, dims.1, dims.2, dims.3, dims.4, dims.5, st.raw())
+                }
+            };
+            assert_eq!(rc, 0);
+            let got = bf16s(&read(&out, &st));
+            let pad = (r / 2) as isize;
+            for (i, &g) in got.iter().enumerate() {
+                let (y, xx, o) = (i / cout / w, i / cout % w, i % cout);
+                let (mut sum, mut size) = (0f64, 0f64);
+                for ky in 0..r {
+                    for kx in 0..r {
+                        let (sy, sx) = (y as isize + ky as isize - pad, xx as isize + kx as isize - pad);
+                        if sy < 0 || sx < 0 || sy >= h as isize || sx >= w as isize {
+                            continue;
+                        }
+                        for ch in 0..c {
+                            let p = x[(sy as usize * w + sx as usize) * c + ch] as f64 * k[((o * r + ky) * r + kx) * c + ch] as f64;
+                            sum += p;
+                            size += p.abs();
+                        }
+                    }
+                }
+                let mut want = sum + bias[o] as f64;
+                if with_resid {
+                    want += resid[i] as f64;
+                }
+                // two bf16 roundings and float32 accumulation
+                assert!((g as f64 - want).abs() <= want.abs() / 120.0 + size / 250.0, "{g} for {want} at {i}, {r}x{r} to {cout}, residual {with_resid}");
+            }
+        }
+    }
+}

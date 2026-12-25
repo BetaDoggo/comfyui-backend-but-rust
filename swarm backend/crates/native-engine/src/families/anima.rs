@@ -107,7 +107,7 @@ impl NativeEngine {
         let mut references = Vec::with_capacity(pictures.len());
         for (rgb, w, h) in &pictures {
             let (rgb, w, h) = diffusion::snapref::shrink(rgb, *w, *h, p.ref_megapixels);
-            references.push(gen.encode_image(&rgb, w, h).map_err(internal)?);
+            references.push(gen.encode_image(&rgb, w, h, None).map_err(internal)?);
         }
         Ok(SnapRefRequest {
             adapter: p.adapter.path.clone(),

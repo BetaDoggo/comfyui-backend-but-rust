@@ -1,5 +1,6 @@
 //! SeedVR2, SwarmUI's restoration stage.
 
+use diffusion::tiled::Tiles;
 use std::path::Path;
 
 use diffusion::lora::{self, Lora};
@@ -109,7 +110,7 @@ impl NativeEngine {
     }
 
     /// SeedVR2's VAE on a picture, or on a batch of frames as one clip (`[1, 16, T, H/8, W/8]`), as ComfyUI's.
-    pub(crate) fn encode_seedvr(&self, file: &ModelFile, pixels: &ImageBatch) -> EngineResult<Latent> {
+    pub(crate) fn encode_seedvr(&self, file: &ModelFile, pixels: &ImageBatch, tiles: Option<Tiles>) -> EngineResult<Latent> {
         let (w, h) = (pixels.width as usize, pixels.height as usize);
         if w % 16 != 0 || h % 16 != 0 {
             return Err(unsupported(format!("SeedVR2 VAE encode of a {w}x{h} picture (SeedVR2Preprocess pads to multiples of 16)")));
@@ -121,7 +122,7 @@ impl NativeEngine {
         let rgb: Vec<f32> = (0..pixels.count)
             .flat_map(|f| pixels.frame_f32(f).chunks_exact(c).flat_map(|px| [px[0], px[1.min(c - 1)], px[2.min(c - 1)]]).collect::<Vec<_>>())
             .collect();
-        let (data, lt) = gen.encode_seedvr(&rgb, frames, w, h).map_err(internal)?;
+        let (data, lt) = gen.encode_seedvr(&rgb, frames, w, h, tiles).map_err(internal)?;
         let shape = if frames == 1 { vec![1, 16, h / 8, w / 8] } else { vec![1, 16, lt, h / 8, w / 8] };
         let tensor = LatentTensor { format: LatentFormat::SeedVr2, shape, data: Opaque::new(HostLatent::new(data)) };
         let mut info = PixelInfo::image(w as u32, h as u32, 1);
@@ -129,7 +130,7 @@ impl NativeEngine {
         Ok(Latent::single(tensor, info))
     }
 
-    pub(crate) fn decode_seedvr(&self, vae: &VaeHandle, t: &LatentTensor, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+    pub(crate) fn decode_seedvr(&self, vae: &VaeHandle, t: &LatentTensor, tiles: Option<Tiles>, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
         let (frames, lh, lw) = match *t.shape.as_slice() {
             [1, 16, lh, lw] => (1, lh, lw),
             [1, 16, f, lh, lw] if f > 0 => (f, lh, lw),
@@ -139,7 +140,7 @@ impl NativeEngine {
         let file = vae.source.as_ref().ok_or_else(|| unsupported("the pixel-space VAE"))?;
         let mut gen = self.gen();
         gen.ensure_seedvr_vae(&file.path).map_err(internal)?;
-        let (rgb, n) = gen.decode_seedvr(&latent.data, frames, lw * 8, lh * 8).map_err(internal)?;
+        let (rgb, n) = gen.decode_seedvr(&latent.data, frames, lw * 8, lh * 8, tiles).map_err(internal)?;
         progress.progress(1, 1);
         Ok(ImageBatch::from_f32(n as u32, (lh * 8) as u32, (lw * 8) as u32, 3, rgb))
     }

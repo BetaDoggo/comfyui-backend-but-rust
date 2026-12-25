@@ -296,10 +296,10 @@ namespace {
 
 using LayoutNHWC = cutlass::layout::TensorNHWC;
 
-// One stride 1, 'same' padded conv of `Conv`'s kernel: x and w hold EA, the bias and the output EC.
+// One stride 1, 'same' padded conv of `Conv`'s kernel, times alpha: x and w hold EA, the bias and the output EC.
 template <typename Conv, typename EA, typename EC>
 static int run_conv(const void* x, const void* w, const void* bias, void* out, int N, int H, int W, int C, int Cout, int R,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, float alpha = 1.f) {
     const int pad = R / 2;
     cutlass::conv::Conv2dProblemSize problem(cutlass::Tensor4DCoord(N, H, W, C), cutlass::Tensor4DCoord(Cout, R, R, C),
                                              cutlass::Tensor4DCoord(pad, pad, pad, pad), cutlass::MatrixCoord(1, 1),
@@ -311,7 +311,7 @@ static int run_conv(const void* x, const void* w, const void* bias, void* out, i
     TensorRefA b((EA*)w, LayoutNHWC::packed({Cout, R, R, C}));
     TensorRefC d((EC*)out, LayoutNHWC::packed({N, H, W, Cout}));
     TensorRefC c((EC*)bias, LayoutNHWC(LayoutNHWC::Stride(0)));
-    typename Conv::Arguments args{problem, a, b, bias ? c : d, d, {1.f, bias ? 1.f : 0.f}};
+    typename Conv::Arguments args{problem, a, b, bias ? c : d, d, {alpha, bias ? 1.f : 0.f}};
     Conv op;
     if (op.can_implement(args) != cutlass::Status::kSuccess) return -300;
     const size_t ws = op.get_workspace_size(args);
@@ -373,7 +373,7 @@ struct ConvFprop {
 
 // The epilogue of a conv whose output joins a residual: bf16(bf16(acc + bias) + residual), the conv's output rounded
 // as the plain epilogue rounds it, then the residual added and rounded as gpu_add_gated_bf16 does.
-template <int Count>
+template <int Count, int Scale = 1>
 class ConvBiasResidual {
 public:
     static bool const kIsSingleSource = true;
@@ -406,7 +406,7 @@ public:
         cutlass::NumericConverter<ElementOutput, float, cutlass::FloatRoundStyle::round_to_nearest> to_bf16;
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < Count; ++i) {
-            const float conv = float(to_bf16(ab[i] + bias[i]));
+            const float conv = float(to_bf16(ab[i] * float(Scale) + bias[i]));
             z[i] = to_bf16(conv + float(resid[i]));
         }
     }
@@ -431,9 +431,13 @@ struct ConvFpropResidual {
 };
 
 // Below sm_80 the same two convolutions run in fp16, on CUTLASS's two-stage sm_75 kernel: Turing's tensor cores have
-// no bf16. Its instruction is 16x8x8 and its tiles two stages deep. x and w are converted from bf16, which fp16 holds
-// exactly within its range; the bias, the residual and the output stay bf16 as the kernel's C and D. (CUTLASS has
-// these kernels for cutlass::half_t only, not for CUDA's half, which is why the types differ here.)
+// no bf16. Its instruction is 16x8x8 and its tiles two stages deep. x and w are converted from bf16. x is stored divided
+// by kConv75Scale and the float32 sums are multiplied by it: fp16 ends at 65504, which SDXL's VAE goes past, and this way
+// x reaches 4 million. fp16 holds x exactly down to 2^-10, and below that to within 2^-19. The bias, the
+// residual and the output stay bf16 as the kernel's C and D. (CUTLASS has these kernels for cutlass::half_t only, not
+// for CUDA's half, which is why the types differ here.)
+constexpr int kConv75Scale = 64;
+
 template <int TBM, int TBN, int TBK, int WM, int WN>
 struct ConvFprop75 {
     using Kernel = typename cutlass::conv::kernel::DefaultConv2dFprop<
@@ -451,7 +455,7 @@ struct ConvFpropResidual75 {
     using Kernel = typename cutlass::conv::kernel::DefaultConv2dFpropWithBroadcast<
         cutlass::half_t, LayoutNHWC, cutlass::half_t, LayoutNHWC, cutlass::bfloat16_t, LayoutNHWC, float,
         cutlass::arch::OpClassTensorOp, cutlass::arch::Sm75, cutlass::gemm::GemmShape<TBM, TBN, TBK>,
-        cutlass::gemm::GemmShape<WM, WN, TBK>, cutlass::gemm::GemmShape<16, 8, 8>, ConvBiasResidual<8>,
+        cutlass::gemm::GemmShape<WM, WN, TBK>, cutlass::gemm::GemmShape<16, 8, 8>, ConvBiasResidual<8, kConv75Scale>,
         cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>, 2, cutlass::arch::OpMultiplyAdd,
         cutlass::conv::IteratorAlgorithm::kOptimized, cutlass::conv::StrideSupport::kUnity>::Kernel;
     using Conv = cutlass::conv::device::ImplicitGemmConvolution<Kernel>;
@@ -465,19 +469,19 @@ static int conv75(const cutlass::half_t* x, const cutlass::half_t* w, const void
     using cutlass::half_t;
     if (Cout % 128 == 0) {
         if constexpr (Residual) return run_conv_residual<ConvFpropResidual75<128, 128, 32, 64, 64>::Conv, half_t, bfloat16_t>(x, w, bias, resid, out, N, H, W, C, Cout, R, st);
-        else return run_conv<ConvFprop75<128, 128, 32, 64, 64>::Conv, half_t, bfloat16_t>(x, w, bias, out, N, H, W, C, Cout, R, st);
+        else return run_conv<ConvFprop75<128, 128, 32, 64, 64>::Conv, half_t, bfloat16_t>(x, w, bias, out, N, H, W, C, Cout, R, st, (float)kConv75Scale);
     } else if (Cout % 64 == 0) {
         if constexpr (Residual) return run_conv_residual<ConvFpropResidual75<128, 64, 32, 64, 32>::Conv, half_t, bfloat16_t>(x, w, bias, resid, out, N, H, W, C, Cout, R, st);
-        else return run_conv<ConvFprop75<128, 64, 32, 64, 32>::Conv, half_t, bfloat16_t>(x, w, bias, out, N, H, W, C, Cout, R, st);
+        else return run_conv<ConvFprop75<128, 64, 32, 64, 32>::Conv, half_t, bfloat16_t>(x, w, bias, out, N, H, W, C, Cout, R, st, (float)kConv75Scale);
     }
     if constexpr (Residual) return run_conv_residual<ConvFpropResidual75<64, 32, 32, 32, 32>::Conv, half_t, bfloat16_t>(x, w, bias, resid, out, N, H, W, C, Cout, R, st);
-    else return run_conv<ConvFprop75<64, 32, 32, 32, 32>::Conv, half_t, bfloat16_t>(x, w, bias, out, N, H, W, C, Cout, R, st);
+    else return run_conv<ConvFprop75<64, 32, 32, 32, 32>::Conv, half_t, bfloat16_t>(x, w, bias, out, N, H, W, C, Cout, R, st, (float)kConv75Scale);
 }
 
 static_assert(sizeof(cutlass::half_t) == sizeof(half), "fp16 is two bytes in both types");
 
-// bf16 to fp16, 8 elements a thread where both ends are 16-byte aligned, one otherwise
-__global__ void bf16_to_f16_kernel(const __nv_bfloat16* in, half* out, int64_t n) {
+// bf16 times `scale` to fp16, 8 elements a thread where both ends are 16-byte aligned, one otherwise
+__global__ void bf16_to_f16_kernel(const __nv_bfloat16* in, half* out, int64_t n, float scale) {
     const int64_t i = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 8;
     if (i >= n) return;
     const int64_t end = i + 8 < n ? i + 8 : n;
@@ -487,11 +491,11 @@ __global__ void bf16_to_f16_kernel(const __nv_bfloat16* in, half* out, int64_t n
         __half2 h[4];
         for (int j = 0; j < 4; ++j) {
             const float2 f = __bfloat1622float2(b[j]);
-            h[j] = __floats2half2_rn(f.x, f.y);
+            h[j] = __floats2half2_rn(f.x * scale, f.y * scale);
         }
         *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<const uint4*>(h);
     } else {
-        for (int64_t j = i; j < end; ++j) out[j] = __float2half_rn(__bfloat162float(in[j]));
+        for (int64_t j = i; j < end; ++j) out[j] = __float2half_rn(__bfloat162float(in[j]) * scale);
     }
 }
 
@@ -501,9 +505,9 @@ static int conv_below_sm80(const void* x, const void* w, const void* bias, const
                            int C, int Cout, int R, cudaStream_t st) {
     const int64_t nx = (int64_t)N * H * W * C, nw = (int64_t)Cout * R * R * C;
     cutlass::half_t* scratch = (cutlass::half_t*)scratch_alloc((nx + nw) * 2, st);
-    if (!scratch) return -303;
-    bf16_to_f16_kernel<<<(unsigned)((nx + 2047) / 2048), 256, 0, st>>>((const bf16*)x, (half*)scratch, nx);
-    bf16_to_f16_kernel<<<(unsigned)((nw + 2047) / 2048), 256, 0, st>>>((const bf16*)w, (half*)(scratch + nx), nw);
+    if (!scratch) return (int)cudaErrorMemoryAllocation;
+    bf16_to_f16_kernel<<<(unsigned)((nx + 2047) / 2048), 256, 0, st>>>((const bf16*)x, (half*)scratch, nx, 1.f / kConv75Scale);
+    bf16_to_f16_kernel<<<(unsigned)((nw + 2047) / 2048), 256, 0, st>>>((const bf16*)w, (half*)(scratch + nx), nw, 1.f);
     const cudaError_t e = cudaGetLastError();
     int r = (int)e;
     if (e == cudaSuccess) {

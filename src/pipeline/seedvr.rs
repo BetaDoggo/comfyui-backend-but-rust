@@ -5,8 +5,9 @@
 //! weights only move to RAM to make room. Under `--legacy-offload` SeedVR2's blocks leave VRAM again after each run.
 
 use super::{PLAIN, Side, run_sampler, upload, Generator, Sampling, Stats, Step};
-use crate::cuda::{self, DevBuf};
+use crate::cuda::{self, DevBuf, Stream};
 use crate::{seedvr, seedvr_vae, st};
+use crate::tiled::Tiles;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -31,6 +32,32 @@ pub(super) struct Model {
     path: PathBuf,
     dit: seedvr::Dit,
     st: st::SafeTensors,
+}
+
+/// A square tile and its overlap, in latent pixels, or the whole picture.
+type Tile = Option<(usize, usize)>;
+
+/// `run` in `tile`, and in ever smaller tiles down to 256 pixels while that runs out of VRAM: the estimates that chose
+/// `tile` can fall short. Tiles that were `asked` for stay as they are. Returns the tile that worked.
+fn shrinking<T>(mut tile: Tile, asked: bool, (width, height): (usize, usize), st: &Stream, mut run: impl FnMut(Tile) -> Result<T>) -> Result<(T, Tile)> {
+    loop {
+        let e = match run(tile) {
+            Ok(v) => return Ok((v, tile)),
+            Err(e) => e,
+        };
+        // ComfyUI's largest tile is 768 pixels
+        let t = match tile {
+            None => (width.max(height) / 16).next_multiple_of(8).min(96),
+            Some((t, _)) => t / 16 * 8,
+        };
+        if asked || t < 32 || !cuda::is_out_of_memory(&e) {
+            return Err(e);
+        }
+        eprintln!("SeedVR2 VAE ran out of VRAM: trying tiles of {}", t * 8);
+        st.sync()?;
+        cuda::trim_pool()?;
+        tile = Some((t, t / 4));
+    }
 }
 
 /// SeedVR2's size check. `--max-side` doesn't bound it: its VAE tiles what doesn't fit, as ComfyUI's does, and its DiT
@@ -122,30 +149,30 @@ impl Generator {
 
     /// RGB f32 [frames, height, width, 3] in 0..1 (sides multiples of 16) -> SeedVR2's latent f32 [16, latent frames,
     /// height / 8, width / 8] and its latent frames. One frame goes through the image path, more as one clip.
-    pub fn encode_seedvr(&mut self, rgb: &[f32], frames: usize, width: usize, height: usize) -> Result<(Vec<f32>, usize)> {
+    pub fn encode_seedvr(&mut self, rgb: &[f32], frames: usize, width: usize, height: usize, tiles: Option<Tiles>) -> Result<(Vec<f32>, usize)> {
         check_sides(width, height)?;
         if frames > 1 {
-            let tile = self.clip_tile(width, height, false)?;
+            let tile = self.clip_tile(width, height, false, tiles)?;
             let st = &self.env.st;
             let vae = &mut self.seedvr_vae.as_mut().context("no SeedVR2 VAE loaded")?.1;
             let t0 = Instant::now();
-            // in pixels, overlapping by a quarter as the decode does
-            let (z, lt) = vae.encode_clip(rgb, frames, height, width, tile.map(|t| (t * 8, t * 2)), st)?;
+            let ((z, lt), tile) = shrinking(tile, tiles.is_some(), (width, height), st, |tile| {
+                vae.encode_clip(rgb, frames, height, width, tile.map(|(t, ov)| (t * 8, ov * 8)), st)
+            })?;
             eprintln!("SeedVR2 VAE encode of {frames} frames {:.0} ms{}", t0.elapsed().as_secs_f64() * 1e3,
-                tile.map_or(String::new(), |t| format!(" in tiles of {}", t * 8)));
+                tile.map_or(String::new(), |(t, _)| format!(" in tiles of {}", t * 8)));
             return Ok((z, lt));
         }
         self.make_room(seedvr_vae::Vae::activation_bytes(height, width))?;
-        let tile = self.vae_tile(width, height)?;
+        let tile = self.vae_tile(width, height, tiles)?;
         let st = &self.env.st;
         let vae = &self.seedvr_vae.as_ref().context("no SeedVR2 VAE loaded")?.1;
         let t0 = Instant::now();
-        let z = match tile {
-            // in pixels, overlapping by a quarter as the decode does
-            Some(t) => vae.encode_tiled(rgb, height, width, t * 8, t * 2, st)?,
-            None => vae.encode(rgb, height, width, st)?,
-        };
-        eprintln!("SeedVR2 VAE encode {:.0} ms{}", t0.elapsed().as_secs_f64() * 1e3, tile.map_or(String::new(), |t| format!(" in tiles of {}", t * 8)));
+        let (z, tile) = shrinking(tile, tiles.is_some(), (width, height), st, |tile| match tile {
+            Some((t, ov)) => vae.encode_tiled(rgb, height, width, t * 8, ov * 8, st),
+            None => vae.encode(rgb, height, width, st),
+        })?;
+        eprintln!("SeedVR2 VAE encode {:.0} ms{}", t0.elapsed().as_secs_f64() * 1e3, tile.map_or(String::new(), |(t, _)| format!(" in tiles of {}", t * 8)));
         Ok((z, 1))
     }
 
@@ -162,13 +189,17 @@ impl Generator {
 
     /// [`Generator::vae_tile`] for a clip: the causal convs keep two frames each, so it tiles sooner, with the largest
     /// tile whose clip fits.
-    fn clip_tile(&mut self, width: usize, height: usize, decode: bool) -> Result<Option<usize>> {
+    fn clip_tile(&mut self, width: usize, height: usize, decode: bool, tiles: Option<Tiles>) -> Result<Option<(usize, usize)>> {
+        if let Some(t) = tiles {
+            self.make_room(self.seedvr_vae.as_ref().map_or(0, |v| v.1.clip_bytes(height.min(t.size), width.min(t.size), decode) + v.1.temporal_bytes()))?;
+            return Ok(Some((t.size / 8, t.overlap / 8)));
+        }
         let vae = &self.seedvr_vae.as_ref().context("no SeedVR2 VAE loaded")?.1;
         let need = vae.clip_bytes(height, width, decode) + vae.temporal_bytes();
         self.make_room(need)?;
         if let Ok(v) = std::env::var("SEEDVR_VAE_TILE") {
             let n: usize = v.trim().parse().context("SEEDVR_VAE_TILE")?;
-            return Ok((n > 0).then_some(n));
+            return Ok((n > 0).then_some((n, n / 4)));
         }
         let room = self.vae_room()?;
         let vae = &self.seedvr_vae.as_ref().context("no SeedVR2 VAE loaded")?.1;
@@ -177,7 +208,8 @@ impl Generator {
             return Ok(None);
         }
         let side = (height.max(width) / 8).next_multiple_of(8);
-        Ok(Some((2..side / 8).rev().map(|t| t * 8).find(|t| vae.clip_bytes(t * 8, t * 8, decode) <= room).unwrap_or(16)))
+        let t = (2..side / 8).rev().map(|t| t * 8).find(|t| vae.clip_bytes(t * 8, t * 8, decode) <= room).unwrap_or(16);
+        Ok(Some((t, t / 4)))
     }
 
     /// The VRAM the VAE may take: what is free, plus under ComfyUI's memory management the weights it would move to RAM.
@@ -193,22 +225,26 @@ impl Generator {
 
     /// `None` when a `width` x `height` picture goes through the VAE whole, else the square tile (latent pixels) to take
     /// it in. As ComfyUI: tiles only when the whole doesn't fit, sized by `preferred_decode_tile`. `SEEDVR_VAE_TILE`
-    /// forces a tile size, 0 none.
-    fn vae_tile(&self, width: usize, height: usize) -> Result<Option<usize>> {
+    /// forces a tile size, 0 none. The second number is the overlap. `tiles` are the ones a node asked for.
+    fn vae_tile(&self, width: usize, height: usize, tiles: Option<Tiles>) -> Result<Option<(usize, usize)>> {
+        if let Some(t) = tiles {
+            return Ok(Some((t.size / 8, t.overlap / 8)));
+        }
         if let Ok(v) = std::env::var("SEEDVR_VAE_TILE") {
             let n: usize = v.trim().parse().context("SEEDVR_VAE_TILE")?;
-            return Ok((n > 0).then_some(n));
+            return Ok((n > 0).then_some((n, n / 4)));
         }
         let room = self.vae_room()?;
         if seedvr_vae::Vae::activation_bytes(height, width) <= room {
             return Ok(None);
         }
-        Ok(Some(seedvr_vae::preferred_tile(room)))
+        let t = seedvr_vae::preferred_tile(room);
+        Ok(Some((t, t / 4)))
     }
 
     /// SeedVR2's latent f32 [16, frames, height / 8, width / 8] -> RGB f32 [out frames, height, width, 3] in 0..1 and its
     /// frames: one for a picture, 4 (frames - 1) + 1 for a clip.
-    pub fn decode_seedvr(&mut self, latent: &[f32], frames: usize, width: usize, height: usize) -> Result<(Vec<f32>, usize)> {
+    pub fn decode_seedvr(&mut self, latent: &[f32], frames: usize, width: usize, height: usize, tiles: Option<Tiles>) -> Result<(Vec<f32>, usize)> {
         let (lh, lw) = (height / 8, width / 8);
         if latent.len() != seedvr::CH * frames * lh * lw || frames == 0 {
             bail!("latent has {} values, expected {}", latent.len(), seedvr::CH * frames * lh * lw);
@@ -219,25 +255,25 @@ impl Generator {
             }
         }
         if frames > 1 {
-            let tile = self.clip_tile(width, height, true)?;
+            let tile = self.clip_tile(width, height, true, tiles)?;
             let st = &self.env.st;
             let vae = &mut self.seedvr_vae.as_mut().context("no SeedVR2 VAE loaded")?.1;
             let t0 = Instant::now();
-            let (rgb, n) = vae.decode_clip(latent, frames, lh, lw, tile, st)?;
+            let ((rgb, n), tile) = shrinking(tile, tiles.is_some(), (width, height), st, |tile| vae.decode_clip(latent, frames, lh, lw, tile, st))?;
             eprintln!("SeedVR2 VAE decode of {n} frames {:.0} ms{}", t0.elapsed().as_secs_f64() * 1e3,
-                tile.map_or(String::new(), |t| format!(" in tiles of {}", t * 8)));
+                tile.map_or(String::new(), |(t, _)| format!(" in tiles of {}", t * 8)));
             return Ok((rgb, n));
         }
         self.make_room(seedvr_vae::Vae::activation_bytes(height, width))?;
-        let tile = self.vae_tile(width, height)?;
+        let tile = self.vae_tile(width, height, tiles)?;
         let st = &self.env.st;
         let vae = &self.seedvr_vae.as_ref().context("no SeedVR2 VAE loaded")?.1;
         let t0 = Instant::now();
-        let rgb = match tile {
-            Some(t) => vae.decode_tiled(latent, lh, lw, t, st)?,
-            None => vae.decode(&upload(latent, st)?, lh, lw, st)?,
-        };
-        eprintln!("SeedVR2 VAE decode {:.0} ms{}", t0.elapsed().as_secs_f64() * 1e3, tile.map_or(String::new(), |t| format!(" in tiles of {}", t * 8)));
+        let (rgb, tile) = shrinking(tile, tiles.is_some(), (width, height), st, |tile| match tile {
+            Some((t, ov)) => vae.decode_tiled(latent, lh, lw, t, ov, st),
+            None => vae.decode(&upload(latent, st)?, lh, lw, st),
+        })?;
+        eprintln!("SeedVR2 VAE decode {:.0} ms{}", t0.elapsed().as_secs_f64() * 1e3, tile.map_or(String::new(), |(t, _)| format!(" in tiles of {}", t * 8)));
         Ok((rgb, 1))
     }
 

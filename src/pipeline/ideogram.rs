@@ -6,6 +6,7 @@ use super::{Cond, Dump, Env, FamilyState, Generator, Kind, Prompt, Reference, Sa
 use crate::cuda::{DevBuf, Stream};
 use crate::vision::{self, PromptImage};
 use crate::{cuda, ideogram, lora, offload, st};
+use crate::tiled::Tiles;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -365,20 +366,20 @@ impl Generator {
     }
 
     /// Decode a host Ideogram 4.6 latent ([128, H/16, W/16] f32, model scale) to RGB8 pixels with the Flux 2 VAE.
-    pub fn decode_ideogram(&mut self, latent: &[f32], width: usize, height: usize) -> Result<Vec<u8>> {
+    pub fn decode_ideogram(&mut self, latent: &[f32], width: usize, height: usize, tiles: Option<Tiles>) -> Result<Vec<u8>> {
         let (lh, lw) = (height / 16, width / 16);
         if latent.len() != ideogram::CH * lh * lw {
             bail!("latent has {} values, expected {}", latent.len(), ideogram::CH * lh * lw);
         }
         let mut v = latent.to_vec();
         ideogram::latent_out(&mut v, lh * lw);
-        self.decode_moss(&v, width, height)
+        self.decode_moss(&v, width, height, tiles)
     }
 
     /// VAE-encode RGB f32 [height, width, 3], 0 to 1, into an Ideogram 4.6 latent at model scale. Pixels past a multiple
     /// of 16 are cropped evenly from each side, as ComfyUI's VAE does.
     pub fn encode_ideogram(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Reference> {
-        let mut r = self.encode_moss(rgb, width, height)?;
+        let mut r = self.encode_moss(rgb, width, height, None)?;
         ideogram::latent_in(&mut r.latent, r.height * r.width);
         Ok(r)
     }

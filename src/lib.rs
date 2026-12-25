@@ -44,6 +44,7 @@ pub mod samplers;
 pub mod sampling;
 pub mod seedvr;
 pub mod sdvae;
+pub mod tiled;
 pub mod sensenova;
 pub mod seedvr_vae;
 pub mod snapref;

@@ -755,7 +755,7 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
             for p in &args.image {
                 let img = read_png(p)?;
                 let (rgb, w, h) = diffusion::snapref::shrink(&img.rgb, img.width, img.height, args.snapref_megapixels);
-                references.push(gen.encode_image(&rgb, w, h)?);
+                references.push(gen.encode_image(&rgb, w, h, None)?);
             }
             if args.snapref_character_strength != 1.0 {
                 bail!("--snapref-character-strength is SnapRef Moss v4's (its two reads); Anima's Mix takes --snapref-strength for the character pictures");
@@ -816,7 +816,7 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     if let Some(p) = &args.style_image {
         let img = read_png(p)?;
         let (rgb, w, h) = diffusion::snapref::shrink(&img.rgb, img.width, img.height, args.style_megapixels);
-        let reference = gen.encode_image(&rgb, w, h)?;
+        let reference = gen.encode_image(&rgb, w, h, None)?;
         if args.style_strength <= 0.0 {
             bail!("--style-strength must be above 0");
         }
@@ -867,7 +867,7 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         Some(p) => {
             let img = read_png(p)?;
             let rgb = diffusion::pixal3d::lanczos_f32(&img.rgb, img.width, img.height, 3, args.width, args.height);
-            Some(gen.encode_image(&rgb, args.width, args.height)?.latent)
+            Some(gen.encode_image(&rgb, args.width, args.height, None)?.latent)
         }
         None => None,
     };
@@ -900,7 +900,7 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         let (latents, _) = gen.sample_anima(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
         for (j, latent) in latents.chunks_exact(n).enumerate() {
             let i = group.0 + j;
-            let rgb = gen.decode_latent(latent, args.width, args.height)?;
+            let rgb = gen.decode_latent(latent, args.width, args.height, None)?;
             let path = out_path(&args.out, pi * args.count + i, total);
             std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
                 .with_context(|| format!("writing {}", path.display()))?;
@@ -1077,7 +1077,7 @@ fn run_moss(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
             for (j, latent) in latents.chunks_exact(n).enumerate() {
                 let i = p * args.count + group.0 + j;
                 let t1 = Instant::now();
-                let rgb = gen.decode_moss(latent, args.width, args.height)?;
+                let rgb = gen.decode_moss(latent, args.width, args.height, None)?;
                 eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
                 let path = out_path(&args.out, i, prompts.len() * args.count);
                 std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
@@ -1130,7 +1130,7 @@ fn run_sd(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
             for (j, latent) in latents.chunks_exact(n).enumerate() {
                 let i = p * args.count + group.0 + j;
                 let t1 = Instant::now();
-                let rgb = gen.decode_sd(latent, args.width, args.height)?;
+                let rgb = gen.decode_sd(latent, args.width, args.height, None)?;
                 eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
                 let path = out_path(&args.out, i, prompts.len() * args.count);
                 std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
@@ -1167,7 +1167,7 @@ fn run_qwen21(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
             height: h,
             rgb: f.chunks_exact(4).flat_map(|px| [px[0], px[1], px[2]].map(|c| c * px[3] + 1.0 - px[3])).collect(),
         });
-        references.push(gen.encode_image21(&f, w, h)?);
+        references.push(gen.encode_image21(&f, w, h, None)?);
     }
     let n = 64 * (args.height / 16) * (args.width / 16);
     for group in args.batches() {
@@ -1188,7 +1188,7 @@ fn run_qwen21(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         for (j, latent) in latents.chunks_exact(n).enumerate() {
             let i = group.0 + j;
             let t1 = Instant::now();
-            let rgba = gen.decode_qwen21(latent, args.width, args.height)?;
+            let rgba = gen.decode_qwen21(latent, args.width, args.height, None)?;
             eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
             let path = out_path(&args.out, i, args.count);
             write_rgba_png(&path, &rgba, args.width, args.height)?;
@@ -1230,7 +1230,7 @@ fn run_ming(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
             for (j, latent) in latents.chunks_exact(n).enumerate() {
                 let i = p * args.count + group.0 + j;
                 let t1 = Instant::now();
-                let rgba = gen.decode_ming(latent, args.width, args.height)?;
+                let rgba = gen.decode_ming(latent, args.width, args.height, None)?;
                 eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
                 let path = out_path(&args.out, i, prompts.len() * args.count);
                 write_rgba_png(&path, &rgba, args.width, args.height)?;
@@ -1289,7 +1289,7 @@ fn run_ideogram(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
             for (j, latent) in latents.chunks_exact(n).enumerate() {
                 let i = p * args.count + group.0 + j;
                 let t1 = Instant::now();
-                let rgb = gen.decode_ideogram(latent, args.width, args.height)?;
+                let rgb = gen.decode_ideogram(latent, args.width, args.height, None)?;
                 eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
                 let path = out_path(&args.out, i, prompts.len() * args.count);
                 std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
@@ -2372,7 +2372,7 @@ fn run_krea(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     let images = args.image.iter().map(|p| read_png(p)).collect::<Result<Vec<_>>>()?;
     let references = args.ref_image.iter().map(|p| {
         let i = read_png(p)?;
-        gen.encode_image(&i.rgb, i.width, i.height)
+        gen.encode_image(&i.rgb, i.width, i.height, None)
     }).collect::<Result<Vec<_>>>()?;
     let style = match &args.style_image {
         Some(p) => {
@@ -2381,7 +2381,7 @@ fn run_krea(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
             }
             let img = read_png(p)?;
             let (rgb, w, h) = diffusion::snapref::shrink(&img.rgb, img.width, img.height, args.style_megapixels);
-            let mut s = pipeline::StyleRequest::node(gen.encode_image(&rgb, w, h)?, args.style_adain, false, args.steps());
+            let mut s = pipeline::StyleRequest::node(gen.encode_image(&rgb, w, h, None)?, args.style_adain, false, args.steps());
             s.steps = diffusion::steer::parse_range(&args.style_steps)?;
             s.adain_blocks = args.style_adain_blocks.as_deref().map(diffusion::steer::parse_range).transpose()?.unwrap_or((0, usize::MAX));
             s.caption = Prompt::text(args.style_caption.as_deref().unwrap_or(pipeline::StyleRequest::KREA2_NODE_CAPTION));

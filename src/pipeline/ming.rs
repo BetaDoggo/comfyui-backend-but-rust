@@ -4,6 +4,7 @@ use super::{crop, distinct, nothing_for, regions, remember, run_batches, touch, 
 use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, Stats, Step, CONTEXTS};
 use crate::cuda::{self, DevBuf, Stream};
 use crate::{lora, ming, mingte, offload, st, vae};
+use crate::tiled::{Passes, Tiles};
 use anyhow::{bail, ensure, Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -321,26 +322,22 @@ impl Generator {
     }
 
     /// Decode a host Ming-Image latent ([16, H/8, W/8] f32) to RGBA8 pixels.
-    pub fn decode_ming(&mut self, latent: &[f32], width: usize, height: usize) -> Result<Vec<u8>> {
+    pub fn decode_ming(&mut self, latent: &[f32], width: usize, height: usize, tiles: Option<Tiles>) -> Result<Vec<u8>> {
         let (lh, lw) = (height / SCALE, width / SCALE);
         if latent.len() != ming::CH * lh * lw {
             bail!("latent has {} values, expected {}", latent.len(), ming::CH * lh * lw);
         }
-        self.make_room(vae::Vae::activation_bytes(lh, lw))?;
-        let st = &self.env.st;
-        let vae = &self.family.ming().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1;
-        vae.decode(&upload(latent, st)?, lh, lw, st)
+        self.vae_decode(tiles, Passes::One, (latent, ming::CH, lh, lw), (SCALE, 4), vae::Vae::activation_bytes,
+            |g, z, h, w| g.family.ming().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1.decode(&upload(z, &g.env.st)?, h, w, &g.env.st))
     }
 
     /// Encode RGBA f32 [height, width, 4], 0 to 1, with the RGBA VAE into a Ming-Image latent ([16, H/8, W/8] f32). Pixels
     /// past a multiple of 8 are cropped evenly from each side, as ComfyUI's VAE does.
-    pub fn encode_ming(&mut self, rgba: &[f32], width: usize, height: usize) -> Result<Reference> {
+    pub fn encode_ming(&mut self, rgba: &[f32], width: usize, height: usize, tiles: Option<Tiles>) -> Result<Reference> {
         let (cropped, cw, ch) = crop(rgba, width, height, 4, SCALE)?;
-        self.make_room(vae::Vae::activation_bytes(ch / SCALE, cw / SCALE))?;
-        let st = &self.env.st;
-        let vae = &self.family.ming().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1;
         let t0 = Instant::now();
-        let latent = vae.encode(&cropped, ch, cw, st)?;
+        let latent = self.vae_encode(tiles, Passes::One, (&cropped, 4, ch, cw), (SCALE, ming::CH), vae::Vae::activation_bytes,
+            |g, px, h, w| g.family.ming().and_then(|f| f.vae.as_ref()).context("no VAE loaded")?.1.encode(px, h, w, &g.env.st))?;
         eprintln!("VAE encode {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         Ok(Reference { latent, height: ch / SCALE, width: cw / SCALE })
     }

@@ -4,6 +4,7 @@ use super::{regions, Side, crop, distinct, nothing_for, remember, run_batches, s
 use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, SkipLayers, Stats, Step, TokenKey, CONTEXTS};
 use crate::cuda::{self, DevBuf, Stream};
 use crate::{ffi, flux2vae, lora, moss, moss_tard, offload, qwen35, snapref_moss, st, tokenizer};
+use crate::tiled::{Passes, Tiles};
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -618,15 +619,13 @@ impl Generator {
     }
 
     /// Decode a host MOSS Image latent ([128, H/16, W/16] f32) to RGB8 pixels.
-    pub fn decode_moss(&mut self, latent: &[f32], width: usize, height: usize) -> Result<Vec<u8>> {
+    pub fn decode_moss(&mut self, latent: &[f32], width: usize, height: usize, tiles: Option<Tiles>) -> Result<Vec<u8>> {
         let (lh, lw) = (height / 16, width / 16);
         if latent.len() != moss::CH * lh * lw {
             bail!("latent has {} values, expected {}", latent.len(), moss::CH * lh * lw);
         }
-        self.make_room(flux2vae::Vae::activation_bytes(lh, lw))?;
-        let st = &self.env.st;
-        let vae = &self.flux2_vae.as_ref().context("no VAE loaded")?.1;
-        vae.decode(&upload(latent, st)?, lh, lw, st)
+        self.vae_decode(tiles, Passes::Three, (latent, moss::CH, lh, lw), (16, 3), flux2vae::Vae::activation_bytes,
+            |g, z, h, w| g.flux2_vae.as_ref().context("no VAE loaded")?.1.decode(&upload(z, &g.env.st)?, h, w, &g.env.st))
     }
 
     /// Encode RGB f32 [height, width, 3], 0 to 1, with the Flux 2 VAE into a MOSS Image latent
@@ -641,16 +640,14 @@ impl Generator {
         let st = &self.env.st;
         let pic = snapref_moss::prepare(px, width, height, alpha, background, &mut |p, w, h| matte.mask(p, w, h, st))?;
         let rgb: Vec<f32> = pic.rgb.iter().map(|v| *v as f32 / 255.0).collect();
-        Ok((self.encode_moss(&rgb, pic.width, pic.height)?, pic))
+        Ok((self.encode_moss(&rgb, pic.width, pic.height, None)?, pic))
     }
 
-    pub fn encode_moss(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Reference> {
+    pub fn encode_moss(&mut self, rgb: &[f32], width: usize, height: usize, tiles: Option<Tiles>) -> Result<Reference> {
         let (cropped, cw, ch) = crop(rgb, width, height, 3, 16)?;
-        self.make_room(flux2vae::Vae::activation_bytes(ch / 16, cw / 16))?;
-        let st = &self.env.st;
-        let vae = &self.flux2_vae.as_ref().context("no VAE loaded")?.1;
         let t0 = Instant::now();
-        let latent = vae.encode(&cropped, ch, cw, st)?;
+        let latent = self.vae_encode(tiles, Passes::Three, (&cropped, 3, ch, cw), (16, moss::CH), flux2vae::Vae::activation_bytes,
+            |g, px, h, w| g.flux2_vae.as_ref().context("no VAE loaded")?.1.encode(px, h, w, &g.env.st))?;
         eprintln!("VAE encode {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         Ok(Reference { latent, height: ch / 16, width: cw / 16 })
     }

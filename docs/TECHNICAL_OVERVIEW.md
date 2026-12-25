@@ -333,6 +333,21 @@ pooled output and size conditioning build the UNet's `adm` input. The VAE ([`src
 bf16, as ComfyUI picks on this card. Sampling uses ComfyUI's `ModelSamplingDiscrete` with EPS or v-prediction
 ([`src/samplers.rs`](../src/samplers.rs)); every sampler takes its EPS branches there.
 
+The weights aren't streamed: all of them stay in VRAM while they fit. When the next step's estimate doesn't fit, the text
+encoders move to page-locked RAM first (`cuda::Weights`), then the UNet if the VAE needs its room, and each comes back
+before it runs. The copy in RAM is kept, so only the first move costs a download. Below sm_80 the bf16 VAEs' convolutions
+run in fp16 with their input divided by 64 and the float32 sums multiplied by it, because SDXL's VAE goes past fp16's
+65504 and decoded to black.
+
+### Tiled VAEs
+
+[`src/tiled.rs`](../src/tiled.rs) is ComfyUI's `tiled_scale` for pictures: overlapping tiles blended with linear ramps, once
+for the video VAEs (Qwen Image's and Ming-Image's) and as the mean of three passes with square, tall and wide tiles for
+the image VAEs. SwarmUI's VAE Tile Size and Overlap choose the tiles. Without them a picture goes through whole, and only
+when that runs out of VRAM is it tried again in tiles, 64 latent pixels wide on the image VAEs and 1024 pixels on the
+video VAEs, then halved down to 256 pixels. SeedVR2's VAE tiles as its own model code does,
+and halves its tiles the same way when one runs out of VRAM.
+
 ### Pixal3D
 
 [`src/pixal3d.rs`](../src/pixal3d.rs) runs the example workflow's stages one after another and keeps only one in VRAM at

@@ -2,7 +2,7 @@
 //! weights are held in fp16, as ComfyUI loads them, and everything is computed in float32 (`manual_cast` with float32
 //! activations).
 
-use crate::cuda::{DevBuf, Stream};
+use crate::cuda::{DevBuf, Stream, Weights};
 use crate::ffi::{k, null, off, s, DT_F16, DT_F32, PM};
 use crate::offload::Layout;
 use crate::st::{f16_bytes, Dt, SafeTensors};
@@ -22,7 +22,7 @@ enum Naming {
 }
 
 pub struct Clip {
-    buf: DevBuf,
+    buf: Weights,
     lay: Layout,
     pub width: usize,
     layers: usize,
@@ -173,7 +173,12 @@ impl Clip {
         // the largest layer's matrices as float32
         let scratch = DevBuf::alloc((3 * width * width + width * width + 2 * ff * width) * 4)?;
         s0.sync()?;
-        Ok(Clip { buf, lay, width, layers, heads: width / HEAD, ff, gelu: width != 768, projection, scratch })
+        Ok(Clip { buf: Weights::new(buf), lay, width, layers, heads: width / HEAD, ff, gelu: width != 768, projection, scratch })
+    }
+
+    /// The weights, to park in RAM and restore.
+    pub fn weights(&mut self) -> &mut Weights {
+        &mut self.buf
     }
 
     pub fn layers(&self) -> usize {

@@ -112,7 +112,7 @@ These work on every family: all samplers and schedulers except `ltxv-image`, any
 Min, Sigma Max and Rho, LoRAs, live previews with `--live-previews`, Conditioning Multiplier, Negative Conditioning Multiplier and Zero Negative. See [Usage](../docs/USAGE.md) and [Models](../docs/MODELS.md).
 
 Anything else is refused with an error in SwarmUI rather than silently ignored, including `<alternate>`,
-`<fromto>`, LoRA hooks, ControlNet, regions, Seamless Tileable, and VAE tiling. H3 only accepts VAE tile sizes of 256 / 64,
+`<fromto>`, LoRA hooks, ControlNet, regions and Seamless Tileable. H3 only accepts VAE tile sizes of 256 / 64,
 and refuses init videos and refiners. Init images, refiners and inpainting work on the image models, tested through
 SwarmUI.
 

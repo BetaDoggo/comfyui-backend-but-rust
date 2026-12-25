@@ -1,5 +1,6 @@
 //! Ming-Image.
 
+use diffusion::tiled::Tiles;
 use std::path::Path;
 
 use diffusion::pipeline::{Cond, MingRequest};
@@ -70,7 +71,7 @@ impl NativeEngine {
     }
 
     /// Ming-Image's RGBA VAE on `pixels`, opaque where they have no alpha, as ComfyUI's VAE pads them.
-    pub(crate) fn encode_ming(&self, file: &ModelFile, pixels: &ImageBatch) -> EngineResult<Latent> {
+    pub(crate) fn encode_ming(&self, file: &ModelFile, pixels: &ImageBatch, tiles: Option<Tiles>) -> EngineResult<Latent> {
         let c = pixels.channels as usize;
         if c < 3 {
             return Err(unsupported("VAE encoding of a greyscale image"));
@@ -81,7 +82,7 @@ impl NativeEngine {
         let (mut data, mut size) = (Vec::new(), (0, 0));
         for i in 0..pixels.count {
             let rgba: Vec<f32> = pixels.frame_f32(i).chunks_exact(c).flat_map(|px| [px[0], px[1], px[2], if c == 4 { px[3] } else { 1.0 }]).collect();
-            let r = gen.encode_ming(&rgba, w, h).map_err(internal)?;
+            let r = gen.encode_ming(&rgba, w, h, tiles).map_err(internal)?;
             data.extend_from_slice(&r.latent);
             size = (r.height, r.width);
         }
@@ -95,7 +96,7 @@ impl NativeEngine {
     }
 
     /// Ming-Image's RGBA VAE: the latent `[batch, 16, lh, lw]` to `[batch, 8lh, 8lw, 4]`.
-    pub(crate) fn decode_ming(&self, file: &ModelFile, batch: usize, (lh, lw): (usize, usize), latent: &[f32], progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+    pub(crate) fn decode_ming(&self, file: &ModelFile, batch: usize, (lh, lw): (usize, usize), latent: &[f32], tiles: Option<Tiles>, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
         let (width, height) = (lw * 8, lh * 8);
         let mut gen = self.gen();
         gen.ensure_ming_vae(&file.path).map_err(internal)?;
@@ -104,7 +105,7 @@ impl NativeEngine {
             if progress.interrupted() {
                 return Err(EngineError::Interrupted);
             }
-            rgba.extend_from_slice(&gen.decode_ming(image, width, height).map_err(internal)?);
+            rgba.extend_from_slice(&gen.decode_ming(image, width, height, tiles).map_err(internal)?);
             progress.progress(i as u32 + 1, batch as u32);
         }
         Ok(ImageBatch::from_u8(batch as u32, height as u32, width as u32, 4, rgba))

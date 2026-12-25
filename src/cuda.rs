@@ -1,7 +1,7 @@
 //! Thin CUDA runtime bindings (statically linked cudart) and RAII wrappers.
 #![allow(non_camel_case_types)]
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use std::ffi::{c_void, CStr};
 use std::os::raw::{c_char, c_int};
 
@@ -49,6 +49,28 @@ extern "C" {
 /// cudaErrorMemoryAllocation
 pub const OOM: c_int = 2;
 
+/// A CUDA call that ran out of VRAM.
+#[derive(Debug)]
+pub struct OutOfMemory(pub String);
+
+impl std::fmt::Display for OutOfMemory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OutOfMemory {}
+
+/// Whether `e` comes from running out of VRAM.
+pub fn is_out_of_memory(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<OutOfMemory>().is_some()
+}
+
+/// The error for CUDA's code `e`: [`OutOfMemory`] when it is that.
+pub(crate) fn error(e: c_int, message: String) -> anyhow::Error {
+    if e == OOM { OutOfMemory(message).into() } else { anyhow::anyhow!(message) }
+}
+
 /// Device memory held by live [`DevBuf`]s: what comfy-aimdo calls its recorded usage.
 static USAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -76,7 +98,7 @@ pub fn err_str(e: i32) -> String {
 #[inline]
 pub fn check(e: i32, what: &str) -> Result<()> {
     if e != 0 {
-        bail!("{what}: {} ({e})", if e > 0 { err_str(e) } else { "kernel launcher error".to_string() });
+        return Err(error(e, format!("{what}: {} ({e})", if e > 0 { err_str(e) } else { "kernel launcher error".to_string() })));
     }
     Ok(())
 }
@@ -358,8 +380,8 @@ impl DevBuf {
     }
     /// cudaMalloc, or cudaMallocAsync on `s`, with no memory policy in between.
     pub(crate) fn alloc_raw(size: usize, s: Option<&Stream>) -> Result<Self> {
-        Self::try_alloc_raw(size, s).map_err(|e| anyhow::anyhow!("{} of {} MB: {} ({e})",
-            if s.is_some() { "cudaMallocAsync" } else { "cudaMalloc" }, size >> 20, err_str(e)))
+        Self::try_alloc_raw(size, s).map_err(|e| error(e, format!("{} of {} MB: {} ({e})",
+            if s.is_some() { "cudaMallocAsync" } else { "cudaMalloc" }, size >> 20, err_str(e))))
     }
     /// As [`Self::alloc_raw`], returning the CUDA error so an out-of-memory can be retried.
     pub(crate) fn try_alloc_raw(size: usize, s: Option<&Stream>) -> std::result::Result<Self, c_int> {
@@ -503,6 +525,61 @@ impl PinnedBuf {
 impl Drop for PinnedBuf {
     fn drop(&mut self) {
         unsafe { cudaFreeHost(self.ptr as *mut c_void) };
+    }
+}
+
+/// Weights that stay the same once loaded: in VRAM, or parked in page-locked RAM while something else needs the room.
+/// The copy in RAM is made the first time they are parked and kept, so parking them again only frees the VRAM.
+pub struct Weights {
+    dev: Option<DevBuf>,
+    host: Option<PinnedBuf>,
+}
+
+impl Weights {
+    pub fn new(b: DevBuf) -> Self {
+        Weights { dev: Some(b), host: None }
+    }
+    fn dev(&self) -> &DevBuf {
+        self.dev.as_ref().expect("weights used while parked in RAM")
+    }
+    pub fn at(&self, byte_off: usize) -> *mut c_void {
+        self.dev().at(byte_off)
+    }
+    pub fn size(&self) -> usize {
+        self.dev.as_ref().map(DevBuf::size).or(self.host.as_ref().map(PinnedBuf::size)).unwrap_or(0)
+    }
+    pub fn parked(&self) -> bool {
+        self.dev.is_none()
+    }
+    /// Out of VRAM. Work on `s` that reads the weights finishes first.
+    pub fn park(&mut self, s: &Stream) -> Result<()> {
+        let Some(d) = &self.dev else { return Ok(()) };
+        if self.host.is_none() {
+            let h = PinnedBuf::alloc(d.size())?;
+            d.download_pinned(0, &h, 0, d.size(), s)?;
+            self.host = Some(h);
+        }
+        s.sync()?;
+        self.dev = None;
+        Ok(())
+    }
+    /// Back into VRAM. The copy is issued on `s`, which everything that reads the weights runs on.
+    pub fn restore(&mut self, s: &Stream) -> Result<()> {
+        if let (None, Some(h)) = (&self.dev, &self.host) {
+            let d = DevBuf::alloc(h.size())?;
+            d.upload_pinned(0, h, 0, h.size(), s)?;
+            self.dev = Some(d);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Weights {
+    fn drop(&mut self) {
+        // a restore may still be copying from the RAM about to be freed
+        if self.dev.is_some() && self.host.is_some() {
+            let _ = device_sync();
+        }
     }
 }
 

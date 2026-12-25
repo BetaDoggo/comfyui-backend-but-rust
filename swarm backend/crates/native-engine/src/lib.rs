@@ -24,6 +24,7 @@ mod sampling;
 mod settings;
 mod tools;
 
+use diffusion::tiled::Tiles;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -165,6 +166,12 @@ impl HostLatent {
 
 fn unsupported(what: impl Into<String>) -> EngineError {
     EngineError::Unsupported(what.into())
+}
+
+/// The tiled VAE nodes' tiles. The temporal settings are for clips, which only SeedVR2 decodes among the VAEs that take
+/// these, and its VAE ignores them as ComfyUI's does.
+fn vae_tiles(t: VaeTiling) -> Tiles {
+    Tiles { size: t.tile_size as usize, overlap: t.overlap as usize }
 }
 
 fn internal(e: anyhow::Error) -> EngineError {
@@ -575,20 +582,15 @@ impl Engine for NativeEngine {
         if matches!(&req.latent.samples, LatentSamples::Single(t) if t.format == LatentFormat::RelayVsr) {
             return Err(unsupported("VAE Decode of a RelayVSR latent (it decodes with VSR Decode and the RelayVSR Flash decoder)"));
         }
+        let tiles = req.tiling.map(vae_tiles);
         let seedvr_vae = req.vae.source.as_ref().is_some_and(is_seedvr2_vae);
         if let LatentSamples::Single(t) = &req.latent.samples {
             if seedvr_vae != (t.format == LatentFormat::SeedVr2) {
                 return Err(unsupported(if seedvr_vae { "SeedVR2's VAE on another model's latent" } else { "a SeedVR2 latent through another VAE" }));
             }
             if seedvr_vae {
-                if req.tiling.is_some() {
-                    return Err(unsupported("VAE tiling on SeedVR2"));
-                }
-                return self.decode_seedvr(&req.vae, t, progress);
+                return self.decode_seedvr(&req.vae, t, tiles, progress);
             }
-        }
-        if req.tiling.is_some() {
-            return Err(unsupported("VAE tiling"));
         }
         if !req.vae.patches.is_empty() {
             return Err(unsupported("Seamless Tileable"));
@@ -622,13 +624,13 @@ impl Engine for NativeEngine {
             return Err(unsupported(if ming { "Ming-Image's VAE on another model's latent" } else { "a Ming-Image latent through another VAE" }));
         }
         if ming {
-            return self.decode_ming(file, batch, (lh, lw), &latent.data, progress);
+            return self.decode_ming(file, batch, (lh, lw), &latent.data, tiles, progress);
         }
         if is_qwen21_vae(file) {
-            return self.decode_qwen21(file, batch, channels, (lh, lw), &latent.data, progress);
+            return self.decode_qwen21(file, batch, channels, (lh, lw), &latent.data, tiles, progress);
         }
         if is_sd_vae(file) {
-            return self.decode_sd(file, batch, channels, (lh, lw), &latent.data, progress);
+            return self.decode_sd(file, batch, channels, (lh, lw), &latent.data, tiles, progress);
         }
         let flux2 = is_flux2_vae(file);
         if flux2 != (channels == diffusion::moss::CH) {
@@ -644,7 +646,7 @@ impl Engine for NativeEngine {
             if progress.interrupted() {
                 return Err(EngineError::Interrupted);
             }
-            let pixels = if flux2 { gen.decode_moss(image, width, height) } else { gen.decode_latent(image, width, height) };
+            let pixels = if flux2 { gen.decode_moss(image, width, height, tiles) } else { gen.decode_latent(image, width, height, tiles) };
             rgb.extend_from_slice(&pixels.map_err(internal)?);
             progress.progress(i as u32 + 1, batch as u32);
         }
@@ -652,29 +654,30 @@ impl Engine for NativeEngine {
     }
 
     fn vae_encode(&self, req: &VaeEncodeRequest) -> EngineResult<Latent> {
-        if req.tiling.is_some() {
-            return Err(unsupported("VAE tiling"));
-        }
+        let tiles = req.tiling.map(vae_tiles);
         let file = req.vae.source.as_ref().ok_or_else(|| unsupported("the pixel-space VAE"))?;
         if is_relayvsr_vae(file) {
             return Err(unsupported("VAE Encode with RelayVSR's Flash decoder, which only decodes"));
         }
         if is_seedvr2_vae(file) {
-            return self.encode_seedvr(file, &req.pixels);
+            return self.encode_seedvr(file, &req.pixels, tiles);
         }
         if is_qwen21_vae(file) {
-            return self.encode_qwen21(file, &req.pixels);
+            return self.encode_qwen21(file, &req.pixels, tiles);
         }
         if is_ming_vae(file) {
-            return self.encode_ming(file, &req.pixels);
+            return self.encode_ming(file, &req.pixels, tiles);
         }
         if is_flux2_vae(file) {
-            return self.encode_flux2(file, &req.pixels);
+            return self.encode_flux2(file, &req.pixels, tiles);
         }
         if is_sd_vae(file) {
-            return self.encode_sd(file, &req.pixels);
+            return self.encode_sd(file, &req.pixels, tiles);
         }
         if is_h3_vae(file) {
+            if tiles.is_some() {
+                return Err(unsupported("VAE Encode in tiles on MiniMax H3"));
+            }
             return self.encode_h3(file, &req.pixels);
         }
         let mut gen = self.gen();
@@ -682,7 +685,7 @@ impl Engine for NativeEngine {
         let frames = prompt_images(&req.pixels);
         let (mut data, mut size) = (Vec::new(), (0, 0));
         for f in &frames {
-            let r = gen.encode_image(&f.rgb, f.width, f.height).map_err(internal)?;
+            let r = gen.encode_image(&f.rgb, f.width, f.height, tiles).map_err(internal)?;
             data.extend_from_slice(&r.latent);
             size = (r.height, r.width);
         }

@@ -309,7 +309,9 @@ impl Vae {
     pub fn activation_bytes(h: usize, w: usize) -> usize {
         let full = h * w;
         // the decoder's last upsampler: 256 channels at full size, its conv's output, and the next level's first resnet
-        full * 256 * 2 * 2 + full * 128 * 2 * 2 + (512 << 20)
+        // below sm_80 a conv also holds its input in fp16
+        let fp16 = if crate::cuda::device_cc().unwrap_or(0) < 80 { full * 256 * 2 } else { 0 };
+        full * 256 * 2 * 2 + full * 128 * 2 * 2 + fp16 + (512 << 20)
     }
 
     /// RGB f32 [h, w, 3] in 0..1 (both sides multiples of 8) -> the sampler's latent f32 [16, h/8, w/8]: the encoder's
@@ -430,13 +432,14 @@ impl Vae {
 
     /// [`Vae::decode`] of a host latent in square tiles of `tile` latent pixels, overlapping by a quarter, as ComfyUI's
     /// `decode_tiled` with `tiled_vae` does: each tile decoded alone, blended with cosine ramps over the overlaps in f32.
-    pub fn decode_tiled(&self, latent: &[f32], lh: usize, lw: usize, tile: usize, st: &Stream) -> Result<Vec<f32>> {
+    /// `tile` and `overlap` are in latent pixels.
+    pub fn decode_tiled(&self, latent: &[f32], lh: usize, lw: usize, tile: usize, overlap: usize, st: &Stream) -> Result<Vec<f32>> {
         if latent.len() != Z * lh * lw {
             bail!("latent has {} values, expected {}", latent.len(), Z * lh * lw);
         }
         let tile = tile.max(2);
-        // decode_tiled's overlap (tile // 4 latents) through tiled_vae's clamps
-        let ov = (tile / 4).min(tile - 1);
+        // tiled_vae's clamp
+        let ov = overlap.min(tile - 1);
         let mut blend = Blend::new(lh * 8, lw * 8);
         for (y0, y1, x0, x1) in tile_ranges(lh, lw, tile, ov) {
             let (th, tw) = (y1 - y0, x1 - x0);
@@ -875,15 +878,16 @@ impl Vae {
     }
 
     /// The sampler's latent f32 [16][frames][lh][lw] -> RGB f32 [out frames][8lh][8lw][3] in 0..1 and its frames
-    /// (4 (frames - 1) + 1). With `tile`, in square tiles of that many latent pixels as [`Vae::decode_tiled`].
-    pub fn decode_clip(&mut self, latent: &[f32], frames: usize, lh: usize, lw: usize, tile: Option<usize>, st: &Stream)
+    /// (4 (frames - 1) + 1). With `tile`, in square tiles of its first many latent pixels
+    /// overlapping by its second, as [`Vae::decode_tiled`].
+    pub fn decode_clip(&mut self, latent: &[f32], frames: usize, lh: usize, lw: usize, tile: Option<(usize, usize)>, st: &Stream)
         -> Result<(Vec<f32>, usize)> {
         if latent.len() != Z * frames * lh * lw || frames == 0 {
             bail!("latent has {} values, expected {}", latent.len(), Z * frames * lh * lw);
         }
         self.ensure_temporal(st)?;
         let (tile, ov) = match tile {
-            Some(t) => (t.max(2), (t.max(2) / 4).min(t.max(2) - 1)),
+            Some((t, ov)) => (t.max(2), ov.min(t.max(2) - 1)),
             None => (lh.max(lw), 0),
         };
         let mut blends: Vec<Blend> = Vec::new();

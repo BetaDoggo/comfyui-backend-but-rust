@@ -1,5 +1,6 @@
 //! SD 1.x and SDXL.
 
+use diffusion::tiled::Tiles;
 use std::path::Path;
 
 use diffusion::pipeline::{Cond, SdRequest, SizeCond};
@@ -99,7 +100,7 @@ impl NativeEngine {
     }
 
     /// An SD VAE on `pixels`, alpha dropped as ComfyUI's VAEEncode does: raw latents `[batch, 4, h/8, w/8]`.
-    pub(crate) fn encode_sd(&self, file: &ModelFile, pixels: &ImageBatch) -> EngineResult<Latent> {
+    pub(crate) fn encode_sd(&self, file: &ModelFile, pixels: &ImageBatch, tiles: Option<Tiles>) -> EngineResult<Latent> {
         let c = pixels.channels as usize;
         if c < 3 {
             return Err(unsupported("VAE encoding of a greyscale image"));
@@ -111,7 +112,7 @@ impl NativeEngine {
         let (mut data, mut size) = (Vec::new(), (0, 0));
         for i in 0..pixels.count {
             let rgb: Vec<f32> = pixels.frame_f32(i).chunks_exact(c).flat_map(|px| [px[0], px[1], px[2]]).collect();
-            let r = gen.encode_sd(&rgb, w, h).map_err(internal)?;
+            let r = gen.encode_sd(&rgb, w, h, tiles).map_err(internal)?;
             data.extend(r.latent.iter().map(|v| v / scale));
             size = (r.height, r.width);
         }
@@ -125,7 +126,7 @@ impl NativeEngine {
     }
 
     /// An SD VAE on raw latents `[batch, 4, lh, lw]`.
-    pub(crate) fn decode_sd(&self, file: &ModelFile, batch: usize, channels: usize, (lh, lw): (usize, usize), latent: &[f32], progress: &mut dyn ProgressSink)
+    pub(crate) fn decode_sd(&self, file: &ModelFile, batch: usize, channels: usize, (lh, lw): (usize, usize), latent: &[f32], tiles: Option<Tiles>, progress: &mut dyn ProgressSink)
         -> EngineResult<ImageBatch> {
         if channels != diffusion::unet::CH {
             return Err(unsupported(format!("an SD VAE on a {channels}-channel latent")));
@@ -140,7 +141,7 @@ impl NativeEngine {
                 return Err(EngineError::Interrupted);
             }
             let scaled: Vec<f32> = image.iter().map(|v| v * scale).collect();
-            rgb.extend_from_slice(&gen.decode_sd(&scaled, width, height).map_err(internal)?);
+            rgb.extend_from_slice(&gen.decode_sd(&scaled, width, height, tiles).map_err(internal)?);
             progress.progress(i as u32 + 1, batch as u32);
         }
         Ok(ImageBatch::from_u8(batch as u32, height as u32, width as u32, 3, rgb))

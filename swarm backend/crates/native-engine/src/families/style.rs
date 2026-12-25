@@ -29,7 +29,7 @@ impl NativeEngine {
             p.reference_megapixels);
         let mut gen = self.gen();
         gen.ensure_vae(&vae.path).map_err(internal)?;
-        let reference = gen.encode_image(&rgb, w, h).map_err(internal)?;
+        let reference = gen.encode_image(&rgb, w, h, None).map_err(internal)?;
         let mut r = StyleRequest::node(reference, p.stats_match as f32, p.restyle, steps);
         r.caption = caption;
         Ok(r)

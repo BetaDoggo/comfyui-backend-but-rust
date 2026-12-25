@@ -1,5 +1,6 @@
 //! MOSS Image, and the Flux 2 VAE's encoder.
 
+use diffusion::tiled::Tiles;
 use diffusion::pipeline::{Cond, MossRequest, Prompt, RefRead, SnapRefMossRequest};
 use diffusion::snapref_moss as srm;
 use diffusion::preview;
@@ -76,7 +77,7 @@ impl NativeEngine {
     }
 
     /// MOSS Image's Flux 2 VAE on `pixels`. Alpha is dropped, as ComfyUI's VAEEncode does.
-    pub(crate) fn encode_flux2(&self, file: &ModelFile, pixels: &ImageBatch) -> EngineResult<Latent> {
+    pub(crate) fn encode_flux2(&self, file: &ModelFile, pixels: &ImageBatch, tiles: Option<Tiles>) -> EngineResult<Latent> {
         let c = pixels.channels as usize;
         if c < 3 {
             return Err(unsupported("VAE encoding of a greyscale image"));
@@ -87,7 +88,7 @@ impl NativeEngine {
         let (mut data, mut size) = (Vec::new(), (0, 0));
         for i in 0..pixels.count {
             let rgb: Vec<f32> = pixels.frame_f32(i).chunks_exact(c).flat_map(|px| [px[0], px[1], px[2]]).collect();
-            let r = gen.encode_moss(&rgb, w, h).map_err(internal)?;
+            let r = gen.encode_moss(&rgb, w, h, tiles).map_err(internal)?;
             data.extend_from_slice(&r.latent);
             size = (r.height, r.width);
         }

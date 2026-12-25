@@ -42,6 +42,7 @@ pub use text::{TextReply, TextRequest};
 pub use crate::samplers::Inpaint;
 
 use crate::cuda::{self, DevBuf, Event, Stream};
+use crate::tiled::{self, Passes, Tiles};
 use crate::samplers::{self, CfgTweaks, Eval, ModelSampling, Uncond};
 use crate::vision::{self, PromptImage};
 use crate::{ffi, lora, offload, st, te, vae};
@@ -1073,34 +1074,98 @@ impl Generator {
 
     /// Before an encoder or decoder runs: demote the loaded diffusion model's blocks until `need` bytes fit.
     fn make_room(&mut self, need: usize) -> Result<()> {
+        if let Family::Sd(f) = &mut self.family {
+            return f.make_room(need, true, &self.env);
+        }
         if let Some((blocks, dst)) = self.family.state().and_then(|f| f.blocks()) {
             self.env.make_room(blocks, dst, need)?;
         }
         Ok(())
     }
 
+    /// A picture through a VAE: in the tiles asked for, else whole, or in tiles when that runs out of VRAM, as ComfyUI
+    /// does. `run` takes the tiles.
+    fn whole_or_tiled<T>(&mut self, what: &str, tiles: Option<Tiles>, scale: usize, passes: Passes,
+        mut run: impl FnMut(&mut Self, Option<Tiles>) -> Result<T>) -> Result<T> {
+        let t0 = Instant::now();
+        let say = |tiles: Option<Tiles>| if let Some(t) = tiles {
+            eprintln!("{what} in tiles of {} overlapping by {}: {:.0} ms", t.size, t.overlap, t0.elapsed().as_secs_f64() * 1e3);
+        };
+        let mut done = run(self, tiles);
+        if tiles.is_none() {
+            // ComfyUI's defaults: 64 latent pixels overlapping by 16, or 256 pixels by 64 on a video VAE, which grow
+            // while they fit
+            let (mut size, least) = if passes == Passes::Three { (64 * scale, 256) } else { (1024, 256) };
+            while size >= least && done.as_ref().is_err_and(cuda::is_out_of_memory) {
+                // what the failed try left in the pool may be too scattered for a tile
+                self.env.st.sync()?;
+                cuda::trim_pool()?;
+                eprintln!("{what} whole or in larger tiles ran out of VRAM: trying tiles of {size} pixels");
+                let t = Tiles { size, overlap: size / 4 };
+                done = run(self, Some(t));
+                if done.is_ok() {
+                    say(Some(t));
+                }
+                size /= 2;
+            }
+        } else if done.is_ok() {
+            say(tiles);
+        }
+        done
+    }
+
     /// VAE-encode RGB f32 [height, width, 3], 0 to 1, into a 16-channel reference latent. Pixels past a multiple
     /// of 8 are cropped evenly from each side, as ComfyUI's VAE does.
-    pub fn encode_image(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Reference> {
+    pub fn encode_image(&mut self, rgb: &[f32], width: usize, height: usize, tiles: Option<Tiles>) -> Result<Reference> {
         let (cropped, cw, ch) = crop(rgb, width, height, 3, 8)?;
-        self.make_room(vae::Vae::activation_bytes(ch / 8, cw / 8))?;
         let t0 = Instant::now();
-        let latent = self.vae.as_ref().context("no VAE loaded")?.1.encode(&cropped, ch, cw, &self.env.st)?;
+        let latent = self.vae_encode(tiles, Passes::One, (&cropped, 3, ch, cw), (8, crate::dit::CH), vae::Vae::activation_bytes,
+            |g, px, h, w| g.vae.as_ref().context("no VAE loaded")?.1.encode(px, h, w, &g.env.st))?;
         eprintln!("VAE encode {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
         Ok(Reference { latent, height: ch / 8, width: cw / 8 })
     }
 
     /// Decode a host latent from [`Generator::sample_krea`] or [`Generator::sample_anima`] to RGB8 pixels.
-    pub fn decode_latent(&mut self, latent: &[f32], width: usize, height: usize) -> Result<Vec<u8>> {
+    pub fn decode_latent(&mut self, latent: &[f32], width: usize, height: usize, tiles: Option<Tiles>) -> Result<Vec<u8>> {
         let (lh, lw) = (height / 8, width / 8);
         if latent.len() != crate::dit::CH * lh * lw {
             bail!("latent has {} values, expected {}", latent.len(), crate::dit::CH * lh * lw);
         }
-        // the decoder's activations may need memory freed since the request started
-        self.make_room(vae::Vae::activation_bytes(lh, lw))?;
-        let st = &self.env.st;
-        let d = upload(latent, st)?;
-        self.vae.as_ref().context("no VAE loaded")?.1.decode(&d, lh, lw, st)
+        self.vae_decode(tiles, Passes::One, (latent, crate::dit::CH, lh, lw), (8, 3), vae::Vae::activation_bytes,
+            |g, z, h, w| g.vae.as_ref().context("no VAE loaded")?.1.decode(&upload(z, &g.env.st)?, h, w, &g.env.st))
+    }
+
+    /// Decode `(latent, channels, rows, columns)` with `run`, a VAE of `(scale, picture channels)` whose activations take
+    /// `need(rows, columns)`.
+    fn vae_decode(&mut self, tiles: Option<Tiles>, passes: Passes, (latent, ch, lh, lw): (&[f32], usize, usize, usize), (scale, out): (usize, usize),
+        need: fn(usize, usize) -> usize, run: impl Fn(&mut Self, &[f32], usize, usize) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+        self.whole_or_tiled("VAE decode", tiles, scale, passes, |g, tiles| match tiles {
+            None => {
+                // the decoder's activations may need memory freed since the request started
+                g.make_room(need(lh, lw))?;
+                run(g, latent, lh, lw)
+            }
+            Some(t) => {
+                g.make_room(need(lh.min(t.size / scale), lw.min(t.size / scale)))?;
+                tiled::decode(latent, ch, lh, lw, scale, out, t, passes, &mut |z, h, w| run(g, z, h, w))
+            }
+        })
+    }
+
+    /// Encode the `(pixels, channels, height, width)` picture with `run`, a VAE of `(scale, latent channels)` whose
+    /// activations take `need(latent rows, latent columns)`.
+    fn vae_encode(&mut self, tiles: Option<Tiles>, passes: Passes, (px, ch, h, w): (&[f32], usize, usize, usize), (scale, out): (usize, usize),
+        need: fn(usize, usize) -> usize, run: impl Fn(&mut Self, &[f32], usize, usize) -> Result<Vec<f32>>) -> Result<Vec<f32>> {
+        self.whole_or_tiled("VAE encode", tiles, scale, passes, |g, tiles| match tiles {
+            None => {
+                g.make_room(need(h / scale, w / scale))?;
+                run(g, px, h, w)
+            }
+            Some(t) => {
+                g.make_room(need(h.min(t.size) / scale, w.min(t.size) / scale))?;
+                tiled::encode(px, ch, h, w, scale, out, t, passes, &mut |p, h, w| run(g, p, h, w))
+            }
+        })
     }
 }
 

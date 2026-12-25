@@ -41,12 +41,13 @@ You need Windows x64 or Linux x64, an NVIDIA GPU, [Rust](https://rustup.rs) and 
 `CUDA_HOME` on Linux); on Windows also MSVC Build Tools 2022. The kernels are built for the GPU in the computer, as
 `nvcc -arch=native` would pick it. `CUDA_ARCH` compiles for others instead: `120`, or several such as `75,120`.
 
-On an RTX 20-series GPU (Turing) Anima, Krea 2, SD 1.x and MOSS Image run; the other families haven't been tried there, and
-those whose kernels need sm_80 (FP4, RelayVSR, WeGen2, MiniMax H3's sparse attention) are refused. Its int8 GEMM goes
-through cuBLASLt there, its convolutions run in fp16, and `--attention flash` is tiled fp16 attention on its tensor
-cores, slower than `int8`. On an RTX 2060 (6 GB), Anima turbo at 1024x1024 takes 0.46 s a step with everything in VRAM
-(0.76 s with `--attention flash`), SD 1.5 at 512x512 0.11 s, and MOSS Image base and Krea 2 Turbo at 1024x1024 2.3 s,
-streamed from RAM; the same seed gives the same picture again.
+On an RTX 20-series GPU (Turing) Anima, Krea 2, SD 1.x, SDXL, MOSS Image, Qwen Image 2.1, SenseNova U1.6 and SeedVR2
+run; the other families haven't been tried there, and those whose kernels need sm_80 (FP4, RelayVSR, WeGen2, MiniMax
+H3's sparse attention) are refused. Its int8 GEMM goes through cuBLASLt there, its convolutions run in fp16, and
+`--attention flash` is tiled fp16 attention on its tensor cores, slower than `int8`. On an RTX 2060 (6 GB), Anima
+turbo at 1024x1024 takes 0.46 s a step with everything in VRAM (0.76 s with `--attention flash`), SD 1.5 at 512x512
+0.11 s, SDXL at 1024x1024 and CFG 7 0.55 s, and at 1024x1024, streamed from RAM, MOSS Image base and Krea 2 Turbo 2.3
+s, Qwen Image 2.1 1.44 s and SenseNova 0.43 s; the same seed gives the same picture again.
 
 The build takes CUTLASS and FlashAttention-2 from a comfy-kitchen checkout, at the commit the kernels are tested
 against. Run these inside this repository:

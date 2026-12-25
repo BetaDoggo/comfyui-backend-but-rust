@@ -29,7 +29,7 @@ pub use h3::{adapt_canvas, h3_clip_frames, h3_presentation, h3_tokens, image_pic
 pub use ideogram::IdeogramRequest;
 pub use krea::{KreaEntry, KreaRequest};
 pub use ming::MingRequest;
-pub use moss::{moss_tokens, MossRequest, SnapRefMossRequest};
+pub use moss::{moss_tokens, MossRequest, RefRead, SnapRefMossRequest};
 pub use nemotron::NemotronRequest;
 pub use beers::{BeersRequest, Probe as BeersProbe};
 pub use wegen2::WegenRequest;

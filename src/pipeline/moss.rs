@@ -5,6 +5,7 @@ use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Reference, Samplin
 use crate::cuda::{self, DevBuf, Stream};
 use crate::{ffi, flux2vae, lora, moss, moss_tard, offload, qwen35, snapref_moss, st, tokenizer};
 use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -35,23 +36,39 @@ pub struct MossRequest {
 pub struct SnapRefMossRequest {
     /// Its weight file.
     pub adapter: PathBuf,
-    /// Each picture's latent at model scale, encoded on its own.
+    /// Each picture's latent at model scale, VAE-encoded on its own.
     pub references: Vec<Reference>,
-    /// The tokens of each picture whose keys are read, None for all.
-    pub keep: Vec<Option<Vec<u32>>>,
-    /// Each picture's weight against the others, above 0.
-    pub weights: Vec<f32>,
-    /// The read's gain, 1 as trained.
-    pub strength: f32,
+    /// The reads, the character's first and the style's after it ([`snapref_moss::readings`]). The character read
+    /// takes its pictures' foreground, the style read every key.
+    pub reads: Vec<RefRead>,
     /// 1 - Fidelity: above 0, the negative reads too, its result times this.
     pub uncond_share: f32,
+}
+
+/// One read of a [`SnapRefMossRequest`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct RefRead {
+    /// Which of the adapter file's branches reads.
+    pub branch: snapref_moss::Branch,
+    /// The pictures it reads: (one of `references`, the tokens whose keys are read (None for all), its weight against
+    /// the others).
+    pub pictures: Vec<(usize, Option<Vec<u32>>, f32)>,
+    /// The read's gain: Strength times the read's branch strength, 1 as trained.
+    pub strength: f32,
 }
 
 /// What the cached reference keys depend on, hashed.
 fn ref_key(r: &SnapRefMossRequest, int8_attn: bool, lossy: bool) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     r.adapter.hash(&mut h);
-    r.keep.hash(&mut h);
+    for x in &r.reads {
+        x.branch.hash(&mut h);
+        x.strength.to_bits().hash(&mut h);
+        for (i, k, w) in &x.pictures {
+            (i, k).hash(&mut h);
+            w.to_bits().hash(&mut h);
+        }
+    }
     (int8_attn, lossy).hash(&mut h);
     for x in &r.references {
         (x.height, x.width).hash(&mut h);
@@ -95,10 +112,10 @@ pub(super) struct Moss {
     /// Latest encoded tokens, most recent last.
     contexts: Vec<(MossKey, moss::Context)>,
     external_engrams: Option<EngramFile>,
-    /// SnapRef Moss's weights, loaded by the first request that uses them.
-    snapref: Option<snapref_moss::Adapter>,
-    /// The references' keys and values, by [`ref_key`]: made with the model's weights as they are, LoRAs included.
-    ref_kv: Option<(u64, snapref_moss::RefKv)>,
+    /// SnapRef Moss's weights by file and branch, loaded by the first request that uses them.
+    snapref: Option<(PathBuf, bool, HashMap<snapref_moss::Branch, snapref_moss::Adapter>)>,
+    /// Each read's keys and values, by [`ref_key`]: made with the model's weights as they are, LoRAs included.
+    ref_kv: Option<(u64, Vec<snapref_moss::RefKv>, bool)>,
 }
 
 impl FamilyState for Moss {
@@ -287,39 +304,64 @@ impl Moss {
 }
 
 impl Moss {
-    /// SnapRef Moss's references' keys and values, through the cache: loads the adapter first.
+    /// Each read's reference keys and values, through the cache: loads the adapter branches first.
     fn prepare_snapref(&mut self, r: &SnapRefMossRequest, env: &super::Env) -> Result<()> {
         let st = &env.st;
         let m = self.model.as_mut().context("no diffusion model loaded")?;
-        if self.snapref.as_ref().is_none_or(|a| a.path != r.adapter) {
+        let (nb, (hl, fw)) = (m.dit.blocks.len(), (moss::H, moss::F));
+        let tokens = |x: &Reference| x.height * x.width;
+        let most = r.references.iter().map(tokens).max().unwrap_or(0);
+        // each read: its pictures' kept keys
+        let sizes: Vec<Vec<usize>> = r.reads.iter().map(|read| {
+            read.pictures.iter().map(|(i, k, _)| k.as_ref().map_or(tokens(&r.references[*i]), Vec::len)).collect()
+        }).collect();
+        let keys: usize = sizes.iter().map(|s| s.iter().sum::<usize>()).sum();
+        // Stream, as the node does while ComfyUI streams the model: when the model's own blocks are streamed, or
+        // when the adapters and the keys don't fit in what's free. Then they stay in page-locked host memory.
+        let adapters: usize = r.reads.iter().map(|x| snapref_moss::Adapter::bytes(&r.adapter, x.branch)).collect::<Result<Vec<_>>>()?.into_iter().sum();
+        let streamed = m.dit.blocks.resident() < nb || cuda::device_free()? < adapters + nb * keys * moss::REF_ROW_BYTES + env.reserve + (64 << 20);
+        if self.snapref.as_ref().is_none_or(|(p, s, _)| *p != r.adapter || *s != streamed) {
             self.snapref = None;
             self.ref_kv = None;
-            let t0 = Instant::now();
-            self.snapref = Some(snapref_moss::Adapter::load(&r.adapter, m.dit.blocks.len(), moss::H, moss::F, st)?);
-            eprintln!("SnapRef Moss adapter ready in {:.1}s", t0.elapsed().as_secs_f64());
+            self.snapref = Some((r.adapter.clone(), streamed, HashMap::new()));
+        }
+        for read in &r.reads {
+            let branches = &mut self.snapref.as_mut().unwrap().2;
+            if !branches.contains_key(&read.branch) {
+                self.ref_kv = None;
+                let t0 = Instant::now();
+                let ad = snapref_moss::Adapter::load(&r.adapter, read.branch, nb, hl, fw, streamed, st)?;
+                eprintln!("SnapRef Moss adapter ready in {:.1}s{}", t0.elapsed().as_secs_f64(), if streamed { " (streamed: kept on the host, a block at a time)" } else { "" });
+                branches.insert(read.branch, ad);
+            }
         }
         let key = ref_key(r, m.dit.int8_attn, m.dit.lossy);
-        if self.ref_kv.as_ref().is_some_and(|(k, _)| *k == key) {
+        if self.ref_kv.as_ref().is_some_and(|(k, _, s)| *k == key && *s == streamed) {
             return Ok(());
         }
         self.ref_kv = None;
         let t0 = Instant::now();
-        let tokens: Vec<usize> = r.references.iter().map(|x| x.height * x.width).collect();
-        let sizes: Vec<usize> = r.keep.iter().zip(&tokens).map(|(k, n)| k.as_ref().map_or(*n, |k| k.len())).collect();
-        let most = tokens.iter().copied().max().unwrap_or(0);
-        let nb = m.dit.blocks.len();
-        let adapter = self.snapref.as_ref().unwrap();
-        env.plan(&mut m.dit.blocks, &m.st, moss::reference_bytes(most, adapter.max_rank) + nb * sizes.iter().sum::<usize>() * moss::REF_ROW_BYTES)?;
-        let kv = snapref_moss::RefKv::alloc(nb, sizes.clone(), moss::REF_ROW_BYTES)?;
-        let mut row0 = 0;
-        for ((x, keep), rows) in r.references.iter().zip(&r.keep).zip(&sizes) {
-            m.dit.encode_reference(adapter, &x.latent, x.height, x.width, keep.as_deref(), &kv, row0, st)?;
-            row0 += rows;
+        let branches = &self.snapref.as_ref().unwrap().2;
+        let max_rank = r.reads.iter().map(|x| branches[&x.branch].max_rank).max().unwrap_or(1);
+        // the encoding's activations beside every key, or beside one block's when they stream
+        let kept = if streamed { sizes.iter().map(|s| s.iter().sum::<usize>()).sum() } else { keys };
+        env.plan(&mut m.dit.blocks, &m.st, moss::reference_bytes(most, max_rank) + nb * kept * moss::REF_ROW_BYTES)?;
+        let mut kvs = Vec::new();
+        for (read, sizes) in r.reads.iter().zip(&sizes) {
+            let adapter = &branches[&read.branch];
+            let kv = snapref_moss::RefKv::alloc(nb, sizes.clone(), moss::REF_ROW_BYTES, streamed)?;
+            let mut row0 = 0;
+            for ((i, keep, _), rows) in read.pictures.iter().zip(sizes) {
+                let x = &r.references[*i];
+                m.dit.encode_reference(adapter, &x.latent, x.height, x.width, keep.as_deref(), &kv, row0, st)?;
+                row0 += rows;
+            }
+            kvs.push(kv);
         }
         st.sync()?;
-        eprintln!("SnapRef Moss: {} reference(s), {} keys of {} tokens in {:.0} ms", sizes.len(), kv.rows, tokens.iter().sum::<usize>(),
-            t0.elapsed().as_secs_f64() * 1e3);
-        self.ref_kv = Some((key, kv));
+        eprintln!("SnapRef Moss: {} read(s), {} keys of {} tokens in {:.0} ms{}", kvs.len(), keys, r.reads.iter().map(|read| read.pictures.iter().map(|(i, _, _)| tokens(&r.references[*i])).sum::<usize>()).sum::<usize>(),
+            t0.elapsed().as_secs_f64() * 1e3, if streamed { ", streamed from the host" } else { "" });
+        self.ref_kv = Some((key, kvs, streamed));
         Ok(())
     }
 }
@@ -436,37 +478,43 @@ impl Generator {
                 bail!("skip-layer guidance: MOSS Image has blocks 0 to {}, not {b}", nb - 1);
             }
         }
-        // SnapRef Moss: the references' keys first, then the read's activations beside each image's
+        // SnapRef Moss: the references' keys first, then the reads' activations beside each image's
         let mut snap_need = 0;
         if let Some(sr) = &r.snapref {
-            let n = sr.references.len();
-            if n == 0 || n > snapref_moss::MAX_REFERENCES || sr.keep.len() != n || sr.weights.len() != n {
-                bail!("SnapRef Moss needs 1 to {} pictures, each with its kept tokens and a weight", snapref_moss::MAX_REFERENCES);
+            if sr.references.is_empty() || sr.references.len() > snapref_moss::MAX_REFERENCES || sr.reads.is_empty() || sr.reads.len() > 2 {
+                bail!("SnapRef Moss needs 1 to {} pictures and 1 or 2 reads", snapref_moss::MAX_REFERENCES);
             }
-            if sr.weights.iter().any(|w| !(*w > 0.0 && w.is_finite())) || !sr.strength.is_finite() || !(0.0..=1.0).contains(&sr.uncond_share) {
-                bail!("SnapRef Moss: weights above 0, a finite strength and a fidelity from 0 to 1");
+            let bad = sr.reads.iter().any(|x| x.pictures.is_empty() || !x.strength.is_finite() || x.strength < 0.0)
+                || sr.reads.iter().flat_map(|x| &x.pictures).any(|(i, _, w)| *i >= sr.references.len() || !(*w > 0.0 && w.is_finite()));
+            if bad || !(0.0..=1.0).contains(&sr.uncond_share) {
+                bail!("SnapRef Moss: each read needs a picture, weights above 0 and a finite strength; the fidelity is 0 to 1");
             }
             f.prepare_snapref(sr, env)?;
-            let (Some(ad), Some((_, kv))) = (&f.snapref, &f.ref_kv) else { bail!("SnapRef Moss's references weren't encoded") };
-            snap_need = moss::read_bytes(1, lh * lw, kv.rows, snapref_moss::groups(&kv.sizes, &sr.weights).len(), ad.max_rank);
+            let (Some((_, _, branches)), Some((_, kvs, _))) = (&f.snapref, &f.ref_kv) else { bail!("SnapRef Moss's references weren't encoded") };
+            snap_need = moss::read_bytes(1, lh * lw, &sr.reads.iter().zip(kvs).map(|(x, kv)| (kv.rows, snapref_moss::groups(&kv.sizes, &x.pictures.iter().map(|(_, _, w)| *w).collect::<Vec<_>>()).len(), branches[&x.branch].max_rank)).collect::<Vec<_>>());
             if let Some(d) = dump.as_deref_mut() {
-                // the first reference's latent as ref_latent, the others' as ref_latent_<i>
+                // the pictures' latents as ref_latent, ref_latent_1, ..., the first read's kept tokens as ref_keep...
                 for (i, x) in sr.references.iter().enumerate() {
                     let name = if i == 0 { "ref_latent".to_string() } else { format!("ref_latent_{i}") };
                     d.insert(name, ("F32".into(), vec![moss::CH, x.height, x.width], st::f32_bytes(&x.latent)));
                 }
-                for (i, k) in sr.keep.iter().enumerate() {
-                    if let Some(k) = k {
-                        let name = if i == 0 { "ref_keep".to_string() } else { format!("ref_keep_{i}") };
+                for (n, k) in sr.reads[0].pictures.iter().enumerate() {
+                    if let Some(k) = &k.1 {
+                        let name = if n == 0 { "ref_keep".to_string() } else { format!("ref_keep_{n}") };
                         d.insert(name, ("I64".into(), vec![k.len()], k.iter().flat_map(|v| (*v as i64).to_le_bytes()).collect()));
                     }
                 }
-                let last = kv.kv.size() / (kv.rows * kv.row_bytes).max(1) - 1;
-                let some = [0, 10, 20, 30].into_iter().filter(|b| *b < last).map(|b| (format!("ref_kv_block{b}"), b));
-                for (name, b) in some.chain([("ref_kv_last".to_string(), last)]) {
-                    let mut bytes = vec![0u8; kv.rows * kv.row_bytes];
-                    kv.kv.download(b * kv.rows * kv.row_bytes, &mut bytes, &env.st)?;
-                    d.insert(name, ("BF16".into(), vec![kv.rows, 2, moss::F], bytes));
+                // the keys and values of blocks 0, 10, 20, 30 and the last of each read: ref_kv_block0 .. (the first
+                // read, as before v4), ref_kv_2_block0 .. (the second, as `tools/snapref_moss_ref.py` dumps it)
+                for (n, kv) in kvs.iter().enumerate() {
+                    let last = kv.blocks.max(1) - 1;
+                    let some = [0, 10, 20, 30].into_iter().filter(|b| *b < last).map(|b| (format!("ref_kv_block{b}"), b));
+                    for (name, b) in some.chain([(format!("ref_kv_last"), last)]) {
+                        let name = if n == 0 { name } else { format!("ref_kv_2_{}", name.strip_prefix("ref_kv_").unwrap()) };
+                        let mut bytes = vec![0u8; kv.rows * kv.row_bytes];
+                        kv.read_block(b, &mut bytes, &env.st)?;
+                        d.insert(name, ("BF16".into(), vec![kv.rows, 2, moss::F], bytes));
+                    }
                 }
             }
         }
@@ -498,17 +546,24 @@ impl Generator {
         let m = f.model.as_mut().unwrap();
         let contexts = &f.contexts;
         // SnapRef Moss: the positive reads; the negative too, at its share, when Fidelity is below 1
-        let snap = match (&r.snapref, &f.snapref, &f.ref_kv) {
-            (Some(sr), Some(ad), Some((_, kv))) => {
+        let (mut snap_gains, mut snap_groups): (Vec<DevBuf>, Vec<Vec<(usize, usize, f32)>>) = (Vec::new(), Vec::new());
+        if let (Some(sr), Some((_, _, branches)), Some((_, kvs, _))) = (&r.snapref, &f.snapref, &f.ref_kv) {
+            for (x, kv) in sr.reads.iter().zip(kvs) {
+                let ad = &branches[&x.branch];
                 let gains = DevBuf::alloc(ad.lam.len() * 4)?;
-                gains.upload(0, &st::f32_bytes(&ad.gains(sr.strength)), st)?;
-                Some((ad, kv, gains, snapref_moss::groups(&kv.sizes, &sr.weights), sr.uncond_share))
+                gains.upload(0, &st::f32_bytes(&ad.gains(x.strength)), st)?;
+                snap_gains.push(gains);
+                snap_groups.push(snapref_moss::groups(&kv.sizes, &x.pictures.iter().map(|(_, _, w)| *w).collect::<Vec<_>>()));
             }
-            _ => None,
+        }
+        let snap_sides: Vec<moss::ReadSide> = match (&r.snapref, &f.snapref, &f.ref_kv) {
+            (Some(sr), Some((_, _, branches)), Some((_, kvs, _))) => sr.reads.iter().zip(kvs).zip(&snap_gains).zip(&snap_groups)
+                .map(|(((x, kv), gains), groups)| moss::ReadSide { adapter: &branches[&x.branch], kv, gains, groups }).collect(),
+            _ => Vec::new(),
         };
-        let read_pos = snap.as_ref().map(|(ad, kv, gains, groups, _)| moss::Read { adapter: ad, kv, gains, groups, share: 1.0 });
-        let read_neg = snap.as_ref().filter(|s| s.4 > 0.0).map(|(ad, kv, gains, groups, share)| moss::Read { adapter: ad, kv, gains, groups,
-            share: *share });
+        let snap_share = r.snapref.as_ref().map_or(0.0, |sr| sr.uncond_share);
+        let read_pos = (!snap_sides.is_empty()).then(|| moss::Read { sides: &snap_sides, share: 1.0 });
+        let read_neg = (!snap_sides.is_empty() && snap_share > 0.0).then(|| moss::Read { sides: &snap_sides, share: snap_share });
         let find = |p: &MossKey| contexts.iter().find(|(k, _)| k == p).map(|(_, c)| c).unwrap();
         let pos: Vec<&moss::Context> = pos_keys.iter().map(find).collect();
         let neg: Vec<&moss::Context> = neg_keys.iter().map(find).collect();

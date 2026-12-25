@@ -12,6 +12,7 @@ use super::loaders::resolve;
 use super::{input_err, NodeError, NodeOutput, NodeRegistry};
 use crate::env::ServerEnv;
 use crate::schema::*;
+use super::NodeInputs;
 use crate::value::Value;
 
 /// The node's `_adapter_files`: the LoRA folder's SnapRef files, or every file when none is named like one.
@@ -240,24 +241,61 @@ const MOSS_NO_ADAPTER: &str = "put an adapter in models/snapref_moss";
 /// SnapRef Moss's most pictures (`MAX_REFERENCES`).
 const MOSS_PICTURES: usize = 4;
 
+/// The node's `MODES` and its `mix_roles` default on the Advanced node (nodes.py).
+const MOSS_MODES: [&str; 5] = ["Auto", "Character", "Style", "Character & Style", "Mix"];
+const MOSS_DEFAULT_ROLES: &str = "char,style,char,char";
+
+/// The node's `_mode_inputs` and `_branch_inputs`, appended in the node's order (after its existing widgets, which
+/// ComfyUI saves by position). The SwarmUI-SnapRef extension looks for `mode` here to know the node reads v4.
+fn moss_mode_inputs(s: NodeSchema) -> NodeSchema {
+    s.input(combo("mode", &MOSS_MODES).optional().tooltip("Auto follows the adapter. SnapRef Moss v4 supports all four modes. Character & Style uses the same pictures. Mix lets each picture carry its own role."))
+        .input(float("style_share", -1.0, -1.0, 1.0, 0.05).optional().tooltip("Legacy balance. Leave negative for independent strengths. Values from 0 to 1 override both controls for older workflows."))
+}
+
+fn moss_branch_inputs(s: NodeSchema) -> NodeSchema {
+    let tip = |role: &str| format!("LINEAR {role} multiplier for Character & Style and Mix. 0 disables this role, 1 keeps full strength.");
+    s.input(float("character_strength", 1.0, 0.0, 2.0, 0.05).optional().tooltip(&tip("character")))
+        .input(float("style_strength", 1.0, 0.0, 2.0, 0.05).optional().tooltip(&tip("style")))
+}
+
+/// The node's `_apply`: its checks that need no adapter file. Returns (mode, style_share, mix_roles).
+fn moss_mode(i: &NodeInputs) -> Result<(Option<String>, Option<f64>, Option<String>), NodeError> {
+    // old workflows may have stored the upload button in the mode slot: the node reads that as Auto
+    let mode = i.opt_string("mode")?.map(|m| (if m == "image" { "Auto" } else { m }).to_string());
+    if let Some(m) = mode.as_deref().filter(|m| !MOSS_MODES.contains(m)) {
+        return Err(input_err(format!("SnapRef Moss: unknown mode {m:?}")));
+    }
+    let opt_float = |n: &str| if i.get(n).is_none() { Ok(None) } else { i.float(n).map(Some) };
+    let share = opt_float("style_share")?;
+    if share.is_some_and(|s| !(-1.0..=1.0).contains(&s)) {
+        return Err(input_err("SnapRef Moss: style_share must be between -1 and 1"));
+    }
+    for n in ["character_strength", "style_strength"] {
+        if opt_float(n)?.is_some_and(|v| !(0.0..=2.0).contains(&v)) {
+            return Err(input_err("SnapRef Moss: character and style strengths must be between 0 and 2"));
+        }
+    }
+    Ok((mode, share, i.opt_string("mix_roles")?.map(str::to_string)))
+}
+
 /// `SnapRefMossAdvanced`: SnapRef Moss with IMAGE and MASK inputs.
 pub fn register_moss(r: &mut NodeRegistry, env: &ServerEnv) {
     r.add(
         env,
         |env| {
-            let weight = |n: &str| float(n, 1.0, 0.0, 2.0, 0.05).optional().tooltip("How much this picture counts AGAINST the other pictures, LINEAR (0.25 = a quarter of the others' pull, 0 = ignored). The total stays what Strength says, so with one picture it changes nothing.");
+            let weight = |n: &str| float(n, 1.0, 0.0, 2.0, 0.05).optional().tooltip("Picture weight on a LINEAR scale. Start at 1. Set to 0 to ignore this picture.");
             let mask = |i: usize| link(&format!("mask_{i}"), "MASK").optional().tooltip(&format!("mask of image_{i} as Load Image gives it: 1 = transparent or painted out. That part is not read (and, where fully masked, painted white)"));
             let mut s = NodeSchema::new("SnapRefMossAdvanced", "SnapRef Moss (Advanced)", "SnapRef Moss")
-                .describe("SnapRef Moss with IMAGE / MASK inputs: one to four pictures of one character, read as trained.")
+                .describe("SnapRef Moss with IMAGE / MASK inputs: one to four reference pictures, read as trained. Choose Character & Style, Character, Style or Mix (the last three need SnapRef Moss v4); Mix gives each picture a role.")
                 .input(link("model", "MODEL"))
                 .input(link("vae", "VAE"))
                 .input(combo("adapter", &moss_adapter_files(env)).tooltip("SnapRef Moss adapter (models/snapref_moss)"))
-                .input(link("image_1", "IMAGE").tooltip("a picture of the character (the first of a batch); shrunk to at most 0.5 megapixels as in training, never enlarged"))
+                .input(link("image_1", "IMAGE").tooltip("a character reference (the first of a batch); shrunk to at most 0.5 megapixels as in training, never enlarged"))
                 .input(float("strength", 1.0, 0.0, 2.0, 0.05).tooltip("How strongly the picture(s) are read, LINEAR: 1 = as trained, 0 = off (the model alone), up to 2."))
-                .input(float("fidelity", 1.0, 0.0, 1.0, 0.05).tooltip("1 = as trained: keep every detail of the picture. Lower = the prompt gets more room (the negative pass reads the picture too, so CFG pushes less toward it)."))
-                .input(combo("background", &["auto", "remove", "keep"]).tooltip("Which part of a picture is read. auto: the character only (the mask or transparency when there is one, else isnetis; without it the whole picture, with a notice). remove: the same, but an error when no mask can be made. keep: the whole picture"));
+                .input(float("fidelity", 1.0, 0.0, 1.0, 0.05).tooltip("Start at 1. Lower values give the prompt more freedom to change the outfit. Very low values can weaken identity."))
+                .input(combo("background", &["auto", "remove", "keep"]).tooltip("Character references only. Style reads the full picture. auto uses the character (the mask or transparency when there is one, else isnetis; without onnxruntime the whole picture, with a notice). remove: the same, but an error when no mask can be made. keep: the whole picture"));
             for i in 2..=MOSS_PICTURES {
-                s = s.input(link(&format!("image_{i}"), "IMAGE").optional().tooltip("another picture of the SAME character (the first of a batch)"));
+                s = s.input(link(&format!("image_{i}"), "IMAGE").optional().tooltip("another character reference (the first of a batch)"));
             }
             for i in 1..=MOSS_PICTURES {
                 s = s.input(mask(i));
@@ -265,6 +303,10 @@ pub fn register_moss(r: &mut NodeRegistry, env: &ServerEnv) {
             for i in 1..=MOSS_PICTURES {
                 s = s.input(weight(&format!("weight_{i}")));
             }
+            s = moss_mode_inputs(s)
+                .input(string("mix_roles", MOSS_DEFAULT_ROLES, false).optional().tooltip("Mix: each picture's role in input order, cs, char or style, such as char,style,style,style"))
+                .input(boolean("multi_character", false).optional().tooltip("Use the embedded multi-person branch for two or more character references. Base and PRE1 always use one identity."));
+            s = moss_branch_inputs(s);
             s.output("MODEL", "MODEL")
         },
         |i, ctx| {
@@ -273,6 +315,10 @@ pub fn register_moss(r: &mut NodeRegistry, env: &ServerEnv) {
             if !["auto", "remove", "keep"].contains(&background) {
                 return Err(input_err("SnapRef Moss: background must be one of auto, remove, keep"));
             }
+            let (mode, style_share, mix_roles) = moss_mode(i)?;
+            let strength = i.float("strength")?;
+            let opt_float = |n: &str| if i.get(n).is_none() { Ok(None) } else { i.float(n).map(Some) };
+            let multi_character = i.get("multi_character").is_some() && i.boolean("multi_character")?;
             let mut references = Vec::new();
             for n in 1..=MOSS_PICTURES {
                 let Some(img) = i.opt_image(&format!("image_{n}"))? else { continue };
@@ -283,7 +329,6 @@ pub fn register_moss(r: &mut NodeRegistry, env: &ServerEnv) {
                 let mask = i.opt_mask(&format!("mask_{n}"))?.cloned();
                 references.push((img.slice(0, 1), mask, w));
             }
-            let strength = i.float("strength")?;
             // the node passes the model through with no picture or strength 0
             if references.is_empty() || strength == 0.0 {
                 tracing::info!("SnapRef Moss: {}: the model is passed through unchanged", if references.is_empty() { "no picture" } else { "strength 0" });
@@ -303,6 +348,12 @@ pub fn register_moss(r: &mut NodeRegistry, env: &ServerEnv) {
                 fidelity: i.float("fidelity")?,
                 background: background.to_string(),
                 matte,
+                mode,
+                style_share,
+                mix_roles,
+                multi_character,
+                character_strength: opt_float("character_strength")?,
+                style_strength: opt_float("style_strength")?,
             };
             Ok(NodeOutput::one(Value::Model(model.with_patch(ModelPatch::SnapRefMoss(Box::new(patch))))))
         },

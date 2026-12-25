@@ -236,21 +236,29 @@ pub fn reference_bytes(l: usize, rank: usize) -> usize {
     step_activation_bytes(l) + l * (2 * MLP * 2 + MLP * 2 + 3 * F * 2 + 2 * MLP * 2 + rank * 2)
 }
 
-/// Activation memory SnapRef Moss adds to a step of `li` image tokens per image (`batch` of them) reading `ref_rows`
-/// reference keys in `groups` groups.
-pub fn read_bytes(batch: usize, li: usize, ref_rows: usize, groups: usize, rank: usize) -> usize {
+/// Activation memory SnapRef Moss adds to a step of `li` image tokens per image (`batch` of them): for each read
+/// ([`ReadSide`]) its `ref_rows` reference keys in `groups` groups and a LoRA of `rank`.
+pub fn read_bytes(batch: usize, li: usize, reads: &[(usize, usize, usize)]) -> usize {
     let rows = batch * li;
-    rows * (4 * F * 2 + rank * 2) + ref_rows * F * 2 + groups.max(1) * rows * (F * 2 + H * 4) + (64 << 20)
+    rows * F * 2 + (64 << 20)
+        + reads.iter().map(|&(ref_rows, groups, rank)| {
+            rows * (3 * F * 2 + rank.max(1) * 2) + ref_rows * F * 2 + groups.max(1) * rows * (F * 2 + H * 4)
+        }).sum::<usize>()
 }
 
-/// A SnapRef Moss read in one model evaluation.
-pub struct Read<'a> {
+/// One SnapRef Moss read: a reader's references and adapter (v4 reads a character and a style at once).
+pub struct ReadSide<'a> {
     pub adapter: &'a SrmAdapter,
     pub kv: &'a srm::RefKv,
-    /// f32 [blocks][heads]: lam times Strength, rounded to bf16 ([`SrmAdapter::gains`])
+    /// f32 [blocks][heads]: lam times the read's strength, rounded to bf16 ([`SrmAdapter::gains`])
     pub gains: &'a DevBuf,
-    /// [`srm::groups`] of the references' weights
+    /// [`srm::groups`] of its references' weights
     pub groups: &'a [(usize, usize, f32)],
+}
+
+/// SnapRef Moss's reads in one model evaluation: the character's first, then the style's.
+pub struct Read<'a> {
+    pub sides: &'a [ReadSide<'a>],
     /// The negative's share (1 - Fidelity), 1 for the positive.
     pub share: f32,
 }
@@ -442,15 +450,15 @@ impl Dit {
     /// `kr` ([rows][F], turned) and values (`kv`'s, every 2F values): into `out` ([batch * li][F]). One group is one
     /// attention, in this model's attention; picture weights take a flash attention per group, merged with their biases.
     #[allow(clippy::too_many_arguments)]
-    fn read_attention(&self, r: &Read, qt: PM, kr: PM, kv: PM, out: PM, outs: &DevBuf, lses: &DevBuf, ws: PM, batch: usize, li: usize, st: &Stream)
-        -> Result<()> {
+    fn read_attention(&self, groups: &[(usize, usize, f32)], qt: PM, kr: PM, kv: PM, out: PM, outs: &DevBuf, lses: &DevBuf, ws: PM, batch: usize,
+        li: usize, st: &Stream) -> Result<()> {
         let (hi, hs, sc) = (H as i32, HD as i64, 1.0 / (HD as f32).sqrt());
         let (fr, kvr) = (F as i64, (2 * F) as i64);
         let qb = (li * F) as i64;
         for i in 0..batch {
             let q = off(qt, i * li * F * 2);
             let o = off(out, i * li * F * 2);
-            if let [(start, size, _)] = r.groups {
+            if let [(start, size, _)] = groups {
                 let (k_, v_) = (off(kr, start * F * 2), off(kv, (start * 2 * F + F) * 2));
                 if self.int8_attn {
                     k!(gpu_int8_attn(q, k_, v_, o, ws, 1, li as i32, *size as i32, hi, hi, qb, fr, hs, 0, fr, hs, 0, kvr, hs, qb, fr, hs, sc, s(st)))?;
@@ -461,7 +469,7 @@ impl Dit {
                 continue;
             }
             let mut mg = MergeGroups { o: [null(); MERGE_GROUPS], lse: [null(); MERGE_GROUPS], bias: [0.0; MERGE_GROUPS] };
-            for (g, &(start, size, bias)) in r.groups.iter().enumerate() {
+            for (g, &(start, size, bias)) in groups.iter().enumerate() {
                 let og = off(outs.ptr(), g * li * F * 2);
                 let lg = off(lses.ptr(), g * H * li * 4);
                 let (k_, v_) = (off(kr, start * F * 2), off(kv, (start * 2 * F + F) * 2));
@@ -469,7 +477,7 @@ impl Dit {
                     self.attn_variant, s(st)))?;
                 (mg.o[g], mg.lse[g], mg.bias[g]) = (og as P, lg as P, bias);
             }
-            k!(gpu_attn_merge(&mg, r.groups.len() as i32, o, 1, li as i32, hi, HD as i32, s(st)))?;
+            k!(gpu_attn_merge(&mg, groups.len() as i32, o, 1, li as i32, hi, HD as i32, s(st)))?;
         }
         Ok(())
     }
@@ -518,28 +526,32 @@ impl Dit {
         let (xp, q) = (x.ptr(), qkv.ptr());
         let shared = |j: usize| off(mods.shared.ptr(), j * F * 2);
 
-        // SnapRef Moss: the image rows' normed input, their queries with the drawing LoRA, the read, the LoRA scratch,
-        // the keys turned to this text length, the output projection apart from the residual, and each group's
-        // output and log-sum-exp
+        // SnapRef Moss: the image rows' normed input; per read, their queries with its drawing LoRA, the read, its LoRA
+        // scratch, the keys turned to this text length, and each group's output and log-sum-exp; the keys' turn
         let ir = batch * li;
         let rd = match read {
             Some(r) => {
-                if r.groups.is_empty() || r.groups.len() > MERGE_GROUPS {
-                    bail!("SnapRef Moss: {} groups of picture weights (1 to {MERGE_GROUPS})", r.groups.len());
+                if r.sides.is_empty() || r.sides.len() > 2 || r.sides.iter().any(|s| s.groups.is_empty() || s.groups.len() > MERGE_GROUPS) {
+                    bail!("SnapRef Moss: 1 or 2 reads, each with 1 to {MERGE_GROUPS} groups of picture weights");
                 }
-                let rank = r.adapter.max_rank.max(1);
-                let multi = r.groups.len() > 1;
                 let turn = DevBuf::alloc_async(16 * 2 * 4, st)?;
                 turn.upload(0, &crate::st::f32_bytes(&f_turn(c.len)), st)?;
-                let rws = if self.int8_attn && !multi {
-                    unsafe { crate::ffi::gpu_int8_attn_workspace(1, H as i32, H as i32, li as i32, r.kv.rows as i32) as usize }
-                } else {
-                    H * li * 4
-                };
-                Some((DevBuf::alloc_async(ir * F * 2, st)?, DevBuf::alloc_async(ir * F * 2, st)?, DevBuf::alloc_async(ir * F * 2, st)?,
-                    DevBuf::alloc_async(ir * rank * 2, st)?, DevBuf::alloc_async(ir * F * 2, st)?, DevBuf::alloc_async(r.kv.rows * F * 2, st)?,
-                    DevBuf::alloc_async(rows * F * 2, st)?, DevBuf::alloc_async(if multi { r.groups.len() * ir * F * 2 } else { 0 }, st)?,
-                    DevBuf::alloc_async(if multi { r.groups.len() * batch * H * li * 4 } else { 0 }, st)?, DevBuf::alloc_async(rws, st)?, turn))
+                let mut sides = Vec::new();
+                for s in r.sides.iter() {
+                    let (rank, multi) = (s.adapter.max_rank.max(1), s.groups.len() > 1);
+                    let rws = if self.int8_attn && !multi {
+                        unsafe { crate::ffi::gpu_int8_attn_workspace(1, H as i32, H as i32, li as i32, s.kv.rows as i32) as usize }
+                    } else {
+                        H * li * 4
+                    };
+                    sides.push((
+                        DevBuf::alloc_async(ir * F * 2, st)?, DevBuf::alloc_async(ir * F * 2, st)?, DevBuf::alloc_async(ir * rank * 2, st)?,
+                        DevBuf::alloc_async(ir * 2 * MLP * 2, st)?, DevBuf::alloc_async(s.kv.rows * F * 2, st)?,
+                        DevBuf::alloc_async(if multi { s.groups.len() * ir * F * 2 } else { 0 }, st)?,
+                        DevBuf::alloc_async(if multi { s.groups.len() * batch * H * li * 4 } else { 0 }, st)?, DevBuf::alloc_async(rws, st)?));
+                }
+                // the output projection apart from the residual
+                Some((DevBuf::alloc_async(ir * F * 2, st)?, sides, DevBuf::alloc_async(rows * F * 2, st)?, turn))
             }
             None => None,
         };
@@ -570,36 +582,44 @@ impl Dit {
                     s(st)))?;
                 self.gemm(a8.ptr(), wp("w_qkv"), nil, q, rows, QKV, F, QKV, st)?;
             }
-            // the read's queries: W_q h + dW_q h on the image tokens, taken before anything normalizes q
-            if let (Some(r), Some((yb, qt, _, lt, dl, ..))) = (read, &rd) {
+            // each read's queries: W_q h + dW_q h on the image tokens, taken before anything normalizes q
+            if let (Some(r), Some((yb, sides, _, _))) = (read, &rd) {
                 for i in 0..batch {
                     k!(gpu_prologue_rows(DT_BF16, PRO_ADALN, off(xp, i * l * F * 2), fi, null(), 0, 0, null(), EPS, scale(0), shared(0),
                         off(yb.ptr(), i * li * F * 2), fi, li as i32, F as i32, s(st)))?;
-                    cuda::memcpy_2d_d2d(off(qt.ptr(), i * li * F * 2), F * 2, off(q, i * l * QKV * 2), QKV * 2, F * 2, li, st)?;
                 }
-                if let Some(d) = r.adapter.delta(SrmSide::Draw, b, "q") {
-                    lora(r.adapter, d, yb.ptr(), F, ir, lt.ptr(), dl.ptr(), F, st)?;
-                    k!(gpu_add_gated_bf16(qt.ptr(), fi, dl.ptr(), fi, null(), ir as i32, F as i32, s(st)))?;
+                for (sd, (qt, _, lt, dl, _, _, _, _)) in r.sides.iter().zip(sides.iter()) {
+                    for i in 0..batch {
+                        cuda::memcpy_2d_d2d(off(qt.ptr(), i * li * F * 2), F * 2, off(q, i * l * QKV * 2), QKV * 2, F * 2, li, st)?;
+                    }
+                    if let Some(d) = sd.adapter.delta(SrmSide::Draw, b, "q") {
+                        lora(sd.adapter, d, yb.ptr(), F, ir, lt.ptr(), dl.ptr(), F, st)?;
+                        k!(gpu_add_gated_bf16(qt.ptr(), fi, dl.ptr(), fi, null(), ir as i32, F as i32, s(st)))?;
+                    }
                 }
             }
             self.attention(q, attn.ptr(), ws.ptr(), batch, l, (wp("qn"), wp("kn"), rope.ptr()), bias, st)?;
-            // the read: one softmax over the reference keys alone, times the gain, added to the image's attention
-            if let (Some(r), Some((_, qt, rr, _, _, kr, _, outs, lses, rws, turn))) = (read, &rd) {
-                let kv = r.kv.block(b);
-                let kvr = (2 * F) as i64;
-                k!(gpu_rope_shift_bf16(kv, kvr, kr.ptr(), fi, r.kv.rows as i64, H as i32, HD as i32, 16, 16, turn.ptr(), s(st)))?;
-                for i in 0..batch {
-                    k!(gpu_qk_norm_rope(DT_BF16, HD as i32, off(qt.ptr(), i * li * F * 2), fi, 0, 0, H as i32, 0, wp("qn"), null(), EPS, rope.ptr(), 2,
-                        li as i32, s(st)))?;
-                }
-                self.read_attention(r, qt.ptr(), kr.ptr(), kv, rr.ptr(), outs, lses, rws.ptr(), batch, li, st)?;
-                k!(gpu_scale_heads_bf16(rr.ptr(), fi, ir as i64, H as i32, HD as i32, off(r.gains.ptr(), b * H * 4), r.share, s(st)))?;
-                for i in 0..batch {
-                    k!(gpu_add_gated_bf16(off(attn.ptr(), i * l * F * 2), fi, off(rr.ptr(), i * li * F * 2), fi, null(), li as i32, F as i32, s(st)))?;
+            // each read: one softmax over its reference keys alone, times its gain, added to the image's attention
+            if let (Some(r), Some((_, sides, _, turn))) = (read, &rd) {
+                for (sd, (qt, rr, _, _, kr, outs, lses, rws)) in r.sides.iter().zip(sides.iter()) {
+                    // streamed: this block's matrices and keys, in order before anything reads them
+                    sd.adapter.stage(b, st)?;
+                    sd.kv.stage(b, st)?;
+                    let kv = sd.kv.block(b);
+                    k!(gpu_rope_shift_bf16(kv, (2 * F) as i64, kr.ptr(), fi, sd.kv.rows as i64, H as i32, HD as i32, 16, 16, turn.ptr(), s(st)))?;
+                    for i in 0..batch {
+                        k!(gpu_qk_norm_rope(DT_BF16, HD as i32, off(qt.ptr(), i * li * F * 2), fi, 0, 0, H as i32, 0, wp("qn"), null(), EPS, rope.ptr(), 2,
+                            li as i32, s(st)))?;
+                    }
+                    self.read_attention(sd.groups, qt.ptr(), kr.ptr(), kv, rr.ptr(), outs, lses, rws.ptr(), batch, li, st)?;
+                    k!(gpu_scale_heads_bf16(rr.ptr(), fi, ir as i64, H as i32, HD as i32, off(sd.gains.ptr(), b * H * 4), r.share, s(st)))?;
+                    for i in 0..batch {
+                        k!(gpu_add_gated_bf16(off(attn.ptr(), i * l * F * 2), fi, off(rr.ptr(), i * li * F * 2), fi, null(), li as i32, F as i32, s(st)))?;
+                    }
                 }
             }
-            if let (Some(r), Some((_, _, rr, lt, dl, _, ob, ..))) = (read, &rd) {
-                // o = W_o(native + r) + dW_o(r) on the image tokens, then the gated residual
+            if let (Some(r), Some((_, sides, ob, _))) = (read, &rd) {
+                // o = W_o(native + the reads) + each read's dW_o(its own read) on the image tokens, then the gated residual
                 if self.int8 {
                     k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, attn.ptr(), fi, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), m,
                         F as i32, 1, s(st)))?;
@@ -607,11 +627,13 @@ impl Dit {
                 } else {
                     self.gemm(attn.ptr(), wp("w_o"), nil, ob.ptr(), rows, F, F, F, st)?;
                 }
-                if let Some(d) = r.adapter.delta(SrmSide::Draw, b, "o") {
-                    lora(r.adapter, d, rr.ptr(), F, ir, lt.ptr(), dl.ptr(), F, st)?;
-                    for i in 0..batch {
-                        k!(gpu_add_gated_bf16(off(ob.ptr(), i * l * F * 2), fi, off(dl.ptr(), i * li * F * 2), fi, null(), li as i32, F as i32,
-                            s(st)))?;
+                for (sd, (_, rr, lt, dl, _, _, _, _)) in r.sides.iter().zip(sides.iter()) {
+                    if let Some(d) = sd.adapter.delta(SrmSide::Draw, b, "o") {
+                        lora(sd.adapter, d, rr.ptr(), F, ir, lt.ptr(), dl.ptr(), F, st)?;
+                        for i in 0..batch {
+                            k!(gpu_add_gated_bf16(off(ob.ptr(), i * l * F * 2), fi, off(dl.ptr(), i * li * F * 2), fi, null(), li as i32, F as i32,
+                                s(st)))?;
+                        }
                     }
                 }
                 k!(gpu_add_gated_bf16(xp, fi, ob.ptr(), fi, shared(2), m, F as i32, s(st)))?;
@@ -746,6 +768,7 @@ impl Dit {
             let base = self.blocks.acquire(b, st)?;
             let lay = self.blocks.layouts[b].clone();
             let wp = |key: &str| off(base, lay.off(key));
+            ad.stage(b, st)?;
             k!(gpu_adaln_weight(wp("n1"), shared(1), sc0, F as i32, s(st)))?;
             k!(gpu_adaln_weight(wp("n2"), shared(4), sc1, F as i32, s(st)))?;
             k!(gpu_prologue_rows(DT_BF16, PRO_ADALN, xp, fi, null(), 0, 0, null(), EPS, sc0, shared(0), yb.ptr(), fi, m, F as i32, s(st)))?;
@@ -769,6 +792,8 @@ impl Dit {
                     k!(gpu_gather_rows(kvs.ptr(), rb as i64, ix.ptr(), kept as i32, dst, s(st)))?;
                 }
             }
+            // streamed: only the rows just written are this reference's; the rest of the share is another picture's
+            out.keep(b, row0, kept, st)?;
             if b + 1 == nb {
                 // nothing after the last block's keys reaches them
                 self.blocks.release(b, st)?;

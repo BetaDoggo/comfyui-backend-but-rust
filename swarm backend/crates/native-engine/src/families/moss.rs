@@ -1,6 +1,6 @@
 //! MOSS Image, and the Flux 2 VAE's encoder.
 
-use diffusion::pipeline::{Cond, MossRequest, Prompt, SnapRefMossRequest};
+use diffusion::pipeline::{Cond, MossRequest, Prompt, RefRead, SnapRefMossRequest};
 use diffusion::snapref_moss as srm;
 use diffusion::preview;
 use swarm_engine_api::*;
@@ -101,8 +101,18 @@ impl NativeEngine {
     }
 }
 
+/// The SnapRef Moss node's settings as its `_apply` settles them: each picture's slot and weight, and the reads.
+fn moss_readings(p: &SnapRefMossPatch) -> EngineResult<(Option<srm::Reading>, Option<srm::Reading>, srm::Branch)> {
+    let pictures: Vec<(usize, f64)> = (1..=p.references.len()).zip(p.references.iter().map(|(_, _, w)| *w)).collect();
+    // the description alone says whether the file is v4's style arm and has the group branch
+    let what = srm::contents(&p.adapter.path).map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+    srm::readings(p.mode.as_deref().unwrap_or("Auto"), p.style_share, p.mix_roles.as_deref(), p.multi_character, p.character_strength, p.style_strength,
+        p.strength, &pictures, what.style, what.multi).map_err(|e| EngineError::InvalidInput(e.to_string()))
+}
+
 /// The SnapRef Moss node's pictures, prepared as it prepares them (`_prepare`): each as Load Image's IMAGE and MASK
-/// make it, fitted to at most 0.5 megapixels, its foreground from the mask or isnetis, and VAE-encoded.
+/// make it, fitted to at most 0.5 megapixels; a picture the character read takes has its foreground found, from the
+/// mask or isnetis; and each is VAE-encoded once.
 fn snapref_moss(gen: &mut diffusion::pipeline::Generator, p: &SnapRefMossPatch) -> EngineResult<SnapRefMossRequest> {
     let vae = p.vae.source.as_ref().ok_or_else(|| unsupported("SnapRef Moss with the pixel-space VAE"))?;
     if !is_flux2_vae(vae) {
@@ -114,32 +124,46 @@ fn snapref_moss(gen: &mut diffusion::pipeline::Generator, p: &SnapRefMossPatch) 
     if !(0.0..=1.0).contains(&p.fidelity) || p.strength < 0.0 {
         return Err(EngineError::InvalidInput("SnapRef Moss: fidelity is 0 to 1 and strength at least 0".into()));
     }
+    let (character, style, branch) = moss_readings(p)?;
     let background = srm::Background::parse(&p.background).map_err(|e| EngineError::InvalidInput(e.to_string()))?;
     gen.ensure_flux2_vae(&vae.path).map_err(internal)?;
     let mut matte = diffusion::isnetis::Matte::new(p.matte.as_ref().map(|m| m.path.clone()));
-    let (mut references, mut keep, mut weights) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut references, mut keep): (Vec<_>, Vec<Option<Vec<u32>>>) = (Vec::new(), Vec::new());
     for (n, (img, mask, weight)) in p.references.iter().enumerate() {
+        let slot = n + 1;
+        // only a picture the character read takes has its background seen to; a style read takes the whole picture
+        let as_character = character.as_ref().is_some_and(|c| c.pictures.iter().any(|(i, _)| *i == slot));
         let (w, h) = (img.width as usize, img.height as usize);
         let mut px = srm::image_to_u8(&rgb_f32(img));
         let first = mask.as_ref().map(|m| (&m.data[..(m.width * m.height) as usize], m.width as usize, m.height as usize));
         let (alpha, note) = srm::alpha_from_mask(first, w, h);
         if let Some(note) = note {
-            tracing::warn!("SnapRef Moss: image_{}: {note}", n + 1);
+            tracing::warn!("SnapRef Moss: image_{slot}: {note}");
         }
         if let Some(a) = &alpha {
             srm::whiten_transparent(&mut px, a);
         }
+        let background = if as_character { background } else { srm::Background::Keep };
         if alpha.is_none() && background == srm::Background::Remove && p.matte.is_none() {
-            return Err(EngineError::InvalidInput(format!("SnapRef Moss: background 'remove' needs a foreground mask: image_{} has no mask or                 transparency, and isnetis.onnx isn't in the models' background_removal folder", n + 1)));
+            return Err(EngineError::InvalidInput(format!("SnapRef Moss: background 'remove' needs a foreground mask: image_{slot} has no mask or transparency, and isnetis.onnx isn't in the models' background_removal folder")));
         }
         let (latent, pic) = gen.snapref_moss_picture(&px, w, h, alpha.as_deref(), background, &mut matte).map_err(internal)?;
         let total = (pic.width / 16) * (pic.height / 16);
-        tracing::info!("SnapRef Moss: picture {} {}x{}, keys {}/{total} ({}), weight {weight}", n + 1, pic.width, pic.height,
+        tracing::info!("SnapRef Moss: picture {slot} {}x{}, keys {}/{total} ({}), weight {weight}", pic.width, pic.height,
             pic.keep.as_ref().map_or(total, |k| k.len()), pic.source);
         references.push(latent);
         keep.push(pic.keep);
-        weights.push(*weight as f32);
     }
-    Ok(SnapRefMossRequest { adapter: p.adapter.path.clone(), references, keep, weights, strength: p.strength as f32,
-        uncond_share: (1.0 - p.fidelity) as f32 })
+    // the character read takes the foreground it found, the style read every key
+    let foreground = |r: &srm::Reading| r.pictures.iter().map(|&(i, w)| (i - 1, keep[i - 1].clone(), w)).collect();
+    let whole = |r: &srm::Reading| r.pictures.iter().map(|&(i, w)| (i - 1, None, w)).collect();
+    let mut reads = Vec::new();
+    if let Some(c) = character {
+        reads.push(RefRead { branch, pictures: foreground(&c), strength: c.strength });
+    }
+    if let Some(s) = style {
+        reads.push(RefRead { branch: srm::Branch::Whole, pictures: whole(&s), strength: s.strength });
+    }
+    Ok(SnapRefMossRequest { adapter: p.adapter.path.clone(), references, reads, uncond_share: (1.0 - p.fidelity) as f32 })
 }
+

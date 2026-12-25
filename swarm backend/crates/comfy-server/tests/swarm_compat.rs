@@ -1321,6 +1321,37 @@ async fn snapref_moss_patches_the_model_like_the_swarm_extension() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn snapref_moss_takes_v4_modes_as_the_swarm_extension_sends_them() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    // SwarmUI-SnapRef looks for the node's `mode` input, in `optional` as the node appends it, before it sends v4 weights
+    let info = s.get("object_info").await;
+    for name in ["mode", "style_share", "mix_roles", "multi_character", "character_strength", "style_strength"] {
+        assert!(info["SnapRefMossAdvanced"]["input"]["optional"][name].is_array(), "{name} missing from {info}");
+    }
+    assert_eq!(info["SnapRefMossAdvanced"]["input"]["optional"]["mode"][0], json!(["Auto", "Character", "Style", "Character & Style", "Mix"]));
+    // Mix with two characters and two style pictures, as AddMoss writes it (Two Characters on, Mix Character Images 2)
+    let r = run_like_swarm(&s, snapref_moss(json!({ "mode": "Mix", "style_share": -1.0, "character_strength": 1.0, "style_strength": 0.6,
+        "mix_roles": "char,char,style,style", "multi_character": true })), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    let seen = engine.seen.lock().unwrap();
+    let p = seen.model_patches.iter().find(|p| p.starts_with("SnapRefMoss")).expect("SnapRef Moss patch");
+    for want in ["mode: Some(\"Mix\")", "style_share: Some(-1.0)", "mix_roles: Some(\"char,char,style,style\")", "multi_character: true",
+        "character_strength: Some(1.0)", "style_strength: Some(0.6)"] {
+        assert!(p.contains(want), "{want} missing from {p}");
+    }
+    // an unknown mode, and strengths out of range, are refused as the node's are: the combos and ranges at validation
+    for (inputs, want) in [
+        (json!({ "mode": "duo" }), "'duo' not in"),
+        (json!({ "character_strength": 3.0 }), "character_strength"),
+        (json!({ "style_share": 2.0 }), "style_share"),
+    ] {
+        let body: Value = s.post("prompt", json!({ "prompt": snapref_moss(inputs), "client_id": "test" })).await.json().await.unwrap();
+        assert!(format!("{body:#}").contains(want), "{want} accepted: {body:#}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn skip_layer_guidance_follows_snapref_moss() {
     let engine = RecordingEngine::new();
     let s = TestServer::start_engine(engine.clone(), 0, false).await;

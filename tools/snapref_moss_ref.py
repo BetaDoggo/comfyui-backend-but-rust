@@ -4,6 +4,8 @@ compare with `diffusion --moss --snapref ... --dump`.
 usage: python snapref_moss_ref.py <out_dir> <node dir> <adapter.safetensors> <reference.png> [<reference.png> ...]
                                   [--prompt TEXT] [--negative TEXT] [--seed N] [--size W H] [--steps N] [--cfg X]
                                   [--strength X] [--fidelity X] [--weights 1,0.5] [--background auto|remove|keep]
+                                  [--mode MODE] [--character-strength X] [--style-strength X] [--mix-roles char,style,char,char]
+                                  [--multi-character] [--lowvram]
                                   [--slg 22] [--dit FILE] [--latent ours.safetensors] [--compare ours.safetensors]
 
 Run it with SwarmUI's python_embeded and ComfyUI (0.43 or newer), with SWARM_DIR set to the SwarmUI folder and
@@ -12,8 +14,15 @@ MODELS_ROOT to the models folder. <node dir> is the node package, ComfyUI-SnapRe
 MASK from the PNG's alpha. `--slg` adds SkipLayerGuidanceDiTSimple with these `single_layers` over every step, as the
 node's workflows do (`diffusion --skip-layers`). `--dit` defaults to MOSS Image Base in bf16, the model the adapter was trained on.
 
+With a v4 adapter, `--mode` is the node's (Character & Style, Character, Style, Mix; default Character, as upstream's
+examples), with `--character-strength`, `--style-strength`, `--mix-roles` and `--multi-character` as the extension sends
+them. `--lowvram` or `--novram` starts ComfyUI with that flag, for a card the model doesn't fit on; the node then
+streams too.
+
 Dumps each picture's latent (`ref_latent`, `ref_latent_1`, ...) and kept tokens (`ref_keep...`), the reference keys
 and values of blocks 0, 10, 20, 30 and the last before any turn (`ref_kv_block0` .., `ref_kv_last`, [rows, 2, F]), the
+character read's and then `ref_kv_2_...` the style read's, each picture's kept tokens as the character read has them
+(`ref_keep...`), the
 positive's first and last block outputs on the first evaluation (`block0`, `block41`, [tokens, F]), the samples and the
 image. `--latent` takes the pictures' latents from this engine's dump instead of ComfyUI's VAE encode, which
 separates the VAE from the read. `--compare` prints the relative error of each dumped tensor against this engine's.
@@ -39,12 +48,19 @@ ap.add_argument("--strength", type=float, default=1.0)
 ap.add_argument("--fidelity", type=float, default=1.0)
 ap.add_argument("--weights", default="")
 ap.add_argument("--background", default="auto")
+ap.add_argument("--mode", help="SnapRef Moss v4: Auto, Character, Style, Character & Style or Mix")
+ap.add_argument("--character-strength", type=float)
+ap.add_argument("--style-strength", type=float)
+ap.add_argument("--mix-roles")
+ap.add_argument("--multi-character", action="store_true")
+ap.add_argument("--lowvram", action="store_true")
+ap.add_argument("--novram", action="store_true")
 ap.add_argument("--slg", default="", help="SkipLayerGuidanceDiTSimple's single_layers, e.g. 22")
 ap.add_argument("--dit")
 ap.add_argument("--latent", help="a --dump of this engine: use its reference latents instead of ComfyUI's VAE encode")
 ap.add_argument("--compare", help="a --dump of this engine to compare with")
 args, _ = ap.parse_known_args()
-sys.argv = [sys.argv[0]]
+sys.argv = [sys.argv[0], *(["--novram"] if args.novram else []), *(["--lowvram"] if args.lowvram else [])]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import comfy_env  # noqa: E402
 comfy_env.use_comfy()
@@ -96,39 +112,51 @@ dm = model.model.diffusion_model
 # each picture's latent and kept tokens, the engine's latents swapped in with --latent
 ours = load_file(args.latent) if args.latent else None
 prepare = nodes._prepare
-prepared = {"n": 0}
+prepared = {"seen": {}}       # each picture once, however many reads take it (v4's Character & Style prepares it twice)
 
 
 def recorded_prepare(*a, **kw):
     ref = prepare(*a, **kw)
-    i = prepared["n"]
+    pic = a[3]
+    if id(pic) not in prepared["seen"]:
+        prepared["seen"][id(pic)] = len(prepared["seen"])
+    i = prepared["seen"][id(pic)]
     suffix = "" if i == 0 else f"_{i}"
     if ours is not None:
         ref.latent = ours["ref_latent" + suffix].reshape(ref.latent.shape).to(ref.latent)
     put("ref_latent" + suffix, ref.latent)
-    if ref.keep is not None:
+    if ref.keep is not None and "ref_keep" + suffix not in dump:
         put("ref_keep" + suffix, ref.keep.to(torch.int64))
-    prepared["n"] += 1
     return ref
 
 
+
 nodes._prepare = recorded_prepare
+
 
 # the keys and values as encoded (they are turned in place later)
 encode = RT.Reader.encode
 
 
+encodes = {"n": 0}
+
+
 def recorded_encode(self, *a, **kw):
     cache = encode(self, *a, **kw)
+    # the character read's keys, then the style read's (`ref_kv_2_...`), as `diffusion --dump` names them
+    suffix = "" if encodes["n"] == 0 else f"_{encodes['n'] + 1}"
+    encodes["n"] += 1
     kv = cache.kv[0]           # (layers, 2, R, D)
     for b in (0, 10, 20, 30):
         if b < kv.shape[0] - 1:
-            put(f"ref_kv_block{b}", kv[b].transpose(0, 1))
-    put("ref_kv_last", kv[-1].transpose(0, 1))
+            put(f"ref_kv{suffix}_block{b}", kv[b].transpose(0, 1))
+    put(f"ref_kv{suffix}_last", kv[-1].transpose(0, 1))
     return cache
 
 
+
 RT.Reader.encode = recorded_encode
+
 
 
 def load_picture(path):
@@ -144,6 +172,10 @@ def load_picture(path):
 
 weights = [float(w) for w in args.weights.split(",") if w.strip()] if args.weights else []
 kw = {}
+for name, value in [("mode", args.mode), ("character_strength", args.character_strength), ("style_strength", args.style_strength),
+                    ("mix_roles", args.mix_roles), ("multi_character", True if args.multi_character else None)]:
+    if value is not None:
+        kw[name] = value
 for i, p in enumerate(args.reference):
     rgb, mask = load_picture(p)
     kw["image_1" if i == 0 else f"image_{i + 1}"] = rgb

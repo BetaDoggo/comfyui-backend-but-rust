@@ -1,5 +1,8 @@
-//! SnapRef Moss ([SnapRef-Moss-PRE1](https://huggingface.co/0ppxnhximxr/SnapRef-Moss-PRE1)): one to four pictures of a
-//! character read by MOSS Image, as the `SnapRef Moss` ComfyUI nodes do it (wiring "TA").
+//! SnapRef Moss ([SnapRef-Moss-PRE1](https://huggingface.co/0ppxnhximxr/SnapRef-Moss-PRE1), and
+//! [v4](https://huggingface.co/0ppxnhximxr/SnapRef-Moss-v4)): one to four pictures of a character, of an art style or of
+//! both, read by MOSS Image as the `SnapRef Moss` ComfyUI nodes do it (wiring "TA", node 4.1). A v4 file holds a style
+//! arm, the character base inside it and a group branch ([`Branch`]); [`readings`] settles which read takes which
+//! picture, as the node's `_apply` does.
 //!
 //! Each picture is shrunk to at most 0.5 megapixels and encoded alone at t = 0 through MOSS Image's blocks, with the
 //! adapter's reading-side LoRA on q, k, v, o, ffn_up_gate and ffn_down and its role vector added to the time
@@ -11,7 +14,7 @@
 //! then the negative reads too, its result times 1 - Fidelity. Picture weights are a log bias per picture's keys in
 //! that softmax. Everything else is the base model.
 
-use crate::cuda::{DevBuf, Stream};
+use crate::cuda::{DevBuf, PinnedBuf, Stream};
 use crate::ffi::{off, PM};
 use crate::st::{Dt, SafeTensors};
 use anyhow::{bail, Context, Result};
@@ -58,6 +61,7 @@ pub struct Delta {
 /// The adapter's matrices on the device, bf16 as the node computes with them.
 pub struct Adapter {
     pub path: PathBuf,
+    pub branch: Branch,
     pub layers: usize,
     pub heads: usize,
     pub dim: usize,
@@ -68,6 +72,13 @@ pub struct Adapter {
     /// bf16 [dim] added to the reference's time embedding; zeros when the file has none
     role: DevBuf,
     pub max_rank: usize,
+    /// Streamed, as the node does when ComfyUI streams the model: every matrix stays in page-locked host memory and
+    /// `buf` holds one block's share, copied up by [`Self::stage`] before a block runs. [`Delta`] offsets are then
+    /// from that share.
+    pub streamed: bool,
+    host: Option<PinnedBuf>,
+    /// Where each block's matrices start in the host memory, and the largest block's size.
+    block_at: Vec<usize>,
 }
 
 /// The adapter description in the file's `snapref` metadata entry.
@@ -98,12 +109,86 @@ pub fn is_adapter(path: &Path) -> bool {
     description(path).is_ok()
 }
 
+/// One reader's weights in an adapter file. A v4 file ([SnapRef-Moss-v4](https://huggingface.co/0ppxnhximxr/SnapRef-Moss-v4))
+/// holds three: its matrices, rank 128, end in a style branch and are the style read's; the character base they were
+/// trained from is their first `character_rank` (64) ranks; and a group branch of its own (`multi.*`) reads several
+/// different people.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Branch {
+    /// The file's own matrices and gain: all of PRE1, or v4's style arm.
+    Whole,
+    /// The character base inside a v4 file: the first `character_rank` ranks of its matrices, and `character.lam`.
+    Character,
+    /// v4's group branch for separate characters (`multi.*`, its own description under `multi`).
+    Multi,
+}
+
+/// What an adapter file holds, from its description alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Contents {
+    /// A v4 file (`arm` v4_style with the base it names): its whole matrices are the style read's.
+    pub style: bool,
+    /// A character base inside a style file.
+    pub character: bool,
+    /// A group branch for separate characters.
+    pub multi: bool,
+}
+
+/// What `path` holds: the node's `_style_file` and the branches its `Adapter` looks for.
+pub fn contents(path: &Path) -> Result<Contents> {
+    let d = description(path)?;
+    let base = || d.get("branch").and_then(|b| b.get("base_sha256")).and_then(|s| s.as_str()).is_some_and(|s| !s.is_empty());
+    Ok(Contents {
+        style: d.get("arm").and_then(|a| a.as_str()) == Some("v4_style") && base(),
+        character: d.get("character_rank").and_then(|r| r.as_f64()).is_some_and(|r| r > 0.0),
+        multi: d.get("multi").is_some_and(|m| m.is_object()),
+    })
+}
+
+/// The node's `Adapter.__init__` for one branch: its description (the file's own; the group branch's under `multi`;
+/// or the file's with the character ranks kept), the reading and drawing key prefixes, the gain's and the role's keys,
+/// and for [`Branch::Character`] the ranks kept.
+type Selection = (serde_json::Value, &'static str, &'static str, &'static str, &'static str, Option<usize>);
+
+fn selection(whole: &serde_json::Value, branch: Branch, path: &Path) -> Result<Selection> {
+    let num = |k: &str| whole.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    Ok(match branch {
+        Branch::Whole => (whole.clone(), "read", "draw", "lam", "role", None),
+        Branch::Multi => (
+            whole.get("multi").with_context(|| format!("{}: no separate-character branch (multi); this is not a SnapRef Moss v4 file", path.display()))?.clone(),
+            "multi.read", "multi.draw", "multi.lam", "multi.role", None),
+        Branch::Character => {
+            // the node's embedded character: the first character_rank ranks, at scale 1 as the whole file's are
+            let (rank, kept) = (num("rank"), num("character_rank"));
+            if !(0.0..rank).contains(&kept) || num("alpha") / rank != 1.0 {
+                bail!("{}: invalid embedded character weights", path.display());
+            }
+            (whole.clone(), "read", "draw", "character.lam", "role", Some(kept as usize))
+        }
+    })
+}
+
 impl Adapter {
-    /// Read an adapter for a model of `layers` blocks, `heads` heads and width `dim`.
-    pub fn load(path: &Path, layers: usize, heads: usize, dim: usize, st: &Stream) -> Result<Self> {
-        let d = description(path)?;
-        let num = |k: &str| d.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let (fl, fh, fd) = (num("layers") as usize, num("heads") as usize, num("dim") as usize);
+    /// The matrices' size in bytes as the node holds them (bf16), from the file's header alone.
+    pub fn bytes(path: &Path, branch: Branch) -> Result<usize> {
+        let whole = description(path)?;
+        let (d, rp, dp, _, _, cut) = selection(&whole, branch, path)?;
+        let file = SafeTensors::open(path)?;
+        let kept = cut.map_or(1.0, |n| n as f64 / d.get("rank").and_then(|r| r.as_f64()).unwrap_or(1.0));
+        Ok(file.tensors.iter().filter(|(k, _)| k.starts_with(rp) || k.starts_with(dp))
+            .map(|(k, t)| if k.ends_with(".B") { t.numel() * 2 } else { ((t.numel() * 2) as f64 * kept) as usize }).sum())
+    }
+
+    /// Read an adapter's `branch` for a model of `layers` blocks, `heads` heads and width `dim`. Streamed, its
+    /// matrices stay on the host and one block's share is on the device at a time.
+    pub fn load(path: &Path, branch: Branch, layers: usize, heads: usize, dim: usize, stream: bool, st: &Stream) -> Result<Self> {
+        let whole = description(path)?;
+        let num = |d: &serde_json::Value, k: &str| d.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let (d, rp, dp, lam, role, cut) = selection(&whole, branch, path)?;
+        if !matches!(d.get("ref_rope_step").and_then(|s| s.as_i64()), None | Some(0)) {
+            bail!("{}: a reference RoPE step of {:?}, which this engine doesn't read", path.display(), d["ref_rope_step"]);
+        }
+        let (fl, fh, fd) = (num(&d, "layers") as usize, num(&d, "heads") as usize, num(&d, "dim") as usize);
         let mut problems = Vec::new();
         if fl != layers {
             problems.push(format!("{fl} layers (the model has {layers})"));
@@ -118,20 +203,33 @@ impl Adapter {
             bail!("SnapRef Moss: {} was trained for a model with {}. Use it with the MOSS Image model it was made for.", path.display(),
                 problems.join(", "));
         }
-        let scale = (num("alpha") / num("rank")) as f32;
+        let scale = if cut.is_some() { 1.0 } else { (num(&d, "alpha") / num(&d, "rank")) as f32 };
         let file = SafeTensors::open(path)?;
         let mut host: Vec<u8> = Vec::new();
         let mut deltas = HashMap::new();
         let mut max_rank = 0;
-        for (side, prefix, targets) in [(Side::Read, "read", &READ_TARGETS[..]), (Side::Draw, "draw", &DRAW_TARGETS[..])] {
-            for i in 0..layers {
+        // the first `cut` ranks of a matrix already rounded to bf16, as the node slices the stored tensors
+        let keep = cut;
+        let cut_to = move |v: Vec<f32>, cols: usize, by_rows: bool| -> Vec<f32> {
+            match (keep, by_rows) {
+                (Some(n), true) => v[..n * cols].to_vec(),
+                (Some(n), false) => v.chunks_exact(cols).flat_map(|r| r[..n].iter().copied()).collect(),
+                _ => v,
+            }
+        };
+        let mut block_at = Vec::with_capacity(layers + 1);
+        // a block at a time, so a streamed adapter copies up one contiguous share before each block
+        for i in 0..layers {
+            block_at.push(host.len());
+            for (side, prefix, targets) in [(Side::Read, rp, &READ_TARGETS[..]), (Side::Draw, dp, &DRAW_TARGETS[..])] {
                 for &t in targets {
                     let key = |ab: &str| format!("{prefix}.layers.{i}.{t}.{ab}");
                     if !file.has(&key("A")) || !file.has(&key("B")) {
                         bail!("{}: {} missing; the file is damaged or incomplete", path.display(), key("A"));
                     }
-                    let (a, rank, input) = crate::snapref::matrix(&file, &key("A"))?;
-                    let (b, output, rank_b) = crate::snapref::matrix(&file, &key("B"))?;
+                    let (a, rank, input) = crate::snapref::matrix(&file, &key("A")).map(|(v, r, c)| (cut_to(v, c, true), r, c))?;
+                    let (b, output, rank_b) = crate::snapref::matrix(&file, &key("B")).map(|(v, r, c)| (cut_to(v, c, false), r, c))?;
+                    let (rank, rank_b) = (cut.unwrap_or(rank), cut.unwrap_or(rank_b));
                     if rank_b != rank {
                         bail!("{}: {} is {output}x{rank_b}, its A has rank {rank}", path.display(), key("B"));
                     }
@@ -144,18 +242,20 @@ impl Adapter {
                 }
             }
         }
+        block_at.push(host.len());
+        let block_bytes = block_at.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
         if let Some(q) = deltas.get(&(Side::Read, 0, "q")) {
             if q.input != dim {
                 bail!("{}: matrices of width {}, the description says {dim}", path.display(), q.input);
             }
         }
-        let lam_info = file.info("lam").with_context(|| format!("{}: no lam", path.display()))?;
+        let lam_info = file.info(lam).with_context(|| format!("{}: no {lam}", path.display()))?;
         if lam_info.shape != [layers, heads] {
-            bail!("{}: lam is {:?}, expected [{layers}, {heads}]", path.display(), lam_info.shape);
+            bail!("{}: {lam} is {:?}, expected [{layers}, {heads}]", path.display(), lam_info.shape);
         }
-        let lam = file.f32_vec("lam", false)?;
-        let role = if file.has("role") {
-            let r = file.f32_vec("role", false)?;
+        let lam = file.f32_vec(lam, false)?;
+        let role = if file.has(role) {
+            let r = file.f32_vec(role, false)?;
             if r.len() != dim {
                 bail!("{}: role has {} values, expected {dim}", path.display(), r.len());
             }
@@ -163,20 +263,41 @@ impl Adapter {
         } else {
             vec![0.0; dim]
         };
-        let buf = DevBuf::alloc(host.len().max(2))?;
-        buf.upload(0, &host, st)?;
+        // streamed: one block's share, filled by `stage` before any block reads it
+        let (buf, host) = if stream {
+            (DevBuf::alloc(block_bytes.max(2))?, Some(pin(host)?))
+        } else {
+            let buf = DevBuf::alloc(host.len().max(2))?;
+            buf.upload(0, &host, st)?;
+            (buf, None)
+        };
         let role_d = DevBuf::alloc(dim * 2)?;
         role_d.upload(0, &crate::st::bf16_bytes(&role), st)?;
         st.sync()?;
         let stored: Vec<Dt> = file.tensors.values().map(|t| t.dtype).collect();
-        eprintln!("SnapRef Moss adapter: {} layers, rank {max_rank}, {}", layers, if stored.contains(&Dt::F8) { "FP8 file, read as bf16" } else { "bf16" });
-        Ok(Adapter { path: path.to_path_buf(), layers, heads, dim, buf, deltas, lam, role: role_d, max_rank })
+        eprintln!("SnapRef Moss adapter ({branch:?}): {} layers, rank {max_rank}, {}", layers, if stored.contains(&Dt::F8) { "FP8 file, read as bf16" } else { "bf16" });
+        Ok(Adapter { path: path.to_path_buf(), branch, layers, heads, dim, buf, deltas, lam, role: role_d, max_rank, streamed: stream, host, block_at })
     }
 
-    /// The LoRA of `side` on projection `target` of block `layer`.
+    /// The LoRA of `side` on projection `target` of block `layer`. Streamed, its offsets are from the block's share
+    /// that [`Self::stage`] put on the device: call that first.
     pub fn delta(&self, side: Side, layer: usize, target: &str) -> Option<Delta> {
         let t = READ_TARGETS.iter().chain(&DRAW_TARGETS).find(|x| **x == target)?;
-        self.deltas.get(&(side, layer, *t)).copied()
+        self.deltas.get(&(side, layer, *t)).map(|d| if self.streamed { Delta { a: d.a - self.block_at[layer], b: d.b - self.block_at[layer], ..*d } } else { *d })
+    }
+
+    /// Streamed: copy block `layer`'s matrices up, in order on `st`. Nothing otherwise.
+    pub fn stage(&self, layer: usize, st: &Stream) -> Result<()> {
+        if self.streamed {
+            let (from, to) = (self.block_at[layer], self.block_at[layer + 1]);
+            self.buf.upload_pinned(0, self.host.as_ref().unwrap(), from, to - from, st)?;
+        }
+        Ok(())
+    }
+
+    /// VRAM the adapter holds.
+    pub fn vram_bytes(&self) -> usize {
+        self.buf.size() + self.role.size()
     }
 
     pub fn at(&self, offset: usize) -> PM {
@@ -198,25 +319,74 @@ impl Adapter {
 /// Every block's reference keys (at f = 0) and values: bf16 [blocks][rows][k | v], the references' kept tokens one
 /// after another.
 pub struct RefKv {
+    /// Resident: every block's, [blocks][rows][k | v]. Streamed: one block's, which [`Self::stage`] fills.
     pub kv: DevBuf,
+    /// Streamed: every block's, in page-locked host memory.
+    host: Option<PinnedBuf>,
+    pub blocks: usize,
     pub rows: usize,
     pub sizes: Vec<usize>,
     pub row_bytes: usize,
 }
 
 impl RefKv {
-    pub fn alloc(blocks: usize, sizes: Vec<usize>, row_bytes: usize) -> Result<Self> {
+    /// `streamed`, as the node does when ComfyUI streams the model: the keys and values stay on the host and each
+    /// block's share is copied up when the block runs.
+    pub fn alloc(blocks: usize, sizes: Vec<usize>, row_bytes: usize, streamed: bool) -> Result<Self> {
         let rows: usize = sizes.iter().sum();
-        Ok(RefKv { kv: DevBuf::alloc((blocks * rows * row_bytes).max(2))?, rows, sizes, row_bytes })
+        let all = (blocks * rows * row_bytes).max(2);
+        let host = if streamed { Some(pin(vec![0u8; all])?) } else { None };
+        let kv = if streamed { DevBuf::alloc((rows * row_bytes).max(2))? } else { DevBuf::alloc(all)? };
+        Ok(RefKv { kv, host, blocks, rows, sizes, row_bytes })
     }
 
+    /// Where block `b`'s keys and values are written and read on the device: the whole cache's block, or the one
+    /// block's share once [`Self::stage`] has filled it.
     pub fn block(&self, b: usize) -> PM {
-        self.kv.at(b * self.rows * self.row_bytes)
+        if self.host.is_some() { self.kv.ptr() } else { self.kv.at(b * self.rows * self.row_bytes) }
+    }
+
+    fn stride(&self) -> usize {
+        self.rows * self.row_bytes
+    }
+
+    /// Streamed: rows `row0`.. of block `b`'s share have just been written on `st`; keep them on the host, the one
+    /// place that holds every block. The share's other rows belong to other pictures, encoded before or after.
+    pub fn keep(&self, b: usize, row0: usize, rows: usize, st: &Stream) -> Result<()> {
+        if let Some(h) = &self.host {
+            let at = row0 * self.row_bytes;
+            self.kv.download_pinned(at, h, b * self.stride() + at, rows * self.row_bytes, st)?;
+        }
+        Ok(())
+    }
+
+    /// Streamed: copy block `b`'s keys and values up, in order on `st`.
+    pub fn stage(&self, b: usize, st: &Stream) -> Result<()> {
+        if let Some(h) = &self.host {
+            self.kv.upload_pinned(0, h, b * self.stride(), self.stride(), st)?;
+        }
+        Ok(())
+    }
+
+    /// Block `b`'s keys and values as stored, for the dumps.
+    pub fn read_block(&self, b: usize, dst: &mut [u8], st: &Stream) -> Result<()> {
+        match &self.host {
+            Some(h) => dst.copy_from_slice(unsafe { std::slice::from_raw_parts(h.ptr().add(b * self.stride()), self.stride()) }),
+            None => self.kv.download(b * self.stride(), dst, st)?,
+        }
+        Ok(())
     }
 
     pub fn start(&self, i: usize) -> usize {
         self.sizes[..i].iter().sum()
     }
+}
+
+/// Bytes in page-locked host memory, the DMA source of a streamed adapter or reference cache.
+fn pin(bytes: Vec<u8>) -> Result<PinnedBuf> {
+    let mut h = PinnedBuf::alloc(bytes.len().max(1))?;
+    h.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+    Ok(h)
 }
 
 /// The read's picture weights as groups of adjacent references of equal weight: (first row, rows, natural log bias).
@@ -235,6 +405,100 @@ pub fn groups(sizes: &[usize], weights: &[f32]) -> Vec<(usize, usize, f32)> {
         at += n;
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// v4's modes (nodes.py's `_apply`)
+
+/// The node's modes, and its default `mix_roles` on the Advanced node.
+pub const MODES: [&str; 5] = ["Auto", "Character", "Style", "Character & Style", "Mix"];
+pub const DEFAULT_ROLES: &str = "char,style,char,char";
+
+/// One read: the pictures it takes, each with its weight, and its gain (Strength already in it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reading {
+    /// (slot from 1, weight), in slot order.
+    pub pictures: Vec<(usize, f32)>,
+    /// lam's factor: Strength, the read's branch strength and its pictures' largest weight.
+    pub strength: f32,
+}
+
+/// The node's `_branch_strengths`: the character's and the style's factor in `mode`.
+fn branch_strengths(mode: &str, chars: bool, styles: bool, style_share: Option<f64>, character: Option<f64>, style: Option<f64>) -> Result<(f64, f64)> {
+    if mode != "Character & Style" && mode != "Mix" {
+        return Ok((chars as u64 as f64, styles as u64 as f64));
+    }
+    // graphs without the appended inputs predate the independent controls
+    let share = style_share.unwrap_or(if character.is_none() && style.is_none() { 0.5 } else { -1.0 });
+    if !(-1.0..=1.0).contains(&share) {
+        bail!("SnapRef Moss: style_share must be between -1 and 1");
+    }
+    if share >= 0.0 {
+        let both = chars && styles;
+        return Ok((if both { 1.0 - share } else { chars as u64 as f64 }, if both { share } else { styles as u64 as f64 }));
+    }
+    let (c, s) = (character.unwrap_or(1.0), style.unwrap_or(1.0));
+    if !(0.0..=2.0).contains(&c) || !(0.0..=2.0).contains(&s) {
+        bail!("SnapRef Moss: character and style strengths must be between 0 and 2");
+    }
+    Ok((if chars { c } else { 0.0 }, if styles { s } else { 0.0 }))
+}
+
+/// Which reads the node makes (`_apply`): the character's and the style's, either left out when its factor is 0 or it
+/// has no picture, and the branch the character read uses. `pictures` are those of weight above 0 as (slot from 1,
+/// weight); `style_file` and `multi` say what the adapter holds. The style read takes every key of its pictures, the
+/// character read their foreground.
+#[allow(clippy::too_many_arguments)]
+pub fn readings(mode: &str, style_share: Option<f64>, mix_roles: Option<&str>, multi_character: bool, character_strength: Option<f64>,
+    style_strength: Option<f64>, strength: f64, pictures: &[(usize, f64)], style_file: bool, multi: bool)
+    -> Result<(Option<Reading>, Option<Reading>, Branch)> {
+    // old workflows may have stored the upload button in this slot
+    let mode = if mode == "image" { "Auto" } else { mode };
+    if !MODES.contains(&mode) {
+        bail!("SnapRef Moss: unknown mode {mode:?}");
+    }
+    let mode = match mode {
+        "Auto" if style_file => "Style",
+        "Auto" => "Character",
+        m => m,
+    };
+    // `_roles`: Mix's per-slot roles, the others one role everywhere
+    let parts: Vec<&str> = mix_roles.unwrap_or("").split(',').map(|s| s.trim()).collect();
+    let roles: Vec<&str> = if mode == "Mix" {
+        (0..8).map(|i| match parts.get(i) {
+            Some(r) if ["cs", "char", "style"].contains(r) => *r,
+            _ if i == 0 => "char",
+            _ => "style",
+        }).collect()
+    } else {
+        vec![match mode { "Character & Style" => "cs", "Style" => "style", _ => "char" }; 8]
+    };
+    let chars: Vec<(usize, f64)> = pictures.iter().filter(|(i, _)| roles[i - 1] != "style").copied().collect();
+    let styles: Vec<(usize, f64)> = pictures.iter().filter(|(i, _)| roles[i - 1] != "char").copied().collect();
+    let (char_gain, style_gain) = branch_strengths(mode, !chars.is_empty(), !styles.is_empty(), style_share, character_strength, style_strength)?;
+    if char_gain == 0.0 && style_gain == 0.0 {
+        return Ok((None, None, Branch::Whole));
+    }
+    if style_gain > 0.0 && !style_file {
+        bail!("SnapRef Moss: this mode needs a style adapter. Select SnapRef Moss v4.");
+    }
+    // with roles given (the Advanced node always sends its default), the pictures' largest weight scales the read
+    let scaled = mix_roles.is_some_and(|r| !r.is_empty() && r != "image");
+    let reading = |ps: &[(usize, f64)], gain: f64| Reading {
+        pictures: ps.iter().map(|(i, w)| (*i, *w as f32)).collect(),
+        strength: ((strength as f64) * gain * if scaled { ps.iter().map(|p| p.1).fold(0.0, f64::max) } else { 1.0 }) as f32,
+    };
+    let character = (char_gain > 0.0).then(|| {
+        let branch = if !style_file {
+            Branch::Whole
+        } else if multi_character && chars.len() > 1 && multi {
+            Branch::Multi
+        } else {
+            Branch::Character
+        };
+        (reading(&chars, char_gain), branch)
+    });
+    Ok((character.as_ref().map(|(r, _)| r.clone()), (style_gain > 0.0).then(|| reading(&styles, style_gain)), character.map_or(Branch::Whole, |(_, b)| b)))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -432,6 +696,79 @@ mod tests {
         assert_eq!(g.len(), 2);
         assert_eq!((g[1].0, g[1].1), (3, 6));
         assert!((g[1].2 - 0.25f32.ln()).abs() < 1e-7);
+    }
+
+    fn pics(n: usize) -> Vec<(usize, f64)> {
+        (1..=n).map(|i| (i, 1.0)).collect()
+    }
+
+    #[test]
+    fn pre1_reads_one_character_whatever_the_mode() {
+        // no style in the file: Character & Style and Character read the whole file, and Style is refused
+        let (c, s, b) = readings("Auto", None, None, false, None, None, 1.0, &pics(2), false, false).unwrap();
+        assert_eq!((c.unwrap().pictures.len(), s, b), (2, None, Branch::Whole));
+        let (c, _, b) = readings("Character", None, None, false, None, None, 1.0, &pics(2), false, false).unwrap();
+        assert_eq!((c.unwrap().strength, b), (1.0, Branch::Whole));
+        // a mode that needs a style read is refused, as the node refuses it (the extension sends none with PRE1)
+        assert!(readings("Character & Style", None, None, false, None, None, 1.0, &pics(2), false, false).is_err());
+        assert!(readings("Style", None, None, false, None, None, 1.0, &pics(1), false, false).is_err());
+        // separate characters do nothing without the group branch
+        let (_, _, b) = readings("Character", None, None, true, None, None, 1.0, &pics(3), false, false).unwrap();
+        assert_eq!(b, Branch::Whole);
+    }
+
+    #[test]
+    fn v4_reads_character_and_style() {
+        let cs = |n| readings("Character & Style", Some(-1.0), Some("char,style,char,char"), false, Some(1.0), Some(0.6), 1.0, &pics(n), true, true);
+        // both reads take both pictures; the weights are 1, so nothing is scaled
+        let (c, s, b) = cs(2).unwrap();
+        let (c, s) = (c.unwrap(), s.unwrap());
+        assert_eq!((c.pictures.len(), c.strength, b), (2, 1.0, Branch::Character));
+        assert_eq!((s.pictures.len(), s.strength), (2, 0.6));
+        // Style at 0 is Character mode; Character at 0 is Style mode
+        assert!(readings("Character & Style", Some(-1.0), None, false, Some(1.0), Some(0.0), 1.0, &pics(1), true, true).unwrap().1.is_none());
+        assert!(readings("Character & Style", Some(-1.0), None, false, Some(0.0), Some(1.0), 1.0, &pics(1), true, true).unwrap().0.is_none());
+        // a style share from 0 to 1 overrides both: 0.6 is Character 0.4, Style 0.6
+        let (c, s, _) = readings("Character & Style", Some(0.6), None, false, None, None, 2.0, &pics(2), true, true).unwrap();
+        assert_eq!((c.unwrap().strength, s.unwrap().strength), (0.8, 1.2));
+        // the other modes don't use the branch strengths
+        let (c, s, _) = readings("Character", None, None, false, None, Some(0.0), 1.0, &pics(1), true, true).unwrap();
+        assert_eq!((c.unwrap().strength, s), (1.0, None));
+    }
+
+    #[test]
+    fn v4_mix_separates_the_pictures() {
+        // the first two are the character, the last two the style, as the extension sends it with two character images
+        let p = vec![(1, 1.0), (2, 1.0), (3, 1.0), (4, 1.0)];
+        let (c, s, b) = readings("Mix", Some(-1.0), Some("char,char,style,style"), false, Some(1.0), Some(1.0), 1.0, &p, true, true).unwrap();
+        assert_eq!(c.unwrap().pictures, vec![(1, 1.0), (2, 1.0)]);
+        assert_eq!(s.unwrap().pictures, vec![(3, 1.0), (4, 1.0)]);
+        assert_eq!(b, Branch::Character);
+        // cs cards go to both reads; a slot past the roles is a style picture, as the node's default
+        let (c, s, _) = readings("Mix", Some(-1.0), Some("cs,char"), false, Some(1.0), Some(1.0), 1.0, &p, true, true).unwrap();
+        assert_eq!(c.unwrap().pictures, vec![(1, 1.0), (2, 1.0)]);
+        assert_eq!(s.unwrap().pictures, vec![(1, 1.0), (3, 1.0), (4, 1.0)]);
+    }
+
+    #[test]
+    fn separate_characters_use_the_group_branch() {
+        let (_, _, b) = readings("Character", None, None, true, None, None, 1.0, &pics(3), true, true).unwrap();
+        assert_eq!(b, Branch::Multi);
+        // one picture, or the switch off: the character base
+        for (n, on) in [(1, true), (3, false)] {
+            let (_, _, b) = readings("Character", None, None, on, None, None, 1.0, &pics(n), true, true).unwrap();
+            assert_eq!(b, Branch::Character);
+        }
+    }
+
+    #[test]
+    fn weights_scale_the_read() {
+        // the Advanced node always sends mix_roles, so the largest weight scales the read
+        let p = vec![(1, 0.5), (2, 0.25)];
+        let (c, _, _) = readings("Character", None, Some(DEFAULT_ROLES), false, None, None, 2.0, &p, true, true).unwrap();
+        assert_eq!(c.unwrap().strength, 1.0);
+        let (c, _, _) = readings("Character", None, None, false, None, None, 2.0, &p, true, true).unwrap();
+        assert_eq!(c.unwrap().strength, 2.0);
     }
 
     #[test]

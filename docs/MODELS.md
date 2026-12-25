@@ -587,8 +587,10 @@ target/release/diffusion.exe --moss --dit diffusion_models/moss_image_base_bf16.
 ```
 
 `--snapref-strength`, `--snapref-fidelity`, `--snapref-weights 1,0.5` (one per `--image`) and `--snapref-background`
-are the node's inputs. Anima's `--snapref-mode`, `--snapref-roles`, `--snapref-style-strength` and
-`--snapref-megapixels` are refused.
+are the node's inputs. From node 4.1 the largest weight also scales the read, as the node does whenever it is given its
+roles, which the Advanced node always is. `--snapref-megapixels` is Anima's and is refused. PRE1 has one mode: pass
+`--snapref-mode char` (Character & Style and Style are refused, as the node refuses them without a style branch); the
+extension sends no mode with PRE1, and the node's Auto reads Character.
 
 Compared with ComfyUI's node (`tools/snapref_moss_ref.py`) on MOSS Image Base in bf16 (`--no-quant --attention flash`),
 a 720x720 picture with its background kept, seed 3, CFG 4, both engines starting from this engine's reference latent:
@@ -618,6 +620,58 @@ Base in bf16 with flash attention, one picture with `keep`, CFG 4: after one ste
 ComfyUI and 6.4% here, and the two stay 2.9% apart with it as without it. After 20 steps the image is 19.5 dB from
 ComfyUI's, and this engine's own int8 and flash runs are 19.4 dB apart, the same robot in all three: guidance with a
 skipped block magnifies rounding. Its speed wasn't compared with a run without it.
+
+#### SnapRef Moss v4
+
+[SnapRef Moss v4](https://huggingface.co/0ppxnhximxr/SnapRef-Moss-v4) (2.9 GB, or 740 MB stored as FP8 with a scale per
+row, read back as bf16) is one file with three sets of weights: rank-128 matrices that end in a style branch, the
+character base in their first 64 ranks (with `character.lam` as its gain), and a group branch (`multi.*`) for several
+different people. The node (from 4.1 of the node pack, which reads PRE1 too) then has Anima's modes, and this backend
+runs them:
+
+- *Character & Style*: the same pictures give two reads, the character's and the style's, each with its own adapter,
+  keys, gain and output increment, added before the output projection.
+- *Character*: the embedded character base, as PRE1 reads. *Style*: the style arm over every key of the whole picture,
+  with no background removal.
+- *Mix*: `mix_roles` gives each picture a role (`cs`, `char` or `style`); the first is the character and the rest the
+  style without it.
+- In *Character & Style* and Mix, `character_strength` and `style_strength` (0 to 2) multiply each read on top of
+  Strength. A `style_share` from 0 to 1 overrides both, as in older graphs; below 0 (what the extension sends) the two
+  strengths stand.
+- `multi_character`: two or more character pictures are different people, read with the group branch. With one picture
+  it does nothing.
+
+Only the branches a request reads are loaded. SwarmUI-SnapRef lists *Moss v4 (MOSS Image)* and *Moss v4 FP8 (MOSS
+Image)* and sends these inputs once the backend's `SnapRefMossAdvanced` has a `mode` input, which this server's has. On
+the CLI: `--snapref-mode cs|char|style|mix`, `--snapref-character-strength`, `--snapref-style-strength`,
+`--snapref-roles` (Mix) and `--snapref-two-characters`.
+
+Measured as above but on MOSS Image Base int8 as it ships, a 512x512 picture with every key, 512x512, 4 steps, both
+engines starting from this engine's reference latent, ComfyUI under `--novram` (the model doesn't fit otherwise on the
+6 GB card this was run on):
+
+| | PRE1, Character | v4 FP8, Character & Style |
+|---|---|---|
+| Reference keys and values, character read: block 0, block 10, block 30, last | 0.72%, 1.8%, 6.8%, 9.5% | 0.76%, 1.6%, 5.5%, 24.8% |
+| Reference keys and values, style read | | 0.74%, 1.6%, 5.2%, 24.9% |
+| First evaluation, positive's block 0 / block 41 | 0.42% / 2.8% | 0.44% / 5.9% |
+
+Without SnapRef the same run is 0.5% from ComfyUI at block 0 and 6% at block 41, so the first block is the read's own
+error, and it is as small as PRE1's. The v4 file's last blocks are further from ComfyUI's than PRE1's; the picture was
+clean. Style, Mix, separate characters and Character at strength 0 were run for real output (2 steps, 512x512) and not
+compared with ComfyUI. Not tested: the 2.9 GB float32 file, Base in bf16, 20-step images, and SwarmUI itself with v4.
+
+Limits:
+
+Streamed, as the node does while ComfyUI streams the model: when the model's blocks are streamed, or the adapters and
+the keys don't fit in what's free, the matrices and every block's keys and values stay in page-locked host memory and
+each block's share is copied up before the block runs, for the encoding and for every step. On VRAM that leaves one
+block's share of each (a few MB); the log says `streamed from the host`. With the int8 Base file on a 6 GB card, v4 FP8
+in Character & Style with two pictures (one of them 0.5 MP, 6,098 keys) then ran in the default offload mode: keys 0.76%
+and 0.74% from ComfyUI's at block 0, first block 0.72%, the same lighthouse by the lake. PRE1 streamed is as far from
+ComfyUI's node as resident (6.8% at block 30 either way). It is slower per step, as every block copies its share.
+- A v4 file whose character base isn't embedded is refused, where the node looks for the base file by its hash.
+- An adapter with a reference RoPE step (`ref_rope_step`) other than 0 is refused.
 
 Refused: more than four pictures, a VAE other than MOSS Image's, the pixel-space VAE, more than one SnapRef Moss node on
 a model, and SnapRef Moss on any other model. The node with a picture picker (`SnapRefMoss`) isn't ported; the extension

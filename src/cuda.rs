@@ -396,6 +396,20 @@ impl DevBuf {
         }
         Ok(())
     }
+    /// From page-locked host memory: issued on `s` and not waited for, as the weight streaming copies are.
+    pub fn upload_pinned(&self, off: usize, src: &PinnedBuf, at: usize, len: usize, s: &Stream) -> Result<()> {
+        assert!(off + len <= self.size && at + len <= src.size);
+        let p = unsafe { src.ptr().add(at) };
+        ck!(cudaMemcpyAsync(self.at(off), p as *const c_void, len, H2D, s.0))
+    }
+    /// To page-locked host memory, issued on `s` and not waited for. The host memory is stream-ordered only for
+    /// the copies this signs on `s`: read it after a sync, or in a later copy on the same stream.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn download_pinned(&self, off: usize, dst: &PinnedBuf, at: usize, len: usize, s: &Stream) -> Result<()> {
+        assert!(off + len <= self.size && at + len <= dst.size);
+        let p = unsafe { dst.ptr().add(at) };
+        ck!(cudaMemcpyAsync(p as *mut c_void, self.at(off), len, D2H, s.0))
+    }
     pub fn download(&self, off: usize, dst: &mut [u8], s: &Stream) -> Result<()> {
         assert!(off + dst.len() <= self.size);
         ck!(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, self.at(off), dst.len(), D2H, s.0))?;

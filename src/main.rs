@@ -380,10 +380,12 @@ struct Args {
     #[arg(long)]
     image: Vec<PathBuf>,
     /// Anima: a SnapRef weight file, the reference adapter that takes --image as pictures of the character. MOSS Image:
-    /// a SnapRef Moss weight file, which takes one to four --image pictures of one character
+    /// a SnapRef Moss weight file, which takes one to four --image pictures: of a character, and with v4 of a
+    /// character, an art style or both
     #[arg(long)]
     snapref: Option<PathBuf>,
-    /// SnapRef Moss: each --image's weight against the others, in order, such as "1,0.25" (1 for pictures past its end)
+    /// SnapRef Moss: each --image's weight, in order, such as "1,0.25" (1 for pictures past its end): against the other
+    /// pictures, and the largest one scales the read, as node 4.1 does
     #[arg(long)]
     snapref_weights: Option<String>,
     /// SnapRef Moss: which part of a picture is read: "auto" (its transparency when it has some, else isnetis),
@@ -422,9 +424,13 @@ struct Args {
     /// SnapRef: how much the pictures count, 1 as trained. In Mix, the pictures other than style ones
     #[arg(long, default_value_t = 1.0)]
     snapref_strength: f32,
-    /// SnapRef Mix: how much the style pictures count, 1 as trained
+    /// SnapRef Mix: how much the style pictures count, 1 as trained. SnapRef Moss v4 in cs and mix: how much the style
+    /// read counts, on top of --snapref-strength
     #[arg(long, default_value_t = 1.0)]
     snapref_style_strength: f32,
+    /// SnapRef Moss v4 in cs and mix: how much the character read counts, on top of --snapref-strength (0 to 2)
+    #[arg(long, default_value_t = 1.0, requires = "moss")]
+    snapref_character_strength: f32,
     /// SnapRef: below 1 the negative prompt reads the pictures too, weaker, so the prompt is followed more freely
     #[arg(long, default_value_t = 1.0)]
     snapref_fidelity: f32,
@@ -751,6 +757,9 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
                 let (rgb, w, h) = diffusion::snapref::shrink(&img.rgb, img.width, img.height, args.snapref_megapixels);
                 references.push(gen.encode_image(&rgb, w, h)?);
             }
+            if args.snapref_character_strength != 1.0 {
+                bail!("--snapref-character-strength is SnapRef Moss v4's (its two reads); Anima's Mix takes --snapref-strength for the character pictures");
+            }
             let (strength, style_strength) = (args.snapref_strength, args.snapref_style_strength);
             if strength <= 0.0 || style_strength <= 0.0 {
                 bail!("--snapref-strength and --snapref-style-strength must be above 0");
@@ -934,20 +943,37 @@ fn read_png_alpha(path: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>, usize, usize
     Ok((rgb, transparent.then_some(alpha), info.width as usize, info.height as usize))
 }
 
-/// SnapRef Moss's request from --snapref and its --image pictures.
-fn moss_snapref(gen: &mut pipeline::Generator, args: &Args, adapter: &Path) -> Result<pipeline::SnapRefMossRequest> {
+/// SnapRef Moss's request from --snapref and its --image pictures, as the node's `_apply` settles them.
+fn moss_snapref(gen: &mut pipeline::Generator, args: &Args, adapter: &Path) -> Result<Option<pipeline::SnapRefMossRequest>> {
     use diffusion::snapref_moss as srm;
     if args.image.is_empty() || args.image.len() > srm::MAX_REFERENCES {
         bail!("SnapRef Moss takes 1 to {} --image pictures", srm::MAX_REFERENCES);
     }
-    if args.snapref_mode != "cs" || args.snapref_roles.is_some() || args.snapref_style_strength != 1.0 || args.snapref_megapixels != 1.0
-        || args.snapref_two_characters {
-        bail!("SnapRef Moss has one mode and reads every picture at up to 0.5 megapixels: --snapref-mode, --snapref-roles, \
-            --snapref-style-strength, --snapref-megapixels and --snapref-two-characters are Anima's");
+    if args.snapref_megapixels != 1.0 {
+        bail!("SnapRef Moss reads every picture at up to 0.5 megapixels: --snapref-megapixels is Anima's");
     }
-    if !(0.0..=1.0).contains(&args.snapref_fidelity) || args.snapref_strength < 0.0 {
-        bail!("--snapref-fidelity is 0 to 1 and --snapref-strength at least 0");
+    if !(0.0..=2.0).contains(&args.snapref_strength) || !(0.0..=1.0).contains(&args.snapref_fidelity) {
+        bail!("--snapref-strength is 0 to 2 and --snapref-fidelity 0 to 1");
     }
+    let mode = match args.snapref_mode.as_str() {
+        "cs" => "Character & Style",
+        "char" => "Character",
+        "style" => "Style",
+        "mix" => "Mix",
+        m => bail!("--snapref-mode: {m} (cs, char, style or mix)"),
+    };
+    if args.snapref_roles.is_some() && args.snapref_mode != "mix" {
+        bail!("--snapref-roles needs --snapref-mode mix");
+    }
+    // the node's roles: cs, char or style for each picture; a picture past the end (or all, without roles) by the node's default
+    let roles = match &args.snapref_roles {
+        Some(r) => r.split(',').map(|v| v.trim().to_string()).collect::<Vec<_>>(),
+        None => Vec::new(),
+    };
+    if roles.iter().any(|r| !["cs", "char", "style"].contains(&r.as_str())) || roles.len() > args.image.len() {
+        bail!("--snapref-roles: cs, char or style per --image at most");
+    }
+    let mix_roles = if args.snapref_mode == "mix" { Some(roles.iter().map(String::as_str).collect::<Vec<_>>().join(",")) } else { None };
     let given: Vec<f32> = match &args.snapref_weights {
         Some(w) => w.split(',').map(|v| v.trim().parse::<f32>().with_context(|| format!("--snapref-weights: {v:?}"))).collect::<Result<_>>()?,
         None => Vec::new(),
@@ -955,25 +981,46 @@ fn moss_snapref(gen: &mut pipeline::Generator, args: &Args, adapter: &Path) -> R
     if given.len() > args.image.len() || given.iter().any(|w| !(0.0..=2.0).contains(w)) {
         bail!("--snapref-weights: one weight from 0 to 2 per --image at most");
     }
+    let weights: Vec<f64> = (0..args.image.len()).map(|i| given.get(i).copied().unwrap_or(1.0) as f64).collect();
+    // the node's mix_roles, sent as the Advanced node sends it (its default outside Mix): the largest weight then scales
+    let roles_given = Some(mix_roles.as_deref().unwrap_or(srm::DEFAULT_ROLES));
+    let what = srm::contents(adapter)?;
+    let (character, style, branch) = srm::readings(mode, None, roles_given, args.snapref_two_characters, Some(args.snapref_character_strength as f64),
+        Some(args.snapref_style_strength as f64), args.snapref_strength as f64, &(1..=args.image.len()).zip(&weights).map(|(i, w)| (i, *w)).collect::<Vec<_>>(), what.style, what.multi)?;
+    if character.is_none() && style.is_none() {
+        // no picture, or a read of strength 0: the model alone, as the node passes it through
+        return Ok(None);
+    }
     let background = srm::Background::parse(&args.snapref_background)?;
-    let (mut references, mut keep, mut weights) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut references, mut keep) = (Vec::new(), Vec::new());
     let mut matte = diffusion::isnetis::Matte::new(Some(args.model(&None, families::ISNETIS)));
     for (i, p) in args.image.iter().enumerate() {
-        let weight = given.get(i).copied().unwrap_or(1.0);
+        let weight = weights[i] as f32;
         if weight == 0.0 {
             continue;
         }
+        let as_character = character.as_ref().is_some_and(|c| c.pictures.iter().any(|(s, _)| *s == i + 1));
         let (rgb, alpha, w, h) = read_png_alpha(p)?;
+        // only a picture the character read takes has its background seen to; a style read takes the whole picture
+        let background = if as_character { background } else { srm::Background::Keep };
         let (latent, pic) = gen.snapref_moss_picture(&rgb, w, h, alpha.as_deref(), background, &mut matte)?;
         let total = (pic.width / 16) * (pic.height / 16);
         eprintln!("SnapRef Moss: {} {}x{}, keys {}/{total} ({}), weight {weight}", p.display(), pic.width, pic.height,
             pic.keep.as_ref().map_or(total, |k| k.len()), pic.source);
         references.push(latent);
-        keep.push(pic.keep);
-        weights.push(weight);
+        keep.push((i, pic.keep));
     }
-    Ok(pipeline::SnapRefMossRequest { adapter: adapter.to_path_buf(), references, keep, weights, strength: args.snapref_strength,
-        uncond_share: 1.0 - args.snapref_fidelity })
+    // the character read takes the foreground it found, the style read every key
+    let found = |r: &srm::Reading| r.pictures.iter().map(|&(s, w)| (keep.iter().position(|(i, _)| *i + 1 == s).unwrap(), keep.iter().find(|(i, _)| *i + 1 == s).unwrap().1.clone(), w)).collect();
+    let whole = |r: &srm::Reading| r.pictures.iter().map(|&(s, w)| (keep.iter().position(|(i, _)| *i + 1 == s).unwrap(), None, w)).collect();
+    let mut reads = Vec::new();
+    if let Some(c) = character {
+        reads.push(pipeline::RefRead { branch, pictures: found(&c), strength: c.strength });
+    }
+    if let Some(st) = style {
+        reads.push(pipeline::RefRead { branch: srm::Branch::Whole, pictures: whole(&st), strength: st.strength });
+    }
+    Ok(Some(pipeline::SnapRefMossRequest { adapter: adapter.to_path_buf(), references, reads, uncond_share: 1.0 - args.snapref_fidelity }))
 }
 
 fn run_moss(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
@@ -996,9 +1043,7 @@ fn run_moss(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     apply_loras(&mut gen, args)?;
     let snapref = match &args.snapref {
         Some(adapter) => {
-            let r = moss_snapref(&mut gen, args, adapter)?;
-            // no picture left, or Strength 0: the model alone, as the node passes it through
-            (!r.references.is_empty() && r.strength != 0.0).then_some(r)
+            moss_snapref(&mut gen, args, adapter)?
         }
         None if args.snapref_weights.is_some() || args.snapref_background != "auto" => bail!("--snapref-weights and --snapref-background need --snapref"),
         None => None,

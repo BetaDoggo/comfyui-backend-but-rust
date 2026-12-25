@@ -78,8 +78,8 @@ pub enum ModelPatch {
     /// reference adapter for Anima that takes pictures of a character or of an art style. See [`SnapRefPatch`].
     SnapRef(Box<SnapRefPatch>),
     /// `SnapRefMossAdvanced` (SnapRef Moss (Advanced), from the SnapRef-Moss adapter's node, which the SwarmUI-SnapRef
-    /// extension emits): a reference adapter for MOSS Image that takes one to four pictures of a character. See
-    /// [`SnapRefMossPatch`].
+    /// extension emits): a reference adapter for MOSS Image that takes one to four pictures of a character, of an
+    /// art style, or both. See [`SnapRefMossPatch`].
     SnapRefMoss(Box<SnapRefMossPatch>),
     /// Artist retrieval settings from the MOSS-TARD loader.
     MossTard(MossTardPatch),
@@ -166,8 +166,9 @@ pub struct SnapRefPatch {
     pub ref_guidance: Option<(f64, String, f64)>,
 }
 
-/// The `SnapRefMossAdvanced` node's inputs, resolved: one to four pictures of one character, read as the adapter was
-/// trained. The engine fits each picture to at most 0.5 megapixels, finds its foreground and VAE-encodes it.
+/// The `SnapRefMossAdvanced` node's inputs, resolved (the node from 4.1.0 of the SnapRef Moss node pack, which reads
+/// PRE1 too). The engine fits each picture to at most 0.5 megapixels and VAE-encodes it. With a v4 adapter the pictures
+/// give the character, the art style, or both: see which decides the reads.
 #[derive(Clone, Debug)]
 pub struct SnapRefMossPatch {
     /// The SnapRef Moss weight file (`adapter`, from the LoRA folder).
@@ -181,11 +182,26 @@ pub struct SnapRefMossPatch {
     pub strength: f64,
     /// Below 1 the negative prompt's evaluations read the pictures too, scaled by `1 - fidelity`.
     pub fidelity: f64,
-    /// Which part of a picture is read: `auto` (its mask, else the matte's foreground, else every part), `remove` (the
-    /// same, refused when there is no mask or matte) or `keep` (every part).
+    /// Which part of a picture the character read takes: `auto` (its mask, else the matte's foreground, else every
+    /// part), `remove` (the same, refused when there is no mask or matte) or `keep` (every part). The style read always
+    /// takes the whole picture.
     pub background: String,
     /// The background matte, isnetis (`isnetis.onnx` in `background_removal`), when it is there.
     pub matte: Option<ModelFile>,
+    /// `mode`: Auto (a v4 file's Style, otherwise Character), Character, Style, Character & Style or Mix.
+    pub mode: Option<String>,
+    /// `style_share`: the node's legacy blend. Negative (the extension sends -1) leaves the two strengths in charge; 0 to 1
+    /// overrides both in Character & Style and Mix.
+    pub style_share: Option<f64>,
+    /// `mix_roles`: in Mix, a role per picture slot (cs, char or style), comma-separated.
+    pub mix_roles: Option<String>,
+    /// `multi_character` (Separate characters): every character picture is a different person, read with the v4 file's
+    /// group branch.
+    pub multi_character: bool,
+    /// `character_strength` and `style_strength`: in Character & Style and Mix, how much each read counts on top of
+    /// `strength` (0 to 2).
+    pub character_strength: Option<f64>,
+    pub style_strength: Option<f64>,
 }
 
 /// The `BrokeAnimaStyleReference` node's inputs, resolved. Each step the picture is noised to that step's sigma and run

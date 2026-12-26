@@ -2,7 +2,10 @@
 //! runs some rows at a time there. Needs a CUDA GPU.
 use diffusion::cuda::{self, DevBuf, Stream};
 use diffusion::ffi::*;
+use diffusion::lora::Unsupported;
+use diffusion::pipeline::{Generator, LoadOptions};
 use half::{bf16, f16};
+use std::path::{Path, PathBuf};
 
 fn random(n: usize, seed: &mut u32) -> Vec<f32> {
     (0..n)
@@ -149,6 +152,47 @@ fn sparse_attention_refuses_older_gpus() {
     unsafe {
         assert_eq!(gpu_sol_attn(p, p, p, p, p, 128, 1, 384, 128, 1.3, 0.088, null(), 0, 0, 0, 0, 0, st.raw()), -402);
         assert_eq!(gpu_sol_topk_threshold(p, p, 384, 128, 128, 1, 1, 0.088, 0, 0, p, p, st.raw()), -402);
+    }
+}
+
+/// Below sm_80 WeGen2 and RelayVSR are refused before their files are read: these don't exist.
+#[test]
+fn wegen2_and_relayvsr_refuse_older_gpus() {
+    cuda::init(0).unwrap();
+    if cuda::device_cc().unwrap() >= 80 {
+        return;
+    }
+    let mut gen = Generator::new(&LoadOptions {
+        dit: PathBuf::new(),
+        te: PathBuf::new(),
+        vae: PathBuf::new(),
+        max_width: 1024,
+        max_height: 1024,
+        max_pixels: 1024 * 1024,
+        reserve_vram_mb: 256,
+        resident_blocks: None,
+        slots: 2,
+        threads: 1,
+        attn_variant: 0,
+        int8_attn: true,
+        int8_weights: true,
+        override_attention: false,
+        lossy: false,
+        fp16_shortcuts: false,
+        prune_refs: 0.0,
+        ref_kv_refresh: 0,
+        comfy_memory: None,
+    })
+    .unwrap();
+    let missing = Path::new("missing.safetensors");
+    for (what, r) in [
+        ("WeGen2", gen.ensure_wegen2(missing)),
+        ("RelayVSR", gen.ensure_relayvsr(missing)),
+        ("RelayVSR", gen.ensure_relayvsr_vae(missing)),
+    ] {
+        let e = r.unwrap_err();
+        let u = e.downcast_ref::<Unsupported>().unwrap_or_else(|| panic!("{what}: {e:#}"));
+        assert!(u.0.starts_with(what), "{u}");
     }
 }
 

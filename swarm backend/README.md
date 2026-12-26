@@ -2,7 +2,7 @@
 
 A ComfyUI-API-compatible server that SwarmUI can use as a normal **"ComfyUI API By URL"** backend,
 fronting a native Rust generation engine. It ships with two engines: **native**, which really generates with the
-model families listed in the [main README](../README.md) through the Rust + CUDA pipelines in the parent repository,
+model families listed in the [support matrix](../docs/per-gpu-support.md) through the Rust + CUDA pipelines in the parent repository,
 and the **mock engine**, which returns placeholder images/video/audio of the correct shapes for every other model family.
 
 ```

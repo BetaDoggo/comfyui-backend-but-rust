@@ -743,8 +743,8 @@ impl Generator {
         if dit.is_hyperflow() && !h3::hyperflow_sampler_ok(&r.sampling.sampler) {
             bail!("the {} sampler on HyperFlow H3 Flash (only euler and res_multistep)", r.sampling.sampler);
         }
-        if r.sparse.is_some() && cuda::device_cc()? < 80 {
-            return Err(lora::Unsupported("sparse attention on this GPU: its kernels need an RTX 30-series or newer (sm_80)".into()).into());
+        if r.sparse.is_some() {
+            super::needs_sm80("sparse attention")?;
         }
         dit.shifts = shifts;
         dit.sparse = r.sparse.clone().map(|sp| sp.for_schedule(&r.sampling.sigmas));

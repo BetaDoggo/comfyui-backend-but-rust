@@ -547,6 +547,15 @@ fn upload(latent: &[f32], st: &Stream) -> Result<DevBuf> {
     Ok(d)
 }
 
+/// Refuses `what` on a GPU below sm_80, whose build leaves its kernels out (`HAS_SM80` in csrc/common.cuh). A family
+/// that needs them calls it before it loads, so the user doesn't wait for a model that can't run.
+fn needs_sm80(what: &str) -> Result<()> {
+    if cuda::device_cc()? < 80 {
+        return Err(lora::Unsupported(format!("{what} on this GPU: its kernels need an RTX 30-series or newer (sm_80)")).into());
+    }
+    Ok(())
+}
+
 /// Fails unless `loras` is empty: there is nothing loaded to bake them into.
 fn nothing_for(loras: &[lora::Lora], what: &str) -> Result<()> {
     if !loras.is_empty() {

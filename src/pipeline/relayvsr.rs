@@ -38,6 +38,7 @@ pub(super) struct Model {
 impl Generator {
     /// Load the RelayVSR keyframe model unless `path` is loaded.
     pub fn ensure_relayvsr(&mut self, path: &Path) -> Result<()> {
+        super::needs_sm80("RelayVSR")?;
         if self.relayvsr.as_ref().is_some_and(|m| m.path == path) {
             return Ok(());
         }
@@ -57,6 +58,7 @@ impl Generator {
 
     /// Load the RelayVSR Flash decoder unless `path` is loaded.
     pub fn ensure_relayvsr_vae(&mut self, path: &Path) -> Result<()> {
+        super::needs_sm80("RelayVSR")?;
         if self.relayvsr_vae.as_ref().is_some_and(|(p, _)| p == path) {
             return Ok(());
         }

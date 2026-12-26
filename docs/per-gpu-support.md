@@ -1,0 +1,140 @@
+# Supported models by GPU
+
+What runs on which NVIDIA generation, and what is left to do on the older ones. [Status](STATUS.md) says how each feature
+was tested, and [Models](MODELS.md) holds the measurements and each family's limits. This page only compares GPUs.
+
+Two cards have been used: an RTX 5070 (12 GB, Windows, 64 GB of RAM) and an RTX 2060 (6 GB, Linux). A cell speaks for
+that card, not for every card of its generation. Many older notes don't name a card; they are counted as the 5070's,
+which was the only one in use until 2026-12-22.
+
+| Mark | Meaning |
+|---|---|
+| **SwarmUI** | Real output in SwarmUI itself, per the maintainer |
+| **Server** or **CLI** | Real output through `comfy-server` over HTTP, or the command line; not recorded in SwarmUI on that GPU |
+| **Untried** | No known blocker in the kernels, but nothing has been recorded running there. It may not fit or may fail |
+| **Blocked** | Its kernels don't exist for that GPU, so it returns an error |
+
+## At a glance
+
+| | RTX 20-series | RTX 30 and 40-series | RTX 50-series |
+|---|---|---|---|
+| Architecture | sm_75 (Turing) | sm_86, sm_89 | sm_120 |
+| Tested on | RTX 2060 6 GB, Linux | Nothing | RTX 5070 12 GB, Windows |
+| Image families | Most, see below | Untried | All |
+| Video (MiniMax H3) | Untried; sparse attention and the NVFP4 checkpoint are blocked | Untried; the NVFP4 checkpoint is blocked | Yes |
+| FP4 options | Blocked | Blocked | Yes |
+
+The 50-series column was mostly recorded before 2026-12-22, when `build.rs` and the kernel guards were reworked for
+Linux and Turing. That change was not compiled or tested for sm_120 or on Windows when it was made, and no check since
+is recorded. See [What to do next](#what-to-do-next).
+
+## Model families
+
+| Family | Makes | RTX 2060 (6 GB) | RTX 5070 (12 GB) | Notes on the 20-series |
+|---|---|---|---|---|
+| Anima | Images | **SwarmUI** | **SwarmUI** | LoRAs run. All blocks fit in VRAM |
+| Anima-Gem-2.9B | Images | **Server** | **SwarmUI** | The int8 file, with and without its Turbo LoRA. That file and LoRA are untried on the 5070 |
+| Krea 2 Turbo | Images, also from reference images | **SwarmUI** | **SwarmUI** | In SwarmUI with Moody-Krea-Mix v8; the Turbo file through the server. Mostly streamed from RAM. LoRAs and reference images aren't recorded |
+| MOSS Image | Images | **Server** | **SwarmUI** | The int8 base checkpoint. LoRAs, bf16 files and MOSS-TARD aren't recorded |
+| Qwen Image 2.1 | Images with alpha, and edits | **SwarmUI** | **SwarmUI** | Text to image and an edit; 2048x2048 fits with the VAE in tiles. LoRAs aren't recorded |
+| SDXL | Images | **SwarmUI** | **SwarmUI** | 2048x2048 fits with the VAE in tiles |
+| SD 1.x | Images | **Server** | **SwarmUI** | SD 1.5 at 512x512 |
+| SenseNova U1.6 | Images, and edits | **SwarmUI** | **SwarmUI** | With its 8-step LoRA. Needs about 16 GB of page-locked RAM. An edit ran through the server |
+| Ideogram 4.6 | Images, and edits | **Server** | **CLI**, **Server** | Text to image and an edit. Needs about 16 GB of page-locked RAM |
+| SeedVR2 3B | Restored pictures and clips | **SwarmUI** | **SwarmUI** | Up to 3072x3072, and a 9-frame clip, with the VAE in tiles |
+| Ming-Image 0.2 Design | Images with alpha | Untried | **SwarmUI** | |
+| MiniMax-H3-Image | Images, and edits | Untried | **SwarmUI** | In SwarmUI for edits; text to image ran on the CLI and server |
+| MiniMax H3, `w6a8` or int8 ConvRot | Video with audio | Untried | **SwarmUI** | Dense attention only |
+| MiniMax H3, tela's NVFP4 file | Video with audio | Blocked | **SwarmUI** | Needs the 50-series' FP4 tensor cores; refused as it loads. Use the `w6a8` file |
+| pi-H3 adapters | Video with audio, in 2 or 4 steps | Untried | **SwarmUI** | On the `w6a8` checkpoint; blocked on the NVFP4 one |
+| HyperFlow H3 Flash (`ref2va`) | Video with audio, in 6 steps | Untried | **SwarmUI** | |
+| Pixal3D, with BiRefNet | A 3D mesh from an image | Untried | **CLI**, **Server** | |
+| Idol (TripoSplat) | A 3D gaussian splat from an image | Untried | **CLI**, **Server** | |
+| Nemotron-Labs-Image | Images | Untried | **SwarmUI** | Even 12 GB holds only some of its experts |
+| Beers-CPT | Images, and edits | Untried | **SwarmUI** | Not worth using on any GPU |
+| WeGen2 | Images, edits and compositions | Blocked | **CLI** | Its kernels need sm_80; refused before the 39.6 GB file is read |
+| RelayVSR | Video upscaled x2 or x4 | Blocked | **SwarmUI** | Its kernels need sm_80; refused before its files are read |
+| RTX Video Super Resolution | Pictures and video upscaled up to x4 | Untried | **SwarmUI** | Refused on Linux: NVIDIA's SDK is loaded from Windows DLLs. That is the system, not the GPU |
+
+Ideogram 4.6 has no SwarmUI run recorded on either card.
+
+## Features
+
+| Feature | RTX 20-series | RTX 30 and 40-series | RTX 50-series |
+|---|---|---|---|
+| Int8 attention (the default for most families) | Yes | Untried | Yes |
+| `--attention flash` | Yes, as tiled fp16 attention; slower than int8 | Untried, FlashAttention-2 | Yes, FlashAttention-2 |
+| `--attention fp4`, `--fp4-weights`, `--fp4-yolo` (Anima) | Blocked | Blocked | Yes, test options with worse pictures |
+| `--fp16-shortcuts` | Yes, on Anima; untried on other families | Refused, not needed | Refused, not needed |
+| `--no-quant` (bf16 weights) | Yes, on Anima; slow without `--fp16-shortcuts` | Untried | Yes |
+| MiniMax H3 sparse attention (`--sparse`, `--sol3`, `--spark`) | Blocked | Untried | Yes |
+| Streaming blocks from RAM | Yes | Untried | Yes |
+| VAE tiling, and tiles by itself when VRAM runs out | Yes | Untried | Yes |
+| SnapRef Moss | Probably: it ran on a 6 GB card the notes don't name | Untried | v4 untried; the earlier adapter runs |
+| Text generation (Expand Prompt, Text Chat) | Written to work, one layer at a time on Qwen3.5; Krea 2's fp8 4B encoder writes text through the server, but the card isn't named | Untried | Yes |
+| TIPO | Untried | Untried | Yes, CLI and server |
+
+## Speed
+
+At 1024x1024 unless noted. These are separate sessions on different systems, so read them as a rough guide, not a
+benchmark of the two cards.
+
+| Family | RTX 2060 | RTX 5070 |
+|---|---:|---:|
+| Anima turbo, int8 | 0.46 s/step | 0.115 s/step |
+| Anima turbo, `--attention flash` | 0.76 s/step | 0.16 s/step |
+| Anima-Gem-2.9B, per evaluation | 0.64 to 0.65 s | 0.33 s |
+| Krea 2 Turbo | 2.3 s/step | 0.58 to 0.61 s/step |
+| MOSS Image | 2.3 s/step (CFG not recorded) | 0.55 to 0.57 s/step at CFG 4 |
+| Qwen Image 2.1 | 1.44 s/step | 0.36 s/step |
+| SDXL, CFG 7 | 0.55 s/step | 0.19 s/step |
+| SD 1.5, 512x512 | 0.11 s/step | 0.045 s/step |
+| SenseNova U1.6, 8-step LoRA | 0.43 s/step | 0.14 s/step |
+| Ideogram 4.6 | 2.8 s/step | not measured |
+
+On the 2060, Krea 2, MOSS Image, Qwen Image 2.1 and Ideogram 4.6 stream most of their blocks from RAM, so its 6 GB
+slows them as well as its older cores.
+
+## Why they differ
+
+| Operation | Below sm_80 (20-series) | sm_80 and newer | sm_120 only |
+|---|---|---|---|
+| Int8 matrix multiply | cuBLASLt to int32, then a second kernel | CUTLASS, in one kernel | |
+| bf16 matrix multiply | Off the tensor cores, which have no bf16; `--fp16-shortcuts` runs large ones in fp16 | On the tensor cores | |
+| Convolutions (VAEs, SD's UNet) | fp16, on CUTLASS's sm_75 kernel, with an extra copy of the input | bf16 VAEs, fp16 UNet | |
+| Exact attention | Tiled fp16 | FlashAttention-2 | |
+| FP4 matrix multiply and attention | None | None | Yes |
+| Shared memory a block | 64 KB, so some kernels use smaller tiles | More | |
+
+Kernels that need sm_80 sit behind `HAS_SM80` ([`csrc/common.cuh`](../csrc/common.cuh)) and return -402 without it. The
+[technical overview](TECHNICAL_OVERVIEW.md) has the details.
+
+GPUs older than the 20-series are untested. Exact attention has an fp32 fallback there, and nothing else is known.
+
+A build only holds kernels for the GPU it was built on. Set `CUDA_ARCH=75,120` to build for both generations.
+
+## What to do next
+
+Suggested order. Update the tables above as each is settled.
+
+1. **Rebuild and check on the 5070.** Confirm that sm_120 on Windows still builds and gives the same pictures since the
+   Linux and Turing work.
+2. **Try the untried image families on the 2060:** Ming-Image and MiniMax-H3-Image, which have no known kernel blocker.
+3. **Try MiniMax H3 on the 2060:** the `w6a8` file at a small size and few frames, with dense attention. Ask before
+   running it: the largest models can lock up a machine.
+4. **Fill in the 20-series gaps in families that run:** LoRAs on Krea 2, MOSS Image and Qwen Image 2.1, Krea 2 reference
+   images, and MOSS Image and Ideogram 4.6 in SwarmUI.
+5. **Try Pixal3D, Idol, TIPO and text generation on the 2060,** and record the card.
+6. **Port RelayVSR's kernels below sm_80,** if wanted: fp16 tensor-core versions, as `gpu_tiled` in
+   [`csrc/attn.cu`](../csrc/attn.cu) did for attention. WeGen2 needs the same and is a poor fit for 6 GB.
+7. **Find someone with a 30 or 40-series card.** Its kernels should be the ones the 5070 uses, apart from FP4, but
+   nothing has run there.
+
+FP4 can't come to older GPUs: their tensor cores have no such format.
+
+## Keeping this true
+
+* Move a cell off **Untried** only after real output on that GPU, and say whether it was the CLI, the server or SwarmUI.
+* Put measurements in [Models](MODELS.md) first, with the card's name, and copy only the headline here.
+* A new kernel that needs sm_80 or sm_120 gets a row here, and an `Unsupported` check before its model loads
+  (`needs_sm80` in [`src/pipeline/mod.rs`](../src/pipeline/mod.rs)).

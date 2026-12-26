@@ -27,6 +27,10 @@ models folder instead of downloading checkpoints.
 * **Don't call something working until real output has been tested.** See [Keeping the docs true](#keeping-the-docs-true).
   The maintainer tests in SwarmUI, so "it works" from them means it works in SwarmUI itself: record it that way in the
   docs.
+* **Keep the support matrix current.** Any GPU-specific change (a kernel, a fallback, a refusal, a build or memory path
+  for one generation) and any new feature or model family updates
+  [docs/per-gpu-support.md](docs/per-gpu-support.md) in the same change. Mark a GPU **Untried** until real output has
+  been seen on it.
 * New code is GPL-3.0. Files in `csrc/vendor/` stay Apache-2.0.
 * Match the surrounding code. Model code is written directly against each checkpoint, with no general layer abstraction,
   because that is what allows fused kernels and caching.
@@ -156,11 +160,12 @@ never touched. [Testing](docs/TESTING.md#testing-in-swarmui) has the steps: the 
 
 | Document | Holds | Update it when |
 |---|---|---|
-| [README.md](README.md) | Setup and a short summary | Requirements or the supported families change |
+| [README.md](README.md) | Setup and a short summary; supported models are listed in the support matrix, not here | Requirements or a family's files change |
 | [docs/USAGE.md](docs/USAGE.md) | CLI, LoRAs, samplers | A flag or behaviour changes |
 | [docs/STEERING.md](docs/STEERING.md) | Anima's activation steering and style transfer | A steering flag or tool changes |
 | [docs/MODELS.md](docs/MODELS.md) | Timings, parity, limits per family | Anything is measured again |
 | [docs/STATUS.md](docs/STATUS.md) | What works, by priority | A feature lands |
+| [docs/per-gpu-support.md](docs/per-gpu-support.md) | The support matrix: every model family and feature by GPU generation, and the gaps | A GPU-specific change is made, a feature or family is added, or one is tried on another GPU |
 | [docs/TECHNICAL_OVERVIEW.md](docs/TECHNICAL_OVERVIEW.md) | Design and dependencies | The design changes |
 | [docs/TESTING.md](docs/TESTING.md) | Setting up ComfyUI and SwarmUI for checks | A reference script, its ComfyUI or the live-test setup changes |
 | [swarm backend/README.md](swarm%20backend/README.md) | Running the server | Flags or SwarmUI behaviour change |

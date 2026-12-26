@@ -5,35 +5,13 @@
 
 It mimics the comfyui api that SwarmUI uses so that it can be used as a drop-in replacement. It starts in ~4 seconds vs the 1 minute+ that comfy tends to take. Smaller models also initialize faster (larger ones are closer because you can't beat hardware limits). It will never have feature parity, it will only support the things I actually use.
 
-It supports the following models:
+It makes images, video with audio, and 3D models, and upscales pictures and video.
+**[Supported models](docs/per-gpu-support.md)** lists every model family and which GPUs it runs on, and
+[Models](docs/MODELS.md) has each one's speed, closeness to ComfyUI and limits.
 
-| Family | Generates | 1024x1024 sampling here | ComfyUI |
-|---|---|---|---|
-| Krea 2 Turbo | Text to image, with Prompt Images and reference latents | 0.58 to 0.61 s/step | about 1.00 s/step |
-| Anima | Text to image | 115 ms/step | 199 ms/step |
-| MOSS Image | Text to image | 550 to 573 ms/step at CFG 4 | 601 ms/step |
-| Qwen Image 2.1 | Text to image with alpha, and edits with reference images | 0.36 s/step, 0.22 to 0.44 s/step with references | 0.46 s/step |
-| Ming-Image 0.2 Design | Text to image with alpha, 12 steps | 0.33 s/step, 1.70 to 1.85 s/step at 2048x2048 | 0.41 s/step |
-| Ideogram 4.6 | Text to image and edits with reference images, 12 steps at CFG 1. Run on the CLI and server; not yet confirmed in SwarmUI | not measured | not measured |
-| SD 1.x and SDXL | Text to image from fp16 checkpoints, linears quantized to int8 at load | SDXL 0.19 s/step at CFG 7; SD 1.5 45 ms/step at 512x512 | 0.29 s/step; 50 ms/step |
-| MiniMax H3 | Text to video with audio | 0.24 s/step, 5 frames at 512x512 | 1.59 s/step |
-| HyperFlow H3 Flash | Text to video with audio, 6 steps | 0.49 s/step, 22 frames at 512x512 | needs custom nodes, not timed |
-| MiniMax-H3-Image | Text to image, 6 steps | 0.35 s/step, 1.07 s/step at 2048x2048 | 0.68 s/step, 1.34 s/step at 2048x2048 |
-| SenseNova U1.6 | Text to image and edits with reference pictures, in pixel space, with its 8-step LoRA | 0.14 s/step at CFG 1 | about 1.04 s/step |
-| Pixal3D | Image to a vertex-coloured 3D mesh (GLB), cutting the object out first with BiRefNet | 40 s per mesh at resolution 1024, 110 s at 1536 | not timed |
-| Idol (TripoSplat) | Image to a 3D gaussian splat (PLY), cutting the object out first with BiRefNet | 14.4 s per splat, 0.57 s/step at CFG 3 | 111 s/step headless here, not tuned |
-| SeedVR2 3B | Restores a picture or clip, as SwarmUI's SeedVR stage | 0.79 s per 1024 restore, DiT 145 ms | DiT 235 ms |
-| RTX Video Super Resolution | NVIDIA's VFX SDK upscaler, up to x4, as ComfyUI's `RTXVideoSuperResolution` node and as an upscale model; works in SwarmUI, byte-identical to the node | 7 to 10 ms per 512x768 frame to 2x, after a 0.6 to 0.9 s load | NVIDIA's own code |
-| Nemotron-Labs-Image | Text to image, written as visual tokens by a 30B-A3B language model; CLI, and SwarmUI through its extension | 99 s per image, 21.8 ms/token; 2 together in 139 s | not in ComfyUI |
-| Beers-CPT | Text to image in pixels, and edits; CLI, and SwarmUI through its extension. Works, but not worth using | 0.24 s/step at CFG 4, 0.35 s/step for an edit | not in ComfyUI |
-| WeGen2 | Text to image in pixels, edits and compositions, by a 61B MoE; CLI, and SwarmUI through its extension (not tested there yet) | 37 s an image at 1024x1024 and CFG 4 | not in ComfyUI |
-
-The image and video models take every ComfyUI sampler and scheduler and LoRAs, with exceptions listed in
-[Models](docs/MODELS.md): HyperFlow H3 Flash samples with `euler` and `res_multistep` only, and it, MiniMax-H3-Image, Ming-Image, Ideogram 4.6, SD 1.x and SDXL refuse LoRAs. Nemotron-Labs-Image isn't diffusion, so it has no sampler and
-refuses LoRAs. Beers-CPT and WeGen2 sample with their own Euler only, and refuse LoRAs. Init
-images, inpainting and refiners work on the image models. ControlNet and every other model family don't work yet. The
-server accepts far more of SwarmUI's features than that, but they only reach a mock engine, so run this beside a normal
-ComfyUI backend. [Status](docs/STATUS.md) lists what works and what's left, in priority order.
+ControlNet and other model families don't work yet. The server accepts far more of SwarmUI's features than the engine
+has, but they only reach a mock engine, so run this beside a normal ComfyUI backend. [Status](docs/STATUS.md) lists what
+works and what's left, in priority order.
 
 ## Quick start
 
@@ -41,14 +19,7 @@ You need Windows x64 or Linux x64, an NVIDIA GPU, [Rust](https://rustup.rs) and 
 `CUDA_HOME` on Linux); on Windows also MSVC Build Tools 2022. The kernels are built for the GPU in the computer, as
 `nvcc -arch=native` would pick it. `CUDA_ARCH` compiles for others instead: `120`, or several such as `75,120`.
 
-On an RTX 20-series GPU (Turing) Anima, Krea 2, SD 1.x, SDXL, MOSS Image, Qwen Image 2.1, Ideogram 4.6, SenseNova U1.6
-and SeedVR2 run; the other families haven't been tried there, and those whose kernels need sm_80 (FP4, RelayVSR,
-WeGen2, MiniMax H3's sparse attention) are refused. Its int8 GEMM goes through cuBLASLt there, its convolutions run in
-fp16, and `--attention flash` is tiled fp16 attention on its tensor cores, slower than `int8`. On an RTX 2060 (6 GB),
-Anima turbo at 1024x1024 takes 0.46 s a step with everything in VRAM (0.76 s with `--attention flash`), SD 1.5 at
-512x512 0.11 s, SDXL at 1024x1024 and CFG 7 0.55 s, and at 1024x1024, streamed from RAM, MOSS Image base and Krea 2
-Turbo 2.3 s, Ideogram 4.6 2.8 s, Qwen Image 2.1 1.44 s and SenseNova 0.43 s; the same seed gives the same picture
-again.
+Not every model and option runs on every GPU: [Supported models](docs/per-gpu-support.md) says what does on yours.
 
 The build takes CUTLASS and FlashAttention-2 from a comfy-kitchen checkout, at the commit the kernels are tested
 against. Run these inside this repository:
@@ -222,6 +193,7 @@ For users:
 
 * [Usage](docs/USAGE.md): command line flags, LoRAs and samplers
 * [Activation steering](docs/STEERING.md): Anima's training-free style and concept steering, experimental
+* [Supported models by GPU](docs/per-gpu-support.md): which families and features run on which NVIDIA generation
 * [Models](docs/MODELS.md): each family's timings, closeness to ComfyUI and limits
 * [SwarmUI backend](swarm%20backend/README.md): running the server and what SwarmUI can use
 * [Status](docs/STATUS.md): everything that works and everything left to do

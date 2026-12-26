@@ -9,8 +9,9 @@ project reproduces. The int8 GEMM and attention kernels come from comfy-kitchen,
 Windows x64 and Linux x64 with NVIDIA GPUs are supported. Kernels compile for the GPU nvcc's device query reports
 in the computer by default, and `CUDA_ARCH` changes that. Kernels written for sm_80 and newer (FlashAttention-2, the
 RelayVSR, WeGen2, Sol3 and Spark units) sit behind `HAS_SM80` (`csrc/common.cuh`): a device pass has them for its own
-architecture, and a build with no such pass leaves them out, their launchers returning -402. Below sm_80 the int8 GEMM
-multiplies to int32 through cuBLASLt, some rows at a time so the accumulators take at most 32 MB, and applies its
+architecture, and a build with no such pass leaves them out, their launchers returning -402. WeGen2,
+RelayVSR and H3's sparse attention are refused before that, by `needs_sm80` (`src/pipeline/mod.rs`). Below sm_80 the
+int8 GEMM multiplies to int32 through cuBLASLt, some rows at a time so the accumulators take at most 32 MB, and applies its
 epilogue in one more kernel, and the convolutions (the VAEs' and
 the SD UNet's) run in fp16 on CUTLASS's two-stage sm_75 kernel. A bf16 `gpu_gemm` runs off the tensor cores there, unless
 `--fp16-shortcuts` sends the large ones through fp16: every row of both matrices scaled by a power of two, an fp16 GEMM

@@ -96,6 +96,7 @@ fn context(f: &mut Wegen, segs: Vec<Segment>, pictures: &[Picture], st: &Stream)
 impl Generator {
     /// Load WeGen2 unless `path` is loaded. Other families go first: its experts take the VRAM that is free.
     pub fn ensure_wegen2(&mut self, path: &Path) -> Result<()> {
+        super::needs_sm80("WeGen2")?;
         self.enter(Kind::Wegen)?;
         let max_tokens = (self.env.max_width / wegen2::STRIDE) * (self.env.max_height / wegen2::STRIDE);
         let super::Family::Wegen(f) = &mut self.family else { unreachable!() };

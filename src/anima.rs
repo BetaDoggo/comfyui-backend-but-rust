@@ -46,6 +46,8 @@ pub struct Dit {
     pub blocks: WeightSet,
     /// int8 ConvRot block weights; bf16 otherwise.
     int8: bool,
+    /// int8 modulation weights; bf16 otherwise, which some int8 files keep ([`Format::Int8Bf16Mod`]).
+    mod_int8: bool,
     /// The projections over the image's tokens in NVFP4 ([`quantize_blocks_fp4`]), a test option; the rest int8.
     fp4: bool,
     pub attn_variant: i32,
@@ -148,7 +150,7 @@ struct TimeEmb {
     tn: DevBuf,
     /// bf16 [3F], the AdaLN LoRA
     lora: DevBuf,
-    /// silu(tn): int8 and its scale, or bf16 for bf16 blocks
+    /// silu(tn): int8 and its scale, or bf16 for bf16 modulations
     a8t: DevBuf,
     ast: DevBuf,
 }
@@ -170,6 +172,8 @@ fn prefix(st: &SafeTensors) -> Result<&'static str> {
 pub enum Format {
     /// int8 ConvRot with row scales
     Int8,
+    /// [`Format::Int8`], but for the modulations (`adaln_modulation_*`), which are bf16 and run in it, as in ComfyUI
+    Int8Bf16Mod,
     /// [`FP4_PROJ`] in NVFP4 and the rest int8 ConvRot, as [`quantize_blocks_fp4`] leaves a bf16 file
     Fp4,
     /// Run as stored, or quantized at load ([`quantize_blocks`])
@@ -201,10 +205,20 @@ pub fn format(st: &SafeTensors) -> Result<Option<Format>> {
             })
         })
     };
+    let bf16_mod = || {
+        (0..nb).all(|i| {
+            PROJ.iter().all(|m| {
+                let name = format!("{p}blocks.{i}.{m}.weight");
+                if m.starts_with("adaln_modulation_") { is(&name, Dt::BF16, false) } else { is(&name, Dt::I8, true) }
+            })
+        })
+    };
     Ok(if nb == 0 {
         None
     } else if all(Dt::I8, true) {
         Some(Format::Int8)
+    } else if bf16_mod() {
+        Some(Format::Int8Bf16Mod)
     } else if fp4() {
         Some(Format::Fp4)
     } else {
@@ -248,7 +262,7 @@ pub fn block_layout(st: &SafeTensors, i: usize, int8: bool) -> Result<Layout> {
                 l.raw(st, &format!("{sc}#{j}"), &[format!("{m}.weight_scale")])?;
             }
             Ok(())
-        } else if int8 {
+        } else if int8 && st.has(&format!("{}.weight_scale", modules[0])) {
             l.raw(st, w, &names("weight"))?;
             l.raw(st, sc, &names("weight_scale"))
         } else {
@@ -391,14 +405,14 @@ impl Dit {
         let globals = DevBuf::alloc(gl.size)?;
         globals.upload(0, &host, s0)?;
         s0.sync()?;
-        let (int8, fp4) = match format(st)? {
-            Some(f) => (f != Format::Bf16, f == Format::Fp4),
+        let (int8, mod_int8, fp4) = match format(st)? {
+            Some(f) => (f != Format::Bf16, !matches!(f, Format::Bf16 | Format::Int8Bf16Mod), f == Format::Fp4),
             None => bail!("Anima blocks that are neither int8 ConvRot nor bf16"),
         };
         let layouts = (0..n_blocks(st)?).map(|i| block_layout(st, i, int8)).collect::<Result<Vec<_>>>()?;
         let p = plan(&layouts, block_budget, slots);
         let blocks = WeightSet::load("anima blocks", st, layouts, p, threads)?;
-        Ok(Dit { prefix: prefix(st)?.to_string(), globals, gl, blocks, int8, fp4, attn_variant: 0, int8_attn: true, fp4_attn: false, lossy: false, mods: HashMap::new(), prof: crate::prof::Prof::new(),
+        Ok(Dit { prefix: prefix(st)?.to_string(), globals, gl, blocks, int8, mod_int8, fp4, attn_variant: 0, int8_attn: true, fp4_attn: false, lossy: false, mods: HashMap::new(), prof: crate::prof::Prof::new(),
             step: None, negative: false, recorder: None, sampler: None, steer: Vec::new(), concept: None, ref_blocks: (0, usize::MAX), adain: None })
     }
 
@@ -620,7 +634,7 @@ impl Dit {
     }
 
     /// The timestep embedding at `sigma`: its normalized form (plus `add`, SnapRef's mode embedding), the AdaLN LoRA,
-    /// and silu of the former for the modulation MLPs, quantized for int8 blocks.
+    /// and silu of the former for the modulation MLPs, quantized for int8 ones.
     fn time(&self, sigma: f32, add: Option<PM>, st: &Stream) -> Result<TimeEmb> {
         let fi = F as i64;
         // t_emb = norm(sinusoid); adaln_lora = linear_2(silu(linear_1(sinusoid)))
@@ -641,9 +655,9 @@ impl Dit {
             k!(gpu_add_vec_bf16(tn.ptr(), tn.ptr(), e, 0, F as i32, s(st)))?;
         }
         // silu(t_emb) enters all 84 modulation MLPs, so it is made (and quantized) once
-        let a8t = DevBuf::alloc_async(F * if self.int8 { 1 } else { 2 }, st)?;
+        let a8t = DevBuf::alloc_async(F * if self.mod_int8 { 1 } else { 2 }, st)?;
         let ast = DevBuf::alloc_async(4, st)?;
-        if self.int8 {
+        if self.mod_int8 {
             k!(gpu_quant_rows(DT_BF16, PRO_SILU, tn.ptr(), fi, null(), 0, 0, null(), 0.0, null(), null(), a8t.ptr(), ast.ptr(), 1,
                 F as i32, 1, s(st)))?;
         } else {
@@ -890,7 +904,7 @@ impl Dit {
                 // The three modulations at once: their first layers as one GEMM, its output quantized as three rows, the
                 // second layers as one GEMM of those rows, of which row j keeps its own third, then the LoRA term. Each
                 // int8 value is computed as three separate chains compute it.
-                if self.int8 {
+                if self.mod_int8 {
                     k!(gpu_int8_gemm(t.a8t.ptr(), wp("w_mod_1"), t.ast.ptr(), wp("s_mod_1"), null(), y256.ptr(), 1, (3 * ADALN) as i64, fi,
                         DT_BF16, s(st)))?;
                     k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, y256.ptr(), ADALN as i64, null(), 0, 0, null(), 0.0, null(), null(), a8y.ptr(),

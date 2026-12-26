@@ -175,10 +175,11 @@ Differences to know about:
 
 ### Anima-Gem-2.9B
 
-[Anima-Gem-2.9B v3](https://huggingface.co/zamay/Anima-Gem-2.9B) uses 40 transformer blocks with the same
+[Anima-Gem-2.9B v3](https://huggingface.co/aivv73/Anima-Gem-2.9B) uses 40 transformer blocks with the same
 width and conditioning as base Anima. The BF16 `net.*` checkpoint uses the existing Anima loader, including
 its load-time int8 quantization. Put `Anima-Gem-2.9B-v3.safetensors` in `diffusion_models/` and use the usual
-`qwen_3_600m.safetensors` text encoder and `qwen_image_vae.safetensors` VAE.
+`qwen_3_600m.safetensors` text encoder and `qwen_image_vae.safetensors` VAE. `Anima-Gem-2.9B-v3-int8.safetensors`
+(3.3 GB) loads too: its projections are int8 ConvRot and its modulation layers bf16, which run in bf16, as in ComfyUI.
 
 The model author recommends Euler with `sgm_uniform`, 30 steps and CFG 4.5 as a starting point. Suggested
 sizes include 1024x1024, 896x1152 and 1152x896. Use lowercase Danbooru tags with spaces and a short natural-language
@@ -190,7 +191,23 @@ use with this model. The native loader does not perform that remap automatically
 
 The v3 checkpoint generated a 1024x1024 scenery image through the native server's HTTP API on an RTX 5070 (12 GB)
 with the recommended Euler settings and CFG 4.5. Sampling took 9.79 s (326 ms/evaluation) with all 40 blocks
-resident in VRAM. The maintainer confirmed it works in SwarmUI. LoRAs and parity with ComfyUI were not tested.
+resident in VRAM. The maintainer confirmed it works in SwarmUI. LoRAs and parity with ComfyUI were not tested on it.
+
+`Anima-Gem-2.9B-Turbo-LoRA.safetensors`, from the same repository, is for 4 to 8 steps at CFG 1 with Euler and `simple`,
+at strength 1. On an RTX 2060 (6 GB) under Linux, with the int8 file, through `comfy-server` over HTTP at 1024x1024:
+
+| | Per evaluation | Whole picture, warm |
+|---|---:|---:|
+| Turbo LoRA, 4 steps | 0.64 s | 3.0 s |
+| Turbo LoRA, 6 steps | 0.64 s | 4.4 s |
+| Turbo LoRA, 8 steps | 0.65 s | 5.6 s |
+| No LoRA, 30 steps, CFG 4.5, `sgm_uniform` | 1.29 s a step, two evaluations | 40.7 s |
+
+All 400 of the LoRA's patches bake, in 2.1 s once its file is in RAM. A repeat, and a picture made after taking the LoRA
+off and putting it back, were byte-identical. Against ComfyUI on the same files, seed and GPU, one step with the LoRA is
+33.8 dB, six steps 22.5 dB (the same picture with small shapes moved) and six steps without it 32.6 dB. ComfyUI's
+sampling took 7.6 s for the six steps, warm, and this engine's 3.8 s. Not tested: the LoRA on the bf16 file, the int8
+file or the LoRA in SwarmUI, and either on an RTX 5070.
 
 ### Base Anima measurements
 
@@ -244,7 +261,7 @@ target/release/diffusion.exe --anima -p "no humans, scenery, mountain lake at su
 bf16 checkpoints (such as `anima-turbo-v1.2`) load too. By default their blocks are quantized to int8 ConvRot as they load,
 in RAM, with the arithmetic described under [MOSS Image](#moss-image); the file is only read. Pass the file as `--dit`.
 `--no-quant` on the CLI or the server, or No Quant in the SwarmUI backend's settings, runs them in bf16 instead. Files whose
-blocks mix formats are refused. LoRAs bake on the quantized weights as on an int8 file, or in bf16 like ComfyUI. bf16 files
+blocks mix formats are refused, but for int8 blocks with bf16 modulation layers, as Anima-Gem's int8 file has. LoRAs bake on the quantized weights as on an int8 file, or in bf16 like ComfyUI. bf16 files
 have only run from the CLI, with `anima-turbo-v1.2`: at 1024x1024 and 8 steps, three scenery images a run, int8 from it
 took 108 to 110 ms per evaluation and bf16 (`--no-quant`) about 267 ms, with clean pictures 24.8 to 29.0 dB apart. Not
 tested: ComfyUI comparison, SwarmUI, LoRAs on a bf16 file. The numbers below are from an int8 file.

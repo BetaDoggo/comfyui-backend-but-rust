@@ -399,10 +399,10 @@ impl Generator {
         let t0 = Instant::now();
         let mut dst = st::SafeTensors::open(path)?;
         let int8 = match anima::format(&dst)? {
-            Some(anima::Format::Int8 | anima::Format::Fp4) if env.fp4_weights => {
+            Some(anima::Format::Int8 | anima::Format::Int8Bf16Mod | anima::Format::Fp4) if env.fp4_weights => {
                 return Err(lora::Unsupported(format!("{}: FP4 weights (--fp4-weights, or the server's --fp4-yolo) are quantized from a bf16 Anima file: load a bf16 one, or turn FP4 off", path.display())).into());
             }
-            Some(anima::Format::Int8 | anima::Format::Fp4) => true,
+            Some(anima::Format::Int8 | anima::Format::Int8Bf16Mod | anima::Format::Fp4) => true,
             Some(anima::Format::Bf16) if env.fp4_weights => {
                 if unsafe { crate::ffi::gpu_fp4_gemm_supported() } == 0 {
                     return Err(lora::Unsupported("FP4 weights: they need an RTX 50-series GPU and a build for it (CUDA_ARCH 120 or 121)".into())

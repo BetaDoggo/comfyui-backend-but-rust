@@ -1,7 +1,7 @@
 @echo off
 setlocal EnableDelayedExpansion
 rem SwarmUI runs this for the comfy-rust Self-Starting backend, and adds the port and model paths as arguments.
-rem It doesn't build, so SwarmUI isn't held up: build first, or use start-backend.bat.
+rem It doesn't build, so SwarmUI isn't held up: build first with build.bat in the repository's root, or use start-backend.bat.
 cd /D "%~dp0"
 
 set "CUDA_BIN=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin"
@@ -9,7 +9,7 @@ rem The repository is one Cargo workspace, so the server is built into the root'
 set "SERVER=..\target\release\comfy-server.exe"
 
 if not exist "%SERVER%" (
-    echo %SERVER% is missing. Build it with: cargo build --release -p comfy-server --features native
+    echo %SERVER% is missing. Build it with build.bat, in the repository's root.
     exit /b 1
 )
 

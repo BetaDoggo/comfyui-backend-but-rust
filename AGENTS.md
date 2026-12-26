@@ -39,6 +39,7 @@ models folder instead of downloading checkpoints.
 
 | Path | What it is |
 |---|---|
+| `build.bat`, `build.sh` | One-step builds for users: check the tools, fetch `ref/comfy-kitchen` at the commit in `build.rs`, build the CLI and the native server. Keep the two alike |
 | `src/`, `csrc/`, `build.rs` | The `diffusion` library and CLI, and the CUDA kernels |
 | `tests/` | Sampler, latent and prompt checks against ComfyUI's recorded output, with their golden files, and kernel checks (Sol³ and sparse attention, text generation GEMV) |
 | `examples/` | Benchmarks and kernel checks, run with `cargo run --release --example <name>` |
@@ -60,7 +61,7 @@ models folder instead of downloading checkpoints.
 | `swarm backend/yabbe-extension` | Yet Another Bounding Box Extension (YABBE): SwarmUI extension that draws SwarmUI's `<bbox>` prompt tags over the Generate tab's image |
 | `swarm backend/docs/` | Server documentation: input mapping, compatibility, adding models |
 | `swarm backend/tools/` | Node catalog and COMPATIBILITY.md generators |
-| `ref/comfy-kitchen` | Gitignored, but the build needs it: CUTLASS and FlashAttention-2 at the pinned commit, see the [README](README.md#quick-start). Set `CUTLASS_DIR` and `FLASH_ATTN_DIR` to use checkouts elsewhere |
+| `ref/comfy-kitchen` | Gitignored, but the build needs it: CUTLASS and FlashAttention-2 at the pinned commit, fetched by the build scripts, or by hand, see the [README](README.md#quick-start). Set `CUTLASS_DIR` and `FLASH_ATTN_DIR` to use checkouts elsewhere |
 | `ref/` (the rest), `refout/`, `prof/`, `data/`, `swarm backend/reference/`, `swarm backend/scratch/`, `swarm backend/data/` | Local and gitignored; may not exist |
 
 The repository is one Cargo workspace: the `diffusion` crate at the root and the server crates under

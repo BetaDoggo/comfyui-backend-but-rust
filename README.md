@@ -15,14 +15,33 @@ works and what's left, in priority order.
 
 ## Quick start
 
-You need Windows x64 or Linux x64, an NVIDIA GPU, [Rust](https://rustup.rs) and the CUDA 13 toolkit (`CUDA_PATH`, or
-`CUDA_HOME` on Linux); on Windows also MSVC Build Tools 2022. The kernels are built for the GPU in the computer, as
+You need Windows x64 or Linux x64, an NVIDIA GPU, git, [Rust](https://rustup.rs) and the
+[CUDA 13 toolkit](https://developer.nvidia.com/cuda-downloads); on Windows also MSVC Build Tools 2022, on Linux g++ and
+binutils. Then build the command line program and the SwarmUI server with one script, and run it again after pulling
+changes:
+
+* **Windows:** double-click [`build.bat`](build.bat). **It still needs testing on Windows:** it hasn't been run there yet.
+* **Linux:** run [`build.sh`](build.sh):
+
+  ```bash
+  ./build.sh
+  ```
+
+The script says what's missing if it can't find a tool, downloads the CUTLASS and FlashAttention-2 sources into `ref/`
+the first time, and builds into `target/release`. The first build takes several minutes. It finds CUDA by itself in the
+usual places; set `CUDA_PATH` if yours is elsewhere. The kernels are built for the GPU in the computer, as
 `nvcc -arch=native` would pick it. `CUDA_ARCH` compiles for others instead: `120`, or several such as `75,120`.
 
 Not every model and option runs on every GPU: [Supported models](docs/per-gpu-support.md) says what does on yours.
 
-The build takes CUTLASS and FlashAttention-2 from a comfy-kitchen checkout, at the commit the kernels are tested
-against. Run these inside this repository:
+On Windows, the toolkit's `bin` folder must be on `PATH` at run time, because the programs load `cublasLt64_13.dll` from
+it. On Linux, `comfy-server` needs the toolkit's `lib64` folder in `LD_LIBRARY_PATH`, which
+[`selfstart.sh`](swarm%20backend/selfstart.sh) sets from `CUDA_HOME`.
+
+### Build by hand
+
+Set `CUDA_PATH` to the toolkit (or `CUDA_HOME` on Linux). The build takes CUTLASS and FlashAttention-2 from a
+comfy-kitchen checkout, at the commit the kernels are tested against. Run these inside this repository:
 
 ```bash
 git clone https://github.com/Comfy-Org/comfy-kitchen ref/comfy-kitchen
@@ -37,15 +56,19 @@ git -C ref/comfy-kitchen submodule update --init --recursive
 ```
 
 The build warns if CUTLASS or FlashAttention is at another commit. To move to a newer comfy-kitchen, update the commits
-at the top of `build.rs` and this step together.
+at the top of `build.rs`, where the scripts read them, and this step together.
 
-Then build, which takes several minutes the first time:
+Then build the command line program:
 
 ```bash
 cargo build --release
 ```
 
-The toolkit's `bin` folder must be on `PATH` at run time, because the programs load `cublasLt64_13.dll` from it.
+And the SwarmUI server:
+
+```bash
+cargo build --release -p comfy-server --features native
+```
 
 ### Models
 
@@ -168,13 +191,8 @@ is refused or reaches a mock engine. See the [SwarmUI backend guide](swarm%20bac
 To have SwarmUI start and stop the server itself, use the comfy-rust backend extension instead. It uses SwarmUI's own model
 folders, so `MODELS_ROOT` isn't needed.
 
-1. Build the server, from anywhere in this repository, with the CUDA toolkit's `bin` folder on `PATH`. It goes to
-   `target/release/comfy-server.exe`. SwarmUI doesn't build it, so
-   repeat this after pulling changes:
-
-   ```bash
-   cargo build --release -p comfy-server --features native
-   ```
+1. Build the server with `build.bat` or `build.sh` ([Quick start](#quick-start)). SwarmUI doesn't build it, so repeat
+   this after pulling changes.
 
 2. Stop SwarmUI, then link the extension into it. Run this in `cmd` from the SwarmUI folder, with your own repository path:
 

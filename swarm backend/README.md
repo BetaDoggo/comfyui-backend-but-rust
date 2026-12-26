@@ -135,7 +135,8 @@ SwarmUI writes for ComfyUI, so
 every model root and folder setting in SwarmUI applies, and changing them reloads the backend. The stock ComfyUI
 Self-Starting type can't be used, because it always runs ComfyUI's Python and pip setup.
 
-1. Build the server with `--features native`. SwarmUI doesn't build it, so rebuild after pulling changes.
+1. Build the server with [`build.bat`](../build.bat), or [`build.sh`](../build.sh) on Linux. SwarmUI doesn't build it, so
+   run it again after pulling changes.
 2. Stop SwarmUI, then link the extension into it. Run this in `cmd`, from the SwarmUI folder:
 
    ```bat

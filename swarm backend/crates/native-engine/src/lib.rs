@@ -65,6 +65,8 @@ pub struct NativeOptions {
     pub override_attention: bool,
     /// Faster paths whose images aren't byte-identical to the default ones (`--lossy`, see `LoadOptions::lossy`).
     pub lossy: bool,
+    /// Large bf16 GEMMs in fp16 on an RTX 20-series (`--fp16-shortcuts`, see `LoadOptions::fp16_shortcuts`).
+    pub fp16_shortcuts: bool,
     /// `--prune-refs`: MiniMax H3 drops a reference video's tokens that barely change (`LoadOptions::prune_refs`; 0 off).
     pub prune_refs: f32,
     /// `--ref-kv-refresh`: MiniMax H3 reuses the keyframes' and references' keys and values between refreshes every this
@@ -132,7 +134,7 @@ impl SparkOptions {
 
 impl Default for NativeOptions {
     fn default() -> Self {
-        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, lossy: false, prune_refs: 0.0, ref_kv_refresh: 0, sol3: None, spark: None, fp4_yolo: false }
+        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, lossy: false, fp16_shortcuts: false, prune_refs: 0.0, ref_kv_refresh: 0, sol3: None, spark: None, fp4_yolo: false }
     }
 }
 
@@ -202,6 +204,7 @@ impl NativeEngine {
             int8_weights: o.int8_weights,
             override_attention: o.override_attention,
             lossy: o.lossy,
+            fp16_shortcuts: o.fp16_shortcuts,
             prune_refs: o.prune_refs,
             ref_kv_refresh: o.ref_kv_refresh,
             comfy_memory: o.comfy_memory,

@@ -55,6 +55,104 @@ GPU_API int gpu_blas_init(size_t workspace_bytes) {
     return 0;
 }
 
+// f32 rounded to a kernel's output type
+template <typename Out>
+__device__ __forceinline__ Out round_out(float v);
+template <> __device__ __forceinline__ float round_out<float>(float v) { return v; }
+template <> __device__ __forceinline__ bf16 round_out<bf16>(float v) { return __float2bfloat16_rn(v); }
+template <> __device__ __forceinline__ half round_out<half>(float v) { return __float2half_rn(v); }
+
+// The fp16 GEMM below calls it back for its products
+GPU_API int gpu_gemm(const void* A, int64_t lda, const void* B, int64_t ldb, void* D, int64_t ldd, const void* bias,
+                       int64_t M, int64_t N, int64_t K, int transb, int in_dt, int out_dt, float alpha, float beta,
+                       void* stream);
+
+// ---------------------------------------------------------------------------------------------
+// --fp16-shortcuts: bf16 GEMMs in fp16 on Turing, whose tensor cores have no bf16 (cuBLASLt multiplies bf16 without
+// them there, several times slower). Each row of A and W is scaled by a power of two that puts its largest value just
+// under 2^15, which fp16 holds with 8-bit mantissas exact down to 2^-32 of it, and the f32 sums are scaled back, so
+// nothing overflows. What differs from the bf16 GEMM is the order and rounding of the sums.
+// ---------------------------------------------------------------------------------------------
+static bool g_fp16_shortcuts = false;
+
+// Refuses (-402) a GPU that isn't a Turing or Volta: older ones have no tensor cores, newer ones have bf16 ones.
+GPU_API int gpu_set_fp16_shortcuts(int on) {
+    if (on && (device_cc() < 70 || device_cc() >= 80)) return -402;
+    g_fp16_shortcuts = on != 0;
+    return 0;
+}
+
+// Row r of bf16 `in` [rows][stride] times a power of two, to fp16 [rows][k]; inv[r] undoes it. A block to a row.
+__global__ void bf16_rows_to_f16_kernel(const bf16* in, int64_t stride, half* out, float* inv, int64_t k) {
+    const bf16* x = in + (int64_t)blockIdx.x * stride;
+    half* o = out + (int64_t)blockIdx.x * k;
+    float mx = 0.f;
+    for (int64_t i = threadIdx.x; i < k; i += blockDim.x) mx = fmaxf(mx, fabsf(__bfloat162float(x[i])));
+    for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+    __shared__ float warp_max[8];
+    if ((threadIdx.x & 31) == 0) warp_max[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    mx = 0.f;
+    for (int w = 0; w < (int)blockDim.x / 32; ++w) mx = fmaxf(mx, warp_max[w]);
+    // 2^e <= mx < 2^(e + 1); a row of zeros or with an infinity is left alone, and e is held where 2^+-(14 - e) is normal
+    int e = 14;
+    if (mx > 0.f && !isinf(mx)) e = max(-110, min(126, ilogbf(mx)));
+    const float scale = ldexpf(1.f, 14 - e);
+    for (int64_t i = threadIdx.x; i < k; i += blockDim.x) o[i] = __float2half_rn(__bfloat162float(x[i]) * scale);
+    if (threadIdx.x == 0) inv[blockIdx.x] = ldexpf(1.f, e - 14);
+}
+
+// out = alpha * acc * xs[m] * ws[n] + bias[n] + beta * out
+template <typename Out>
+__global__ void f16_gemm_epilogue_kernel(const float* acc, const float* xs, const float* ws, const Out* bias, Out* out, int64_t n,
+                                         int64_t ldd, float alpha, float beta) {
+    const int64_t m = blockIdx.y, c = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    Out* o = out + m * ldd + c;
+    float v = acc[m * n + c] * xs[m] * ws[c] * alpha;
+    if (bias) v += float(bias[c]);
+    if (beta != 0.f) v += beta * float(*o);
+    *o = round_out<Out>(v);
+}
+
+// The shapes where the fp16 GEMM makes up for its conversions, as timed on an RTX 2060: not a modulation's few rows, nor
+// the second half of a LoRA of rank 64 or less.
+static bool fp16_gemm_pays(int64_t M, int64_t N, int64_t K) { return M >= 64 && K >= 128 && M * N * K >= (int64_t)1 << 27; }
+
+// Scratch each of the three buffers (A's rows, W's rows, the sums) stays under
+constexpr int64_t F16_GEMM_BYTES = 32 << 20;
+
+// gpu_gemm of bf16 A and W (transb = 1). Out: the output's and bias's type.
+template <typename Out>
+static int gemm_bf16_as_f16(const bf16* A, int64_t lda, const bf16* W, int64_t ldw, Out* D, int64_t ldd, const Out* bias,
+                            int64_t M, int64_t N, int64_t K, float alpha, float beta, cudaStream_t st) {
+    // both splits in multiples of 8, for cuBLASLt's sake
+    const int64_t cols = std::min(N, std::max<int64_t>(F16_GEMM_BYTES / (K * 2) / 8 * 8, 8));
+    const int64_t rows = std::min(M, std::max<int64_t>(std::min(F16_GEMM_BYTES / (K * 2), F16_GEMM_BYTES / (cols * 4)) / 8 * 8, 8));
+    auto up = [](int64_t b) { return (b + 255) / 256 * 256; };
+    const int64_t na = up(rows * K * 2), nw = up(cols * K * 2), ns = up(rows * cols * 4), nx = up(rows * 4);
+    char* p = (char*)scratch_alloc(na + nw + ns + nx + up(cols * 4), st);
+    if (!p) return (int)cudaErrorMemoryAllocation;
+    half *a = (half*)p, *w = (half*)(p + na);
+    float *acc = (float*)(p + na + nw), *xs = (float*)(p + na + nw + ns), *ws = (float*)(p + na + nw + ns + nx);
+    int r = 0;
+    for (int64_t c = 0; c < N && !r; c += cols) {
+        const int64_t n = std::min(cols, N - c);
+        bf16_rows_to_f16_kernel<<<(unsigned)n, 256, 0, st>>>(W + c * ldw, ldw, w, ws, K);
+        for (int64_t m = 0; m < M && !r; m += rows) {
+            const int64_t h = std::min(rows, M - m);
+            // A whole in scratch is converted once for every column chunk
+            if (c == 0 || rows < M) bf16_rows_to_f16_kernel<<<(unsigned)h, 256, 0, st>>>(A + m * lda, lda, a, xs, K);
+            r = gpu_gemm(a, K, w, K, acc, n, nullptr, h, n, K, 1, DT_F16, DT_F32, 1.f, 0.f, st);
+            if (r) break;
+            f16_gemm_epilogue_kernel<Out><<<dim3((unsigned)((n + 255) / 256), (unsigned)h), 256, 0, st>>>(
+                acc, xs, ws, bias ? bias + c : nullptr, D + m * ldd + c, n, ldd, alpha, beta);
+        }
+    }
+    scratch_free(p, st);
+    return r ? r : (int)cudaGetLastError();
+}
+
 // Row-major D[M,N] = alpha * A[M,K] . op(B) (+ bias[N]) (+ beta * D)
 //   transb = 1: B is [N,K] (a Linear weight), transb = 0: B is [K,N].
 // A, B bf16, f16 or f32 (in_dt, fp32 is computed without TF32); D likewise (out_dt); bias in the output dtype.
@@ -62,6 +160,12 @@ GPU_API int gpu_gemm(const void* A, int64_t lda, const void* B, int64_t ldb, voi
                        int64_t M, int64_t N, int64_t K, int transb, int in_dt, int out_dt, float alpha, float beta,
                        void* stream) {
     if (!g_lt) return -100;
+    if (g_fp16_shortcuts && in_dt == DT_BF16 && transb && fp16_gemm_pays(M, N, K)) {
+        const bf16 *a = (const bf16*)A, *w = (const bf16*)B;
+        cudaStream_t st = (cudaStream_t)stream;
+        if (out_dt == DT_BF16) return gemm_bf16_as_f16(a, lda, w, ldb, (bf16*)D, ldd, (const bf16*)bias, M, N, K, alpha, beta, st);
+        if (out_dt == DT_F32) return gemm_bf16_as_f16(a, lda, w, ldb, (float*)D, ldd, (const float*)bias, M, N, K, alpha, beta, st);
+    }
     // Column-major view: D^T[N,M] = op(B)^T-ish[N,K] x A^T[K,M]
     PlanKey key{N, M, K, lda, ldb, ldd, transb, in_dt, out_dt, bias != nullptr, beta != 0.f, 0};
     Plan plan;
@@ -126,12 +230,6 @@ extern "C" bool launch_cutlass_int8_dequant_residual(const void* A, const void* 
 // The epilogue of the int8 GEMM for one accumulator, as the CUTLASS visitor tree rounds it: acc * xs * ws + bias
 // (a null bias is 0) rounded to the output, and with a residual that times rscale, plus resid, rounded again. Each
 // product and sum is rounded on its own.
-template <typename Out>
-__device__ __forceinline__ Out round_out(float v);
-template <> __device__ __forceinline__ float round_out<float>(float v) { return v; }
-template <> __device__ __forceinline__ bf16 round_out<bf16>(float v) { return __float2bfloat16_rn(v); }
-template <> __device__ __forceinline__ half round_out<half>(float v) { return __float2half_rn(v); }
-
 template <typename Out>
 __device__ __forceinline__ Out int8_epilogue(int32_t acc, float x, float w, const Out* bias, const Out* rscale, Out resid) {
     const float t = __fmul_rn(__fmul_rn(float(acc), x), w);

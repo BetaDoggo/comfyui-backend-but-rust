@@ -23,6 +23,9 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
     if !(keep > 0.0 && keep <= 100.0) || !(0.0..=100.0).contains(&warmup) {
         anyhow::bail!("--spark-keep takes a percent above 0 up to 100, and --spark-warmup one from 0 to 100");
     }
+    if cfg.fp16_shortcuts && cfg.engine != "native" {
+        anyhow::bail!("--fp16-shortcuts needs --engine native");
+    }
     if cfg.fp4_yolo && cfg.engine != "native" {
         anyhow::bail!("--fp4-yolo needs --engine native");
     }
@@ -41,6 +44,7 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
                 live_previews: cfg.live_previews,
                 int8_weights: !cfg.no_quant,
                 lossy: cfg.lossy,
+                fp16_shortcuts: cfg.fp16_shortcuts,
                 prune_refs: cfg.prune_refs,
                 ref_kv_refresh: cfg.ref_kv_refresh,
                 fp4_yolo: cfg.fp4_yolo,

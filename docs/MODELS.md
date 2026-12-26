@@ -325,6 +325,27 @@ ComfyUI changed by +1.9, -4.1 and +2.0 dB with flash attention and +1.7, +0.3 an
 
 Anima drifts towards explicit images even on neutral prompts, so choose prompts with care.
 
+### fp16 shortcuts on an RTX 20-series
+
+`--fp16-shortcuts` (CLI and server, off by default) runs large bf16 matrix multiplies in fp16 on an RTX 20-series, whose
+tensor cores have fp16 but no bf16. Other GPUs refuse it. Each row is scaled into fp16's range and back, so large values
+don't overflow; the sums round differently, so images aren't byte-identical. Small multiplies, such as the second half of
+a rank 64 LoRA, stay in bf16, and so does LoRA baking.
+
+On an RTX 2060 (6 GB, Linux), Anima turbo v1.2 through the CLI at 1024x1024, 8 steps, CFG 1, one prompt and seed:
+
+| | Per evaluation | Against `--no-quant` |
+|---|---:|---:|
+| `--no-quant` | 3.69 s | |
+| `--no-quant --fp16-shortcuts` | 0.86 s | 33.6 dB |
+| int8 (the default) | 0.46 s | 26.3 dB |
+
+Int8 blocks take the same time with the option, but the picture still moves, by 36.6 dB here, because the parts around
+them that stay in bf16 use it too: on Anima the final layer at every step, the VAE's attention, and the text adapter for
+prompts of 64 T5 tokens or more. These are too small to change the time of a picture much. The same seed gives
+the same picture again. Works in SwarmUI itself, per the maintainer; not timed there. Not tested: other families, SnapRef,
+and a comparison with ComfyUI.
+
 ### FP4 attention (test)
 
 `--attention fp4` on the CLI, or `fp4` in SwarmUI's Model Attention Backend, runs Anima's self- and cross-attention

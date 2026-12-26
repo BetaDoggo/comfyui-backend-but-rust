@@ -12,7 +12,9 @@ RelayVSR, WeGen2, Sol3 and Spark units) sit behind `HAS_SM80` (`csrc/common.cuh`
 architecture, and a build with no such pass leaves them out, their launchers returning -402. Below sm_80 the int8 GEMM
 multiplies to int32 through cuBLASLt, some rows at a time so the accumulators take at most 32 MB, and applies its
 epilogue in one more kernel, and the convolutions (the VAEs' and
-the SD UNet's) run in fp16 on CUTLASS's two-stage sm_75 kernel. On sm_75 `gpu_flash_attn_d` runs `gpu_tiled`
+the SD UNet's) run in fp16 on CUTLASS's two-stage sm_75 kernel. A bf16 `gpu_gemm` runs off the tensor cores there, unless
+`--fp16-shortcuts` sends the large ones through fp16: every row of both matrices scaled by a power of two, an fp16 GEMM
+into f32, and an epilogue that scales back (`tests/fp16_shortcuts.rs`). On sm_75 `gpu_flash_attn_d` runs `gpu_tiled`
 (`csrc/attn.cu`): FlashAttention's online softmax in f32 on fp16 tensor-core tiles, q, k, v and P rounded to fp16, and
 below sm_75 exact attention in f32. Both write FlashAttention's LSE. A kernel's scratch comes through
 `gpu_set_scratch_allocator` from Rust's [`DevBuf`], so under the VRAM policy it frees model weights to make room, as

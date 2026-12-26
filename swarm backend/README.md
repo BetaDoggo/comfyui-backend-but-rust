@@ -66,7 +66,8 @@ in SwarmUI. Extra arguments go to the server, so `--models-root` can add a secon
 
 Extra flags: `--reserve-vram MB` (left for the desktop and other apps), `--max-side 2048`, `--live-previews` (off by default), `--no-quant` (runs bf16 Anima and MOSS Image checkpoints in bf16 instead of quantizing them to int8 as they load, and keeps SD 1.x and SDXL's transformer linears in fp16), `--lossy` (faster Anima cross-attention and MOSS Image activation, WeGen2's attention and shared experts in int8, and the
 prompt pictures' vision tower in bf16 flash attention,
-with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--fp4-yolo` (Anima's FP4 test,
+with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--fp16-shortcuts` (RTX 20-series only: large bf16 matrix multiplies in fp16,
+faster with `--no-quant` and not byte-identical; in SwarmUI, put it in ExtraArgs), `--fp4-yolo` (Anima's FP4 test,
 untested in SwarmUI: bf16 Anima checkpoints load with NVFP4 projections, and attention is FP4 unless a generation picks a
 backend; int8 Anima checkpoints, LoRAs and SnapRef on Anima are refused while it is on; see
 [FP4 weights](../docs/MODELS.md#fp4-weights-test)), `--override-attention` (int8 attention on every block of

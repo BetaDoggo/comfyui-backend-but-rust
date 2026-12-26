@@ -224,6 +224,11 @@ struct Args {
     /// MiniMax H3) runs its attention in bf16 flash attention instead of f32
     #[arg(long)]
     lossy: bool,
+    /// RTX 20-series only: run large bf16 matrix multiplies in fp16, which their tensor cores have and bf16 they don't.
+    /// Not byte-identical to the default, int8 checkpoints included: their small bf16 parts use it too. The speedup is for
+    /// weights that run in bf16 (--no-quant, SnapRef's LoRAs); int8 blocks take the same time
+    #[arg(long)]
+    fp16_shortcuts: bool,
     /// MiniMax H3: drop a reference video's tokens that change by less than this many standard deviations of its latent
     /// from their last kept copy, so still parts are read once (the first latent frame stays whole). Not byte-identical
     /// to the default; 0, the default, keeps every token
@@ -2313,6 +2318,7 @@ fn main() -> Result<()> {
         int8_weights: !args.no_quant,
         override_attention: args.override_attention,
         lossy: args.lossy,
+        fp16_shortcuts: args.fp16_shortcuts,
         prune_refs: args.prune_refs.unwrap_or(0.0),
         ref_kv_refresh: args.ref_kv_refresh.unwrap_or(0),
         comfy_memory: (!args.legacy_offload).then(|| args.reserve_vram.unwrap_or(diffusion::comfy_memory::DEFAULT_HEADROOM_MB)),

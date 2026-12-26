@@ -73,6 +73,12 @@ pub struct Config {
     #[arg(long, default_value_t = false)]
     pub lossy: bool,
 
+    /// native engine: RTX 20-series only. Runs large bf16 matrix multiplies in fp16, which their tensor cores have and
+    /// bf16 they don't. Not byte-identical to the default, int8 checkpoints included: their small bf16 parts use it too.
+    /// The speedup is for weights that run in bf16 (--no-quant, SnapRef's LoRAs); int8 blocks take the same time.
+    #[arg(long, default_value_t = false)]
+    pub fp16_shortcuts: bool,
+
     /// native engine: Anima's FP4 test, both halves. bf16 Anima checkpoints load with their projections over the image's
     /// tokens in NVFP4 (the rest int8), and attention is FP4 unless a generation picks another backend. Int8 Anima
     /// checkpoints, and LoRAs or SnapRef on Anima, are refused while it is on; other models are unaffected. Needs an RTX
@@ -179,6 +185,7 @@ impl Config {
             live_previews: false,
             no_quant: false,
             lossy: false,
+            fp16_shortcuts: false,
             fp4_yolo: false,
             override_attention: false,
             prune_refs: 0.0,

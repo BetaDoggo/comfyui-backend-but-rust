@@ -30,6 +30,8 @@ pub const PRO_SITU_FAST: i32 = 13;
 
 extern "C" {
     pub fn gpu_blas_init(workspace: usize) -> i32;
+    /// Large bf16 `gpu_gemm`s with `transb` in fp16 from now on (`--fp16-shortcuts`); -402 on a GPU it isn't for
+    pub fn gpu_set_fp16_shortcuts(on: i32) -> i32;
     pub fn gpu_gemm(a: P, lda: i64, b: P, ldb: i64, d: PM, ldd: i64, bias: P, m: i64, n: i64, k: i64, transb: i32,
         in_dt: i32, out_dt: i32, alpha: f32, beta: f32, s: PM) -> i32;
     pub fn gpu_rotate_rows_f32(prologue: i32, x: P, x_stride: i64, up_offset: i64, norm_w: P, eps: f32, out: PM,

@@ -241,27 +241,30 @@ __device__ __forceinline__ Out int8_epilogue(int32_t acc, float x, float w, cons
 
 // Below sm_80 CUTLASS's int8 kernel has no tensor-core code (csrc/vendor/cutlass_gemm_int8.cu is written for sm_80), so
 // cuBLASLt multiplies to int32, the only output it takes from int8 on these GPUs through the tensor cores, and one more
-// kernel does the epilogue: four consecutive columns a thread.
-template <typename Out>
+// kernel does the epilogue. Load and store four adjacent columns at once, including the scales and the residual.
+// A scalar version handles unaligned rows or pointers.
+template <typename T, int Width>
+struct alignas(sizeof(T) * Width) Columns {
+    T v[Width];
+};
+
+template <typename Out, int Width>
 __global__ void int8_dequant_kernel(const int32_t* acc, const float* xs, const float* ws, const Out* bias, const Out* rscale,
                                     const Out* resid, Out* out, int64_t n, int64_t ldd) {
-    const int64_t m = blockIdx.y, c = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int64_t m = blockIdx.y, c = ((int64_t)blockIdx.x * blockDim.x + threadIdx.x) * Width;
     if (c >= n) return;
-    const int cnt = n - c < 4 ? (int)(n - c) : 4;
-    const int32_t* a = acc + m * n + c;
-    int32_t v[4] = {0, 0, 0, 0};
-    if (cnt == 4) {
-        *reinterpret_cast<int4*>(v) = *reinterpret_cast<const int4*>(a);
-    } else {
-        for (int i = 0; i < cnt; ++i) v[i] = a[i];
-    }
-    const float x = xs[m];
-    Out* o = out + m * ldd + c;
-    for (int i = 0; i < cnt; ++i) {
-        const int64_t j = c + i;
-        o[i] = int8_epilogue<Out>(v[i], x, ws[j], bias ? bias + j : nullptr, rscale ? rscale + j : nullptr,
-                                  resid ? resid[m * n + j] : Out(0.f));
-    }
+    const int64_t i = m * n + c;
+    using Vec = Columns<Out, Width>;
+    const auto a = *reinterpret_cast<const Columns<int32_t, Width>*>(acc + i);
+    const auto w = *reinterpret_cast<const Columns<float, Width>*>(ws + c);
+    const Vec b = bias ? *reinterpret_cast<const Vec*>(bias + c) : Vec{};
+    const Vec g = rscale ? *reinterpret_cast<const Vec*>(rscale + c) : Vec{};
+    const Vec r = resid ? *reinterpret_cast<const Vec*>(resid + i) : Vec{};
+    Vec result;
+#pragma unroll
+    for (int j = 0; j < Width; ++j)
+        result.v[j] = int8_epilogue<Out>(a.v[j], xs[m], w.v[j], bias ? &b.v[j] : nullptr, rscale ? &g.v[j] : nullptr, r.v[j]);
+    *reinterpret_cast<Vec*>(out + m * ldd + c) = result;
 }
 
 // The whole product, a thread to an output, for a shape cuBLASLt has no int8 kernel for.
@@ -332,7 +335,11 @@ static int int8_gemm_below_sm80(const int8_t* A, const int8_t* W, const float* x
                                 cudaStream_t st) {
     // The accumulators are twice the size of a bf16 output, so they are held for some rows at a time: the products are
     // exact integers, the same however the rows are split.
-    const int64_t rows = std::min(M, std::max<int64_t>(INT8_ACC_BYTES / (N * 4), 1));
+    // Keep full chunks on tile boundaries (e.g. avoid 1365 + 1365 + 1365 + 1 rows for Anima QKV).
+    const int64_t limit = std::min<int64_t>(65535, std::max<int64_t>(INT8_ACC_BYTES / (N * 4), 1));
+    const int64_t rows = M <= limit ? M : limit >= 128 ? limit / 128 * 128 : limit;
+    const uintptr_t outputs = (uintptr_t)bias | (uintptr_t)rscale | (uintptr_t)resid | (uintptr_t)D;
+    const bool packed = N % 4 == 0 && ldd % 4 == 0 && (uintptr_t)ws % 16 == 0 && outputs % (sizeof(Out) * 4) == 0;
     // int32 takes the kernel's natural K; anything else goes through the small kernel
     int32_t* acc = K % 4 == 0 ? (int32_t*)scratch_alloc(rows * N * 4, st) : nullptr;
     if (K % 4 == 0 && !acc) return (int)cudaErrorMemoryAllocation;
@@ -340,8 +347,13 @@ static int int8_gemm_below_sm80(const int8_t* A, const int8_t* W, const float* x
     for (; acc && m < M; m += rows) {
         const int64_t r = std::min(rows, M - m);
         if (!int8_gemm_int32(A + m * K, W, acc, r, N, K, st)) break;
-        int8_dequant_kernel<Out><<<dim3((unsigned)((N + 1023) / 1024), (unsigned)r), 256, 0, st>>>(
-            acc, xs + m, ws, bias, rscale, resid ? resid + m * N : nullptr, D + m * ldd, N, ldd);
+        const Out* res = resid ? resid + m * N : nullptr;
+        if (packed)
+            int8_dequant_kernel<Out, 4><<<dim3((unsigned)((N + 1023) / 1024), (unsigned)r), 256, 0, st>>>(
+                acc, xs + m, ws, bias, rscale, res, D + m * ldd, N, ldd);
+        else
+            int8_dequant_kernel<Out, 1><<<dim3((unsigned)((N + 255) / 256), (unsigned)r), 256, 0, st>>>(
+                acc, xs + m, ws, bias, rscale, res, D + m * ldd, N, ldd);
     }
     scratch_free(acc, st);
     if (m < M) {

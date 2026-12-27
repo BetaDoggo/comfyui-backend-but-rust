@@ -281,6 +281,18 @@ Batching the modulation GEMMs and normalizing the cross-attention queries inside
 Steps vary from 111 to 119 ms between runs as the GPU warms. The faster rotation gives bit-identical images and was
 tested through SwarmUI.
 
+On the RTX 2060 (6 GB, Linux), the CLI gave byte-identical PNGs before and after compacting the prompt cache
+and changing Turing's int8 GEMM. Anima turbo v1.2 ran at 1024x1024 with int8 weights and attention, six steps,
+CFG 1 and seed 42. For this 20-token T5 prompt the cached keys and values occupy 4.375 MiB instead of 112 MiB,
+calculated from the buffer dimensions. The engine restores the zero rows in temporary space for attention. Evaluations
+2 to 6 averaged 471 ms before and 460 ms after in one pair of runs. Their ranges overlapped.
+
+Repeating the pair from an NVMe SSD gave the same PNGs. With one loader thread, the original build ran first
+on both drives. Its model, text encoder and VAE load times added up to 61.9 s on the hard drive and 5.6 s on NVMe.
+None of the model files were cached before the SSD run. The updated build ran second with much of the data
+cached and loaded in 2.7 s and 2.6 s respectively. On NVMe, evaluations 2 to 6 averaged 470 ms on the original
+build and 456 ms on the updated build.
+
 **`--lossy`** (Lossy in the SwarmUI backend's settings). The prompt is padded to 512 rows of zeros, as in ComfyUI, and
 those rows take part in the cross-attention softmax. Their keys and values are exactly zero, so each only adds
 `exp(0 - max)` to the denominator. With `--lossy`, int8 cross-attention reads only the prompt's own rows and adds the
@@ -587,6 +599,19 @@ same kernels ComfyUI uses, so sampling gains little. The text encoder is streame
 ComfyUI's held in VRAM.
 
 The prompt's text embedder runs once, and the modulation is cached per sigma across images.
+
+On the RTX 2060 (6 GB, Linux), sharing the denoiser's QKV and MLP storage and reusing the projection input for
+attention saved 59.2 MiB of temporary buffers at 768x768 with 27 text tokens, calculated from the allocation sizes.
+The CLI gave byte-identical PNGs with the int8 base model before and after this change and the Turing int8 GEMM
+update. The three-step check (CFG 1, seed 42) gave a blurry image and only checks repeatability. Evaluations 2 and 3
+averaged 574 ms before and 594 ms after. The two runs streamed 11 and 13 blocks respectively. No sampling speedup
+was measured. Neither this change nor Anima's smaller cache has been checked in SwarmUI or on other GPUs.
+
+The same CLI check on an NVMe SSD reproduced both PNGs byte for byte. The updated build ran first on both
+drives with one loader thread. Its model, text encoder and VAE load times totaled 186.0 s on the hard drive
+and 13.0 s on NVMe (5.5 s, 7.1 s and 0.4 s respectively), with no model files cached before the SSD run.
+On NVMe, evaluations 2 and 3 averaged 605.5 ms on the original build and 608.5 ms on the updated build.
+The original build streamed 14 blocks and the updated build streamed 11.
 
 **`--lossy`** (Lossy in the SwarmUI backend's settings) computes the int8 blocks' SiTU activation,
 `4 tanh(g / 4) sigmoid(g) * 25 tanh(h / 25)`, with the GPU's approximate tanh, fast exponential and fast division. Its

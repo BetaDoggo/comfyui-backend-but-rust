@@ -171,8 +171,9 @@ pub fn n_blocks(st: &SafeTensors) -> usize {
 
 /// Rough activation footprint of one denoising step (bytes) for `l` tokens, with int8 or bf16 blocks (the larger).
 pub fn step_activation_bytes(l: usize) -> usize {
-    l * (F * 2 /*x*/ + QKV * 2 + F * 2 /*attn*/ + 2 * MLP * 2 + MLP * 2 /*bf16 or int8 MLP input*/ + F * 2 /*bf16 projection*/ + 8)
-        + 2 * l * 2 * F * 2 /*int8 attn*/ + (128 << 20)
+    // Attention and the MLP run in sequence. Allow for the larger workspace and the larger projection.
+    let workspace = (4 * F * 2).max(MLP * 2);
+    l * (F * 2 /*x*/ + F * 2 /*attn*/ + QKV.max(2 * MLP) * 2 + workspace + CH * 2 + 8) + (128 << 20)
 }
 
 /// RoPE table [rows][64][(cos, sin)] for an h x w image, then `len` text tokens. The image sits after
@@ -430,20 +431,17 @@ impl Dit {
         }
     }
 
-    /// One model evaluation of `batch` latents (f32 [batch, 128, H, W]) that share the prompt: writes the denoised ones
-    /// to `den`.
-    #[allow(clippy::too_many_arguments)]
     /// A bf16 block's MLP on `x`: x + gate * W_d(situ(W_ug(modulated norm2 of x))), each rounded to bf16 as torch does.
     #[allow(clippy::too_many_arguments)]
-    fn mlp_bf16(&self, wp: &dyn Fn(&str) -> PM, xp: PM, a8: PM, hid: PM, y: PM, rows: usize, (scale, shift, gate): (PM, PM, PM), st: &Stream)
+    fn mlp_bf16(&self, wp: &dyn Fn(&str) -> PM, xp: PM, a8: PM, hid: PM, rows: usize, (scale, shift, gate): (PM, PM, PM), st: &Stream)
         -> Result<()> {
         let (fi, m, nil) = (F as i64, rows as i32, std::ptr::null_mut());
         k!(gpu_prologue_rows(DT_BF16, PRO_ADALN, xp, fi, null(), 0, 0, null(), EPS, scale, shift, a8, fi, m, F as i32, s(st)))?;
         self.gemm(a8, wp("w_ug"), nil, hid, rows, 2 * MLP, F, 2 * MLP, st)?;
         k!(gpu_prologue_rows(DT_BF16, PRO_SITU, hid, (2 * MLP) as i64, null(), 0, MLP as i64, null(), 0.0, null(), null(), a8, MLP as i64, m,
             MLP as i32, s(st)))?;
-        self.gemm(a8, wp("w_d"), nil, y, rows, F, MLP, F, st)?;
-        k!(gpu_add_gated_bf16(xp, fi, y, fi, gate, m, F as i32, s(st)))
+        self.gemm(a8, wp("w_d"), nil, hid, rows, F, MLP, F, st)?;
+        k!(gpu_add_gated_bf16(xp, fi, hid, fi, gate, m, F as i32, s(st)))
     }
 
     /// SnapRef Moss's read of `batch` images' `li` normed queries each (bf16 [batch * li][F]) over the reference keys
@@ -482,6 +480,7 @@ impl Dit {
         Ok(())
     }
 
+    /// Denoise a batch of latents sharing a prompt into `den`.
     /// `read`: SnapRef Moss's references, read by the image tokens ([`Read`]).
     /// `skip`: blocks left out of this evaluation, each passing its input on unchanged (skip-layer guidance's negative).
     pub fn predict(&mut self, latent: &DevBuf, batch: usize, h: usize, w: usize, c: &Context, rope: &DevBuf, sigma: f32, den: &DevBuf,
@@ -515,15 +514,14 @@ impl Dit {
             p("video_embedder_out", &x, li * F * 2);
         }
 
-        // int8 blocks quantize each projection's input to a8; bf16 ones write it to a8 in bf16 and project into y
-        let a8 = DevBuf::alloc_async(rows * MLP * if self.int8 { 1 } else { 2 }, st)?;
+        // On this stream attention uses the workspace between projections. Its QKV is dead before
+        // the output projection, which in turn is consumed before the MLP writes its up/gate rows.
+        let input = rows * MLP * if self.int8 { 1 } else { 2 };
+        let a8 = DevBuf::alloc_async(input.max(self.attn_workspace(batch, l, bias.is_some())), st)?;
         let asc = DevBuf::alloc_async(rows * 4, st)?;
-        let y = DevBuf::alloc_async(if self.int8 { 0 } else { rows * F * 2 }, st)?;
-        let qkv = DevBuf::alloc_async(rows * QKV * 2, st)?;
         let attn = DevBuf::alloc_async(rows * F * 2, st)?;
-        let hid = DevBuf::alloc_async(rows * 2 * MLP * 2, st)?;
-        let ws = DevBuf::alloc_async(self.attn_workspace(batch, l, bias.is_some()), st)?;
-        let (xp, q) = (x.ptr(), qkv.ptr());
+        let hid = DevBuf::alloc_async(rows * QKV.max(2 * MLP) * 2, st)?;
+        let (xp, q) = (x.ptr(), hid.ptr());
         let shared = |j: usize| off(mods.shared.ptr(), j * F * 2);
 
         // SnapRef Moss: the image rows' normed input; per read, their queries with its drawing LoRA, the read, its LoRA
@@ -550,8 +548,7 @@ impl Dit {
                         DevBuf::alloc_async(if multi { s.groups.len() * ir * F * 2 } else { 0 }, st)?,
                         DevBuf::alloc_async(if multi { s.groups.len() * batch * H * li * 4 } else { 0 }, st)?, DevBuf::alloc_async(rws, st)?));
                 }
-                // the output projection apart from the residual
-                Some((DevBuf::alloc_async(ir * F * 2, st)?, sides, DevBuf::alloc_async(rows * F * 2, st)?, turn))
+                Some((DevBuf::alloc_async(ir * F * 2, st)?, sides, turn))
             }
             None => None,
         };
@@ -583,7 +580,7 @@ impl Dit {
                 self.gemm(a8.ptr(), wp("w_qkv"), nil, q, rows, QKV, F, QKV, st)?;
             }
             // each read's queries: W_q h + dW_q h on the image tokens, taken before anything normalizes q
-            if let (Some(r), Some((yb, sides, _, _))) = (read, &rd) {
+            if let (Some(r), Some((yb, sides, _))) = (read, &rd) {
                 for i in 0..batch {
                     k!(gpu_prologue_rows(DT_BF16, PRO_ADALN, off(xp, i * l * F * 2), fi, null(), 0, 0, null(), EPS, scale(0), shared(0),
                         off(yb.ptr(), i * li * F * 2), fi, li as i32, F as i32, s(st)))?;
@@ -598,9 +595,9 @@ impl Dit {
                     }
                 }
             }
-            self.attention(q, attn.ptr(), ws.ptr(), batch, l, (wp("qn"), wp("kn"), rope.ptr()), bias, st)?;
+            self.attention(q, attn.ptr(), a8.ptr(), batch, l, (wp("qn"), wp("kn"), rope.ptr()), bias, st)?;
             // each read: one softmax over its reference keys alone, times its gain, added to the image's attention
-            if let (Some(r), Some((_, sides, _, turn))) = (read, &rd) {
+            if let (Some(r), Some((_, sides, turn))) = (read, &rd) {
                 for (sd, (qt, rr, _, _, kr, outs, lses, rws)) in r.sides.iter().zip(sides.iter()) {
                     // streamed: this block's matrices and keys, in order before anything reads them
                     sd.adapter.stage(b, st)?;
@@ -618,7 +615,8 @@ impl Dit {
                     }
                 }
             }
-            if let (Some(r), Some((_, sides, ob, _))) = (read, &rd) {
+            let ob = &hid;
+            if let (Some(r), Some((_, sides, _))) = (read, &rd) {
                 // o = W_o(native + the reads) + each read's dW_o(its own read) on the image tokens, then the gated residual
                 if self.int8 {
                     k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, attn.ptr(), fi, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), m,
@@ -637,24 +635,17 @@ impl Dit {
                     }
                 }
                 k!(gpu_add_gated_bf16(xp, fi, ob.ptr(), fi, shared(2), m, F as i32, s(st)))?;
-                if self.int8 {
-                    k!(gpu_quant_rows(DT_BF16, PRO_ADALN, xp, fi, null(), 0, 0, null(), EPS, scale(1), shared(3), a8.ptr(), asc.ptr(), m,
-                        F as i32, 1, s(st)))?;
-                    k!(gpu_int8_gemm(a8.ptr(), wp("w_ug"), asc.ptr(), wp("s_ug"), null(), hid.ptr(), rows as i64, (2 * MLP) as i64, fi, DT_BF16,
-                        s(st)))?;
-                    let situ = if self.lossy { PRO_SITU_FAST } else { PRO_SITU };
-                    k!(gpu_quant_rows(DT_BF16, situ, hid.ptr(), (2 * MLP) as i64, null(), 0, MLP as i64, null(), 0.0, null(), null(), a8.ptr(),
-                        asc.ptr(), m, MLP as i32, 1, s(st)))?;
-                    k!(gpu_int8_gemm_residual(a8.ptr(), wp("w_d"), asc.ptr(), wp("s_d"), null(), shared(5), xp, xp, rows as i64, fi,
-                        MLP as i64, DT_BF16, s(st)))?;
-                } else {
-                    self.mlp_bf16(&wp, xp, a8.ptr(), hid.ptr(), y.ptr(), rows, (scale(1), shared(3), shared(5)), st)?;
-                }
             } else if self.int8 {
                 k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, attn.ptr(), fi, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), m, F as i32,
                     1, s(st)))?;
                 k!(gpu_int8_gemm_residual(a8.ptr(), wp("w_o"), asc.ptr(), wp("s_o"), null(), shared(2), xp, xp, rows as i64, fi, fi, DT_BF16,
                     s(st)))?;
+            } else {
+                // x + gate * (input @ W^T), each rounded to bf16 as torch does
+                self.gemm(attn.ptr(), wp("w_o"), nil, ob.ptr(), rows, F, F, F, st)?;
+                k!(gpu_add_gated_bf16(xp, fi, ob.ptr(), fi, shared(2), m, F as i32, s(st)))?;
+            }
+            if self.int8 {
                 k!(gpu_quant_rows(DT_BF16, PRO_ADALN, xp, fi, null(), 0, 0, null(), EPS, scale(1), shared(3), a8.ptr(), asc.ptr(), m, F as i32,
                     1, s(st)))?;
                 k!(gpu_int8_gemm(a8.ptr(), wp("w_ug"), asc.ptr(), wp("s_ug"), null(), hid.ptr(), rows as i64, (2 * MLP) as i64, fi, DT_BF16,
@@ -665,10 +656,7 @@ impl Dit {
                 k!(gpu_int8_gemm_residual(a8.ptr(), wp("w_d"), asc.ptr(), wp("s_d"), null(), shared(5), xp, xp, rows as i64, fi, MLP as i64,
                     DT_BF16, s(st)))?;
             } else {
-                // x + gate * (input @ W^T), each rounded to bf16 as torch does
-                self.gemm(attn.ptr(), wp("w_o"), nil, y.ptr(), rows, F, F, F, st)?;
-                k!(gpu_add_gated_bf16(xp, fi, y.ptr(), fi, shared(2), m, F as i32, s(st)))?;
-                self.mlp_bf16(&wp, xp, a8.ptr(), hid.ptr(), y.ptr(), rows, (scale(1), shared(3), shared(5)), st)?;
+                self.mlp_bf16(&wp, xp, a8.ptr(), hid.ptr(), rows, (scale(1), shared(3), shared(5)), st)?;
             }
             self.blocks.release(b, st)?;
             if let Some(p) = probe.as_mut() {

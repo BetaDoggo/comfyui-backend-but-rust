@@ -113,9 +113,10 @@ pub struct Concept {
 pub struct Context {
     /// bf16 [len, 1024], adapter output padded to at least 512 rows
     pub ctx: DevBuf,
-    /// bf16 [blocks][len][k | v], normalized: both are timestep independent, so each block's
+    /// bf16 [blocks][kv_rows][k | v], normalized: both are timestep independent, so each block's
     /// cross-attention projections run once per prompt instead of once per step
     kv: DevBuf,
+    kv_rows: usize,
     pub len: usize,
     /// rows before the zero padding
     real: usize,
@@ -537,28 +538,31 @@ impl Dit {
         ctx.upload(0, &padded, st)?;
 
         let nb = self.blocks.len();
-        let kv = DevBuf::alloc_async(nb * len * KV * 2, st)?;
-        let a8 = DevBuf::alloc_async(len * CTX, st)?;
-        let asc = DevBuf::alloc_async(len * 4, st)?;
+        // Zero padding projects to zero (no bias). Integer dot products don't depend on the row
+        // count, so only project and cache the prompt itself. Keep the bf16 GEMM shape unchanged.
+        let kv_rows = if self.int8 { ids.len().max(1) } else { len };
+        let kv = DevBuf::alloc_async(nb * kv_rows * KV * 2, st)?;
+        let a8 = DevBuf::alloc_async(kv_rows * CTX, st)?;
+        let asc = DevBuf::alloc_async(kv_rows * 4, st)?;
         if self.int8 {
             k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, ctx.ptr(), CTX as i64, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(),
-                asc.ptr(), len as i32, CTX as i32, 1, s(st)))?;
+                asc.ptr(), kv_rows as i32, CTX as i32, 1, s(st)))?;
         }
         for b in 0..nb {
             let base = self.blocks.acquire(b, st)?;
             let lay = &self.blocks.layouts[b];
-            let out = off(kv.ptr(), b * len * KV * 2);
+            let out = off(kv.ptr(), b * kv_rows * KV * 2);
             if self.int8 {
                 k!(gpu_int8_gemm(a8.ptr(), off(base, lay.off("w_ckv")), asc.ptr(), off(base, lay.off("s_ckv")), null(), out,
-                    len as i64, KV as i64, CTX as i64, DT_BF16, s(st)))?;
+                    kv_rows as i64, KV as i64, CTX as i64, DT_BF16, s(st)))?;
             } else {
-                gemm(ctx.ptr(), off(base, lay.off("w_ckv")), out, len, KV, CTX, st)?;
+                gemm(ctx.ptr(), off(base, lay.off("w_ckv")), out, kv_rows, KV, CTX, st)?;
             }
             k!(gpu_qk_norm_rope(DT_BF16, HD as i32, out, KV as i64, 0, 0, 0, H as i32, null(), off(base, lay.off("kn_cross")),
-                EPS, null(), 0, len as i32, s(st)))?;
+                EPS, null(), 0, kv_rows as i32, s(st)))?;
             self.blocks.release(b, st)?;
         }
-        Ok(Context { ctx, kv, len, real: ids.len().min(len) })
+        Ok(Context { ctx, kv, kv_rows, len, real: ids.len() })
     }
 
     pub fn rope(&self, ht: usize, wt: usize, st: &Stream) -> Result<DevBuf> {
@@ -571,16 +575,29 @@ impl Dit {
     /// Cross-attention of `batch` images of `lq` rows each over block `b`'s keys and values of `c`. A non-null `qn`
     /// normalizes q inside int8 or FP4 attention (q in memory is left as it is); null takes q as normalized already.
     #[allow(clippy::too_many_arguments)]
-    fn cross_attention(&self, q: PM, c: &Context, b: usize, out: PM, ws: PM, batch: usize, lq: usize, qn: P, st: &Stream)
+    fn cross_attention(&self, buf: &DevBuf, c: &Context, b: usize, out: PM, ws: PM, batch: usize, lq: usize, qn: P, st: &Stream)
         -> Result<()> {
-        let kv = off(c.kv.ptr(), b * c.len * KV * 2);
+        let q = buf.ptr();
+        let sink = self.lossy && self.int8() && c.real > 0 && c.real < c.len;
+        let bytes = c.kv_rows * KV * 2;
+        let kv = c.kv.at(b * bytes);
+        // Restore the original sequence before quantization and softmax, including the anchor
+        // selection on int8. Only --lossy counts padding in the denominator alone.
+        let kv = if !sink && c.kv_rows < c.len {
+            let start = batch * lq * F * 2;
+            debug_assert!(start + c.len * KV * 2 <= buf.size());
+            cuda::memcpy_d2d(buf.at(start), kv, bytes, st)?;
+            k!(gpu_zero_f32(buf.at(start + bytes), ((c.len * KV * 2 - bytes) / 4) as i64, s(st)))?;
+            buf.at(start)
+        } else {
+            kv
+        };
         if self.fp4_attn {
             // every image at once: the FP4 quantizers take k and v's zero batch stride
             let (hi, hs, sc, ib, fi, kr) = (H as i32, HD as i64, 1.0 / (HD as f32).sqrt(), (lq * F) as i64, F as i64, KV as i64);
             return k!(gpu_fp4_attn_norm_rope(q, kv, off(kv, F * 2), out, ws, batch as i32, lq as i32, c.len as i32, hi, hi, ib, fi, hs,
                 0, kr, hs, 0, kr, hs, ib, fi, hs, sc, qn, null(), EPS, null(), s(st)));
         }
-        let sink = self.lossy && self.int8() && c.real > 0 && c.real < c.len;
         if !sink && qn.is_null() {
             return self.attention(q, kv, off(kv, F * 2), out, ws, batch, lq, c.len, F, KV, true, st);
         }
@@ -811,7 +828,10 @@ impl Dit {
         let asc = DevBuf::alloc_async(rows * 4, st)?;
         let attn = DevBuf::alloc_async(rows * F * 2, st)?;
         // All attention reads finish on this stream before the MLP writes its hidden rows.
-        let hid = DevBuf::alloc_async(rows * MLP.max(QKV) * 2, st)?;
+        // Cross-attention uses the space after Q for one short prompt's padded KV, including
+        // concept and null prompts. Only very small images need more space than the MLP.
+        let cross = rows * F + MIN_CTX * KV;
+        let hid = DevBuf::alloc_async((rows * MLP.max(QKV)).max(cross) * 2, st)?;
         let a8y = DevBuf::alloc_async(3 * ADALN, st)?;
         let asy = DevBuf::alloc_async(3 * 4, st)?;
         let y256 = DevBuf::alloc_async(3 * ADALN * 2, st)?;
@@ -1099,16 +1119,16 @@ impl Dit {
             };
             if (self.int8() || self.fp4_attn) && !steer {
                 self.prof.mark("rope", st)?;
-                self.cross_attention(q, c, b, attn.ptr(), ws.ptr(), batch, l, wp("qn_cross"), st)?;
+                self.cross_attention(&hid, c, b, attn.ptr(), ws.ptr(), batch, l, wp("qn_cross"), st)?;
             } else {
                 k!(gpu_qk_norm_rope(DT_BF16, HD as i32, q, fi, 0, 0, H as i32, 0, wp("qn_cross"), null(), EPS, null(), 0, m, s(st)))?;
                 self.prof.mark("rope", st)?;
-                self.cross_attention(q, c, b, attn.ptr(), ws.ptr(), batch, l, null(), st)?;
+                self.cross_attention(&hid, c, b, attn.ptr(), ws.ptr(), batch, l, null(), st)?;
             }
             if let (Some(cc), Some(step), Some(_), false) = (&self.concept, self.step, sigma, matches!(pass, Pass::Reference { .. })) {
                 if (cc.steps.0..cc.steps.1).contains(&step) && (cc.blocks.0..cc.blocks.1).contains(&b) {
                     // the concept's keys and values against the null prompt's, read by the same queries
-                    let read = |ctx: &Context, out: PM| -> Result<()> { self.cross_attention(q, ctx, b, out, ws.ptr(), batch, l, null(), st) };
+                    let read = |ctx: &Context, out: PM| -> Result<()> { self.cross_attention(&hid, ctx, b, out, ws.ptr(), batch, l, null(), st) };
                     read(&cc.concept, cpt.ptr())?;
                     read(&cc.null, nul.ptr())?;
                     k!(gpu_steer_axpy(attn.ptr(), fi, cpt.ptr(), nul.ptr(), fi, m, F as i32, cc.alpha, s(st)))?;

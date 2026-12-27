@@ -94,14 +94,18 @@ benchmark of the two cards.
 | SenseNova U1.6, 8-step LoRA | 0.43 s/step | 0.14 s/step |
 | Ideogram 4.6 | 2.8 s/step | not measured |
 
-On the 2060, Krea 2, MOSS Image, Qwen Image 2.1 and Ideogram 4.6 stream most of their blocks from RAM, so its 6 GB
-slows them as well as its older cores.
+On the 2060, Krea 2, MOSS Image, Qwen Image 2.1 and Ideogram 4.6 stream blocks from RAM. How many fit in VRAM
+depends on image size and available memory.
+
+The smaller [Anima prompt cache](MODELS.md#anima) and [MOSS Image denoiser buffers](MODELS.md#moss-image)
+were checked with the revised int8 GEMM on the 2060 through the CLI. Both fixed-seed PNGs matched the previous
+build. These memory changes are **Untried** on the 30, 40 and 50-series.
 
 ## Why they differ
 
 | Operation | Below sm_80 (20-series) | sm_80 and newer | sm_120 only |
 |---|---|---|---|
-| Int8 matrix multiply | cuBLASLt to int32, then a second kernel | CUTLASS, in one kernel | |
+| Int8 matrix multiply | cuBLASLt to int32, then dequantization four columns at a time on aligned rows, one otherwise | CUTLASS, in one kernel | |
 | bf16 matrix multiply | Off the tensor cores, which have no bf16; `--fp16-shortcuts` runs large ones in fp16 | On the tensor cores | |
 | Convolutions (VAEs, SD's UNet) | fp16, on CUTLASS's sm_75 kernel, with an extra copy of the input | bf16 VAEs, fp16 UNet | |
 | Exact attention | Tiled fp16 | FlashAttention-2 | |

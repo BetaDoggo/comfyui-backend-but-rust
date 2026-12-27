@@ -12,8 +12,10 @@ RelayVSR, WeGen2, Sol3 and Spark units) sit behind `HAS_SM80` (`csrc/common.cuh`
 architecture, and a build with no such pass leaves them out, their launchers returning -402. WeGen2,
 RelayVSR and H3's sparse attention are refused before that, by `needs_sm80` (`src/pipeline/mod.rs`). Below sm_80 the
 int8 GEMM multiplies to int32 through cuBLASLt, some rows at a time so the accumulators take at most 32 MB, and applies its
-epilogue in one more kernel, and the convolutions (the VAEs' and
-the SD UNet's) run in fp16 on CUTLASS's two-stage sm_75 kernel. A bf16 `gpu_gemm` runs off the tensor cores there, unless
+epilogue in a separate kernel. Full chunks use multiples of 128 rows where possible. Aligned rows use four-column
+loads and stores for the scales, residual and output. Other layouts use scalar accesses (`tests/turing_int8.rs`).
+Convolutions in the VAEs and SD UNet run in fp16 on CUTLASS's two-stage sm_75 kernel. A bf16 `gpu_gemm` runs
+off the tensor cores there, unless
 `--fp16-shortcuts` sends the large ones through fp16: every row of both matrices scaled by a power of two, an fp16 GEMM
 into f32, and an epilogue that scales back (`tests/fp16_shortcuts.rs`). On sm_75 `gpu_flash_attn_d` runs `gpu_tiled`
 (`csrc/attn.cu`): FlashAttention's online softmax in f32 on fp16 tensor-core tiles, q, k, v and P rounded to fp16, and
@@ -150,7 +152,11 @@ the baked weights match ComfyUI's bit for bit. Sampling then runs the normal int
 
 Each model is written directly against its checkpoint, with no general layer or graph abstraction. That is what allows
 operations to be fused and work to be cached. For example, Anima's cross-attention k and v are computed once per prompt,
-and block modulation is cached per sigma.
+and block modulation is cached per sigma. With int8 projections, Anima caches only the prompt rows. It restores the
+zero padding after the queries in the same buffer before cross-attention, except when `--lossy` accounts for it in
+the softmax denominator. MOSS Image uses one buffer in turn for QKV, the separate output projection when needed,
+and the MLP's up and gate projections. Attention borrows the projection input buffer as scratch between projections.
+All those operations run in order on the same compute stream.
 
 Each family's defaults are in [`src/families.rs`](../src/families.rs): the files the CLI loads from a models folder, its
 model sampling (the shift when SwarmUI sends none), and the CLI's default sampler, steps and CFG. The CLI and the

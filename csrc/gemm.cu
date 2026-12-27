@@ -128,7 +128,8 @@ static int gemm_bf16_as_f16(const bf16* A, int64_t lda, const bf16* W, int64_t l
                             int64_t M, int64_t N, int64_t K, float alpha, float beta, cudaStream_t st) {
     // both splits in multiples of 8, for cuBLASLt's sake
     const int64_t cols = std::min(N, std::max<int64_t>(F16_GEMM_BYTES / (K * 2) / 8 * 8, 8));
-    const int64_t rows = std::min(M, std::max<int64_t>(std::min(F16_GEMM_BYTES / (K * 2), F16_GEMM_BYTES / (cols * 4)) / 8 * 8, 8));
+    // and a grid's y, the epilogue's rows, ends at 65535
+    const int64_t rows = std::min({M, std::max<int64_t>(std::min(F16_GEMM_BYTES / (K * 2), F16_GEMM_BYTES / (cols * 4)) / 8 * 8, 8), (int64_t)65528});
     auto up = [](int64_t b) { return (b + 255) / 256 * 256; };
     const int64_t na = up(rows * K * 2), nw = up(cols * K * 2), ns = up(rows * cols * 4), nx = up(rows * 4);
     char* p = (char*)scratch_alloc(na + nw + ns + nx + up(cols * 4), st);

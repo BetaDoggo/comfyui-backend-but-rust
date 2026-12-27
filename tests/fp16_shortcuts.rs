@@ -48,10 +48,11 @@ fn matches_the_bf16_gemm() {
     }
     let mut rng = Rng(12345);
     // (m, n, k, extra stride, bias, output, alpha, beta, largest activation, largest weight)
-    let cases: [(usize, usize, usize, usize, bool, i32, f32, f32, f32, f32); 9] = [
+    let cases: [(usize, usize, usize, usize, bool, i32, f32, f32, f32, f32); 10] = [
         (4096, 2048, 2048, 0, false, DT_BF16, 1.0, 0.0, 3.0, 0.05),
         (4096, 6144, 2048, 0, false, DT_BF16, 1.0, 0.0, 3.0, 0.05),
         (4096, 2048, 8192, 0, false, DT_BF16, 1.0, 0.0, 3.0, 0.05), // rows and columns both in chunks
+        (140000, 128, 128, 0, true, DT_BF16, 1.0, 0.0, 3.0, 0.05), // more rows than a grid is high, as Steppe's
         (1003, 1001, 1024, 0, true, DT_BF16, 1.0, 0.0, 3.0, 0.05),
         (512, 3072, 3072, 16, true, DT_BF16, 0.7, 0.0, 3.0, 0.05),
         (512, 2048, 2048, 16, false, DT_F32, 0.7, 1.0, 3.0, 0.05),

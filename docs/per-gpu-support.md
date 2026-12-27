@@ -74,6 +74,7 @@ Ideogram 4.6 has no SwarmUI run recorded on either card.
 | SnapRef Moss | Probably: it ran on a 6 GB card the notes don't name | Untried | v4 untried; the earlier adapter runs |
 | Text generation (Expand Prompt, Text Chat) | Written to work, one layer at a time on Qwen3.5; Krea 2's fp8 4B encoder writes text through the server, but the card isn't named | Untried | Yes |
 | TIPO | Untried | Untried | Yes, CLI and server |
+| ComfyUI's simple nodes (values, text, image and mask maths) in a workflow | Yes, from the node editor. They run on the CPU | Untried | Untried |
 
 ## Speed
 

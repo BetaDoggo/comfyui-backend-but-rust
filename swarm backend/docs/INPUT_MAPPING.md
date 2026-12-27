@@ -50,6 +50,8 @@ someone uses that feature:
 * `load_addon`: has a lazy default that just keeps the file.
 * `load_image_only_checkpoint`: SVD checkpoints.
 * `custom_node` + `supports_custom_node`: the generic route for every other node class; see "Shared features" below.
+* `refuses_node`: why every use of a node would be refused. `/object_info` passes it on as the node's `unsupported`, and the
+  node editor hides those. [NODES_TO_ADD.md](NODES_TO_ADD.md) lists them with the other missing nodes, easiest first.
 
 | Op | Krea 2 | Anima | MiniMax H3 | MOSS Image | Qwen Image 2.1 |
 |---|---|---|---|---|---|
@@ -403,11 +405,12 @@ when `progress.interrupted()` turns true (SwarmUI's cancel button → `POST /int
 | `POST /upload/image`, `GET /view` | fallback when Swarm nodes are missing / `SaveImage` | ✔ |
 | `GET /v1/models`, `POST /v1/chat/completions` | not SwarmUI's: the [Expand Prompt extension](../promptexpand-extension/README.md), or any OpenAI client | ✔ → `Engine::writes_text`, `Engine::generate_text`. Run on the worker between prompts; see [Text generation](../README.md#text-generation) |
 | `GET /tipo`, `POST /tipo` | not SwarmUI's: the Expand Prompt extension's TIPO mode | ✔ → `Engine::is_tipo`, `Engine::tipo`. Run on the worker between prompts; see [TIPO](../README.md#tipo) |
+| `GET /`, `/canvas.js`, `/canvas_bg.wasm` | Comfy Workflow tab | ✔ with `--canvas-dir`; see [Comfy Workflow tab](../README.md#comfy-workflow-tab) |
 | `/api/*` aliases | "EnableFrontendDev" setting | ✔ |
 
 ## 9. Known gaps
 
-* No node-editor web UI at `/`. SwarmUI's "Comfy Workflow" tab won't render, but generation works.
+* The node editor at `/` needs a comfy-canvas checkout (`--canvas-dir`).
 * [COMPATIBILITY.md](COMPATIBILITY.md) lists every SwarmUI parameter and prompt-syntax feature, probed live
   against Krea 2, Anima, MiniMax H3, MOSS Image and Qwen Image 2.1. Every node class SwarmUI can emit is native or on the generic route. An engine that
   doesn't claim a generic-route class gets a `missing_node_type` validation error for it, naming the node and

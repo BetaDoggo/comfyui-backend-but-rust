@@ -35,6 +35,11 @@ pub struct Config {
     #[arg(long, default_value = "ffmpeg")]
     pub ffmpeg: String,
 
+    /// The `web` folder of a comfy-canvas checkout: the node editor served at `/`, which SwarmUI shows in its Comfy
+    /// Workflow tab. Without it there is no editor.
+    #[arg(long, overrides_with = "canvas_dir")]
+    pub canvas_dir: Option<PathBuf>,
+
     /// Which engine runs generations: `mock`, or `native` (needs a build with `--features native`).
     #[arg(long, default_value = "mock")]
     pub engine: String,
@@ -177,6 +182,7 @@ impl Config {
             input_dir: root.join("input"),
             temp_dir: root.join("temp"),
             ffmpeg: "ffmpeg".into(),
+            canvas_dir: None,
             engine: "mock".into(),
             reserve_vram: None,
             legacy_offload: false,

@@ -27,7 +27,8 @@ pub struct AppState {
     pub engine: Arc<dyn Engine>,
 }
 
-pub fn router(state: AppState) -> Router {
+/// `canvas_dir` holds the node editor's files, served at the root.
+pub fn router(state: AppState, canvas_dir: Option<&std::path::Path>) -> Router {
     let api = Router::new()
         .route("/ws", get(ws_handler))
         .route("/object_info", get(object_info))
@@ -50,7 +51,14 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/chat/completions", post(crate::chat::chat_completions))
         .route("/tipo", get(crate::chat::tipo_models).post(crate::chat::tipo))
         .with_state(state);
-    Router::new().route("/", get(index)).merge(api.clone()).nest("/api", api).layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024))
+    let page = match canvas_dir {
+        Some(dir) => CANVAS_FILES.iter().fold(Router::new(), |r, &(route, file, mime)| {
+            let path = dir.join(file);
+            r.route(route, get(move || canvas_file(path, mime)))
+        }),
+        None => Router::new().route("/", get(index)),
+    };
+    page.merge(api.clone()).nest("/api", api).layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024))
 }
 
 /// Parses a JSON body leniently (SwarmUI posts some bodies without a JSON content type).
@@ -58,8 +66,24 @@ fn body_json(body: &Bytes) -> Json {
     serde_json::from_slice(body).unwrap_or(Json::Null)
 }
 
+/// The node editor's files: route, name in its folder and content type.
+const CANVAS_FILES: [(&str, &str, &str); 3] = [
+    ("/", "index.html", "text/html; charset=utf-8"),
+    ("/canvas.js", "canvas.js", "text/javascript"),
+    ("/canvas_bg.wasm", "canvas_bg.wasm", "application/wasm"),
+];
+
+/// Read on each request, so a rebuilt editor needs no restart.
+async fn canvas_file(path: std::path::PathBuf, mime: &'static str) -> Response {
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")], bytes).into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// SwarmUI's Comfy Workflow tab looks for `comfy-failed-to-load`, and would wait forever without it.
 async fn index() -> Html<&'static str> {
-    Html("<!doctype html><title>comfy-server</title><h1>comfy-server</h1><p>ComfyUI-compatible API for SwarmUI. There is no node editor UI here; use SwarmUI.</p>")
+    Html("<!doctype html><title>comfy-server</title><h1>comfy-server</h1><p>ComfyUI-compatible API for SwarmUI. <span class='comfy-failed-to-load'>There is no node editor here: start the server with --canvas-dir to add one.</span></p>")
 }
 
 async fn ws_handler(State(s): State<AppState>, Query(q): Query<HashMap<String, String>>, ws: WebSocketUpgrade) -> Response {

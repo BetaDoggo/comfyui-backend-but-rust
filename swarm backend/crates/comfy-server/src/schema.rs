@@ -85,12 +85,27 @@ impl InputSpec {
         self
     }
 
+    /// A link type whose value an editor widget gives (`COLOR`, `CURVE`, ...), so that it comes as a literal.
+    pub fn editor_widget(&self) -> bool {
+        let o = self.raw_v1.as_ref().map(|r| &r[1]);
+        matches!(&self.kind, InputKind::Link(t) if ["COLOR", "WEBCAM", "AUDIO_RECORD"].contains(&t.as_str()) || o.is_some_and(|o| o["socketless"] == true))
+    }
+
+    /// The types of a V3 `MultiType` that takes text or booleans beside numbers (`"INT,FLOAT,STRING,BOOLEAN"`).
+    /// Its value keeps the type it comes with.
+    pub fn mixed_types(&self) -> Option<&str> {
+        self.raw_v1.as_ref()?[0].as_str().filter(|t| t.contains(',') && (t.contains("BOOLEAN") || t.contains("STRING")) && self.is_widget())
+    }
+
     pub fn is_widget(&self) -> bool {
         !matches!(self.kind, InputKind::Link(_) | InputKind::Autogrow { .. } | InputKind::MatchType { .. })
     }
 
     /// The widget's default value as JSON (`None` for links).
     pub fn default_json(&self) -> Option<Json> {
+        if self.editor_widget() {
+            return self.raw_v1.as_ref()?[1].get("default").cloned();
+        }
         if self.no_default {
             return None;
         }
@@ -368,7 +383,14 @@ pub struct NodeSchema {
     pub is_input_list: bool,
     pub inputs: Vec<InputSpec>,
     pub outputs: Vec<OutputSpec>,
+    /// Inputs a node accepts but doesn't list (V3 `accept_all_inputs`, whose widgets the editor makes).
+    pub unlisted: Vec<InputSpec>,
+    /// `/object_info` keys of a [`NodeSchema::from_v1`] entry that only node editors read.
+    pub editor_keys: Map<String, Json>,
 }
+
+/// See [`NodeSchema::editor_keys`].
+const EDITOR_KEYS: [&str; 6] = ["output_matchtypes", "output_tooltips", "search_aliases", "essentials_category", "deprecated", "experimental"];
 
 impl NodeSchema {
     pub fn new(class: &str, display_name: &str, category: &str) -> Self {
@@ -383,6 +405,8 @@ impl NodeSchema {
             is_input_list: false,
             inputs: Vec::new(),
             outputs: Vec::new(),
+            unlisted: Vec::new(),
+            editor_keys: Map::new(),
         }
     }
 
@@ -395,6 +419,8 @@ impl NodeSchema {
             s.python_module = m.to_string();
         }
         s.output_node = info["output_node"].as_bool().unwrap_or(false);
+        s.is_input_list = info["is_input_list"].as_bool().unwrap_or(false);
+        s.editor_keys = EDITOR_KEYS.iter().filter_map(|k| Some((k.to_string(), info.get(*k)?.clone()))).collect();
         // Keep ComfyUI's declared order when present.
         for (sec, optional) in [("required", false), ("optional", true)] {
             let Some(m) = info["input"].get(sec).and_then(Json::as_object) else { continue };
@@ -449,7 +475,7 @@ impl NodeSchema {
     }
 
     pub fn find_input(&self, name: &str) -> Option<&InputSpec> {
-        self.inputs.iter().find(|i| i.name == name)
+        self.inputs.iter().chain(&self.unlisted).find(|i| i.name == name)
     }
 
     /// Finds the spec for a (possibly Autogrow-expanded `"group.prefixN"`, or DynamicCombo
@@ -497,7 +523,7 @@ impl NodeSchema {
             order.insert("optional".into(), json!(optional.keys().collect::<Vec<_>>()));
             input.insert("optional".into(), Json::Object(optional));
         }
-        json!({
+        let mut info = json!({
             "input": input,
             "input_order": order,
             "output": self.outputs.iter().map(|o| o.ty.clone()).collect::<Vec<_>>(),
@@ -510,13 +536,18 @@ impl NodeSchema {
             "python_module": self.python_module,
             "category": self.category,
             "output_node": self.output_node,
-        })
+        });
+        for (k, v) in &self.editor_keys {
+            info[k.as_str()] = v.clone();
+        }
+        info
     }
 }
 
 /// ComfyUI link type compatibility: exact match, `*` wildcard, or comma-separated unions.
 pub fn types_compatible(output_ty: &str, input_ty: &str) -> bool {
-    if output_ty == "*" || input_ty == "*" || output_ty == MATCH_TYPE || input_ty == MATCH_TYPE {
+    // SwarmInputModelName and SwarmInputDropdown declare an output without a type, for any combo
+    if output_ty.is_empty() || output_ty == "*" || input_ty == "*" || output_ty == MATCH_TYPE || input_ty == MATCH_TYPE {
         return true;
     }
     let outs: Vec<&str> = output_ty.split(',').map(str::trim).collect();

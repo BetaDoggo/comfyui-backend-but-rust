@@ -173,7 +173,7 @@ What works and what doesn't, by status and priority. P0 comes first in each grou
 | P2 | Steppe | Video upscalers | The Wan 2.1 and MiniMax H3 video upscalers are refused. They run on ComfyUI through the same extension. |
 | P2 | SeedVR2 | Upscale methods `model-*` and `pidmodel-*` | SeedVR Upscale Method with a pixel decoder, or an upscale model other than NVIDIA's RTX Video Super Resolution (`ImageUpscaleWithModel`), is refused. That one isn't tested with SeedVR. `pixel-*` works; `latent-*` isn't tested. |
 | P2 | SeedVR2 | Untested settings | SeedVR2 as the refiner model, CFG above 1, the wavelet, AdaIN and none colour methods against ComfyUI, and pictures above 4096x4096. |
-| P2 | Server | ComfyUI node editor page | SwarmUI's Comfy Workflow tab won't render. Generation doesn't need it. |
+| P2 | Server | Comfy Workflow tab | Plumbing: comfy-canvas is served with `--canvas-dir`, and its buttons and a generation work with SwarmUI's own tab script on the mock engine. Not yet tried in SwarmUI itself. ComfyUI's simple nodes and `SwarmInput*` run in the server, checked against ComfyUI's code on small inputs. See [Comfy Workflow tab](../swarm%20backend/README.md#comfy-workflow-tab). |
 | P2 | Engine core | Tiled sampling | Swarm's Tile Sample and refiner tiling. |
 | P2 | Other models | Flux and Flux 2 | Very common in Swarm. T5 and CLIP encoders, GGUF and NF4 formats. |
 | P2 | Anima | Anima LLLite ControlNet | Needs the patch hooks inside the blocks. |

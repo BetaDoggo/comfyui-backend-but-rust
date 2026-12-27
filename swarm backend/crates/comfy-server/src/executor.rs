@@ -11,8 +11,9 @@
 //! list semantics: an `output_is_list` slot holds the items the node returned, a node fed lists runs
 //! once per item of its longest input list (shorter lists repeat their last item) and its outputs
 //! collect one item per run, and an `INPUT_IS_LIST` node runs once with every input's whole list.
+//! Of a switch's inputs, only the chosen one runs, as with ComfyUI's lazy inputs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -278,15 +279,23 @@ impl Executor {
         }
         send(&mut messages, "execution_cached", json!({ "nodes": cached_ids, "prompt_id": pid, "timestamp": now_ms() }), true);
 
-        let cached: HashSet<String> = cached_ids.into_iter().collect();
-        let mut executed: Vec<String> = cached.iter().cloned().collect();
+        let mut executed: Vec<String> = cached_ids;
         let mut events = PromptEvents { hub: &self.hub, queue: &self.queue, sid: sid.clone(), prompt_id: pid.clone() };
 
-        for id in &order {
-            if cached.contains(id) {
+        // Depth first from the outputs, in the order of `execution_order`, but without what a switch doesn't choose.
+        let mut waiting: Vec<&String> = item.outputs.iter().rev().collect();
+        while let Some(id) = waiting.last().copied() {
+            if results.contains_key(id) {
+                waiting.pop();
                 continue;
             }
-            let node = &graph.nodes[id];
+            let (missing, node) = graph::ready_inputs(&graph.nodes[id], &results);
+            if !missing.is_empty() {
+                waiting.extend(missing.iter().rev().map(|src| graph.nodes.get_key_value(src).expect("validated").0));
+                continue;
+            }
+            waiting.pop();
+            let node = node.as_ref();
             let def = self.registry.get(&node.class_type).expect("validated");
             let schema = &schemas[&node.class_type];
 

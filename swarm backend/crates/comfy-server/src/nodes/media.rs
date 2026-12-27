@@ -12,7 +12,7 @@ use crate::env::ServerEnv;
 use crate::schema::*;
 use crate::value::Value;
 
-fn b64(data: &str) -> Result<Vec<u8>, NodeError> {
+pub(super) fn b64(data: &str) -> Result<Vec<u8>, NodeError> {
     let data = data.trim();
     let data = match data.find(";base64,") {
         Some(i) if data.starts_with("data:") => &data[i + 8..],

@@ -309,6 +309,44 @@ async fn object_info_has_what_swarm_reads() {
     assert_eq!(s.get("api/object_info/SwarmKSampler").await["SwarmKSampler"]["name"], "SwarmKSampler");
 }
 
+/// A node the engine always refuses stays listed, for SwarmUI, with the reason for node editors.
+#[tokio::test(flavor = "multi_thread")]
+async fn object_info_marks_nodes_the_engine_refuses() {
+    let info = TestServer::start_engine(RecordingEngine::new(), 0, false).await.get("object_info").await;
+    let marked: Vec<&String> = info.as_object().unwrap().iter().filter(|(_, v)| !v["unsupported"].is_null()).map(|(k, _)| k).collect();
+    assert_eq!(marked, ["FreeU"]);
+    assert_eq!(info["FreeU"]["unsupported"], "no model here implements this option");
+    assert!(info["FreeU"]["input"]["required"]["b1"].is_array());
+}
+
+/// SwarmUI's Comfy Workflow tab loads `/` in a frame.
+#[tokio::test(flavor = "multi_thread")]
+async fn node_editor_is_served_from_its_folder() {
+    let plain = TestServer::start(0).await;
+    let page = plain.http.get(plain.url("")).send().await.unwrap().text().await.unwrap();
+    assert_eq!(page.matches("comfy-failed-to-load").count(), 1);
+
+    let root = std::env::temp_dir().join(format!("comfy-canvas-test-{}", uuid::Uuid::new_v4()));
+    let web = root.join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    for (file, text) in [("index.html", "page"), ("canvas.js", "script"), ("canvas_bg.wasm", "binary"), ("other.txt", "no")] {
+        std::fs::write(web.join(file), text).unwrap();
+    }
+    let mut cfg = Config::for_tests(&root);
+    cfg.canvas_dir = Some(web);
+    let (addr, _server) = comfy_server::spawn(&cfg, Arc::new(MockEngine::new(0))).await.unwrap();
+    let get = |path: &str| plain.http.get(format!("http://{addr}/{path}")).send();
+    let files = [("", "text/html; charset=utf-8", "page"), ("canvas.js", "text/javascript", "script"), ("canvas_bg.wasm", "application/wasm", "binary")];
+    for (path, mime, text) in files {
+        let r = get(path).await.unwrap();
+        assert_eq!(r.headers()["content-type"], mime);
+        assert_eq!(r.text().await.unwrap(), text);
+    }
+    assert_eq!(get("other.txt").await.unwrap().status(), 404);
+    assert_eq!(get("queue").await.unwrap().status(), 200);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn krea2_text_to_image() {
     let s = TestServer::start(0).await;
@@ -638,6 +676,9 @@ impl RecordingEngine {
 impl Engine for RecordingEngine {
     fn info(&self) -> EngineInfo {
         self.inner.info()
+    }
+    fn refuses_node(&self, class: &str) -> Option<String> {
+        (class == "FreeU").then(|| "no model here implements this option".to_string())
     }
     fn load_checkpoint(&self, r: &LoadCheckpoint) -> EngineResult<(ModelHandle, TextEncoderHandle, VaeHandle)> {
         self.inner.load_checkpoint(r)
@@ -2445,4 +2486,132 @@ async fn broke_anima_style_reference_refuses_megapixels_out_of_range() {
     let body: Value = s.post("prompt", json!({ "prompt": w })).await.json().await.unwrap();
     assert_eq!(body["error"]["type"], "prompt_outputs_failed_validation", "{body:#}");
     assert!(body.to_string().contains("reference_megapixels"), "{body:#}");
+}
+
+/// `/object_info` gives ComfyUI's simple nodes as ComfyUI does, apart from file lists and what it adds for every node.
+#[tokio::test(flavor = "multi_thread")]
+async fn simple_node_schemas_are_comfyuis() {
+    let stock: Value = serde_json::from_str(include_str!("../src/nodes/stock_nodes.json")).unwrap();
+    let ours = TestServer::start(0).await.get("object_info").await;
+    for (class, want) in stock.as_object().unwrap() {
+        let got = &ours[class];
+        for key in ["input", "input_order", "output", "output_name", "category", "display_name"] {
+            let (mut got, mut want) = (got[key].clone(), want[key].clone());
+            for v in [&mut got, &mut want] {
+                if key == "input" {
+                    for (_, spec) in v.as_object_mut().unwrap().values_mut().filter_map(Value::as_object_mut).flatten() {
+                        let files = |v: &mut Value| v.as_array_mut().into_iter().for_each(|a| a.retain(|f| !f.as_str().is_some_and(|f| f.contains('.'))));
+                        files(&mut spec[0]);
+                        if spec[1]["options"].is_array() {
+                            files(&mut spec[1]["options"]);
+                            if spec[1]["options"] == json!([]) {
+                                spec[1].as_object_mut().unwrap().remove("options");
+                            }
+                        }
+                    }
+                } else if key.starts_with("input_") {
+                    v.as_object_mut().unwrap().retain(|_, names| names.as_array().is_some_and(|n| !n.is_empty()));
+                }
+            }
+            if key == "input" {
+                [&mut got, &mut want].into_iter().for_each(|v| v.as_object_mut().unwrap().retain(|_, s| s.as_object().is_some_and(|s| !s.is_empty())));
+            }
+            assert!(want.is_null() || got == want, "{class} {key}: {got} instead of {want}");
+        }
+    }
+}
+
+/// The text `PreviewAny` node `id` shows, one for each time it ran.
+fn shown(r: &RunResult, id: &str) -> Value {
+    r.history_entry()["outputs"][id]["text"].clone()
+}
+
+/// Only the chosen side of a switch runs, with the condition a widget or another node's output.
+#[tokio::test(flavor = "multi_thread")]
+async fn switches_run_only_what_they_choose() {
+    let s = TestServer::start(0).await;
+    let wf = json!({
+        "1": { "class_type": "PrimitiveInt", "inputs": { "value": 3 } },
+        "2": { "class_type": "ComfyMathExpression", "inputs": { "expression": "a > 5", "values.a": ["1", 0] } },
+        "3": { "class_type": "StringConcatenate", "inputs": { "string_a": "small", "string_b": "one", "delimiter": " " } },
+        // fails if it runs
+        "4": { "class_type": "JsonExtractString", "inputs": { "json_string": ["9", 0], "key": "a" } },
+        "9": { "class_type": "StringFormat", "inputs": { "f_string": "{missing}" } },
+        "5": { "class_type": "ComfySwitchNode", "inputs": { "switch": ["2", 2], "on_true": ["4", 0], "on_false": ["3", 0] } },
+        "6": { "class_type": "PreviewAny", "inputs": { "source": ["5", 0] } },
+        "7": { "class_type": "BranchNode", "inputs": { "branch": "b", "branch_names": { "__value__": ["a", "b"] }, "autogrow.branch0": ["4", 0], "autogrow.branch1": ["1", 0] } },
+        "8": { "class_type": "PreviewAny", "inputs": { "source": ["7", 0] } },
+    });
+    let r = run_like_swarm(&s, wf.clone(), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    assert_eq!((shown(&r, "6"), shown(&r, "8")), (json!(["small one"]), json!(["3"])));
+    assert!(!r.node_classes.iter().any(|c| c == "JsonExtractString" || c == "StringFormat"), "{:?}", r.node_classes);
+    assert_eq!(r.node_classes.iter().filter(|c| *c == "PrimitiveInt").count(), 1);
+
+    let mut other = wf;
+    other["1"]["inputs"]["value"] = json!(6);
+    let r = run_like_swarm(&s, other, |_| {}).await;
+    assert_eq!(r.status(), "error");
+    assert!(r.history.to_string().contains("no input 'missing'"), "{:#}", r.history);
+}
+
+/// A list runs the nodes after it once for each item, and latents are cut and joined through the engine.
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_and_batches_pass_through_the_graph() {
+    let s = TestServer::start(0).await;
+    let latent = |w: u32, n: u32| json!({ "class_type": "EmptyLatentImage", "inputs": { "width": w, "height": 64, "batch_size": n } });
+    let wf = json!({
+        "1": { "class_type": "PrimitiveString", "inputs": { "value": "a" } },
+        "2": { "class_type": "PrimitiveInt", "inputs": { "value": 7 } },
+        "3": { "class_type": "CreateList", "inputs": { "inputs.input0": ["1", 0], "inputs.input1": ["2", 0] } },
+        "4": { "class_type": "PreviewAny", "inputs": { "source": ["3", 0] } },
+        "5": { "class_type": "GetItemFromList", "inputs": { "list": ["3", 0], "index": -1 } },
+        "6": { "class_type": "PreviewAny", "inputs": { "source": ["5", 0] } },
+        "10": latent(64, 3),
+        "11": latent(64, 2),
+        "12": latent(128, 1),
+        "13": { "class_type": "CreateList", "inputs": { "inputs.input0": ["10", 0], "inputs.input1": ["11", 0], "inputs.input2": ["12", 0] } },
+        "14": { "class_type": "RebatchLatents", "inputs": { "latents": ["13", 0], "batch_size": 2 } },
+        "15": { "class_type": "PreviewAny", "inputs": { "source": ["14", 0] } },
+        "20": { "class_type": "RegexExtract", "inputs": { "string": "x1 y2", "regex_pattern": "\\d", "mode": "All Matches", "case_insensitive": false, "multiline": false, "dotall": false, "group_index": 1 } },
+        "21": { "class_type": "PreviewAny", "inputs": { "source": ["20", 1] } },
+    });
+    let r = run_like_swarm(&s, wf, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    assert_eq!((shown(&r, "4"), shown(&r, "6"), shown(&r, "21")), (json!(["a", "7"]), json!(["7"]), json!(["1", "2"])));
+    let sizes = ["64x64, batch of 2", "64x64, batch of 2", "64x64, batch of 1", "128x64, batch of 1"].map(|s| format!("LATENT for {s}"));
+    assert_eq!(shown(&r, "15"), json!(sizes));
+}
+
+/// SwarmUI's workflow inputs, with the picture as SwarmUI fills it in, and the nodes that write files.
+#[tokio::test(flavor = "multi_thread")]
+async fn swarm_inputs_and_file_nodes() {
+    let s = TestServer::start(0).await;
+    let about = json!({ "title": "x", "description": "", "order_priority": 0.0, "is_advanced": false, "raw_id": "" });
+    let node = |class: &str, inputs: Value| {
+        let mut all = about.clone();
+        all.as_object_mut().unwrap().extend(inputs.as_object().unwrap().clone());
+        json!({ "class_type": class, "inputs": all })
+    };
+    let wf = json!({
+        "1": node("SwarmInputInteger", json!({ "value": 5, "step": 1, "min": 0, "max": 10, "view_max": 10, "view_type": "big" })),
+        "2": node("SwarmInputDropdown", json!({ "value": "b", "values": "a,b" })),
+        "3": node("SwarmInputImage", json!({ "value": "$IMAGE_B64", "image": "gone.png", "auto_resize": true })),
+        "4": { "class_type": "ImageCompare", "inputs": { "compare_view": "", "image_a": ["3", 0] } },
+        "5": { "class_type": "StringFormat", "inputs": { "f_string": "{a}-{b}", "values.a": ["1", 0], "values.b": ["2", 1] } },
+        "6": { "class_type": "SaveText", "inputs": { "text": ["5", 0], "filename_prefix": "notes/n", "format": "txt" } },
+        "7": { "class_type": "CustomCombo", "inputs": { "choice": "mine", "index": 2, "option1": "his" } },
+        "8": { "class_type": "PreviewAny", "inputs": { "source": ["7", 0] } },
+        "9": { "class_type": "PreviewAny", "inputs": { "source": ["7", 1] } },
+        "10": { "class_type": "GetImageSize", "inputs": { "image": ["3", 0] } },
+        "11": { "class_type": "PreviewAny", "inputs": { "source": ["10", 0] } },
+    });
+    let r = run_like_swarm(&s, with_test_media(wf.to_string()), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    assert_eq!((shown(&r, "8"), shown(&r, "9"), shown(&r, "11")), (json!(["mine"]), json!(["2"]), json!(["300"])));
+    let out = &r.history_entry()["outputs"];
+    assert_eq!((out["4"]["a_images"].as_array().unwrap().len(), &out["4"]["b_images"]), (1, &json!([])));
+    assert_eq!(out["6"]["files"], json!([{ "filename": "n_00001.txt", "subfolder": "notes", "type": "output" }]));
+    let saved = s.http.get(s.url("view?filename=n_00001.txt&subfolder=notes&type=output")).send().await.unwrap().text().await.unwrap();
+    assert_eq!(saved, "5-b");
 }

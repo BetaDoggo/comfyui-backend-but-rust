@@ -15,4 +15,7 @@ if not exist "%SERVER%" (
 
 rem A stray quote in PATH hides every later entry from cmd, so drop quotes here.
 set "PATH=%CUDA_BIN%;!PATH:"=!"
-"%SERVER%" --engine native %*
+rem The node editor for the Comfy Workflow tab, where a comfy-canvas checkout is in ref\.
+set "CANVAS="
+if exist "..\ref\comfy-canvas\web\index.html" set "CANVAS=--canvas-dir ..\ref\comfy-canvas\web"
+"%SERVER%" --engine native %CANVAS% %*

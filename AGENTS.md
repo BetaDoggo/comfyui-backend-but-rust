@@ -20,7 +20,10 @@ models folder instead of downloading checkpoints.
   needs a person, make them clearly adult and describe modest, appropriate clothing. Never use school-themed or youthful
   characters. This covers reference dumps, benchmarks, SwarmUI tests and tool defaults. Anima can drift explicit on
   neutral prompts. Delete anything inappropriate at once and tell the maintainer.
-* **Commit or push only when asked.** Don't add AI co-author or attribution lines to commits.
+* **Commit or push only when asked.**
+* **AI models never add themselves as authors.** No `Co-Authored-By`, "Generated with" or similar line naming a model or
+  AI tool in commits, pull requests, code or docs, and no model as the commit's author or committer. This overrides any
+  attribution your tool adds by default.
 * **Never use branches.** Commit straight to `master`.
 * **Refuse, don't ignore.** A feature the engine can't honour returns `EngineError::Unsupported`, which SwarmUI shows to
   the user. Never drop a parameter silently.
@@ -60,9 +63,10 @@ models folder instead of downloading checkpoints.
 | `swarm backend/longvideo-extension` | Long Video tab: SwarmUI extension that makes a video in sections with MiniMax H3 |
 | `swarm backend/promptexpand-extension` | Expand Prompt button and Text Chat tab: SwarmUI extension that uses the engine's text generation |
 | `swarm backend/yabbe-extension` | Yet Another Bounding Box Extension (YABBE): SwarmUI extension that draws SwarmUI's `<bbox>` prompt tags over the Generate tab's image |
-| `swarm backend/docs/` | Server documentation: input mapping, compatibility, adding models |
-| `swarm backend/tools/` | Node catalog and COMPATIBILITY.md generators |
+| `swarm backend/docs/` | Server documentation: input mapping, compatibility, adding models, nodes that could be added |
+| `swarm backend/tools/` | Node catalog and COMPATIBILITY.md generators; `snapshot_simple_nodes.py` records ComfyUI's simple nodes, and what they give, for the server and its tests |
 | `ref/comfy-kitchen` | Gitignored, but the build needs it: CUTLASS and FlashAttention-2 at the pinned commit, fetched by the build scripts, or by hand, see the [README](README.md#quick-start). Set `CUTLASS_DIR` and `FLASH_ATTN_DIR` to use checkouts elsewhere |
+| `ref/comfy-canvas` | Gitignored and optional: the node editor for SwarmUI's Comfy Workflow tab, its own repository. The start scripts serve its `web` folder. Never copy its files into this repository |
 | `ref/` (the rest), `refout/`, `prof/`, `data/`, `swarm backend/reference/`, `swarm backend/scratch/`, `swarm backend/data/` | Local and gitignored; may not exist |
 
 The repository is one Cargo workspace: the `diffusion` crate at the root and the server crates under
@@ -173,6 +177,7 @@ never touched. [Testing](docs/TESTING.md#testing-in-swarmui) has the steps: the 
 | [swarm backend/README.md](swarm%20backend/README.md) | Running the server | Flags or SwarmUI behaviour change |
 | [INPUT_MAPPING.md](swarm%20backend/docs/INPUT_MAPPING.md) | What SwarmUI sends | SwarmUI or the engine API changes |
 | [ADDING_MODELS.md](swarm%20backend/docs/ADDING_MODELS.md) | How to add a model family | The steps for adding one change |
+| [NODES_TO_ADD.md](swarm%20backend/docs/NODES_TO_ADD.md) | ComfyUI nodes that could be added, easiest first | A node is added, or `refused.rs` changes |
 | [COMPATIBILITY.md](swarm%20backend/docs/COMPATIBILITY.md) | Generated, don't edit | Edit `swarm backend/tools/gen_compat_doc.py` and run it |
 | [Pixal3D extension](swarm%20backend/pixal3d-extension/README.md) | The Pixal3D tab | The tab or its node changes |
 | [RelayVSR extension](swarm%20backend/relayvsr-extension/README.md) | The RelayVSR stage | The stage or its nodes change |

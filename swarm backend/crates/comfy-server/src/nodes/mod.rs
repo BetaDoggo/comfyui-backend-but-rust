@@ -4,6 +4,7 @@
 //! `/object_info` and validation) and an execute function that turns the
 //! node's resolved inputs into either an engine call or pure bookkeeping.
 
+mod colour;
 mod conditioning;
 mod controlnet;
 mod custom_sampling;
@@ -13,17 +14,21 @@ mod ideogram;
 mod ideogram_prompts;
 mod imageprompt;
 mod inpaint;
+mod lists;
 mod loaders;
 mod masks;
 mod media;
 mod output;
+mod pixels;
 mod sampling;
 mod relayvsr;
 mod steppe;
+mod stock;
 mod seedvr;
 mod segment;
 mod snapref;
 mod broke_style_ref;
+mod text;
 mod three_d;
 mod beers;
 mod wegen2;
@@ -130,6 +135,8 @@ pub struct NodeDef {
 #[derive(Default)]
 pub struct NodeRegistry {
     nodes: BTreeMap<String, Arc<NodeDef>>,
+    /// Why the engine refuses every use of a node, by class (see `Engine::refuses_node`).
+    refused: BTreeMap<String, String>,
 }
 
 impl NodeRegistry {
@@ -141,6 +148,7 @@ impl NodeRegistry {
         if !added.is_empty() {
             tracing::info!("engine handles {} more node class(es) through custom_node", added.len());
         }
+        r.refused = r.nodes.keys().filter_map(|class| Some((class.clone(), engine.refuses_node(class)?))).collect();
         r
     }
 
@@ -173,6 +181,9 @@ impl NodeRegistry {
         relayvsr::register(&mut r, env);
         steppe::register(&mut r, env);
         nvidia_vsr::register(&mut r, env);
+        text::register(&mut r, env);
+        pixels::register(&mut r, env);
+        lists::register(&mut r, env);
         r
     }
 
@@ -215,7 +226,11 @@ impl NodeRegistry {
     pub fn object_info(&self, env: &ServerEnv) -> Json {
         let mut m = Map::new();
         for (k, d) in &self.nodes {
-            m.insert(k.clone(), (d.schema)(env).to_v1());
+            let mut info = (d.schema)(env).to_v1();
+            if let Some(why) = self.refused.get(k) {
+                info["unsupported"] = why.as_str().into();
+            }
+            m.insert(k.clone(), info);
         }
         if env.advertise_todo_nodes {
             for (k, n) in &TodoCatalog::get().nodes {

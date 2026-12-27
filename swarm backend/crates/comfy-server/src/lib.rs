@@ -11,7 +11,9 @@ pub mod graph;
 pub mod mock_engine;
 pub mod models;
 pub mod nodes;
+pub mod python;
 pub mod queue;
+pub mod resample;
 pub mod routes;
 pub mod schema;
 pub mod todo;
@@ -41,7 +43,14 @@ pub fn build(cfg: &Config, engine: Arc<dyn Engine>) -> anyhow::Result<axum::Rout
     let hub = Arc::new(Hub::default());
     let executor = Executor::new(registry.clone(), engine.clone(), env.clone(), queue.clone(), hub.clone());
     std::thread::Builder::new().name("engine-worker".into()).spawn(move || executor.run_forever())?;
-    Ok(routes::router(AppState { registry, env, queue, hub, engine }))
+    let canvas_dir = cfg.canvas_dir.as_deref().filter(|dir| {
+        let found = dir.join("index.html").is_file();
+        if !found {
+            tracing::warn!("no node editor in {}: SwarmUI's Comfy Workflow tab won't load", dir.display());
+        }
+        found
+    });
+    Ok(routes::router(AppState { registry, env, queue, hub, engine }, canvas_dir))
 }
 
 /// Binds and serves in the background; returns the bound address (use port 0 in tests).

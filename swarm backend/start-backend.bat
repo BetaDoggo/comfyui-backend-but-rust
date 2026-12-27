@@ -41,7 +41,10 @@ echo  Press Ctrl+C to stop.
 echo ================================================================
 echo.
 
-"%SERVER%" --engine native --port %PORT% %ROOTS% %*
+rem The node editor for the Comfy Workflow tab, where a comfy-canvas checkout is in ref\.
+set "CANVAS="
+if exist "..\ref\comfy-canvas\web\index.html" set "CANVAS=--canvas-dir ..\ref\comfy-canvas\web"
+"%SERVER%" --engine native --port %PORT% %ROOTS% %CANVAS% %*
 if errorlevel 1 goto failed
 goto :eof
 

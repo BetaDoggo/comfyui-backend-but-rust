@@ -176,6 +176,44 @@ claims. The mock claims all of them, so SwarmUI enables every feature. `--mock-n
 `--advertise-todo-nodes` lists unclaimed classes in `/object_info` anyway, for inspecting their workflows;
 running them fails validation. See [COMPATIBILITY.md](docs/COMPATIBILITY.md).
 
+## Comfy Workflow tab
+
+SwarmUI's Comfy Workflow tab shows the page the server gives at `/`. `--canvas-dir <folder>` makes that the
+[comfy-canvas](https://github.com/BetaDoggo/comfy-canvas) node editor, from the `web` folder of a checkout. The start
+scripts pass it when there is a checkout in `ref/comfy-canvas`. Without it the tab says that loading failed, and
+generating isn't affected.
+
+Import From Generate Tab, Use This Workflow In Generate Tab, Save Workflow, Quick Load and Browse Workflows work through
+the parts of ComfyUI's `window.app` that the editor's page provides. SwarmUI's recorded workflows in the server's test
+fixtures import and export unchanged, apart from defaults being written out, inputs a node doesn't declare, and nodes
+that lead to no output. Tested with SwarmUI's own tab script on the mock engine, not yet in SwarmUI itself.
+
+The editor offers only nodes the engine can run. The rest are in [Nodes that could be added](docs/NODES_TO_ADD.md).
+
+* The `SwarmInput*` nodes, which give a workflow its own Generate tab parameters, run on the mock engine. They aren't
+  tried in SwarmUI yet.
+* A prompt with `SaveAudioAdvanced`, which SwarmUI only sends to servers without its own audio node, doesn't import.
+* MultiGPU's Use All doesn't split a workflow by node color.
+* Results from `SwarmSaveImageWS` show in the editor. Videos and audio from the other `SwarmSave*WS` nodes don't.
+* With several Comfy backends, SwarmUI takes the tab's page from the first one running.
+
+### ComfyUI's simple nodes
+
+The server has its own versions of ComfyUI's nodes that only need plain code: numbers, text, regular expressions, maths,
+switches, lists, resizing, cropping, blending, colours and masks. A test compares their results with ComfyUI's own code on
+small inputs. They differ in these ways:
+
+* Of a switch's inputs, only the chosen one runs, as in ComfyUI.
+* A regular expression that is wrong, or that this server can't run, is an error. ComfyUI treats it as no match.
+* A regular expression group that took no part gives empty text, where ComfyUI gives None or fails.
+* `StringFormat` takes plain names with the usual formats. Others, such as `{a[0]}`, are refused.
+* `ComfyMathExpression` works with whole numbers up to 128 bits, and refuses larger ones.
+* `PreviewAny` shows the size of an image, mask, latent or sound instead of its values.
+* The dataset text nodes, such as `ReplaceText`, give plain text, which ComfyUI wraps in a list. `MergeTextLists` gives a
+  real list.
+* A picture without alpha gives an empty mask of its own size, not 64x64.
+* The older `ImageScale` and `ImageBatch` resize with a slightly different filter than these nodes, which match ComfyUI's.
+
 ## Plugging in the real engine
 
 [`crates/native-engine`](crates/native-engine/src/lib.rs) is a worked example: `lib.rs` implements the trait, and calls

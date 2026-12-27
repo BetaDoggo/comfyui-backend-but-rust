@@ -318,6 +318,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
+ "fancy-regex",
  "futures-util",
  "image",
  "native-engine",

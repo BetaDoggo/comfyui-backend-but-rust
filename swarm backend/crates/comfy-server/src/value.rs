@@ -31,6 +31,19 @@ pub enum Value {
 }
 
 impl Value {
+    /// Plain data (`BOUNDING_BOX`, `ARRAY`, `DICT`, `CURVE`, `HISTOGRAM`, ...), as ComfyUI's Python lists and dicts.
+    pub fn json(ty: &str, data: serde_json::Value) -> Self {
+        Value::Other { ty: ty.to_string(), data: Opaque::new(data) }
+    }
+
+    /// The data of a [`Value::json`].
+    pub fn as_json(&self) -> Option<&serde_json::Value> {
+        match self {
+            Value::Other { data, .. } => data.downcast_ref(),
+            _ => None,
+        }
+    }
+
     /// The ComfyUI type name, for error messages.
     pub fn type_name(&self) -> &str {
         match self {

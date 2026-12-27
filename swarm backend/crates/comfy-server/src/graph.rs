@@ -4,6 +4,7 @@
 //! Validation mirrors `execution.validate_prompt` closely enough that SwarmUI's
 //! error display (it pretty-prints the whole error JSON) reads the same.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{json, Map, Value as Json};
@@ -79,7 +80,9 @@ pub fn parse(prompt: &Json) -> Result<PromptGraph, PromptError> {
         let mut inputs = node.get("inputs").and_then(Json::as_object).cloned().unwrap_or_default();
         // V3 DynamicCombo values may come nested (`"format": {"format": "mp3", "quality": "V0"}`,
         // as SwarmUI sends SaveAudioAdvanced); flatten them to `"format"` / `"format.quality"`.
-        let nested: Vec<(String, Map<String, Json>)> = inputs.iter().filter_map(|(k, v)| Some((k.clone(), v.as_object()?.clone()))).collect();
+        // Other objects are values of their own (a `BOUNDING_BOX`, a `CURVE`, an editor's `{"__value__": [...]}`).
+        let nested: Vec<(String, Map<String, Json>)> =
+            inputs.iter().filter_map(|(k, v)| Some((k.clone(), v.as_object().filter(|o| o.contains_key(k))?.clone()))).collect();
         for (name, obj) in nested {
             inputs.remove(&name);
             for (k, v) in obj {
@@ -97,6 +100,16 @@ pub fn convert_literal(spec: &InputSpec, v: &Json) -> Result<Value, Json> {
     let bad_type = |want: &str| {
         err_item("invalid_input_type", &format!("Failed to convert an input value to a {want} value"), &format!("{name}, {v}"), json!({ "input_name": name, "received_value": v }))
     };
+    // ComfyUI's editor wraps list values this way, so that they aren't read as links
+    let v = v.get("__value__").unwrap_or(v);
+    if spec.mixed_types().is_some() {
+        return match v {
+            Json::Bool(b) => Ok(Value::Bool(*b)),
+            Json::String(s) => Ok(Value::Str(s.clone())),
+            Json::Number(n) => Ok(n.as_i64().map(Value::Int).unwrap_or_else(|| Value::Float(n.as_f64().unwrap_or(f64::NAN)))),
+            _ => Err(bad_type("number")),
+        };
+    }
     let as_f64 = |v: &Json| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
     match &spec.kind {
         InputKind::Int { min, max, .. } => {
@@ -144,6 +157,10 @@ pub fn convert_literal(spec: &InputSpec, v: &Json) -> Result<Value, Json> {
                 }
             }
         }
+        InputKind::Link(t) if spec.editor_widget() => Ok(match v {
+            Json::String(s) => Value::Str(s.clone()),
+            other => Value::json(t, other.clone()),
+        }),
         InputKind::Link(t) | InputKind::Autogrow { item: _, prefix: t, .. } | InputKind::MatchType { allowed: t, .. } => Err(err_item(
             "bad_linked_input",
             "Bad linked input, must be a length-2 list of [node_id, slot_index]",
@@ -165,6 +182,9 @@ fn range_check(name: &str, val: f64, min: f64, max: f64, raw: &Json) -> Result<(
 
 /// The ComfyUI type a widget input accepts when something is linked into it.
 fn widget_link_type(spec: &InputSpec) -> &str {
+    if let Some(types) = spec.mixed_types() {
+        return types;
+    }
     match &spec.kind {
         InputKind::Int { .. } => "INT",
         InputKind::Float { .. } => "FLOAT,INT",
@@ -250,16 +270,16 @@ fn validate_node(
 
     for spec in &schema.inputs {
         // Autogrow groups arrive as `"{name}.{prefix}{i}"` members; required means at least `min` of them.
-        if let InputKind::Autogrow { min, .. } = &spec.kind {
+        if let InputKind::Autogrow { min, item, .. } = &spec.kind {
             let prefix = format!("{}.", spec.name);
             let count = node.inputs.iter().filter(|(k, v)| k.starts_with(&prefix) && classify(v).is_some()).count();
-            if !spec.optional && count < (*min).max(1) as usize {
+            if !spec.optional && *min > 0 && !item.optional && count < (*min).max(1) as usize {
                 errors.push(err_item("required_input_missing", "Required input is missing", &spec.name, json!({ "input_name": spec.name })));
             }
             continue;
         }
         let provided = node.inputs.get(&spec.name).and_then(classify);
-        if provided.is_none() && !spec.optional && !spec.is_widget() {
+        if provided.is_none() && !spec.optional && !spec.is_widget() && !spec.editor_widget() {
             errors.push(err_item("required_input_missing", "Required input is missing", &spec.name, json!({ "input_name": spec.name })));
         }
     }
@@ -305,6 +325,61 @@ fn validate_node(
     }
     checked.insert(id.to_string(), ok);
     ok
+}
+
+/// The nodes that `node` still waits for, and, once there are none, the node as it runs. A switch (ComfyUI's lazy
+/// inputs) first waits for its condition only, and then runs without the inputs that it doesn't choose.
+pub fn ready_inputs<'a>(node: &'a GraphNode, results: &HashMap<String, Vec<Vec<Value>>>) -> (Vec<String>, Cow<'a, GraphNode>) {
+    let missing = |node: &GraphNode, skip: Option<&str>| -> Vec<String> {
+        let links = node.inputs.iter().filter(|(k, _)| skip.is_none_or(|lazy| !k.starts_with(lazy)));
+        links
+            .filter_map(|(_, v)| match classify(v) {
+                Some(InputRef::Link { node, .. }) if !results.contains_key(&node) => Some(node),
+                _ => None,
+            })
+            .collect()
+    };
+    let lazy = match node.class_type.as_str() {
+        "ComfySwitchNode" => "on_",
+        "BranchNode" => "autogrow.",
+        _ => return (missing(node, None), Cow::Borrowed(node)),
+    };
+    let first = missing(node, Some(lazy));
+    if !first.is_empty() {
+        return (first, Cow::Borrowed(node));
+    }
+    // every value of a condition, which is a list when its node made one
+    let values = |name: &str| -> Vec<Json> {
+        match node.inputs.get(name).and_then(classify) {
+            Some(InputRef::Literal(v)) => vec![v.get("__value__").unwrap_or(v).clone()],
+            Some(InputRef::Link { node, slot }) => {
+                let list = results.get(&node).and_then(|o| o.get(slot)).map(Vec::as_slice).unwrap_or_default();
+                list.iter()
+                    .map(|v| match v {
+                        Value::Bool(b) => json!(b),
+                        Value::Str(s) => json!(s),
+                        v => v.as_json().cloned().unwrap_or_default(),
+                    })
+                    .collect()
+            }
+            None => Vec::new(),
+        }
+    };
+    let chosen: Vec<String> = if lazy == "on_" {
+        let on = |v: &Json| v == true || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("true"));
+        let mut switch = values("switch");
+        if switch.is_empty() {
+            switch.push(json!(false));
+        }
+        switch.iter().map(|v| if on(v) { "on_true".into() } else { "on_false".into() }).collect()
+    } else {
+        let names = values("branch_names");
+        let at = |b: &Json| names.iter().find_map(|n| n.as_array()?.iter().position(|n| n == b));
+        values("branch").iter().filter_map(at).map(|i| format!("autogrow.branch{i}")).collect()
+    };
+    let mut node = node.clone();
+    node.inputs.retain(|k, _| !k.starts_with(lazy) || chosen.contains(k));
+    (missing(&node, None), Cow::Owned(node))
 }
 
 /// Topological execution order covering everything the given outputs depend on.

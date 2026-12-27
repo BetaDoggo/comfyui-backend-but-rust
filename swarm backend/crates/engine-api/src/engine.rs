@@ -298,6 +298,13 @@ pub trait Engine: Send + Sync + 'static {
         false
     }
 
+    /// Why this engine refuses every use of the server's node `class`, or `None` if some use of it works. Asked once at
+    /// startup. The node stays registered, so SwarmUI's parameters still get the refusal itself, and `/object_info`
+    /// gives the reason as `unsupported`, for node editors to leave it out of their menus. Default: none.
+    fn refuses_node(&self, _class: &str) -> Option<String> {
+        None
+    }
+
     /// The most latent frames of `latent`, a video latent, that one sampling fits in memory, for
     /// `SeedVR2TemporalChunk`'s `auto` mode. Default: `None`, no limit known (one chunk).
     fn sample_frames_that_fit(&self, _latent: &Latent) -> EngineResult<Option<usize>> {

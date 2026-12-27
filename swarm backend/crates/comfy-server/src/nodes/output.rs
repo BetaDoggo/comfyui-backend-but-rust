@@ -42,7 +42,7 @@ pub(super) fn output_slot(dir: &std::path::Path, prefix: &str) -> Result<(std::p
     Ok((target, subfolder, stem, counter))
 }
 
-fn save_pngs(dir: &std::path::Path, type_name: &str, prefix: &str, images: &swarm_engine_api::ImageBatch) -> NodeResult {
+pub(super) fn save_pngs(dir: &std::path::Path, type_name: &str, prefix: &str, images: &swarm_engine_api::ImageBatch) -> NodeResult {
     let (target, subfolder, stem, mut counter) = output_slot(dir, prefix)?;
     let mut results = Vec::new();
     for idx in 0..images.count {

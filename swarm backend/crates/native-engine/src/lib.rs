@@ -20,6 +20,7 @@ mod latent;
 mod noise;
 mod pixels;
 mod prompts;
+mod refused;
 mod sampling;
 mod settings;
 mod tools;
@@ -275,6 +276,11 @@ impl Engine for NativeEngine {
             ram_free: 0,
             attention_backends: ATTENTION.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    fn refuses_node(&self, class: &str) -> Option<String> {
+        // with no answer about the GPU, only what no GPU runs is marked
+        refused::reason(class, diffusion::cuda::device_cc().unwrap_or(i32::MAX), cfg!(windows)).map(str::to_string)
     }
 
     fn load_checkpoint(&self, req: &LoadCheckpoint) -> EngineResult<(ModelHandle, TextEncoderHandle, VaeHandle)> {

@@ -375,6 +375,17 @@ pub(crate) fn is_relayvsr_vae(file: &ModelFile) -> bool {
     read_header(&file.path).is_ok_and(|h| diffusion::relayvsr::is_flash(|k| h.get(k).is_some()))
 }
 
+/// A file's safetensors metadata, empty if it has none or can't be read.
+pub(crate) fn metadata(file: &ModelFile) -> std::collections::HashMap<String, String> {
+    let read = |h: &serde_json::Value| h.get("__metadata__").and_then(|m| serde_json::from_value(m.clone()).ok());
+    read_header(&file.path).ok().and_then(|h| read(&h)).unwrap_or_default()
+}
+
+/// True for AyVAE, which Steppe's nodes encode and decode with.
+pub(crate) fn is_ayvae(file: &ModelFile) -> bool {
+    diffusion::ayvae::is_ayvae(&metadata(file))
+}
+
 /// True for the Flux 2 VAE, which MOSS Image uses.
 pub(crate) fn is_flux2_vae(file: &ModelFile) -> bool {
     read_header(&file.path).is_ok_and(|h| h.get("bn.running_mean").is_some())

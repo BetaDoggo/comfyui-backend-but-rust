@@ -35,6 +35,9 @@ pub enum LatentFormat {
     /// RelayVSR's keyframe latent: `[1, 48, keyframes, lh, lw]`, made by `RelayVSRConditioning` (every 15th frame of the
     /// low-quality clip and its last), sampled by the RelayVSR model and decoded by `VSRDecode`.
     RelayVsr,
+    /// AyVAE: `[B, 48, H/8, W/8]`, 32 channels of colour and 16 of opacity, which are zero for an opaque picture. Made by
+    /// Steppe's nodes, which also decode it.
+    AyVae,
     /// Produced by an engine operation whose format the server doesn't track (e.g. `VAEEncode`).
     EngineDefined,
 }

@@ -562,6 +562,10 @@ struct Args {
     /// --vae) instead of generating
     #[arg(long, group = "mode")]
     relayvsr_check: Option<PathBuf>,
+    /// Compare with a dump of tools/steppe_ref.py (Steppe's model in --dit, or AyVAE alone without it, and ayvae_2d in
+    /// --vae) instead of generating
+    #[arg(long, group = "mode")]
+    steppe_check: Option<PathBuf>,
 }
 
 /// RGB f32 [height, width, 3], 0 to 1.
@@ -2266,6 +2270,9 @@ fn main() -> Result<()> {
     }
     if let Some(reference) = &args.relayvsr_check {
         return diffusion::relayvsr::check(&args.model(&args.dit, families::RELAYVSR_DIT), &args.model(&args.vae, families::RELAYVSR_VAE), reference);
+    }
+    if let Some(reference) = &args.steppe_check {
+        return diffusion::steppe::check(args.dit.as_deref(), &args.model(&args.vae, families::AYVAE), reference);
     }
     if let Some(reference) = &args.flux2_vae_check {
         return diffusion::flux2vae::check(&args.model(&args.vae, families::FLUX2_VAE), reference);

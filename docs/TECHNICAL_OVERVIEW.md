@@ -141,6 +141,7 @@ the baked weights match ComfyUI's bit for bit. Sampling then runs the normal int
 | Pixal3D | `src/trellis.rs`, int8 ConvRot | DINOv3 ViT-L and NAF, `src/dino3.rs` | Sparse convolution shape and texture decoders, `src/trellis_vae.rs` |
 | SeedVR2 3B | `src/seedvr.rs`, int8 ConvRot | none: a fixed prompt stored in the checkpoint | Causal video VAE, a frame at a time, `src/seedvr_vae.rs` |
 | RelayVSR | `src/relayvsr.rs`, int8 ConvRot Wan 2.2 TI2V 5B over keyframes | none: a fixed prompt stored in the checkpoint | The Flash decoder, fp16, which also reads the low-quality frames, `src/relayvsr.rs` |
+| Steppe | `src/steppe.rs`, latent upscalers and translators | none | AyVAE, which its AyVAE models work in, `src/ayvae.rs` |
 | TripoSplat / Idol | `src/triposplat.rs`, fp16 | DINOv3 ViT-H, `src/dino3.rs`, and the Flux 2 VAE's encoder | Octree gaussian decoder, `src/triposplat.rs` |
 | Nemotron-Labs-Image | `src/nemotron.rs`, a Nemotron-H language model (Mamba-2, attention, MoE) writing visual tokens: bf16 dense weights, nvfp4 experts | its own tokenizer, in the same file | the L24-SQ ViT token decoder, f32, in the same file |
 | Beers-CPT | `src/beers.rs`, Qwen3-VL 4B with three diffusion heads, int8 ConvRot from the bf16 release at load | the same language model, with the same tokenizer as Krea 2's | none: it draws 16x16 pixel patches; its vision tower reads them back each step |
@@ -162,7 +163,8 @@ parts outlive a switch: the Qwen3-VL text encoder, shared by Krea 2 and Qwen Ima
 Krea 2 and Anima. SeedVR2 isn't a family: it restores any family's picture in the same job, so it is held beside the
 loaded one ([`src/pipeline/seedvr.rs`](../src/pipeline/seedvr.rs)), and the memory management moves weights between them.
 RelayVSR's keyframe model and Flash decoder are held beside it the same way
-([`src/pipeline/relayvsr.rs`](../src/pipeline/relayvsr.rs)).
+([`src/pipeline/relayvsr.rs`](../src/pipeline/relayvsr.rs)). So are Steppe's models and AyVAE
+([`src/pipeline/steppe.rs`](../src/pipeline/steppe.rs)).
 
 The server's native engine turns SwarmUI's requests into the generator's.
 [`detect.rs`](../swarm%20backend/crates/native-engine/src/detect.rs) tells what a file is from its header, shared files read
@@ -588,6 +590,7 @@ csrc/tipo.cu        TIPO: one token through fp16 weights, routed experts chosen 
 csrc/sensenova.cu   SenseNova U1.6: q/k norm and rope, patch embedding (GELU, 2D rope, space to depth), pixel shuffle, the denoised pixels
 csrc/seedvr.cu      SeedVR2: patch embedding input, window attention reordering, VAE pixel shuffle and temporal taps
 csrc/relayvsr.cu    RelayVSR: tensor-core sliding-window attention over several planes, int8 key cache, LQ projection, Flash output
+csrc/steppe.cu      Steppe and AyVAE: normalization, modulation and activation kernels
 csrc/trellis.cu     Pixal3D: per-head QK norm, voxel hashing and sparse-conv gathers, NAF attention, feature sampling
 csrc/triposplat.cu  TripoSplat: fp16 gated adds, RePo rotary + q/k RMS norm, SiLU gating
 csrc/birefnet.cu    BiRefNet: im2col, deformable-conv columns, Swin window gather and attention, bilinear resize

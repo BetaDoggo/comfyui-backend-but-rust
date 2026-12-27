@@ -54,6 +54,7 @@ is recorded. See [What to do next](#what-to-do-next).
 | Beers-CPT | Images, and edits | Untried | **SwarmUI** | Not worth using on any GPU |
 | WeGen2 | Images, edits and compositions | Blocked | **CLI** | Its kernels need sm_80; refused before the 39.6 GB file is read |
 | RelayVSR | Video upscaled x2 or x4 | Blocked | **SwarmUI** | Its kernels need sm_80; refused before its files are read |
+| Steppe, with AyVAE | Pictures upscaled 2x, 4x or 8x, and latents translated between VAEs | **SwarmUI** | Untried | The 20M and 500M AyVAE upscalers and the Wan 2.1 and SD 1.5 translators. Its other released files are untried on any card; its video upscalers are refused on every GPU |
 | RTX Video Super Resolution | Pictures and video upscaled up to x4 | Untried | **SwarmUI** | Refused on Linux: NVIDIA's SDK is loaded from Windows DLLs. That is the system, not the GPU |
 
 Ideogram 4.6 has no SwarmUI run recorded on either card.
@@ -65,7 +66,7 @@ Ideogram 4.6 has no SwarmUI run recorded on either card.
 | Int8 attention (the default for most families) | Yes | Untried | Yes |
 | `--attention flash` | Yes, as tiled fp16 attention; slower than int8 | Untried, FlashAttention-2 | Yes, FlashAttention-2 |
 | `--attention fp4`, `--fp4-weights`, `--fp4-yolo` (Anima) | Blocked | Blocked | Yes, test options with worse pictures |
-| `--fp16-shortcuts` | Yes, on Anima; untried on other families | Refused, not needed | Refused, not needed |
+| `--fp16-shortcuts` | Yes, on Anima and Steppe; untried on other families | Refused, not needed | Refused, not needed |
 | `--no-quant` (bf16 weights) | Yes, on Anima; slow without `--fp16-shortcuts` | Untried | Yes |
 | MiniMax H3 sparse attention (`--sparse`, `--sol3`, `--spark`) | Blocked | Untried | Yes |
 | Streaming blocks from RAM | Yes | Untried | Yes |
@@ -127,7 +128,8 @@ Suggested order. Update the tables above as each is settled.
 5. **Try Pixal3D, Idol, TIPO and text generation on the 2060,** and record the card.
 6. **Port RelayVSR's kernels below sm_80,** if wanted: fp16 tensor-core versions, as `gpu_tiled` in
    [`csrc/attn.cu`](../csrc/attn.cu) did for attention. WeGen2 needs the same and is a poor fit for 6 GB.
-7. **Find someone with a 30 or 40-series card.** Its kernels should be the ones the 5070 uses, apart from FP4, but
+7. **Run Steppe on the 5070.** Its kernels were only built and run on the 2060.
+8. **Find someone with a 30 or 40-series card.** Its kernels should be the ones the 5070 uses, apart from FP4, but
    nothing has run there.
 
 FP4 can't come to older GPUs: their tensor cores have no such format.

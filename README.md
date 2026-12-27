@@ -113,6 +113,13 @@ RelayVSR, video upscaling x2 or x4, uses `diffusion_models/relayvsr_x2_lightx2v_
 In SwarmUI it is a stage added by the [RelayVSR extension](swarm%20backend/relayvsr-extension/README.md). It works in
 SwarmUI, and it has been compared with ComfyUI through the CLI.
 
+Steppe, upscaling 2x, 4x or 8x in latent space, uses `VAE/ayvae_2d.safetensors` and an upscaler in
+`latent_upscale_models/`, such as `steppe_ayvae_recursive_500M_1step.safetensors`. Translators in
+`latent_translate_models/` take another model's latent straight into AyVAE's. All are from
+[TensorForger](https://huggingface.co/TensorForger). In SwarmUI it is a stage added by the
+[Steppe extension](swarm%20backend/steppe-extension/README.md), and it works there; see
+[Steppe](docs/MODELS.md#steppe).
+
 RTX Video Super Resolution uses NVIDIA's `nvngx_vsr.dll` in an `upscale_models` folder, such as
 `upscale_models/nvidia-vfx/`, with `cudart64_12.dll`, `NVCVImage.dll`, `nvngxruntime.dll`, `NVVideoEffects.dll` and
 `nvVFXVideoSuperRes.dll` beside it. All six are in the `nvvfx/libs` folder of NVIDIA's `nvidia-vfx` wheel

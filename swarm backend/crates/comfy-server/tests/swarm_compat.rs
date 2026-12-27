@@ -82,6 +82,9 @@ const MODEL_FILES: &[&str] = &[
     "VAE/SeedVR2/seedvr2_ema_vae_fp16.safetensors",
     "diffusion_models/RelayVSR/relayvsr_x2_lightx2v_int8_convrot.safetensors",
     "VAE/RelayVSR/relayvsr_flash_vae_x2_fp32.safetensors",
+    "VAE/ayvae_2d.safetensors",
+    "latent_upscale_models/steppe_ayvae_recursive_20M_1step.safetensors",
+    "latent_translate_models/steppe_wan_2_1_to_ayvae_2d_100M_1step.safetensors",
 ];
 
 struct TestServer {
@@ -598,6 +601,7 @@ async fn validation_errors_match_comfy_shape() {
 struct Recorded {
     model_patches: Vec<String>,
     text_encoder_patches: Vec<String>,
+    steppe: Vec<SteppeRequest>,
     vae_patches: Vec<String>,
     /// `(noise_mask, audio_noise_mask)` of every latent handed to `sample`, in order.
     sample_masks: Vec<(Option<Mask>, Option<Mask>)>,
@@ -687,6 +691,22 @@ impl Engine for RecordingEngine {
     }
     fn vsr_decode(&self, r: &VsrDecodeRequest, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
         self.inner.vsr_decode(r, progress)
+    }
+    fn steppe_check(&self, model: &ModelFile, translator: bool) -> EngineResult<()> {
+        self.inner.steppe_check(model, translator)
+    }
+    fn steppe(&self, r: &SteppeRequest, progress: &mut dyn ProgressSink) -> EngineResult<Latent> {
+        self.seen.lock().unwrap().steppe.push(r.clone());
+        self.inner.steppe(r, progress)
+    }
+    fn ayvae_check(&self, vae: &ModelFile) -> EngineResult<()> {
+        self.inner.ayvae_check(vae)
+    }
+    fn ayvae_encode(&self, r: &AyVaeEncodeRequest, progress: &mut dyn ProgressSink) -> EngineResult<Latent> {
+        self.inner.ayvae_encode(r, progress)
+    }
+    fn ayvae_decode(&self, r: &AyVaeDecodeRequest, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        self.inner.ayvae_decode(r, progress)
     }
     fn vae_encode(&self, r: &VaeEncodeRequest) -> EngineResult<Latent> {
         self.inner.vae_encode(r)
@@ -1863,6 +1883,58 @@ async fn relayvsr_samples_keyframes_and_decodes_every_frame() {
 
     // images that aren't the clip the latent was made from are refused
     wf["7"]["inputs"]["images"] = json!(["1", 0]);
+    let r = run_like_swarm(&s, wf, |_| {}).await;
+    assert_eq!(r.status(), "error", "{:#}", r.history);
+}
+
+/// The Steppe stage steppe-extension emits: a latent translated to AyVAE's space, upscaled there twice and decoded, with the
+/// nodes' -1 and 0 read as the model's own settings.
+#[tokio::test(flavor = "multi_thread")]
+async fn steppe_translates_upscales_and_decodes() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    // each loader lists its own files, and not the other latent upscalers in the folder
+    let names = |info: Value, class: &str, input: &str| info[class]["input"]["required"][input][0].clone();
+    let info = s.get("object_info/SteppeLoadUpscaler").await;
+    assert_eq!(names(info, "SteppeLoadUpscaler", "model_name"), json!(["steppe_ayvae_recursive_20M_1step.safetensors"]));
+    let info = s.get("object_info/SteppeLoadTranslator").await;
+    assert_eq!(names(info, "SteppeLoadTranslator", "model_name"), json!(["steppe_wan_2_1_to_ayvae_2d_100M_1step.safetensors"]));
+    let info = s.get("object_info/SteppeLoadAyVAE").await;
+    assert_eq!(names(info, "SteppeLoadAyVAE", "vae_name"), json!(["ayvae_2d.safetensors"]));
+
+    let img = ImageBatch::from_u8(1, 64, 96, 3, (0..64 * 96 * 3).map(|i| (i % 233) as u8).collect());
+    let b64 = base64::engine::general_purpose::STANDARD.encode(encode::png8(&img, 0).unwrap());
+    let mut wf = json!({
+        "1": { "class_type": "SwarmLoadImageB64", "inputs": { "image_base64": b64 } },
+        "2": { "class_type": "SteppeLoadAyVAE", "inputs": { "vae_name": "ayvae_2d.safetensors", "dtype": "auto" } },
+        "3": { "class_type": "SteppeAyVAEEncode", "inputs": { "ayvae": ["2", 0], "image": ["1", 0], "encode_alpha": false, "tiled": true, "tile_size": 0 } },
+        "4": { "class_type": "SteppeLoadTranslator", "inputs": { "model_name": "steppe_wan_2_1_to_ayvae_2d_100M_1step.safetensors", "dtype": "auto", "compile": false } },
+        "5": { "class_type": "SteppeTranslateLatent", "inputs": { "translator": ["4", 0], "latent": ["3", 0], "hff": -1.0, "guidance": 1.0, "steps": 0, "seed": 3 } },
+        "6": { "class_type": "SteppeLoadUpscaler", "inputs": { "model_name": "steppe_ayvae_recursive_20M_1step.safetensors", "dtype": "auto", "compile": false } },
+        "7": { "class_type": "SteppeUpscaleLatent", "inputs": { "upscaler": ["6", 0], "latent": ["5", 0], "spatial": true, "temporal": false, "hff": 0.6, "guidance": 2.0,
+            "steps": 0, "seed": 7, "repeats": 2 } },
+        "8": { "class_type": "SteppeAyVAEDecode", "inputs": { "ayvae": ["2", 0], "samples": ["7", 0], "effort": "high", "decode_alpha": false, "tiled": true, "tile_size": 0 } },
+        "9": { "class_type": "SaveImage", "inputs": { "images": ["8", 0], "filename_prefix": "tests/steppe" } }
+    });
+    let r = run_like_swarm(&s, wf.clone(), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    {
+        let seen = engine.seen.lock().unwrap();
+        let [translate, upscale] = seen.steppe.as_slice() else { panic!("{:?}", seen.steppe) };
+        assert_eq!(translate.task, SteppeTask::Translate);
+        assert_eq!((translate.settings.hff, translate.settings.steps, translate.settings.shift, translate.settings.noise_scale), (None, None, None, None));
+        // the released AyVAE goes along, as opacity is relative to it
+        assert_eq!(translate.ayvae.as_ref().map(|f| f.name.as_str()), Some("ayvae_2d.safetensors"));
+        assert_eq!(upscale.task, SteppeTask::Upscale { spatial: true, temporal: false, repeats: 2 });
+        assert_eq!((upscale.settings.hff, upscale.settings.guidance, upscale.settings.seed), (Some(0.6), 2.0, 7));
+    }
+    let image = r.history_entry()["outputs"]["9"]["images"][0].clone();
+    let url = format!("view?filename={}&type=output&subfolder={}", image["filename"].as_str().unwrap(), image["subfolder"].as_str().unwrap());
+    let bytes = s.http.get(s.url(&url)).send().await.unwrap().bytes().await.unwrap();
+    assert_eq!(png_dims(&bytes), (384, 256));
+
+    // float32 isn't run here, and says so
+    wf["6"]["inputs"]["dtype"] = json!("float32");
     let r = run_like_swarm(&s, wf, |_| {}).await;
     assert_eq!(r.status(), "error", "{:#}", r.history);
 }

@@ -19,6 +19,7 @@ mod beers;
 mod wegen2;
 mod qwen21;
 mod relayvsr;
+mod steppe;
 mod sd;
 mod seedvr;
 mod sensenova;
@@ -35,6 +36,7 @@ pub use beers::{BeersRequest, Probe as BeersProbe};
 pub use wegen2::WegenRequest;
 pub use qwen21::Qwen21Request;
 pub use relayvsr::{Frames as RelayVsrFrames, RelayVsrRequest};
+pub use steppe::{Latents as SteppeLatents, SteppeOutput};
 pub use sd::{is_sd, SdRequest, SizeCond};
 pub use seedvr::SeedVrRequest;
 pub use sensenova::SenseNovaRequest;
@@ -900,6 +902,9 @@ pub struct Generator {
     /// RelayVSR, which upscales any family's video, kept beside it the same way (see [`relayvsr`]).
     relayvsr: Option<relayvsr::Model>,
     relayvsr_vae: Option<(PathBuf, crate::relayvsr::Flash)>,
+    /// A Steppe upscaler or translator and AyVAE, beside the family the same way (see [`steppe`]).
+    steppe: Option<steppe::Model>,
+    ayvae: Option<(PathBuf, crate::ayvae::AyVae)>,
 }
 
 impl Generator {
@@ -939,7 +944,7 @@ impl Generator {
             dynamic: o.resident_blocks.is_none() && o.comfy_memory.is_none(),
             comfy: o.comfy_memory.is_some(),
         };
-        Ok(Generator { env, te: None, te35: None, vae: None, flux2_vae: None, family: Family::None, seedvr: None, seedvr_vae: None, relayvsr: None, relayvsr_vae: None })
+        Ok(Generator { env, te: None, te35: None, vae: None, flux2_vae: None, family: Family::None, seedvr: None, seedvr_vae: None, relayvsr: None, relayvsr_vae: None, steppe: None, ayvae: None })
     }
 
     /// The stream the models run on.
@@ -1036,6 +1041,8 @@ impl Generator {
         self.seedvr_vae = None;
         self.relayvsr = None;
         self.relayvsr_vae = None;
+        self.steppe = None;
+        self.ayvae = None;
         synced?;
         cuda::trim_pool()
     }
@@ -1052,6 +1059,7 @@ impl Generator {
             }
             self.seedvr_idle()?;
             self.relayvsr_idle()?;
+            self.steppe_idle()?;
         }
         if self.env.comfy {
             crate::comfy_memory::node_done()?;
@@ -1075,6 +1083,7 @@ impl Generator {
             if !self.env.comfy {
                 self.seedvr_idle()?;
                 self.relayvsr_idle()?;
+                self.steppe_idle()?;
             }
         }
         if self.env.comfy {

@@ -23,7 +23,7 @@ fn scale(format: LatentFormat) -> EngineResult<Option<(&'static [f32], &'static 
         LatentFormat::Image16Ch => Ok(Some((&diffusion::vae::LATENT_MEAN, &diffusion::vae::LATENT_STD))),
         LatentFormat::QwenImage21 => Ok(Some((&diffusion::vae21::LATENT_MEAN, &diffusion::vae21::LATENT_STD))),
         LatentFormat::MingImage => Ok(Some((&[0.0; 16], &[1.0 / diffusion::vae::MING_SCALE; 16]))),
-        LatentFormat::Flux2 => Ok(None),
+        LatentFormat::Flux2 | LatentFormat::AyVae => Ok(None),
         f => Err(unsupported(format!("latent operations on {f:?} latents"))),
     }
 }
@@ -61,6 +61,31 @@ fn values(l: &Latent) -> EngineResult<(Cow<'_, [f32]>, Shape, LatentFormat)> {
         // Qwen Image 2.1's 4-channel placeholder is only ever empty
         None if t.data.is_none() => Cow::Owned(vec![0.0; shape.iter().product()]),
         None => return Err(unsupported("a latent this engine didn't make")),
+    };
+    Ok((data, shape, t.format))
+}
+
+/// The values of any picture latent this engine makes, at ComfyUI's scale, for a node that reads several VAEs' latents. SD's
+/// and MiniMax H3's are at that scale already.
+pub(crate) fn raw_values(l: &Latent) -> EngineResult<(Vec<f32>, Shape, LatentFormat)> {
+    let LatentSamples::Single(t) = &l.samples else {
+        return Err(unsupported("an audio/video latent here (connect the video half)"));
+    };
+    let shape = match *t.shape.as_slice() {
+        [n, c, h, w] | [n, c, 1, h, w] => [n, c, h, w],
+        _ => return Err(unsupported(format!("a latent of shape {:?} here (single pictures only)", t.shape))),
+    };
+    let size = shape.iter().product::<usize>();
+    let Some(host) = t.data.downcast_ref::<HostLatent>() else {
+        // an empty latent's zeros, which nothing has sampled
+        return if t.data.is_none() { Ok((vec![0.0; size], shape, t.format)) } else { Err(unsupported("a latent this engine didn't make")) };
+    };
+    if host.data.len() != size {
+        return Err(EngineError::InvalidInput(format!("a latent of {} values for shape {:?}", host.data.len(), t.shape)));
+    }
+    let data = match t.format {
+        LatentFormat::Image4Ch | LatentFormat::MiniMaxH3Video => host.data.clone(),
+        f => to_comfy(&host.data, shape, f)?,
     };
     Ok((data, shape, t.format))
 }

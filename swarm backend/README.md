@@ -13,6 +13,7 @@ crates/
 swarm-extension/    comfy-rust backend: SwarmUI extension that starts the server
 pixal3d-extension/  the Pixal3D tab: SwarmUI extension and its ComfyUI node
 relayvsr-extension/ the RelayVSR stage: SwarmUI extension that upscales video with RelayVSR's stock nodes
+steppe-extension/   the Steppe stage: SwarmUI extension that upscales pictures with ComfyUI-Steppe's nodes, which this server has built in
 nemotron-extension/ Nemotron-Labs-Image: SwarmUI extension that sends comfy-rust's own node for that model
 beers-extension/    Beers-CPT: SwarmUI extension that sends comfy-rust's own node for that model
 wegen2-extension/   WeGen2: SwarmUI extension that sends comfy-rust's own node for that model

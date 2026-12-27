@@ -53,6 +53,7 @@ models folder instead of downloading checkpoints.
 | `swarm backend/swarm-extension` | comfy-rust backend: SwarmUI extension that starts the server, and adds Ideogram 4.6's graph and Magic Prompt, the RIFLEx setting and Ming-Image's text encoder choice. Documented in [swarm backend/README.md](swarm%20backend/README.md#let-swarmui-start-it), as it has no README of its own |
 | `swarm backend/pixal3d-extension` | Pixal3D tab: SwarmUI extension, meant to become its own repository |
 | `swarm backend/relayvsr-extension` | RelayVSR stage: SwarmUI extension that adds video upscaling |
+| `swarm backend/steppe-extension` | Steppe stage: SwarmUI extension that adds latent upscaling, on comfy-rust or on ComfyUI with ComfyUI-Steppe |
 | `swarm backend/nemotron-extension` | Nemotron-Labs-Image: SwarmUI extension that replaces the workflow for that model |
 | `swarm backend/beers-extension` | Beers-CPT: SwarmUI extension that replaces the workflow for that model |
 | `swarm backend/wegen2-extension` | WeGen2: SwarmUI extension that replaces the workflow for that model |
@@ -175,6 +176,7 @@ never touched. [Testing](docs/TESTING.md#testing-in-swarmui) has the steps: the 
 | [COMPATIBILITY.md](swarm%20backend/docs/COMPATIBILITY.md) | Generated, don't edit | Edit `swarm backend/tools/gen_compat_doc.py` and run it |
 | [Pixal3D extension](swarm%20backend/pixal3d-extension/README.md) | The Pixal3D tab | The tab or its node changes |
 | [RelayVSR extension](swarm%20backend/relayvsr-extension/README.md) | The RelayVSR stage | The stage or its nodes change |
+| [Steppe extension](swarm%20backend/steppe-extension/README.md) | The Steppe stage | The stage or its nodes change |
 | [Nemotron extension](swarm%20backend/nemotron-extension/README.md) | Nemotron-Labs-Image in SwarmUI | The extension or its nodes change |
 | [Beers extension](swarm%20backend/beers-extension/README.md) | Beers-CPT in SwarmUI | The extension or its nodes change |
 | [WeGen2 extension](swarm%20backend/wegen2-extension/README.md) | WeGen2 in SwarmUI | The extension or its nodes change |

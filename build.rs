@@ -181,6 +181,7 @@ fn main() {
         Unit { src: csrc.join("ming.cu"), fast_math: false, quiet: false, arch_specific: false },
         Unit { src: csrc.join("seedvr.cu"), fast_math: false, quiet: false, arch_specific: false },
         Unit { src: csrc.join("relayvsr.cu"), fast_math: false, quiet: false, arch_specific: false },
+        Unit { src: csrc.join("steppe.cu"), fast_math: false, quiet: false, arch_specific: false },
         Unit { src: csrc.join("snapref_moss.cu"), fast_math: false, quiet: false, arch_specific: false },
         Unit { src: csrc.join("isnetis.cu"), fast_math: false, quiet: false, arch_specific: false },
         Unit { src: csrc.join("sd.cu"), fast_math: false, quiet: true, arch_specific: false },

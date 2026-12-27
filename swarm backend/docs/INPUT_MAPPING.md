@@ -680,3 +680,28 @@ model's code does, so the extension sends them at their own size. The unconditio
 prompt, so there is no negative prompt; the extension refuses one. The engine refuses LoRAs, sizes off the 32-pixel
 grid, a CFG or image CFG below 1, an image CFG above 1 without pictures or text guidance, and files that aren't a
 converted WeGen2. There is no sampler, scheduler, VAE or text encoder to send.
+
+## 20. Steppe (the extension's stage)
+
+The [Steppe extension](../steppe-extension/README.md) upscales the finished picture after SeedVR and RelayVSR. The server
+has every node of ComfyUI-Steppe 2.1.0 under its own name, with the same inputs. The extension sends these:
+
+| Node | Inputs | Engine |
+|---|---|---|
+| `SteppeLoadAyVAE` | `vae_name` from `VAE/`, `dtype` `auto` | `ayvae_check` |
+| `SteppeLoadTranslator`, `SteppeTranslateLatent` | when an installed translator matches the generation's VAE: the generation's latent, `hff` -1, `guidance` 1, `steps` 0 | `steppe`, `SteppeTask::Translate` |
+| `SteppeAyVAEEncode` | otherwise: the picture, `encode_alpha` when it may be transparent, `tiled` true | `ayvae_encode`, to a `LatentFormat::AyVae` latent |
+| `SteppeLoadUpscaler`, `SteppeUpscaleLatent` | Steppe Upscaler; `hff` = Steppe Detail, `guidance`, `steps`, `repeats` = 1, 2 or 3 for 2x, 4x or 8x; seed = Seed + 11 | `steppe`, `SteppeTask::Upscale` |
+| `SteppeAyVAEDecode` | the upscaled latent, `effort` = Steppe Decoder, `decode_alpha` as above, `tiled` true | `ayvae_decode` |
+
+With a `steppe_flux_2`, `steppe_wan_2_1` or `steppe_h3_video` upscaler there is no AyVAE: the generation's own latent is
+upscaled and `VAEDecode` decodes it. `latent_translate_models` is a model folder of its own, which SwarmUI doesn't know,
+so the extension forwards it to ComfyUI, and the server also looks for it beside a config's `base_path`.
+
+Unlike ComfyUI-Steppe, the loaders list only the files that are present, and nothing is downloaded. `compile`, `preview`
+and the H3 tiling options are accepted and change nothing. The engine refuses:
+
+* the Wan 2.1 and MiniMax H3 video upscalers
+* `dtype` `float32`
+* a latent of another VAE than the model's
+* `VAEDecode` of an AyVAE latent, and AyVAE through `VAELoader`

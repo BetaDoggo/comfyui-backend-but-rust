@@ -325,6 +325,53 @@ impl Engine for MockEngine {
         Ok(render(px.width, px.height, req.images.count, latent_key(&req.latent), req.images.count > 1))
     }
 
+    fn steppe_check(&self, _model: &ModelFile, _translator: bool) -> EngineResult<()> {
+        Ok(())
+    }
+
+    fn steppe(&self, req: &SteppeRequest, _progress: &mut dyn ProgressSink) -> EngineResult<Latent> {
+        tracing::info!("[mock] steppe {} {:?} {:?} on {:?}", req.model.name, req.task, req.settings, latent_shape(&req.latent));
+        let scale = match req.task {
+            SteppeTask::Upscale { spatial: true, repeats, .. } => 1 << repeats,
+            _ => 1,
+        };
+        let px = &req.latent.pixel;
+        let (w, h) = (px.width * scale, px.height * scale);
+        // upscalers keep their VAE; translators name the one they write
+        let (format, channels, cell) = if req.model.name.contains("ayvae") { (LatentFormat::AyVae, 48, 8) } else { (LatentFormat::Flux2, 128, 16) };
+        let shape = vec![px.batch_size as usize, channels, h as usize / cell, w as usize / cell];
+        let data = Opaque::new(MockLatent { seed: hash_of((latent_key(&req.latent), req.settings.seed)), cond: 0 });
+        let latent = Latent::single(LatentTensor { format, shape, data }, PixelInfo::image(w, h, px.batch_size));
+        Ok(Latent { batch_index: req.latent.batch_index.clone(), ..latent })
+    }
+
+    fn steppe_hff(&self, _images: &ImageBatch) -> EngineResult<f64> {
+        Ok(0.5)
+    }
+
+    fn ayvae_check(&self, _vae: &ModelFile) -> EngineResult<()> {
+        Ok(())
+    }
+
+    fn ayvae_encode(&self, req: &AyVaeEncodeRequest, _progress: &mut dyn ProgressSink) -> EngineResult<Latent> {
+        tracing::info!("[mock] ayvae_encode {:?} alpha={} mask={} tile_size={:?}", req.images, req.alpha, req.mask.is_some(), req.tile_size);
+        let p = &req.images;
+        let (w, h) = (p.width / 8, p.height / 8);
+        let data = Opaque::new(MockLatent { seed: hash_of(&p.frame_u8(0)[..p.frame_len().min(3000)]), cond: 0 });
+        let tensor = LatentTensor { format: LatentFormat::AyVae, shape: vec![p.count as usize, 48, h as usize, w as usize], data };
+        Ok(Latent::single(tensor, PixelInfo::image(w * 8, h * 8, p.count)))
+    }
+
+    fn ayvae_decode(&self, req: &AyVaeDecodeRequest, _progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        let px = &req.latent.pixel;
+        tracing::info!("[mock] ayvae_decode {}x{} x{} effort={} alpha={} tile_size={:?}", px.width, px.height, px.batch_size, req.effort, req.alpha, req.tile_size);
+        if !matches!(&req.latent.samples, LatentSamples::Single(t) if t.format == LatentFormat::AyVae) {
+            return Err(EngineError::InvalidInput("AyVAE Decode of another VAE's latent".into()));
+        }
+        let img = render(px.width, px.height, px.batch_size, latent_key(&req.latent), false);
+        Ok(if req.alpha { img.to_rgba() } else { img })
+    }
+
     fn sample(&self, req: &SampleRequest, progress: &mut dyn ProgressSink) -> EngineResult<Latent> {
         let conformed = arch_latent(req.model.arch.as_deref()).and_then(|(f, c, d)| req.latent.conform_empty(f, c, d));
         if let Some(l) = &conformed {

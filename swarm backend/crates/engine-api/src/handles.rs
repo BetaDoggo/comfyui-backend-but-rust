@@ -73,10 +73,12 @@ pub enum ModelFolder {
     TensorRt,
     /// `background_removal` (BiRefNet, `LoadBackgroundRemovalModel`).
     BackgroundRemoval,
+    /// `latent_translate_models` (Steppe's latent translators, `SteppeLoadTranslator`).
+    LatentTranslateModels,
 }
 
 impl ModelFolder {
-    pub const ALL: [ModelFolder; 17] = [
+    pub const ALL: [ModelFolder; 18] = [
         ModelFolder::Checkpoints,
         ModelFolder::DiffusionModels,
         ModelFolder::TextEncoders,
@@ -94,6 +96,7 @@ impl ModelFolder {
         ModelFolder::IpAdapter,
         ModelFolder::TensorRt,
         ModelFolder::BackgroundRemoval,
+        ModelFolder::LatentTranslateModels,
     ];
 
     /// The folder key ComfyUI uses in `folder_paths` (and `/models/{folder}`).
@@ -116,6 +119,7 @@ impl ModelFolder {
             ModelFolder::IpAdapter => "ipadapter",
             ModelFolder::TensorRt => "tensorrt",
             ModelFolder::BackgroundRemoval => "background_removal",
+            ModelFolder::LatentTranslateModels => "latent_translate_models",
         }
     }
 

@@ -19,6 +19,7 @@ mod media;
 mod output;
 mod sampling;
 mod relayvsr;
+mod steppe;
 mod seedvr;
 mod segment;
 mod snapref;
@@ -170,6 +171,7 @@ impl NodeRegistry {
         broke_style_ref::register(&mut r, env);
         seedvr::register(&mut r, env);
         relayvsr::register(&mut r, env);
+        steppe::register(&mut r, env);
         nvidia_vsr::register(&mut r, env);
         r
     }

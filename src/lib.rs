@@ -3,6 +3,7 @@
 //! ComfyUI.
 
 pub mod anima;
+pub mod ayvae;
 pub mod birefnet;
 pub mod comfy_memory;
 pub mod clip;
@@ -52,6 +53,7 @@ pub mod isnetis;
 pub mod snapref_moss;
 pub mod st;
 pub mod steer;
+pub mod steppe;
 pub mod te;
 pub mod textgen;
 pub mod tipo;

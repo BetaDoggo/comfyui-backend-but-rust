@@ -378,6 +378,19 @@ extern "C" {
     pub fn gpu_sd_unpad_quant_rows(src: P, q: PM, scales: PM, m: i32, h: i32, d: i32, dp: i32, rotate: i32, s: PM) -> i32;
     pub fn gpu_sd_group_norm_quant_rows(x: P, w: P, b: P, sums: PM, n: i32, p: i64, c: i32, g: i32, eps: f32, q: PM, scales: PM, rotate: i32,
         s: PM) -> i32;
+
+    // Steppe and AyVAE (csrc/steppe.cu)
+    pub fn gpu_steppe_window_attn(qkv: P, out: PM, qw: P, kw: P, bias: P, eps: f32, h: i32, w: i32, heads: i32, hh: i32, y0: i32,
+        shifted: i32, s: PM) -> i32;
+    pub fn gpu_steppe_ln(x: P, out: PM, w: P, b: P, ms: P, sh: P, eps: f32, hh: i32, ww: i32, d: i32, y0: i32, h: i32, shift: i32,
+        mode: i32, s: PM) -> i32;
+    pub fn gpu_steppe_add_band(x: PM, y: P, gate: P, hh: i32, ww: i32, d: i32, y0: i32, h: i32, shift: i32, s: PM) -> i32;
+    pub fn gpu_steppe_dwconv3(x: P, w: P, b: P, out: PM, hin: i32, ww: i32, c: i32, top: i32, h: i32, act: i32, s: PM) -> i32;
+    pub fn gpu_ayvae_mid_attn(qkv: P, out: PM, h: i32, w: i32, c: i32, s: PM) -> i32;
+    pub fn gpu_ayvae_norm(x: P, out: PM, w: P, b: P, cy: P, cb: P, h: i32, ww: i32, c: i32, cell: i32, one: i32, silu: i32, s: PM) -> i32;
+    pub fn gpu_ayvae_down(conv: P, x: P, out: PM, h: i32, w: i32, c: i32, s: PM) -> i32;
+    pub fn gpu_ayvae_place(x: P, out: PM, h: i32, w: i32, c: i32, hp: i32, wp: i32, shift: i32, s: PM) -> i32;
+    pub fn gpu_ayvae_add_placed(x: PM, y: P, h: i32, w: i32, c: i32, wp: i32, shift: i32, gain: f32, s: PM) -> i32;
 }
 
 /// Key planes one query plane of [`gpu_win_attn`] attends, at most.

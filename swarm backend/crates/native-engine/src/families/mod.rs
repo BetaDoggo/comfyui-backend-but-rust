@@ -11,4 +11,5 @@ pub(crate) mod relayvsr;
 pub(crate) mod sd;
 pub(crate) mod seedvr;
 pub(crate) mod sensenova;
+pub(crate) mod steppe;
 pub(crate) mod style;

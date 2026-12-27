@@ -32,6 +32,7 @@ fn subfolders(folder: ModelFolder) -> &'static [&'static str] {
         ModelFolder::IpAdapter => &["ipadapter"],
         ModelFolder::TensorRt => &["tensorrt"],
         ModelFolder::BackgroundRemoval => &["background_removal"],
+        ModelFolder::LatentTranslateModels => &["latent_translate_models"],
     }
 }
 
@@ -57,6 +58,7 @@ fn config_folders(key: &str) -> &'static [ModelFolder] {
         "ipadapter" => &[ModelFolder::IpAdapter],
         "tensorrt" => &[ModelFolder::TensorRt],
         "background_removal" => &[ModelFolder::BackgroundRemoval],
+        "latent_translate_models" => &[ModelFolder::LatentTranslateModels],
         _ => &[],
     }
 }
@@ -69,9 +71,11 @@ fn read_config(path: &Path) -> std::io::Result<Vec<(ModelFolder, PathBuf)>> {
     let mut out = Vec::new();
     for section in sections.values() {
         let base = section.get("base_path").and_then(|v| v.as_str()).map_or(here.clone(), |b| here.join(b));
-        // SwarmUI doesn't know the `background_removal` folder, so its file has no key for it: look next to the others.
-        if section.contains_key("base_path") && !section.contains_key("background_removal") {
-            out.push((ModelFolder::BackgroundRemoval, base.join("background_removal")));
+        // SwarmUI doesn't know these folders, so its file has no key for them: look next to the others.
+        for folder in [ModelFolder::BackgroundRemoval, ModelFolder::LatentTranslateModels] {
+            if section.contains_key("base_path") && !section.contains_key(folder.comfy_key()) {
+                out.push((folder, base.join(folder.comfy_key())));
+            }
         }
         for (key, value) in section {
             for line in value.as_str().unwrap_or("").lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -190,6 +194,8 @@ mod tests {
         }
         std::fs::create_dir_all(root.join("one/background_removal")).unwrap();
         std::fs::write(root.join("one/background_removal/birefnet.safetensors"), b"").unwrap();
+        std::fs::create_dir_all(root.join("one/latent_translate_models")).unwrap();
+        std::fs::write(root.join("one/latent_translate_models/steppe.safetensors"), b"").unwrap();
         let (one, two) = (root.join("one"), root.join("two"));
         // Laid out as ComfyUISelfStartBackend.EnsureComfyFile writes it, Windows paths included.
         let yaml = format!(
@@ -206,6 +212,7 @@ mod tests {
         assert_eq!(paths.list(ModelFolder::TextEncoders), ["te.safetensors"]);
         assert!(paths.list(ModelFolder::Vae).is_empty());
         assert_eq!(paths.list(ModelFolder::BackgroundRemoval), ["birefnet.safetensors"]);
+        assert_eq!(paths.list(ModelFolder::LatentTranslateModels), ["steppe.safetensors"]);
         assert_eq!(paths.resolve(ModelFolder::Checkpoints, "b.safetensors").unwrap().path, two.join("Custom SD/b.safetensors"));
         std::fs::remove_dir_all(root).unwrap();
     }

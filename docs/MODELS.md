@@ -20,6 +20,7 @@ PCIe 5.0 and 64 GB of RAM. The files each family reads are listed in the [README
 | Idol (TripoSplat) | A 3D gaussian splat from one image | `dpmpp_2m`, `simple`, 20 steps, CFG 3 | Comfy-Org's fp16 files |
 | SeedVR2 3B | A restored copy of a picture (SwarmUI's SeedVR stage) | `euler`, `simple`, 1 step, CFG 1 | int8 ConvRot (`seedvr2_3b_int8_convrot`) only |
 | RelayVSR | A video upscaled x2 or x4 (the RelayVSR extension's stage); works in SwarmUI, compared with ComfyUI through the CLI | `euler`, `simple`, 1 step, CFG 1 | int8 ConvRot keyframe models, fp32 Flash decoders |
+| Steppe, with AyVAE | A picture upscaled 2x, 4x or 8x in latent space, and latents translated between VAEs; works in SwarmUI | its own: 1 step, or more on base models | the released files (AyVAE and FLUX.2 upscalers, translators); not the video upscalers |
 | RTX Video Super Resolution | A picture or video upscaled up to x4, or deblurred, by NVIDIA's VFX SDK; works in SwarmUI, byte-identical to ComfyUI's node | none: no sampling | NVIDIA's `nvngx_vsr.dll` from `nvidia-vfx` 0.2.0.0, with its runtime |
 | Nemotron-Labs-Image | Images, as visual tokens from a language model | none: token temperature 0.9 | the file `tools/nemotron_image_convert.py` writes (`nvfp4-v1`) only |
 | Beers-CPT | Images in pixels, and edits; not worth using | its own Euler on a two-end-dense schedule, 75 steps, CFG 4 (6, and image CFG 1.25, for edits) | the bf16 release, quantized to int8 ConvRot at load |
@@ -54,7 +55,7 @@ shows, and never drops the setting. **Not tested** means the code accepts it but
 | Seamless Tileable | Refused | Refused | Refused | Refused | Refused | Refused | - |
 | Background removal | - | - | - | - | - | - | Yes (BiRefNet) |
 
-HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Ideogram 4.6, Idol, SeedVR2, RelayVSR, RTX Video Super Resolution, Nemotron-Labs-Image, Beers-CPT and WeGen2 aren't in this matrix; their own sections below say what they
+HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Ideogram 4.6, Idol, SeedVR2, RelayVSR, Steppe, RTX Video Super Resolution, Nemotron-Labs-Image, Beers-CPT and WeGen2 aren't in this matrix; their own sections below say what they
 take. ControlNet, regions, IP-Adapter, style models, GLIGEN, LoRA hooks and embeddings are refused on every family. Anima
 takes both `(word:1.2)` and `<weight>`; Qwen Image 2.1's encoder reads `(word:1.2)` as plain text. SD 1.x and SDXL take
 `(word:1.2)` in a plain prompt and `<weight>` through SwarmUI's text node, which reads parentheses literally, as
@@ -343,8 +344,8 @@ On an RTX 2060 (6 GB, Linux), Anima turbo v1.2 through the CLI at 1024x1024, 8 s
 Int8 blocks take the same time with the option, but the picture still moves, by 36.6 dB here, because the parts around
 them that stay in bf16 use it too: on Anima the final layer at every step, the VAE's attention, and the text adapter for
 prompts of 64 T5 tokens or more. These are too small to change the time of a picture much. The same seed gives
-the same picture again. Works in SwarmUI itself, per the maintainer; not timed there. Not tested: other families, SnapRef,
-and a comparison with ComfyUI.
+the same picture again. Works in SwarmUI itself, per the maintainer; not timed there. It also makes [Steppe](#steppe)'s upscalers
+about three times as fast with the 500M model. Not tested: other families, SnapRef, and a comparison with ComfyUI.
 
 ### FP4 attention (test)
 
@@ -2057,6 +2058,96 @@ Each of these is refused with an error SwarmUI shows:
 | `VAEDecode` of a RelayVSR latent, or `VAEEncode` with the Flash decoder | The decoder needs the low-quality frames, so only `VSRDecode` decodes |
 
 The key cache stays in VRAM. At 1080p to 4K x2 it is about 4.5 GB (estimated, not measured).
+
+## Steppe
+
+TensorForger's latent upscalers and translators, with their AyVAE, ported from the PyTorch code of
+[ComfyUI-Steppe](https://github.com/tensorforger/ComfyUI-Steppe) 2.1.0 (MIT). The server has the pack's nodes, and the
+[Steppe extension](../swarm%20backend/steppe-extension/README.md) adds them to SwarmUI as a stage.
+
+* **AyVAE** ([`src/ayvae.rs`](../src/ayvae.rs)) encodes a picture, with its opacity, to 48 channels at 1/8 of its size. It
+  has three decoders: high, medium and low. Sides are cropped to a multiple of 8 around the centre.
+* **Upscalers** ([`src/steppe.rs`](../src/steppe.rs)) double a latent's sides per pass. `repeats` runs more passes.
+* **Translators**, in the same file, turn another VAE's latent into AyVAE's, or MiniMax-H3-Image's into FLUX.2's.
+
+**Status:** works in SwarmUI on an RTX 2060, per the maintainer. The measurements below are from the CLI and from
+`comfy-server` over HTTP, with the node chains the extension is written to send. Not run on an RTX 5070 or any other card.
+
+| Released file | Run here |
+|---|---|
+| `ayvae_2d`, the 20M and 500M one-step AyVAE upscalers, the Wan 2.1 and SD 1.5 translators | Yes, compared with PyTorch |
+| The FLUX.2 upscalers, the multi-step base models, and the other translators | No. Their networks match PyTorch on small models with random weights |
+| The Wan 2.1 and MiniMax H3 video upscalers | Refused |
+
+### Against PyTorch
+
+`tools/steppe_ref.py` dumps the pack's own code, and `diffusion --steppe-check` compares with it. Relative error on an RTX
+2060, against PyTorch in bf16. The last column is how far PyTorch's bf16 is from its own f32, on the same input:
+
+| | This engine | PyTorch, bf16 against f32 |
+|---|---|---|
+| AyVAE encode | 0.86% | 1.9% |
+| AyVAE decode: high, medium, low | 0.09%, 0.15%, 0.12% | not listed |
+| 20M upscaler | 2.0% | 2.0% |
+| 500M upscaler | 1.6% | 1.7% |
+| Wan 2.1 translator | 0.7% to 0.8% | 0.9% |
+| SD 1.5 translator | 0.9% to 1.0% | 1.1% |
+| SD 1.5 translator, on SD 1.5's first denoised latent | 1.1% to 1.2% | 1.4% |
+
+The upscalers and the other translator rows used noise with the latent space's statistics. The random-weight models were
+0.4% to 1.5% off, also about PyTorch's own gap.
+
+### Pictures
+
+On a 1024x1024 scenery picture, against the picture itself:
+
+| | PSNR |
+|---|---|
+| AyVAE encode and decode | 44.8 dB |
+| Upscaled 2x with 500M, then reduced to the original size | 42.5 dB |
+| Upscaled 2x with 20M, medium decoder, then reduced | 40.0 dB |
+| Qwen-Image VAE encode, Wan 2.1 translator, AyVAE decode | 35.8 dB (that VAE's own round trip: 41.2 dB) |
+| SD 1.5 VAE encode, SD 1.5 translator, AyVAE decode | 28.5 dB (that VAE's own round trip: 29.0 dB) |
+
+A translated generation isn't a copy of its own decode. An SD 1.5 picture was 21.7 dB from it before any upscale, the same
+scene with small differences in detail and colour. That finished latent wasn't put through PyTorch.
+
+### Times
+
+Single runs on an RTX 2060 (6 GB), model already loaded:
+
+| | Time |
+|---|---|
+| 500M, 1024x1024 to 2048x2048 | 14.6 s |
+| 500M, 768x512 to 1536x1024 | 5.4 s |
+| 20M, 1024x1024 to 2048x2048 | 0.9 s |
+| 20M, 768x768 to 3072x3072 in two passes | 0.4 and 1.8 s |
+| Wan 2.1 translator, 768x512 | 0.25 s |
+| AyVAE encode, 1024x1024 | 0.3 s |
+| AyVAE decode, 2048x2048 | 3.2 s high, 0.9 s medium |
+| AyVAE decode, 3072x3072 | 7.7 s high |
+
+`--fp16-shortcuts` speeds the upscalers up on an RTX 20-series. The same picture and seed with 500M is 59.1 dB from the one
+without it, and 20M's 4x is 55.8 dB:
+
+| | Without | With `--fp16-shortcuts` |
+|---|---|---|
+| 500M, 1024x1024 to 2048x2048 | 14.6 s | 4.2 to 4.6 s |
+| 500M, 768x512 to 1536x1024 | 5.4 s | 1.8 s |
+| 20M, 1024x1024 to 2048x2048 | 0.9 s | 0.6 s |
+
+ComfyUI-Steppe's own times weren't measured, nor was peak memory.
+
+### What Steppe refuses here
+
+| Setting | Why |
+|---|---|
+| The Wan 2.1 and MiniMax H3 video upscalers | Not ported |
+| `float32` | It runs in bf16, or as close as the card's kernels allow |
+| A latent of another VAE than the model's | It would give noise |
+| `VAEDecode` of an AyVAE latent, or AyVAE in `VAELoader` | AyVAE has its own nodes |
+
+Nothing is downloaded: the loaders list only the files in the models folder. `compile` and `preview` change nothing.
 
 ## RTX Video Super Resolution
 

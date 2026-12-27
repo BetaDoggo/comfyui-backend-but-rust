@@ -320,6 +320,64 @@ pub enum EmptyLatentKind {
     RelayVsr { keyframes: u32, latent_height: u32, latent_width: u32, width: u32, height: u32, frames: u32 },
 }
 
+/// `SteppeUpscaleLatent` or `SteppeTranslateLatent`, plain or advanced: a latent at twice the size, or in another VAE's
+/// space, by one of Steppe's models.
+#[derive(Clone, Debug)]
+pub struct SteppeRequest {
+    pub model: ModelFile,
+    /// The released AyVAE file, where there is one: models that write AyVAE latents may need its code for an opaque
+    /// picture.
+    pub ayvae: Option<ModelFile>,
+    pub latent: Latent,
+    pub task: SteppeTask,
+    pub settings: SteppeSettings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteppeTask {
+    /// `spatial` doubles the sides, `temporal` the frame rate of a clip; `repeats` runs the whole upscale again on its
+    /// own result.
+    Upscale { spatial: bool, temporal: bool, repeats: u32 },
+    Translate,
+}
+
+/// A Steppe model's sampler settings; `None` is the model's own value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SteppeSettings {
+    /// How much fine detail the result has, 0 to 1. `None` lets the model decide.
+    pub hff: Option<f64>,
+    pub negative_hff: Option<f64>,
+    pub guidance: f64,
+    pub steps: Option<u32>,
+    pub shift: Option<f64>,
+    pub noise_scale: Option<f64>,
+    pub seed: u64,
+}
+
+/// `SteppeAyVAEEncode`: pictures to an AyVAE latent, their sides cropped at the centre to multiples of 8.
+#[derive(Clone, Debug)]
+pub struct AyVaeEncodeRequest {
+    pub vae: ModelFile,
+    pub images: ImageBatch,
+    /// Encode opacity, from `mask` (1 is transparent) or else from the pictures' alpha.
+    pub alpha: bool,
+    pub mask: Option<Mask>,
+    /// Tile size in pixels, 0 for what fits; `None` takes the whole picture at once.
+    pub tile_size: Option<u32>,
+}
+
+/// `SteppeAyVAEDecode`: an AyVAE latent to pictures.
+#[derive(Clone, Debug)]
+pub struct AyVaeDecodeRequest {
+    pub vae: ModelFile,
+    pub latent: Latent,
+    /// Which of the file's decoders: `low`, `medium` or `high`.
+    pub effort: String,
+    pub alpha: bool,
+    /// As [`AyVaeEncodeRequest::tile_size`].
+    pub tile_size: Option<u32>,
+}
+
 /// RelayVSR's frame layout (`comfy.ldm.wan.model_vsr`).
 pub mod relayvsr {
     /// Frames between keyframes.

@@ -251,6 +251,38 @@ pub trait Engine: Send + Sync + 'static {
         Err(EngineError::Unsupported("RelayVSR video upscaling (VSRDecode)".into()))
     }
 
+    /// `SteppeLoadUpscaler` and `SteppeLoadTranslator`: whether [`Self::steppe`] runs this file, as the task its node
+    /// loads it for. Read from its header; the model loads when it first runs. Default: unsupported.
+    fn steppe_check(&self, _model: &ModelFile, _translator: bool) -> EngineResult<()> {
+        Err(EngineError::Unsupported("Steppe latent upscaling and translation".into()))
+    }
+
+    /// See [`SteppeRequest`]: the new latent. Default: unsupported.
+    fn steppe(&self, _req: &SteppeRequest, _progress: &mut dyn ProgressSink) -> EngineResult<Latent> {
+        Err(EngineError::Unsupported("Steppe latent upscaling and translation".into()))
+    }
+
+    /// `SteppeMeasureHFF`: the fine detail of a batch of pictures, 0 to 1, on the scale of [`SteppeSettings::hff`].
+    /// Default: unsupported.
+    fn steppe_hff(&self, _images: &ImageBatch) -> EngineResult<f64> {
+        Err(EngineError::Unsupported("Steppe Measure HFF".into()))
+    }
+
+    /// `SteppeLoadAyVAE`: whether [`Self::ayvae_encode`] and [`Self::ayvae_decode`] run this file. Default: unsupported.
+    fn ayvae_check(&self, _vae: &ModelFile) -> EngineResult<()> {
+        Err(EngineError::Unsupported("AyVAE".into()))
+    }
+
+    /// See [`AyVaeEncodeRequest`]. Default: unsupported.
+    fn ayvae_encode(&self, _req: &AyVaeEncodeRequest, _progress: &mut dyn ProgressSink) -> EngineResult<Latent> {
+        Err(EngineError::Unsupported("AyVAE".into()))
+    }
+
+    /// See [`AyVaeDecodeRequest`]: the pictures, RGBA with `alpha`. Default: unsupported.
+    fn ayvae_decode(&self, _req: &AyVaeDecodeRequest, _progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        Err(EngineError::Unsupported("AyVAE".into()))
+    }
+
     /// The generic hook (see [`crate::custom`]): any node class without a dedicated request,
     /// such as other model families' nodes and third-party node packs. Default: unsupported.
     fn custom_node(&self, req: &CustomNodeRequest, _progress: &mut dyn ProgressSink) -> EngineResult<Vec<NodeValue>> {

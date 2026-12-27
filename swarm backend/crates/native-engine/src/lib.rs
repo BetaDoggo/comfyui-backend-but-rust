@@ -354,6 +354,9 @@ impl Engine for NativeEngine {
     }
 
     fn load_vae(&self, req: &LoadVae) -> EngineResult<VaeHandle> {
+        if is_ayvae(&req.file) {
+            return Err(unsupported("AyVAE as an ordinary VAE (it loads with Load AyVAE, and AyVAE Encode and AyVAE Decode use it)"));
+        }
         if is_relayvsr_vae(&req.file) {
             self.gen().ensure_relayvsr_vae(&req.file.path).map_err(internal)?;
             return Ok(VaeHandle::new(Some(req.file.clone()), Opaque::none()));
@@ -585,6 +588,9 @@ impl Engine for NativeEngine {
         if matches!(&req.latent.samples, LatentSamples::Single(t) if t.format == LatentFormat::RelayVsr) {
             return Err(unsupported("VAE Decode of a RelayVSR latent (it decodes with VSR Decode and the RelayVSR Flash decoder)"));
         }
+        if matches!(&req.latent.samples, LatentSamples::Single(t) if t.format == LatentFormat::AyVae) {
+            return Err(unsupported("VAE Decode of an AyVAE latent (it decodes with AyVAE Decode)"));
+        }
         let tiles = req.tiling.map(vae_tiles);
         let seedvr_vae = req.vae.source.as_ref().is_some_and(is_seedvr2_vae);
         if let LatentSamples::Single(t) = &req.latent.samples {
@@ -707,6 +713,30 @@ impl Engine for NativeEngine {
 
     fn vsr_decode(&self, req: &VsrDecodeRequest, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
         self.decode_relayvsr(req, progress)
+    }
+
+    fn steppe_check(&self, model: &ModelFile, translator: bool) -> EngineResult<()> {
+        self.check_steppe(model, translator).map(|_| ())
+    }
+
+    fn steppe(&self, req: &SteppeRequest, progress: &mut dyn ProgressSink) -> EngineResult<Latent> {
+        self.run_steppe(req, progress)
+    }
+
+    fn steppe_hff(&self, images: &ImageBatch) -> EngineResult<f64> {
+        families::steppe::measure_hff(images)
+    }
+
+    fn ayvae_check(&self, vae: &ModelFile) -> EngineResult<()> {
+        families::steppe::check_ayvae(vae)
+    }
+
+    fn ayvae_encode(&self, req: &AyVaeEncodeRequest, progress: &mut dyn ProgressSink) -> EngineResult<Latent> {
+        self.encode_ayvae(req, progress)
+    }
+
+    fn ayvae_decode(&self, req: &AyVaeDecodeRequest, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        self.decode_ayvae(req, progress)
     }
 
     fn sample_frames_that_fit(&self, latent: &Latent) -> EngineResult<Option<usize>> {

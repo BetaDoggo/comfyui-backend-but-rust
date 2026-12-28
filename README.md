@@ -8,6 +8,9 @@ It mimics the comfyui api that SwarmUI uses so that it can be used as a drop-in 
 It makes images, video with audio, and 3D models, and upscales pictures and video.
 **[Supported models](docs/per-gpu-support.md)** lists every model family and which GPUs it runs on, and
 [Models](docs/MODELS.md) has each one's speed, closeness to ComfyUI and limits.
+To [compare the speed of two builds](docs/TESTING.md#benchmarking-the-rust-cli), run
+`python tools/bench.py run before`, rebuild, then run `python tools/bench.py run after` and
+`python tools/bench.py compare before after`.
 
 ControlNet and other model families don't work yet. The server accepts far more of SwarmUI's features than the engine
 has, but they only reach a mock engine, so run this beside a normal ComfyUI backend. [Status](docs/STATUS.md) lists what

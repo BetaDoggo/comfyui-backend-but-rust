@@ -114,7 +114,8 @@ on other cards.
 The [fused sm_75 int8 projections](MODELS.md#fused-int8-on-the-rtx-2060) reproduced the Anima, MOSS Image and
 Ideogram 4.6 CLI images byte for byte on the RTX 2060. The maintainer confirmed the build works in
 SwarmUI on that card. Other Turing cards are **Untried** with this kernel.
-Newer GPUs keep their existing kernels.
+Newer GPUs keep their existing kernels. The [standard benchmark](TESTING.md#benchmarking-the-rust-cli)
+ran end to end for Anima and MOSS Image on the 2060 under Linux. Other cards are **Untried** with the runner.
 
 ## Why they differ
 

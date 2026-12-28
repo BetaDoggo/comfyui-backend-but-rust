@@ -80,6 +80,77 @@ The scripts read these through [`tools/comfy_env.py`](../tools/comfy_env.py), wh
 ones that need ComfyUI's dynamic memory path. `cfg_ref`, `latent_ops_ref`, `partial_ref` and `swarm_prompt_ref` also
 take the SwarmUI folder as their first argument, in place of `SWARM_DIR`.
 
+## Benchmarking the Rust CLI
+
+[bench.py](../tools/bench.py) runs the release CLI directly with Python 3.9+ and the standard library.
+Run from the repository root. On Linux use `python3` if that's the name of Python on your system.
+Build the CLI with `cargo build --release` and set `MODELS_ROOT`. Each run gets a new name.
+
+```bash
+python tools/bench.py list
+python tools/bench.py run before --check
+python tools/bench.py run before
+# Change the code and rebuild, or point --binary at another release executable.
+cargo build --release
+python tools/bench.py run after
+python tools/bench.py compare before after
+```
+
+The default cases are **anima** and **moss**, in that order. Each starts one process, generates a first image
+and then repeats the same prompt and seed three times with the model loaded. The prompt cache can hit.
+Every case uses a lighthouse scene, seed 42, CFG 1, one loader thread, a single image per batch and int8
+attention with the engine's normal per-block exceptions.
+
+| Case | Checkpoint | Square size | Steps | Sampler / scheduler | Pinned RAM cap |
+|---|---|---:|---:|---|---:|
+| `anima` | Anima turbo v1.2, quantized on load | 1024 | 6 | er_sde / simple | 4096 MiB |
+| `moss` | MOSS Image base int8 ConvRot | 768 | 8 | euler / simple | 6144 MiB |
+| `ideogram` | Ideogram 4.6 int8 ConvRot | 1024 | 12 | euler / ideogram46 | 6144 MiB |
+| `h3` | MiniMax-H3-Image pruned NVFP4 | 1024 | 6 | euler / simple | 4096 MiB |
+| `h3-edit` | Same H3 file, with a reference picture | 1024 | 6 | euler / simple | 4096 MiB |
+
+Pick one or more cases by name. H3 uses `--fp16-shortcuts` on the assumption of a Turing GPU.
+Pass `--no-fp16-shortcuts` on newer cards. H3 can take several minutes and put pressure on RAM.
+For edits use the same reference on both builds, such as the lighthouse saved in the first run.
+
+```bash
+python tools/bench.py run short anima --runs 5
+python tools/bench.py run capped moss ideogram --max-pinned-ram 4096
+python tools/bench.py run generation h3 --runs 1 --profile
+python tools/bench.py run edit h3-edit --image prof/bench/before/anima/out_0.png --runs 1
+```
+
+`--check` prints the files the runner found without starting inference. Model roots are tried in order of
+precedence from `--models PATH`, `MODELS_ROOT`, `SWARM_DIR/Models`, a local path written on one line in
+the ignored file `data/bench-models.txt`, then `models/`. The [presets](../tools/bench.py) specify exact filenames.
+They read the files in place. `--binary PATH` selects another CLI supporting the same flags and timing logs.
+The runner clears an inherited `PROFILE` unless `--profile` is given.
+
+### Reading a comparison
+
+* **First image** measures process launch through the first PNG save, including model loading. The OS file
+  cache may already be warm. The runner never clears it.
+* **Warm image** is the median time between subsequent PNG saves, including sampling, decoding and writing.
+  **First sampling** and **warm sampling** use the CLI's sum of evaluation times for the corresponding images.
+* **Steady eval** takes the median evaluation time after the first evaluation of each warm image, then the
+  median across those images. This separates sustained denoising from the initial cost of placing weights.
+* **Time delta** is the percentage change relative to the first build. Negative means faster.
+  Keep other GPU workloads idle. Repeat in reverse order if differences are small or the warm range is wide.
+  Timing warnings keep every sample in the report.
+* **PNGs** compares SHA-256 across all images in both runs. A changed PNG needs inspection, since even a
+  change to PNG compression can affect the bytes. Comparisons require the same cases, order, settings,
+  reference hash and model filenames, sizes and modification times. Weight files aren't hashed, to avoid
+  warming the file cache. GPU and driver changes trigger a warning when detected.
+
+Each `prof/bench/NAME/` holds a `report.json` with the executable hash, commands, per-image timings and
+PNG hashes, plus each case's prompts, PNGs, CLI log and optional `nvidia-smi` samples in `gpu.csv`.
+A run interrupted between cases leaves `partial.json` and can't be compared as a complete run.
+The report includes block residency, peak backend pin reservations and, where logged, transfer volume,
+prompt, reference and decode times. `--profile` includes stream waits where the model reports them.
+GPU clocks, temperature and memory use are device-wide samples once a second. Linux swap writes count
+all processes, including writes to compressed swap. The pin cap only limits the engine's page-locked RAM.
+Run `python tools/test_bench.py` to test the runner without CUDA or checkpoints.
+
 ## Which ComfyUI each script uses
 
 Each script's docstring gives its usage. Run the ones on SwarmUI's copy with SwarmUI's `python_embeded/python.exe`, and

@@ -105,6 +105,16 @@ from 29.95 to 31.48 s despite faster sampling. File caching and desktop activity
 The maintainer confirmed this build works in SwarmUI on the RTX 2060. The timings and image comparisons
 above are from the CLI. Other Turing cards remain untested.
 
+The [standard CLI benchmark](TESTING.md#benchmarking-the-rust-cli) on this 2060 with the fused build,
+profiling off and the default pinned RAM limits gave the following results. Each row is one fresh process
+and three repeats of the same prompt and seed. All four PNGs for each model matched byte for byte.
+The first image includes loading. The OS file cache was uncontrolled.
+
+| Case | First image | Median warm image | Warm range | Median warm sampling | Median steady evaluation |
+|---|---:|---:|---:|---:|---:|
+| Anima | 9.89 s | 2.93 s | 2.927–2.934 s | 2.50 s | 412 ms |
+| MOSS Image | 16.57 s | 4.74 s | 4.734–4.855 s | 4.39 s | 544 ms |
+
 ## Krea 2
 
 Runs the W8A8 int8 Krea 2 Turbo checkpoint `kroma-v0.3.1-turbo-opd-W8A8` with the Qwen3-VL-4B text encoder and the

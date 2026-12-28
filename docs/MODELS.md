@@ -1,6 +1,6 @@
 # Models
 
-What each model family needs, how fast it is and how close it comes to ComfyUI. Timings are from an RTX 5070 12 GB with
+What each model family needs, how fast it is and how close it comes to ComfyUI. Unless noted, timings are from an RTX 5070 12 GB with
 PCIe 5.0 and 64 GB of RAM. The files each family reads are listed in the [README](../README.md#models).
 
 | Family | Generates | Sampler default | Checkpoint this engine accepts |
@@ -85,6 +85,25 @@ Sampling time, the same images one at a time against all together:
 Batching pays when the model streams blocks and each image is small: every streamed block is then copied once per step
 for the whole batch. At 1024² these models are compute-bound, so a batch takes as long as its images one at a time.
 Not measured: other sizes and Qwen Image 2.1 below 1024².
+
+## Fused int8 on the RTX 2060
+
+On Linux with 6 GB of VRAM, the CLI ran the same lighthouse prompt and seed 42 with CFG 1, int8 weights and
+attention, one loader thread and `PROFILE=1`. The previous build used cuBLASLt and a separate dequantization
+kernel. The new build fuses selected projections on sm_75. Each pair produced byte-identical PNGs.
+
+| Model | Size | Steps | Sampling before | Sampling fused | Mean evaluation after the first, before → fused |
+|---|---|---:|---:|---:|---:|
+| Anima turbo v1.2, quantized on load | 1024×1024 | 6 | 2.82 s | 2.56 s | 462 → 422 ms |
+| MOSS Image base int8 | 768×768 | 8 | 5.00 s | 4.52 s | 602 → 549 ms |
+| Ideogram 4.6 int8 | 1024×1024 | 12 | 24.44 s | 22.59 s | 2022 → 1878 ms |
+
+These are single runs in separate processes. Anima held all 28 blocks in VRAM, MOSS 28 of 42 and Ideogram
+9 of 34 in both builds. Only Ideogram used `--max-pinned-ram 9216`, with the fused build run first.
+Its prompt encoding took 8.17 s against 4.79 s, so the CLI time from prompt through saving increased
+from 29.95 to 31.48 s despite faster sampling. File caching and desktop activity varied.
+The maintainer confirmed this build works in SwarmUI on the RTX 2060. The timings and image comparisons
+above are from the CLI. Other Turing cards remain untested.
 
 ## Krea 2
 

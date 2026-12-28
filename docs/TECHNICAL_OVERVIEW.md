@@ -10,8 +10,13 @@ Windows x64 and Linux x64 with NVIDIA GPUs are supported. Kernels compile for th
 in the computer by default, and `CUDA_ARCH` changes that. Kernels written for sm_80 and newer (FlashAttention-2, the
 RelayVSR, WeGen2, Sol3 and Spark units) sit behind `HAS_SM80` (`csrc/common.cuh`): a device pass has them for its own
 architecture, and a build with no such pass leaves them out, their launchers returning -402. WeGen2,
-RelayVSR and H3's sparse attention are refused before that, by `needs_sm80` (`src/pipeline/mod.rs`). Below sm_80 the
-int8 GEMM multiplies to int32 through cuBLASLt with up to 32 MiB of accumulators and applies its
+RelayVSR and H3's sparse attention are refused before that, by `needs_sm80` (`src/pipeline/mod.rs`). On sm_75, selected bias-free int8 projections with bf16
+output in Anima, MOSS Image and Ideogram 4.6 use a two-stage CUTLASS main loop in `csrc/gemm.cu`.
+Four warps compute a 128×128 tile. Each lane applies the scales and optional gated residual to its own
+accumulators, preserving the intermediate bf16 rounding. Four adjacent column tiles run together for L2 reuse.
+The [RTX 2060 measurements](MODELS.md#fused-int8-on-the-rtx-2060) cover the CLI.
+
+The fallback below sm_80 multiplies to int32 through cuBLASLt with up to 32 MiB of accumulators and applies its
 epilogue in a separate kernel. Full chunks use multiples of 128 rows where possible. On Turing,
 wide QKV and gate/up products can split by output column so each chunk reads just its part of the weight. Aligned rows use four-column
 loads and stores for the scales, residual and output. Other layouts use scalar accesses (`tests/turing_int8.rs`).

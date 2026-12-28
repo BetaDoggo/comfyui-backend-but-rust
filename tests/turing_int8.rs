@@ -1,7 +1,63 @@
-//! Turing's separate int8 GEMM epilogue, including the last partial chunk and D == residual.
+//! Turing's fused and separate int8 GEMM epilogues, including the last partial tile and D == residual.
 use diffusion::cuda::{self, DevBuf, Stream};
 use diffusion::ffi::*;
 use half::bf16;
+
+// A zero bias sends the same product through cuBLASLt and the separate epilogue.
+// Compare every output bit, including a partial threadblock and both residual roundings.
+#[test]
+fn fused_projections_match_separate_epilogue() -> anyhow::Result<()> {
+    cuda::init(0)?;
+    if cuda::device_cc()? != 75 {
+        return Ok(());
+    }
+    let st = Stream::new()?;
+    assert_eq!(unsafe { gpu_blas_init(64 << 20) }, 0);
+    let upload = |bytes: &[u8]| -> anyhow::Result<DevBuf> {
+        let buf = DevBuf::alloc(bytes.len())?;
+        buf.upload(0, bytes, &st)?;
+        Ok(buf)
+    };
+    let mut seed = 42u32;
+    let mut matrix = |size| -> anyhow::Result<DevBuf> {
+        upload(&(0..size).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        }).collect::<Vec<_>>())
+    };
+    for (m, n, k) in [(1025usize, 2048usize, 2048usize), (1152, 3072, 3072), (1087, 13824, 4608)] {
+        let a = matrix(m * k)?;
+        let w = matrix(n * k)?;
+        let xs = upload(&(0..m).flat_map(|i| ((i % 131) as f32 * 0.00003).to_le_bytes()).collect::<Vec<_>>())?;
+        let ws = upload(&(0..n).flat_map(|i| ((i % 79) as f32 * 0.00005).to_le_bytes()).collect::<Vec<_>>())?;
+        let bias = upload(&vec![0; 2 * n])?;
+        let gate = upload(&(0..n).flat_map(|i| bf16::from_f32((i % 61) as f32 * 0.013 - 0.4).to_le_bytes()).collect::<Vec<_>>())?;
+        let out = DevBuf::alloc(2 * m * n)?;
+        let run = |bias: P, residual: bool| -> anyhow::Result<Vec<u8>> {
+            let rc = unsafe {
+                if residual {
+                    gpu_int8_gemm_residual(a.ptr(), w.ptr(), xs.ptr(), ws.ptr(), bias, gate.ptr(), out.ptr(), out.ptr(),
+                        m as i64, n as i64, k as i64, DT_BF16, st.raw())
+                } else {
+                    gpu_int8_gemm(a.ptr(), w.ptr(), xs.ptr(), ws.ptr(), bias, out.ptr(), m as i64, n as i64, k as i64, DT_BF16, st.raw())
+                }
+            };
+            assert_eq!(rc, 0);
+            let mut bytes = vec![0; out.size()];
+            out.download(0, &mut bytes, &st)?;
+            Ok(bytes)
+        };
+        let reference = run(bias.ptr(), false)?;
+        let fused = run(null(), false)?;
+        assert!(reference == fused, "plain {m}x{n}x{k}");
+        if n == k {
+            let reference_residual = run(bias.ptr(), true)?;
+            out.upload(0, &reference, &st)?;
+            assert!(reference_residual == run(null(), true)?, "residual {m}x{n}x{k}");
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn dequant_and_in_place_residual_match_rounded_products() {

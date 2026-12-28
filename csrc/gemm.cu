@@ -1,5 +1,5 @@
 // Dense GEMMs: cuBLASLt (bf16 inputs, fp32 accumulate) and CUTLASS implicit-GEMM conv2d (NHWC bf16). Below sm_80, an
-// RTX 20-series, the int8 GEMM goes through cuBLASLt to int32 and a dequant kernel, and the convolutions run in fp16:
+// RTX 20-series, int8 GEMMs use a fused sm_75 kernel or cuBLASLt to int32 and a dequant kernel. Convolutions run in fp16:
 // CUTLASS's sm_80 kernels have no tensor-core code there (see device_cc()).
 #include "common.cuh"
 #include <cublasLt.h>
@@ -9,6 +9,9 @@
 #include <cstring>
 
 #include "cutlass/cutlass.h"
+#ifdef FUSED_INT8_SM75
+#include "cutlass/gemm/threadblock/default_mma.h"
+#endif
 #include "cutlass/conv/kernel/default_conv2d_fprop.h"
 #include "cutlass/conv/device/implicit_gemm_convolution.h"
 #include "cutlass/epilogue/thread/linear_combination.h"
@@ -344,15 +347,81 @@ __device__ __forceinline__ Out int8_epilogue(int32_t acc, float x, float w, cons
     return round_out<Out>(__fadd_rn(__fmul_rn(float(b), float(*rscale)), float(resid)));
 }
 
-// Below sm_80 CUTLASS's int8 kernel has no tensor-core code (csrc/vendor/cutlass_gemm_int8.cu is written for sm_80), so
-// cuBLASLt multiplies to int32, the only output it takes from int8 on these GPUs through the tensor cores, and one more
-// kernel does the epilogue. Load and store four adjacent columns at once, including the scales and the residual.
-// A scalar version handles unaligned rows or pointers.
 template <typename T, int Width>
 struct alignas(sizeof(T) * Width) Columns {
     T v[Width];
 };
 
+#ifdef FUSED_INT8_SM75
+namespace {
+// Four 64x64 warps, with the accumulator in registers through both bf16 roundings.
+using TuringMma = cutlass::gemm::threadblock::DefaultMma<
+    int8_t, cutlass::layout::RowMajor, 16, int8_t, cutlass::layout::ColumnMajor, 16,
+    int32_t, cutlass::layout::RowMajor, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm75,
+    cutlass::gemm::GemmShape<128, 128, 64>, cutlass::gemm::GemmShape<64, 64, 64>,
+    cutlass::gemm::GemmShape<8, 8, 16>, 2, cutlass::arch::OpMultiplyAddSaturate>::ThreadblockMma;
+
+template <bool Residual>
+__global__ void turing_int8(const int8_t* a, const int8_t* w, const float* xs, const float* ws, const bf16* gate,
+                            const bf16* resid, bf16* out, int m, int n, int k,
+                            TuringMma::IteratorA::Params pa, TuringMma::IteratorB::Params pb) {
+#if __CUDA_ARCH__ == 750
+    __shared__ TuringMma::SharedStorage storage;
+    // Visit four adjacent column tiles before advancing the row, for L2 reuse of both inputs.
+    const int row = (blockIdx.x / 4) * 128, col = (blockIdx.y * 4 + blockIdx.x % 4) * 128;
+    const int tid = threadIdx.x, warp = cutlass::canonical_warp_idx_sync(), lane = tid % 32;
+    TuringMma::IteratorA ia(pa, const_cast<int8_t*>(a), {m, k}, tid, {row, 0});
+    TuringMma::IteratorB ib(pb, const_cast<int8_t*>(w), {k, n}, tid, {0, col});
+    TuringMma mma(storage, tid, warp, lane);
+    TuringMma::FragmentC acc;
+    acc.clear();
+    mma(k / 64, acc, ia, ib, acc);
+
+    // m8n8k16 gives each lane two neighbours. CUTLASS orders the 8x8 tiles by column.
+    using Pair = Columns<bf16, 2>;
+    const int r = row + (warp % 2) * 64 + lane / 4, c = col + (warp / 2) * 64 + (lane % 4) * 2;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (r + i * 8 >= m) break;
+        const float x = xs[r + i * 8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int b = c + j * 8, at = (r + i * 8) * n + b;
+            const auto weights = *reinterpret_cast<const Columns<float, 2>*>(ws + b);
+            Pair result;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                result.v[h] = int8_epilogue<bf16>(acc[2 * (i + 8 * j) + h], x, weights.v[h], nullptr,
+                                                  Residual ? gate + b + h : nullptr, Residual ? resid[at + h] : bf16(0.f));
+            }
+            *reinterpret_cast<Pair*>(out + at) = result;
+        }
+    }
+#endif
+}
+
+// Only the tested Anima, MOSS and Ideogram projection shapes. Their K bounds also keep every
+// partial sum within int32. Long reductions and small products stay on cuBLASLt.
+static bool turing_projection(int64_t m, int64_t n, int64_t k) {
+    if (m < 1024 || m > 65536) return false;
+    return (k == 2048 && (n == 2048 || n == 6144 || n == 8192)) ||
+           (k == 3072 && (n == 3072 || n == 9216 || n == 16384)) ||
+           (k == 4608 && (n == 4608 || n == 13824 || n == 24576));
+}
+
+template <bool Residual>
+static int turing_launch(const int8_t* a, const int8_t* w, const float* xs, const float* ws, const void* gate,
+                         const void* resid, void* out, int m, int n, int k, cudaStream_t st) {
+    const dim3 grid(4 * ((m + 127) / 128), n / 512);
+    turing_int8<Residual><<<grid, 128, 0, st>>>(a, w, xs, ws, (const bf16*)gate, (const bf16*)resid,
+        (bf16*)out, m, n, k, cutlass::layout::RowMajor(k), cutlass::layout::ColumnMajor(k));
+    return (int)cudaGetLastError();
+}
+} // namespace
+#endif
+
+// Below sm_80 the fallback multiplies to int32 through cuBLASLt. Apply the epilogue to four columns
+// at a time, or one for unaligned rows or pointers.
 template <typename Out, int Width>
 __global__ void int8_dequant_kernel(const int32_t* acc, const float* xs, const float* ws, const Out* bias, const Out* rscale,
                                     const Out* resid, Out* out, int64_t n, int64_t ldd) {
@@ -486,6 +555,11 @@ GPU_API int gpu_int8_gemm(const int8_t* A, const int8_t* W, const float* xs, con
     cudaStream_t st = (cudaStream_t)stream;
     if (device_cc() < 80) {
         if (K == 0) return 0;
+#ifdef FUSED_INT8_SM75
+        if (device_cc() == 75 && out_dt == DT_BF16 && !bias && turing_projection(M, N, K) &&
+            !(((uintptr_t)A | (uintptr_t)W) & 15) && !((uintptr_t)ws & 7) && !((uintptr_t)D & 3))
+            return turing_launch<false>(A, W, xs, ws, nullptr, nullptr, D, M, N, K, st);
+#endif
         // For wide QKV and gate/up projections, splitting rows rereads the larger
         // weight at each chunk. Split output columns instead, keeping D's row stride.
         int64_t cols = N;
@@ -514,6 +588,11 @@ GPU_API int gpu_int8_gemm_residual(const int8_t* A, const int8_t* W, const float
     if (M == 0 || N == 0) return 0;
     cudaStream_t st = (cudaStream_t)stream;
     if (device_cc() < 80) {
+#ifdef FUSED_INT8_SM75
+        if (device_cc() == 75 && out_dt == DT_BF16 && !bias && rscale && resid && N == K && turing_projection(M, N, K) &&
+            !(((uintptr_t)A | (uintptr_t)W) & 15) && !((uintptr_t)ws & 7) && !((uintptr_t)D & 3))
+            return turing_launch<true>(A, W, xs, ws, rscale, resid, D, M, N, K, st);
+#endif
         // as the CUTLASS launcher: a zero K is left to the caller
         return K == 0 ? -201 : int8_gemm_below_sm80(A, W, xs, ws, bias, rscale, resid, D, M, N, K, N, out_dt, st);
     }

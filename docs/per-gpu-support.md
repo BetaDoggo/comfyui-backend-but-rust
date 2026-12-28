@@ -111,11 +111,16 @@ The Turing flash attention and wide int8 GEMM changes reproduced the [Ideogram 4
 CLI output on the 2060. Ideogram's smaller scratch allocations and H3's new staging policy are **Untried**
 on other cards.
 
+The [fused sm_75 int8 projections](MODELS.md#fused-int8-on-the-rtx-2060) reproduced the Anima, MOSS Image and
+Ideogram 4.6 CLI images byte for byte on the RTX 2060. The maintainer confirmed the build works in
+SwarmUI on that card. Other Turing cards are **Untried** with this kernel.
+Newer GPUs keep their existing kernels.
+
 ## Why they differ
 
 | Operation | Below sm_80 (20-series) | sm_80 and newer | sm_120 only |
 |---|---|---|---|
-| Int8 matrix multiply | cuBLASLt to int32, then dequantization four columns at a time on aligned rows, one otherwise | CUTLASS, in one kernel | |
+| Int8 matrix multiply | Fused CUTLASS for selected sm_75 projections, otherwise cuBLASLt to int32 then dequantization | CUTLASS, in one kernel | |
 | bf16 matrix multiply | Off the tensor cores, which have no bf16; `--fp16-shortcuts` runs large ones in fp16 | On the tensor cores | |
 | Convolutions (VAEs, SD's UNet) | fp16, on CUTLASS's sm_75 kernel, with an extra copy of the input | bf16 VAEs, fp16 UNet | |
 | Exact attention | Tiled fp16 | FlashAttention-2 | |

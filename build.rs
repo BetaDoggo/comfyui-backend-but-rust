@@ -245,6 +245,9 @@ fn main() {
                 args.push("-DFP4_ATTN".into());
             }
             args.push(format!("-DCUDA_MAX_ARCH={max_arch}"));
+            if rel == "gemm.cu" && archs.iter().any(|a| a == "75") {
+                args.push("-DFUSED_INT8_SM75".into());
+            }
             args.push(host_flags.clone());
             args.extend(["-DCOMFY_HAVE_CUTLASS", "-U__CUDA_NO_HALF_OPERATORS__", "-U__CUDA_NO_HALF_CONVERSIONS__",
                 "-U__CUDA_NO_HALF2_OPERATORS__", "-U__CUDA_NO_BFLOAT16_CONVERSIONS__"].map(String::from));

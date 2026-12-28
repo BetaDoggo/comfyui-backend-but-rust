@@ -52,6 +52,8 @@ someone uses that feature:
 * `custom_node` + `supports_custom_node`: the generic route for every other node class; see "Shared features" below.
 * `refuses_node`: why every use of a node would be refused. `/object_info` passes it on as the node's `unsupported`, and the
   node editor hides those. [NODES_TO_ADD.md](NODES_TO_ADD.md) lists them with the other missing nodes, easiest first.
+* `refuses_option`: the same for one choice of a dropdown, or one state of a switch. `/object_info` gives the reasons in the
+  input's `unsupported_options`. The choice stays in the list, so SwarmUI's own parameters still get the refusal itself.
 
 | Op | Krea 2 | Anima | MiniMax H3 | MOSS Image | Qwen Image 2.1 |
 |---|---|---|---|---|---|

@@ -137,6 +137,22 @@ pub struct NodeRegistry {
     nodes: BTreeMap<String, Arc<NodeDef>>,
     /// Why the engine refuses every use of a node, by class (see `Engine::refuses_node`).
     refused: BTreeMap<String, String>,
+    /// Why the engine refuses single choices, by class and input (see `Engine::refuses_option`).
+    refused_options: BTreeMap<String, BTreeMap<String, Map<String, Json>>>,
+}
+
+/// The input definitions of a node's `/object_info` entry, by name.
+fn input_fields(info: &mut Json) -> impl Iterator<Item = (&String, &mut Json)> {
+    info["input"].as_object_mut().into_iter().flat_map(|groups| groups.values_mut()).filter_map(Json::as_object_mut).flatten()
+}
+
+/// The choices of an input definition: a list's, a dynamic list's keys, or a switch's two.
+fn choices(field: &Json) -> Vec<String> {
+    if field[0] == "BOOLEAN" {
+        return vec!["false".into(), "true".into()];
+    }
+    let list = field[0].as_array().or_else(|| field[1]["options"].as_array());
+    list.into_iter().flatten().filter_map(|c| c.as_str().or_else(|| c["key"].as_str())).map(str::to_string).collect()
 }
 
 impl NodeRegistry {
@@ -149,6 +165,16 @@ impl NodeRegistry {
             tracing::info!("engine handles {} more node class(es) through custom_node", added.len());
         }
         r.refused = r.nodes.keys().filter_map(|class| Some((class.clone(), engine.refuses_node(class)?))).collect();
+        for (class, def) in &r.nodes {
+            let mut info = (def.schema)(env).to_v1();
+            for (input, field) in input_fields(&mut info) {
+                let why: Map<String, Json> =
+                    choices(field).into_iter().filter_map(|c| engine.refuses_option(class, input, &c).map(|why| (c, why.into()))).collect();
+                if !why.is_empty() {
+                    r.refused_options.entry(class.clone()).or_default().insert(input.clone(), why);
+                }
+            }
+        }
         r
     }
 
@@ -229,6 +255,16 @@ impl NodeRegistry {
             let mut info = (d.schema)(env).to_v1();
             if let Some(why) = self.refused.get(k) {
                 info["unsupported"] = why.as_str().into();
+            }
+            if let Some(refused) = self.refused_options.get(k) {
+                for (input, field) in input_fields(&mut info) {
+                    if let (Some(why), Some(field)) = (refused.get(input), field.as_array_mut()) {
+                        if field.len() < 2 {
+                            field.push(Json::Object(Map::new()));
+                        }
+                        field[1]["unsupported_options"] = Json::Object(why.clone());
+                    }
+                }
             }
             m.insert(k.clone(), info);
         }

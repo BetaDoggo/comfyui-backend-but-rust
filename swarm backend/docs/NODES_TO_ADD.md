@@ -3,7 +3,8 @@
 ComfyUI nodes the real engine doesn't run yet, easiest first. "(hidden)" marks nodes the server already has but whose
 every use the engine refuses. It covers all the names before it in the row. `/object_info` gives those nodes an
 `unsupported` reason, and the node editor leaves them out. They are listed in
-[`refused.rs`](../crates/native-engine/src/refused.rs): when you make one work, take it out there.
+[`refused.rs`](../crates/native-engine/src/refused.rs): when you make one work, take it out there. The same file marks
+single choices that every model refuses, such as an unused text encoder type or `ModelSamplingDiscrete`'s `lcm`.
 
 The order is an estimate from reading the code, not from trying the work. Within a level, the more useful rows come
 first. `*` in a name stands for every node that starts or ends that way. [ADDING_MODELS.md](ADDING_MODELS.md) says how a
@@ -102,6 +103,7 @@ Each needs its own model code, kernels, text encoder and VAE. The nodes themselv
 | `TrainLoraNode`, `SaveLoRA`, `LoraSave`, `LossGraphNode` | The engine only generates, it can't train |
 | `ModelSave`, `CheckpointSave`, `CLIPSave`, `VAESave`, `ImageOnlyCheckpointSave` | Nothing can change a model, so there is nothing to save |
 | `ModelComputeDtype`, `VAEComputeDtype`, `Select*Device`, `MultiGPU_WorkUnits`, `T5TokenizerOptions`, `DiffusersLoader`, `LoraLoaderBypass*` | PyTorch settings, or loaders for layouts the engine doesn't read |
+| `TorchCompileModel`, `DualCLIPLoader` (hidden) | The kernels are compiled already, and no model here takes two text encoder files |
 | `ModelNoiseScale` (hidden), `LatentApplyOperation`, `LatentApplyOperationCFG`, `LatentOperation*`, `SamplerLCMUpscale` | Rarely used, or for one model that doesn't run here |
 | `SenseNovaInterleaveDecode` | Text and pictures in one answer, which the engine's SenseNova doesn't produce |
 

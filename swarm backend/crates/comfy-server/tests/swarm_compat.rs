@@ -317,6 +317,35 @@ async fn object_info_marks_nodes_the_engine_refuses() {
     assert_eq!(marked, ["FreeU"]);
     assert_eq!(info["FreeU"]["unsupported"], "no model here implements this option");
     assert!(info["FreeU"]["input"]["required"]["b1"].is_array());
+
+    // so does a single choice, which the list keeps
+    let field = |class: &str, input: &str| info[class]["input"]["required"][input].clone();
+    let encoder = field("CLIPLoader", "type");
+    assert_eq!(encoder[1]["unsupported_options"], json!({"sd3": "not here"}));
+    assert!(encoder[0].as_array().unwrap().contains(&json!("sd3")));
+    assert_eq!(field("SenseNovaConditioning", "task")[1]["unsupported_options"], json!({"interleave": "not here"}));
+    assert_eq!(field("ConditioningSetMask", "set_cond_area")[1], json!({"unsupported_options": {"mask bounds": "not here"}}));
+    let switch = ["required", "optional"].map(|group| info["SwarmKSampler"]["input"][group]["tile_sample"][1]["unsupported_options"].clone());
+    assert!(switch.contains(&json!({"true": "not here"})));
+    assert!(field("KSampler", "scheduler")[1]["unsupported_options"].is_null());
+}
+
+/// Two options of a dynamic list can have a sub-input of one name: the chosen one's choices and limits count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dynamic_option_checks_its_own_inputs() {
+    let server = TestServer::start(0).await;
+    let run = |unit: &'static str, x: i64| {
+        let server = &server;
+        async move {
+            let workflow = json!({
+                "1": { "class_type": "EmptyImage", "inputs": { "width": 512, "height": 64, "batch_size": 1, "color": 255 } },
+                "2": { "class_type": "ImageOffset", "inputs": { "image": ["1", 0], "unit": unit, "unit.offset_x": x, "unit.offset_y": 0, "repeat_x": 1, "repeat_y": 1 } },
+                "3": { "class_type": "PreviewImage", "inputs": { "images": ["2", 0] } },
+            });
+            server.post("prompt", json!({ "prompt": workflow, "client_id": "t" })).await.status().as_u16()
+        }
+    };
+    assert_eq!([run("pixels", 300).await, run("percent", 300).await, run("percent", 30).await], [200, 400, 200]);
 }
 
 /// SwarmUI's Comfy Workflow tab loads `/` in a frame.
@@ -679,6 +708,10 @@ impl Engine for RecordingEngine {
     }
     fn refuses_node(&self, class: &str) -> Option<String> {
         (class == "FreeU").then(|| "no model here implements this option".to_string())
+    }
+    fn refuses_option(&self, class: &str, input: &str, option: &str) -> Option<String> {
+        let refused = [("CLIPLoader", "type", "sd3"), ("SwarmKSampler", "tile_sample", "true"), ("SenseNovaConditioning", "task", "interleave")];
+        (refused.contains(&(class, input, option)) || input == "set_cond_area" && option != "default").then(|| "not here".to_string())
     }
     fn load_checkpoint(&self, r: &LoadCheckpoint) -> EngineResult<(ModelHandle, TextEncoderHandle, VaeHandle)> {
         self.inner.load_checkpoint(r)

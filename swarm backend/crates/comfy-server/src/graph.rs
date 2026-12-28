@@ -284,7 +284,7 @@ fn validate_node(
         }
     }
     for (name, raw) in &node.inputs {
-        let Some(spec) = schema.resolve_input(name) else { continue }; // ComfyUI ignores unknown inputs
+        let Some(spec) = schema.resolve_input(name, &node.inputs) else { continue }; // ComfyUI ignores unknown inputs
         match classify(raw) {
             None => {}
             Some(InputRef::Literal(v)) => {

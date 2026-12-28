@@ -183,7 +183,7 @@ impl Executor {
         let mut values = HashMap::new();
         let mut lists = HashMap::new();
         for (name, raw) in &node.inputs {
-            let Some(spec) = schema.resolve_input(name) else { continue };
+            let Some(spec) = schema.resolve_input(name, &node.inputs) else { continue };
             match classify(raw) {
                 None => {}
                 Some(InputRef::Literal(v)) => {

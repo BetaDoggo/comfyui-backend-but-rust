@@ -479,8 +479,9 @@ impl NodeSchema {
     }
 
     /// Finds the spec for a (possibly Autogrow-expanded `"group.prefixN"`, or DynamicCombo
-    /// `"combo.sub"`) input name.
-    pub fn resolve_input(&self, name: &str) -> Option<InputSpec> {
+    /// `"combo.sub"`) input name. `inputs` are the node's own: two options of a DynamicCombo can have a sub-input of one
+    /// name with different limits, and the chosen option's counts.
+    pub fn resolve_input(&self, name: &str, inputs: &Map<String, Json>) -> Option<InputSpec> {
         if let Some(i) = self.find_input(name) {
             return Some(i.clone());
         }
@@ -497,7 +498,11 @@ impl NodeSchema {
                 }
                 (**item).clone()
             }
-            InputKind::DynamicCombo { options } => options.iter().flat_map(|(_, inputs)| inputs).find(|i| i.name == member)?.clone(),
+            InputKind::DynamicCombo { options } => {
+                let chosen = inputs.get(group).and_then(Json::as_str);
+                let own = options.iter().filter(|(key, _)| Some(key.as_str()) == chosen);
+                own.chain(options).flat_map(|(_, inputs)| inputs).find(|i| i.name == member)?.clone()
+            }
             _ => return None,
         };
         s.name = name.to_string();

@@ -284,6 +284,10 @@ impl Engine for NativeEngine {
         refused::reason(class, diffusion::cuda::device_cc().unwrap_or(i32::MAX), cfg!(windows)).map(str::to_string)
     }
 
+    fn refuses_option(&self, class: &str, input: &str, option: &str) -> Option<String> {
+        refused::option_reason(class, input, option, diffusion::cuda::device_cc().unwrap_or(i32::MAX)).map(str::to_string)
+    }
+
     fn load_checkpoint(&self, req: &LoadCheckpoint) -> EngineResult<(ModelHandle, TextEncoderHandle, VaeHandle)> {
         // SwarmUI picks this loader for anything in its Stable-Diffusion folder, by folder alone.
         if check_dit(&req.file)? == Family::Sd {

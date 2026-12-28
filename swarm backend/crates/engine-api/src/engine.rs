@@ -305,6 +305,14 @@ pub trait Engine: Send + Sync + 'static {
         None
     }
 
+    /// Why this engine refuses `option` of `input` on the server's node `class` whatever else is set, or `None` if some
+    /// use of it works. Asked once at startup, for each choice of a list and for a switch's `true` and `false`. The
+    /// choice stays in the list, and `/object_info` gives the reason in the input's `unsupported_options`, for node
+    /// editors to leave it out. Default: none.
+    fn refuses_option(&self, _class: &str, _input: &str, _option: &str) -> Option<String> {
+        None
+    }
+
     /// The most latent frames of `latent`, a video latent, that one sampling fits in memory, for
     /// `SeedVR2TemporalChunk`'s `auto` mode. Default: `None`, no limit known (one chunk).
     fn sample_frames_that_fit(&self, _latent: &Latent) -> EngineResult<Option<usize>> {

@@ -23,6 +23,9 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
     if !(keep > 0.0 && keep <= 100.0) || !(0.0..=100.0).contains(&warmup) {
         anyhow::bail!("--spark-keep takes a percent above 0 up to 100, and --spark-warmup one from 0 to 100");
     }
+    if cfg.max_pinned_ram.is_some() && cfg.engine != "native" {
+        anyhow::bail!("--max-pinned-ram needs --engine native");
+    }
     if cfg.fp16_shortcuts && cfg.engine != "native" {
         anyhow::bail!("--fp16-shortcuts needs --engine native");
     }
@@ -36,6 +39,9 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
         "mock" => Ok(Arc::new(if cfg.mock_native_only { MockEngine::native_only(cfg.mock_step_ms) } else { MockEngine::new(cfg.mock_step_ms) })),
         #[cfg(feature = "native")]
         "native" => {
+            if let Some(mib) = cfg.max_pinned_ram {
+                native_engine::set_max_pinned_ram(mib)?;
+            }
             // Serves every family the diffusion library runs; the checkpoint picks which.
             let options = native_engine::NativeOptions {
                 reserve_vram_mb: cfg.reserve_vram.unwrap_or(512),
@@ -87,4 +93,20 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("in SwarmUI: Server -> Backends -> add 'ComfyUI API By URL' with address http://{addr}");
     handle.await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_limit_is_optional_and_native_only() {
+        let parse = |args: &[&str]| Config::try_parse_from(std::iter::once("comfy-server").chain(args.iter().copied()));
+        assert_eq!(parse(&[]).unwrap().max_pinned_ram, None);
+        assert_eq!(parse(&["--engine", "native", "--max-pinned-ram", "4096"]).unwrap().max_pinned_ram, Some(4096));
+        assert!(parse(&["--max-pinned-ram=-1"]).is_err());
+        let mock = parse(&["--engine", "mock", "--max-pinned-ram", "0"]).unwrap();
+        assert_eq!(mock.max_pinned_ram, Some(0));
+        assert!(make_engine(&mock).err().unwrap().to_string().contains("--max-pinned-ram"));
+    }
 }

@@ -124,9 +124,10 @@ template <int KD, int BM, int BN>
 struct Tiled {
     static constexpr int VD = KD == 256 ? 128 : KD;
     static constexpr int WARPS = BM / 16, THREADS = WARPS * 32, NT = BN / 8;   // NT: 8-key columns of the score tile
-    static constexpr int QP = KD + 16, KP = KD + 16, VP = VD + 8;
-    // k overlays q: q is read into registers before the first k tile is loaded
-    static constexpr int SMEM = ((BM * QP > BN * KP ? BM * QP : BN * KP) + VD * VP) * 2;
+    static constexpr int QP = KD + 16, KP = KD + 16, VP = BN + 8;
+    static constexpr int V_OFFSET = BM == 128 ? BN * KP : (BM * QP > BN * KP ? BM * QP : BN * KP);
+    // The 128-row tiles read Q straight into registers. Smaller tiles reuse Q's space for K.
+    static constexpr int SMEM = (V_OFFSET + VD * VP) * 2;
 };
 
 // D += A * B on the tensor cores: a 16x8 tile of f32, A 16x8 and B 8x8 in fp16, each a thread's fragments. Turing's
@@ -180,7 +181,7 @@ __global__ void __launch_bounds__(Tiled<KD, BM, BN>::THREADS) attn_tiled_kernel(
     extern __shared__ half smem[];
     half* qs = smem;                                  // query rows, fp16
     half* ks = smem;                                  // keys, fp16, over q once it is read
-    half* vs = smem + (BM * QP > BN * KP ? BM * QP : BN * KP);   // v transposed: [channel][key]
+    half* vs = smem + T::V_OFFSET;   // v transposed: [channel][key]
     const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3, qw = (tid >> 5) * 16 + g;
     const int q0 = blockIdx.x * BM, hq = blockIdx.y, bi = blockIdx.z, kh = hq / (h / hk);
     const bf16* qp = q + bi * q_bs + hq * q_hs;
@@ -189,7 +190,18 @@ __global__ void __launch_bounds__(Tiled<KD, BM, BN>::THREADS) attn_tiled_kernel(
     const bool qv = vec8(qp, q_rs), kv = vec8(kp, k_rs), vv = vec8(vp, v_rs);
 
     uint qa[KD / 8][2];                               // q's A fragments, read once
-    {
+    if constexpr (BM == 128) {
+        // Each lane needs just two adjacent channels per fragment. Avoid staging the
+        // whole query tile (64 KiB at KD=256) so eight warps can share each K/V tile.
+        for (int kk = 0; kk < KD / 8; ++kk) {
+            for (int j = 0; j < 2; ++j) {
+                const int row = q0 + qw + 8 * j;
+                uint z = 0;
+                if (row < sq) memcpy(&z, qp + (int64_t)row * q_rs + kk * 8 + t * 2, sizeof(z));
+                qa[kk][j] = bf2_to_h2(z);
+            }
+        }
+    } else {
         for (int i = tid; i < BM * (KD / 8); i += THREADS) {
             const int r = i / (KD / 8), c = (i % (KD / 8)) * 8;
             uint x[4];
@@ -208,6 +220,7 @@ __global__ void __launch_bounds__(Tiled<KD, BM, BN>::THREADS) attn_tiled_kernel(
     // alone on its SM (the tile fills its shared memory), so nothing else covers the reads' latency.
     constexpr int KCH = BN * (KD / 8) / THREADS;      // k chunks of 8 a thread reads
     constexpr int VCH = VD * BN / 8 / THREADS;       // v chunks of 8 a thread reads
+    static_assert(KCH * THREADS * 8 == BN * KD && VCH * THREADS * 8 == BN * VD);
     uint4 kpf[KCH], vpf[VCH];
     auto read_v = [&](int base) {
         for (int i = 0; i < VCH; ++i) {
@@ -345,9 +358,9 @@ static int tiled_attn(const void* q, const void* k, const void* v, void* o, floa
 // The tiles: (query rows, keys) a block takes, by head width
 #define T64_BM 64
 #define T64_BN 64
-#define T128_BM 64
+#define T128_BM 128
 #define T128_BN 64
-#define T256_BM 32
+#define T256_BM 128
 #define T256_BN 32
 
 // gpu_flash_attn_d on the tensor cores of sm_75 (the others refuse: -402); variant is not theirs and is ignored.

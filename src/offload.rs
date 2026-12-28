@@ -10,7 +10,9 @@
 //! A lazy set ([`WeightSet::lazy`]) keeps no pinned copy of the model: units are read from the file's
 //! mapping when they are about to be used, by reader threads that fill a few pinned staging buffers
 //! ahead of compute. Clean file pages can be dropped without touching the pagefile, so a model larger
-//! than free RAM costs reads, not paging. Units rewritten by a LoRA keep a pinned host image and go
+//! than free RAM costs reads, not paging. With --max-pinned-ram, sets that would
+//! exceed the available pin budget use this reader under the default VRAM policy.
+//! Units rewritten by a LoRA keep a pinned host image and go
 //! straight to VRAM: a copy through staging would cross the memory bus twice, and it is the slow part.
 //! So do the units that turn out to be streamed, which are copied on every evaluation, while RAM allows.
 //!
@@ -19,7 +21,7 @@
 //! back out. `--legacy-offload` plans as above.
 
 use crate::comfy_memory;
-use crate::cuda::{memcpy_d2d, memcpy_h2d, DevBuf, Event, PinnedBuf, Stream};
+use crate::cuda::{memcpy_d2d, memcpy_h2d, pinned_remaining, DevBuf, Event, PinnedBuf, Stream};
 use crate::st::{f32_bytes, Dt, SafeTensors};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -457,7 +459,7 @@ enum Image {
 
 impl Image {
     fn new(size: usize) -> Self {
-        PinnedBuf::alloc(size).map_or_else(|_| Image::Plain(vec![0; size]), Image::Pinned)
+        PinnedBuf::try_pinned(size).ok().flatten().map_or_else(|| Image::Plain(vec![0; size]), Image::Pinned)
     }
 
     /// The unit's bytes, unless they lie in the file's mapping.
@@ -487,6 +489,10 @@ struct Lazy {
     /// Units that went through a cast buffer or a ring slot: they are copied on every evaluation, so the readers
     /// give them a pinned image when they next read them.
     streams: Arc<Vec<AtomicBool>>,
+    /// A one-pass encoder sharing scarce RAM with a repeatedly streamed denoiser.
+    stage_only: bool,
+    /// Reuse the first staged copy of a repeatedly streamed unit while RAM permits.
+    keep_staged: bool,
     want: mpsc::Sender<(usize, u64)>,
     done: mpsc::Receiver<Staged>,
     staging: Arc<Staging>,
@@ -558,6 +564,10 @@ impl Comfy {
 
 impl Drop for WeightSet {
     fn drop(&mut self) {
+        // A pageable staging buffer has no CUDA destructor to wait for an outstanding copy.
+        if pinned_remaining().is_some() {
+            let _ = self.copy.sync();
+        }
         if let Some(c) = &mut self.comfy {
             for (u, h) in std::mem::take(&mut c.held) {
                 let _ = c.drop_hold(u, h, None);
@@ -599,6 +609,15 @@ impl WeightSet {
     /// Pack all units from `st` (multi-threaded; disk/page-cache bound), uploading resident ones.
     pub fn load(name: &str, st: &SafeTensors, layouts: Vec<Layout>, plan: Plan, threads: usize) -> Result<Self> {
         let t0 = Instant::now();
+        // Avoid replacing a model-sized pinned copy with a model-sized pageable copy.
+        // ComfyUI can fault the units from the original checkpoint on demand.
+        if comfy_memory::enabled() && pinned_remaining().is_some_and(|remaining| {
+            layouts.iter().map(|l| l.size.max(1).next_multiple_of(4096)).sum::<usize>() > remaining
+        }) {
+            let mut ws = Self::lazy(name, Arc::new(st.streaming_view()), layouts, plan, threads)?;
+            ws.keep_staged_blocks();
+            return Ok(ws);
+        }
         // ComfyUI's policy decides residency as it runs, from a host copy of every unit
         let plan = if comfy_memory::enabled() { Plan { resident: 0, slots: 0 } } else { plan };
         let comfy = Comfy::new(name, &layouts)?;
@@ -659,7 +678,7 @@ impl WeightSet {
             for (i, r) in done_rx.iter() {
                 let buf = r?;
                 let d = dev[i].as_ref().unwrap();
-                // SAFETY: `buf` is pinned and kept until `copy` syncs below
+                // SAFETY: `buf` is kept until `copy` syncs below
                 unsafe { memcpy_h2d(d.ptr(), buf.ptr(), layouts[i].size, &copy) }?;
                 copy.sync()?;
                 let _ = free_tx.send(buf);
@@ -683,8 +702,10 @@ impl WeightSet {
         let resident_bytes: usize = layouts[..plan.resident].iter().map(|l| l.size).sum();
         let streamed_bytes: usize = layouts[plan.resident..].iter().map(|l| l.size).sum();
         eprintln!(
-            "[{name}] {} units: {} resident ({:.2} GB VRAM), {} streamed from pinned RAM ({:.2} GB) via {} slots; packed in {:.1}s",
-            n, plan.resident, resident_bytes as f64 / 1e9, streamed.len(), streamed_bytes as f64 / 1e9,
+            "[{name}] {} units: {} resident ({:.2} GB VRAM), {} streamed from {} ({:.2} GB) via {} slots; packed in {:.1}s",
+            n, plan.resident, resident_bytes as f64 / 1e9, streamed.len(),
+            if stores.iter().filter_map(|u| u.host.as_ref()).all(PinnedBuf::is_pinned) { "pinned RAM" } else { "host RAM" },
+            streamed_bytes as f64 / 1e9,
             slots.len(), t0.elapsed().as_secs_f64()
         );
         let mut ws = WeightSet {
@@ -735,7 +756,7 @@ impl WeightSet {
                 // and no staging buffer, and leaves the file cache holding it when the process ends
                 let mut mapped = matches!(&*images[unit].read().unwrap(), Some(Image::Mapped { .. }));
                 let size = layouts[unit].size;
-                if !mapped && images[unit].read().unwrap().is_none() && !keep.load(Ordering::Relaxed) && streams[unit].load(Ordering::Relaxed)
+                if !mapped && pinned_remaining().is_none() && images[unit].read().unwrap().is_none() && !keep.load(Ordering::Relaxed) && streams[unit].load(Ordering::Relaxed)
                     && available_ram().is_some_and(|a| a >= size as u64 + KEEP_RAM_FREE)
                 {
                     match layouts[unit].map(&st) {
@@ -778,10 +799,13 @@ impl WeightSet {
                         None => {
                             layouts[unit].pack(&st, &mut buf.as_mut_slice()[..size])?;
                             // a streamed unit is only worth holding pinned: from pageable memory it would pass through here again
-                            let img = if keep.load(Ordering::Relaxed) {
+                            let cache = keep.load(Ordering::Relaxed);
+                            let img = if cache && pinned_remaining().is_none() {
                                 Some(Image::new(size))
-                            } else if streams[unit].load(Ordering::Relaxed) && available_ram().is_some_and(|a| a >= size as u64 + KEEP_RAM_FREE) {
-                                PinnedBuf::alloc(size).ok().map(Image::Pinned)
+                            } else if cache || (streams[unit].load(Ordering::Relaxed)
+                                && available_ram().is_some_and(|a| a >= size as u64 + KEEP_RAM_FREE))
+                            {
+                                PinnedBuf::try_pinned(size).ok().flatten().map(Image::Pinned)
                             } else {
                                 None
                             };
@@ -808,7 +832,7 @@ impl WeightSet {
         }
         let total: usize = layouts.iter().map(|l| l.size).sum();
         eprintln!("[{name}] {n} units, {:.2} GB: {} resident, {} streamed via {} slots, read on use", total as f64 / 1e9, plan.resident, streamed.len(), slots.len());
-        let lazy = Lazy { st, images, keep, streams, want, done, staging, staged: HashMap::new(), asked: HashSet::new(), filled: vec![false; n], generation: 0, readers };
+        let lazy = Lazy { st, images, keep, streams, stage_only: false, keep_staged: false, want, done, staging, staged: HashMap::new(), asked: HashSet::new(), filled: vec![false; n], generation: 0, readers };
         Ok(WeightSet { name: name.to_string(), layouts, stores, rewritten: vec![false; n], streamed, slot_of: HashMap::new(), next_rank: 0, rr: 0, slots, copy: Stream::new()?, lazy: Some(lazy), comfy, copied_bytes: 0 })
     }
 
@@ -817,7 +841,14 @@ impl WeightSet {
     pub fn replan(&mut self, p: Plan) -> Result<()> {
         if self.comfy.is_some() {
             // a plan to run is ComfyUI's load_models_gpu; a plan to park leaves it to the budget
-            return if p.resident > 0 || p.slots > 0 { self.prioritize() } else { Ok(()) };
+            if p.resident > 0 || p.slots > 0 {
+                return self.prioritize();
+            }
+            if let Some(l) = self.lazy.as_ref().filter(|l| (l.stage_only || pinned_remaining().is_some()) && l.asked.is_empty()) {
+                self.copy.sync()?;
+                l.staging.empty();
+            }
+            return Ok(());
         }
         let n = self.len();
         if self.resident() == p.resident.min(n) && self.slots.len() == p.slots {
@@ -889,6 +920,32 @@ impl WeightSet {
         }
     }
 
+    /// Keep streamed blocks directly from staging. This avoids a second trip to
+    /// the file when the reader got ahead of the VRAM residency decision.
+    pub(crate) fn keep_staged_blocks(&mut self) {
+        if let Some(l) = &mut self.lazy {
+            l.keep_staged = true;
+        }
+    }
+
+    /// Before encoding, leave the frequently used model's file pages room in RAM.
+    /// If both weights won't fit, use only the reader's staging buffers for this pass.
+    /// Already cached or rewritten units remain valid.
+    pub(crate) fn leave_ram_for(&mut self, repeated: usize) {
+        let Some(l) = &mut self.lazy else { return };
+        let bytes: usize = self.layouts.iter().map(|u| u.size).sum();
+        let needed = (bytes as u64).saturating_add(repeated as u64).saturating_add(KEEP_RAM_FREE);
+        let stage_only = repeated > 0 && (pinned_remaining().is_some_and(|free| free < bytes.saturating_add(repeated))
+            || available_ram().is_some_and(|free| free < needed));
+        if l.stage_only != stage_only {
+            l.stage_only = stage_only;
+            l.streams.iter().for_each(|s| s.store(!stage_only, Ordering::Relaxed));
+            if stage_only {
+                eprintln!("[{}] staging one pass to leave RAM for the denoiser", self.name);
+            }
+        }
+    }
+
     /// Before and after a run that goes through a [`Self::once_per_prompt`] set many times (writing text): while `on`, its
     /// units take VRAM from the models that ran before it. They stay there until another model needs the room.
     pub fn run_often(&mut self, on: bool) -> Result<()> {
@@ -939,7 +996,10 @@ impl WeightSet {
     fn read_ahead(&mut self, unit: usize) -> Result<()> {
         let n = self.len();
         let mut ahead = 0;
-        for j in 0..n {
+        // A staged encoder stops at its last layer. Wrapping around would read
+        // the start again and keep staging buffers pinned throughout sampling.
+        let count = if self.lazy.as_ref().unwrap().stage_only || pinned_remaining().is_some() { n - unit } else { n };
+        for j in 0..count {
             let v = (unit + j) % n;
             if ahead == STAGING - 1 {
                 break;
@@ -947,6 +1007,11 @@ impl WeightSet {
             if self.needs_data(v) && !self.has_direct(v) {
                 ahead += 1;
                 let l = self.lazy.as_mut().unwrap();
+                // A skipped or out-of-order layer may still have a ticket. Leave one free
+                // for fill() to request the current layer even if all predictions missed.
+                if l.asked.len() >= STAGING - 1 && pinned_remaining().is_some() {
+                    break;
+                }
                 if l.asked.insert(v) {
                     l.want.send((v, l.generation))?;
                 }
@@ -982,7 +1047,22 @@ impl WeightSet {
             let parts = self.direct(unit).context("a unit left its mapping while it was read")?;
             return self.copy_direct(unit, &parts, dst);
         };
-        // SAFETY: `buf` is pinned, and goes back to the staging pool with the copy's event, so it isn't reused early
+        // Only the compute thread knows that this unit streamed. Keep its
+        // pinned buffer instead of registering the mapping on the second pass.
+        // Charge the full staging allocation, including padding, to the RAM budget.
+        if l.keep_staged && buf.is_pinned() && l.streams[unit].load(Ordering::Relaxed)
+            // Leave room to replace this staging buffer before retaining it as a cache.
+            && pinned_remaining().is_none_or(|free| free >= buf.size().next_multiple_of(4096))
+            && available_ram().is_some_and(|free| free >= buf.size() as u64 + KEEP_RAM_FREE)
+            && l.images[unit].read().unwrap().is_none()
+        {
+            let src = buf.ptr() as usize;
+            *l.images[unit].write().unwrap() = Some(Image::Pinned(buf));
+            l.staging.put((None, None));
+            self.layouts[unit].evict(&l.st);
+            return self.copy_direct(unit, &[(0, src, size)], dst);
+        }
+        // SAFETY: `buf` goes back to the staging pool with the copy's event, so it isn't reused early
         unsafe { memcpy_h2d(dst, buf.ptr(), size, &self.copy) }?;
         let done = Event::new()?;
         done.record(&self.copy)?;
@@ -1051,7 +1131,7 @@ impl WeightSet {
             if self.stores[i].dev.is_none() {
                 let d = DevBuf::alloc(self.layouts[i].size)?;
                 let h = self.stores[i].host.as_ref().unwrap();
-                // SAFETY: the store's pinned copy lives as long as the store
+                // SAFETY: the store's host copy lives as long as the store
                 unsafe { memcpy_h2d(d.ptr(), h.ptr(), h.size(), &self.copy) }?;
                 self.copied_bytes += h.size();
                 self.stores[i].dev = Some(d);
@@ -1156,12 +1236,12 @@ impl WeightSet {
         // the slot's previous occupant must be finished on the compute stream
         self.copy.wait(&self.slots[si].free)?;
         if let Some(l) = &self.lazy {
-            l.streams[unit].store(true, Ordering::Relaxed);
+            l.streams[unit].store(!l.stage_only, Ordering::Relaxed);
             let dst = self.slots[si].buf.ptr();
             self.fill(unit, dst)?;
         } else {
             let h = self.stores[unit].host.as_ref().expect("streamed unit without host copy");
-            // SAFETY: the store's pinned copy lives as long as the store
+            // SAFETY: the store's host copy lives as long as the store
             unsafe { memcpy_h2d(self.slots[si].buf.ptr(), h.ptr(), h.size(), &self.copy) }?;
             self.copied_bytes += h.size();
         }
@@ -1253,7 +1333,7 @@ impl WeightSet {
         }
         let size = self.layouts[unit].size;
         let h = self.stores[unit].host.as_ref().context("streamed unit without host copy")?;
-        // SAFETY: the store's pinned copy lives as long as the store
+        // SAFETY: the store's host copy lives as long as the store
         unsafe { memcpy_h2d(dst, h.ptr(), size, &self.copy) }?;
         let done = Event::new()?;
         done.record(&self.copy)?;
@@ -1279,7 +1359,7 @@ impl WeightSet {
             }
             None => {
                 if let Some(l) = &self.lazy {
-                    l.streams[unit].store(true, Ordering::Relaxed);
+                    l.streams[unit].store(!l.stage_only, Ordering::Relaxed);
                 }
                 let (idx, ptr) = comfy_memory::cast_take(self.layouts[unit].size, &self.copy)?;
                 let done = self.copy_unit(unit, ptr)?;
@@ -1293,5 +1373,54 @@ impl WeightSet {
             c.drop_hold(unit, old, Some(compute))?;
         }
         Ok(ptr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_prompt_and_repeated_blocks_survive_multiple_passes() -> Result<()> {
+        crate::cuda::init(0)?;
+        let st = Stream::new()?;
+        let path = std::env::temp_dir().join(format!("offload_test_{}.safetensors", std::process::id()));
+        std::fs::write(&path, [2u64.to_le_bytes().as_slice(), b"{}"].concat())?;
+        let file = Arc::new(SafeTensors::open(&path)?);
+        let layouts: Vec<_> = (0..9).map(|i| {
+            let mut layout = Layout::new();
+            layout.bytes("test", vec![i as u8; 256 + 16 * i]);
+            layout
+        }).collect();
+        let out = DevBuf::alloc(512)?;
+        for encoder in [true, false] {
+            let mut weights = WeightSet::lazy("test", file.clone(), layouts.clone(), Plan { resident: 0, slots: 0 }, 1)?;
+            if encoder {
+                weights.once_per_prompt();
+                weights.leave_ram_for(usize::MAX);
+            } else {
+                weights.keep_staged_blocks();
+            }
+            for _ in 0..2 {
+                weights.replan(Plan { resident: 0, slots: 2 })?;
+                for (i, layout) in layouts.iter().enumerate() {
+                    let src = weights.acquire(i, &st)?;
+                    memcpy_d2d(out.ptr(), src, layout.size, &st)?;
+                    weights.release(i, &st)?;
+                    let mut bytes = vec![0; layout.size];
+                    out.download(0, &mut bytes, &st)?;
+                    assert!(bytes.iter().all(|&b| b == i as u8));
+                }
+                let lazy = weights.lazy.as_ref().unwrap();
+                if lazy.stage_only {
+                    assert!(lazy.asked.is_empty());
+                    assert!(lazy.images.iter().all(|img| img.read().unwrap().is_none()));
+                }
+            }
+            weights.replan(Plan { resident: 0, slots: 0 })?;
+        }
+        drop(file);
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 }

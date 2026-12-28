@@ -32,6 +32,7 @@ use std::sync::Mutex;
 use diffusion::h3;
 use diffusion::lora::{self, Lora};
 use diffusion::nvvfx;
+pub use diffusion::cuda::set_max_pinned_ram;
 use diffusion::pipeline::{Cancelled, Generator, LoadOptions};
 use swarm_engine_api::*;
 

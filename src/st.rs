@@ -5,7 +5,7 @@ use half::{bf16, f16};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -126,7 +126,7 @@ impl TensorInfo {
 }
 
 pub struct SafeTensors {
-    mmaps: Vec<memmap2::Mmap>,
+    mmaps: Vec<Arc<memmap2::Mmap>>,
     pub tensors: HashMap<String, TensorInfo>,
     /// The `__metadata__` strings of the files, merged.
     pub metadata: HashMap<String, String>,
@@ -182,6 +182,14 @@ pub fn header_len(first: [u8; 8], file_len: u64) -> Result<usize> {
 }
 
 impl SafeTensors {
+    /// Keep reading the same mappings after a capped loader returns. No checkpoint bytes are
+    /// copied. Under a pin limit neither view registers file pages, so no registrations are shared.
+    pub(crate) fn streaming_view(&self) -> Self {
+        debug_assert!(crate::cuda::pinned_remaining().is_some());
+        Self { mmaps: self.mmaps.clone(), tensors: self.tensors.clone(), metadata: self.metadata.clone(),
+            pinned: Default::default(), in_memory: self.in_memory.clone() }
+    }
+
     /// One safetensors file.
     pub fn open(path: &Path) -> Result<Self> {
         let mut st = SafeTensors { mmaps: Vec::new(), tensors: HashMap::new(), metadata: HashMap::new(), pinned: Default::default(), in_memory: HashSet::new() };
@@ -241,7 +249,7 @@ impl SafeTensors {
             }
             self.tensors.insert(k.clone(), TensorInfo { dtype, shape, file: fi, start: base + a, len: b - a });
         }
-        self.mmaps.push(mmap);
+        self.mmaps.push(Arc::new(mmap));
         Ok(())
     }
 
@@ -281,7 +289,7 @@ impl SafeTensors {
             fill(self, name, &mut m[i.start..i.start + i.len])?;
         }
         self.in_memory.insert(self.mmaps.len());
-        self.mmaps.push(m.make_read_only()?);
+        self.mmaps.push(Arc::new(m.make_read_only()?));
         self.tensors.extend(infos);
         Ok(())
     }

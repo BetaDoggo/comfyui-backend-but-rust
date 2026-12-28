@@ -4,6 +4,8 @@
 use anyhow::Result;
 use std::ffi::{c_void, CStr};
 use std::os::raw::{c_char, c_int};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 pub type cudaStream_t = *mut c_void;
 pub type cudaEvent_t = *mut c_void;
@@ -418,13 +420,13 @@ impl DevBuf {
         }
         Ok(())
     }
-    /// From page-locked host memory: issued on `s` and not waited for, as the weight streaming copies are.
+    /// From a host buffer kept alive until the copy finishes on `s`.
     pub fn upload_pinned(&self, off: usize, src: &PinnedBuf, at: usize, len: usize, s: &Stream) -> Result<()> {
         assert!(off + len <= self.size && at + len <= src.size);
         let p = unsafe { src.ptr().add(at) };
         ck!(cudaMemcpyAsync(self.at(off), p as *const c_void, len, H2D, s.0))
     }
-    /// To page-locked host memory, issued on `s` and not waited for. The host memory is stream-ordered only for
+    /// To a host buffer, issued on `s`. The host memory is stream-ordered only for
     /// the copies this signs on `s`: read it after a sync, or in a later copy on the same stream.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn download_pinned(&self, off: usize, dst: &PinnedBuf, at: usize, len: usize, s: &Stream) -> Result<()> {
@@ -467,8 +469,7 @@ impl Drop for DevBuf {
 /// Host to device, issued on `s`.
 ///
 /// # Safety
-/// `src` must point to `n` readable bytes that stay alive and unchanged until `s` has run the copy. For an asynchronous
-/// copy that means page-locked memory, which the caller keeps until it synchronizes `s`.
+/// `src` must point to `n` readable bytes that stay alive and unchanged until `s` has run the copy.
 pub unsafe fn memcpy_h2d(dst: *mut c_void, src: *const u8, n: usize, s: &Stream) -> Result<()> {
     ck!(cudaMemcpyAsync(dst, src as *const c_void, n, H2D, s.0))
 }
@@ -499,18 +500,94 @@ pub unsafe fn memcpy_2d_h2d(dst: *mut c_void, dpitch: usize, src: *const u8, spi
     ck!(cudaMemcpy2DAsync(dst, dpitch, src as *const c_void, spitch, width, height, H2D, s.0))
 }
 
-/// Page-locked host memory (DMA source for weight streaming).
+// The CLI and server configure this once, before any worker can pin RAM.
+// A file registration can span multiple units and outlive the set that used
+// it. Capped processes use bounded transfer buffers instead of registering files.
+static PIN_LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+struct PinUsage {
+    used: usize,
+    peak: usize,
+}
+static PIN_USAGE: Mutex<PinUsage> = Mutex::new(PinUsage { used: 0, peak: 0 });
+
+/// Process-wide limit, in MiB. Call before allocating any transfer buffers or registering mappings.
+pub fn set_max_pinned_ram(mib: usize) -> Result<()> {
+    let bytes = mib.checked_mul(1 << 20).ok_or_else(|| anyhow::anyhow!("--max-pinned-ram {mib} MiB is too large"))?;
+    anyhow::ensure!(*PIN_LIMIT.get_or_init(|| Some(bytes)) == Some(bytes),
+        "--max-pinned-ram must be set once before loading models");
+    eprintln!("Pinned host RAM limit: {mib} MiB for this process");
+    Ok(())
+}
+
+/// Current and peak bytes reserved for CUDA host allocations, rounded up to pages.
+pub fn pinned_usage() -> (usize, usize) {
+    let usage = PIN_USAGE.lock().unwrap();
+    (usage.used, usage.peak)
+}
+
+pub(crate) fn pinned_remaining() -> Option<usize> {
+    PIN_LIMIT.get_or_init(|| None).map(|cap| cap.saturating_sub(pinned_usage().0))
+}
+
+/// Charge before entering CUDA, including when several loader threads allocate at once.
+struct PinCharge(usize);
+
+impl PinCharge {
+    fn reserve(size: usize) -> Option<Self> {
+        let bytes = size.max(1).checked_next_multiple_of(4096)?;
+        let cap = PIN_LIMIT.get_or_init(|| None).unwrap_or(usize::MAX);
+        let mut usage = PIN_USAGE.lock().unwrap();
+        usage.used = usage.used.checked_add(bytes).filter(|&next| next <= cap)?;
+        usage.peak = usage.peak.max(usage.used);
+        Some(Self(bytes))
+    }
+}
+
+impl Drop for PinCharge {
+    fn drop(&mut self) {
+        PIN_USAGE.lock().unwrap().used -= self.0;
+    }
+}
+
+/// Host transfer buffer. Page-locked by default. A required buffer over the configured
+/// budget uses ordinary host RAM, so its CUDA transfers may block the issuing thread.
+/// Optional caches use [`Self::try_pinned`] and skip the copy when there is no room.
 pub struct PinnedBuf {
     ptr: *mut u8,
     size: usize,
+    backing: HostBacking,
+}
+
+enum HostBacking {
+    Locked { _charge: PinCharge },
+    Pageable { _bytes: Vec<u8> },
 }
 unsafe impl Send for PinnedBuf {}
 unsafe impl Sync for PinnedBuf {}
 impl PinnedBuf {
     pub fn alloc(size: usize) -> Result<Self> {
+        if let Some(buf) = Self::try_pinned(size)? {
+            return Ok(buf);
+        }
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            eprintln!("Pinned host RAM budget exhausted. Using pageable transfer buffers as needed.");
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size)?;
+        bytes.resize(size, 0);
+        Ok(Self { ptr: bytes.as_mut_ptr(), size, backing: HostBacking::Pageable { _bytes: bytes } })
+    }
+
+    pub(crate) fn try_pinned(size: usize) -> Result<Option<Self>> {
+        let Some(charge) = PinCharge::reserve(size) else { return Ok(None) };
         let mut p = std::ptr::null_mut();
         ck!(cudaHostAlloc(&mut p, size.max(1), 0))?;
-        Ok(PinnedBuf { ptr: p as *mut u8, size })
+        Ok(Some(Self { ptr: p as *mut u8, size, backing: HostBacking::Locked { _charge: charge } }))
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        matches!(self.backing, HostBacking::Locked { .. })
     }
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size) }
@@ -524,7 +601,9 @@ impl PinnedBuf {
 }
 impl Drop for PinnedBuf {
     fn drop(&mut self) {
-        unsafe { cudaFreeHost(self.ptr as *mut c_void) };
+        if self.is_pinned() {
+            unsafe { cudaFreeHost(self.ptr as *mut c_void) };
+        }
     }
 }
 
@@ -586,6 +665,9 @@ impl Drop for Weights {
 /// Page-lock `len` bytes at `ptr` where they are, so copies from them to the device need no staging. With `read_only`
 /// the device only reads them, which a read-only file mapping needs. Returns the CUDA error when the driver refuses.
 pub fn host_register(ptr: *const u8, len: usize, read_only: bool) -> std::result::Result<(), c_int> {
+    if pinned_remaining().is_some() {
+        return Err(OOM);
+    }
     const READ_ONLY: u32 = 8;
     let e = unsafe { cudaHostRegister(ptr as *mut c_void, len, if read_only { READ_ONLY } else { 0 }) };
     if e != 0 {

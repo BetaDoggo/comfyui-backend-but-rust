@@ -14,7 +14,7 @@ PCIe 5.0 and 64 GB of RAM. The files each family reads are listed in the [README
 | MiniMax H3 | Video with audio | `res_multistep`, `simple` | `w6a8` or NVFP4 |
 | HyperFlow H3 Flash | Video with audio, with reference pictures on `ref2va` | `euler` or `res_multistep`, `hyperflow`, 6 steps | int8 ConvRot, ComfyUI's single file of either task |
 | pi-H3 (2- and 4-step DWD adapters) | Video with audio, frames from the adapter's pixel head | `euler`, `piflow` (`piflow_1_5` for 1.5's adapters), the adapter's steps, CFG 1 | the adapter on H3's `w6a8` or NVFP4 checkpoint |
-| MiniMax-H3-Image | Images | `euler`, `simple`, 6 steps | int8 ConvRot (`minimax_h3_image_pruned_int8_convrot`) only |
+| MiniMax-H3-Image | Images | `euler`, `simple`, 6 steps | int8 ConvRot or ComfyUI NVFP4 |
 | SenseNova U1.6 | Images in pixel space, and edits | `euler`, `normal`; 8 steps at CFG 1 with its LoRA | int8 ConvRot (`sensenova_u1.6_8b_mot_int8_convrot`) only |
 | Pixal3D | A 3D mesh from one image | the example workflow's four `euler` samplers | int8 ConvRot (`pixal3d_int8_convrot`) only |
 | Idol (TripoSplat) | A 3D gaussian splat from one image | `dpmpp_2m`, `simple`, 20 steps, CFG 3 | Comfy-Org's fp16 files |
@@ -292,6 +292,13 @@ on both drives. Its model, text encoder and VAE load times added up to 61.9 s on
 None of the model files were cached before the SSD run. The updated build ran second with much of the data
 cached and loaded in 2.7 s and 2.6 s respectively. On NVMe, evaluations 2 to 6 averaged 470 ms on the original
 build and 456 ms on the updated build.
+
+Reusing Qwen3's attention buffers for the MLP removes 24 KiB of scratch per Qwen3 token (408 KiB for
+the 17 tokens here) and a copy in each of the 28 layers. The six-step CLI check on the 2060 produced
+the same PNG byte for byte. This change affects prompt encoding only. No speedup was established.
+
+With `--max-pinned-ram 0` the same six-step run reproduced the PNG, with a reported peak of
+0 MiB pinned by the backend. All 28 diffusion blocks fit in VRAM. Sampling took 2.81 s.
 
 **`--lossy`** (Lossy in the SwarmUI backend's settings). The prompt is padded to 512 rows of zeros, as in ComfyUI, and
 those rows take part in the cross-attention softmax. Their keys and values are exactly zero, so each only adds
@@ -613,6 +620,18 @@ and 13.0 s on NVMe (5.5 s, 7.1 s and 0.4 s respectively), with no model files ca
 On NVMe, evaluations 2 and 3 averaged 605.5 ms on the original build and 608.5 ms on the updated build.
 The original build streamed 14 blocks and the updated build streamed 11.
 
+On Turing, Qwen3.5 can expand its int8 gate and up weights in two halves, reducing the largest temporary
+f32 weight from 384 to 192 MiB. The full weight is the fallback if cuBLASLt rejects the smaller shape
+with the original algorithm. Sharing attention and MLP storage also saves 96 KiB per prompt token by
+the buffer dimensions. These savings apply during prompt encoding, outside the denoiser.
+
+On the RTX 2060, synthetic projections in [the GPU test](../tests/qwen35_gemm.rs) matched the full
+f32 results byte for byte. For the 24576 by 4096 weight, expansion and multiplication took 3.75 ms
+before and 3.74 ms after at 27 tokens, and 6.54 ms before and 6.99 ms after at 128 tokens (CUDA event
+medians of seven alternating groups of three). A 64 MiB tile took 8.19 ms at 128 tokens. The encoder
+changes reproduced the 768x768 MOSS Image PNG exactly. Text encoding took 884 ms against 902 ms
+in the earlier run. Text generation with these changes is untried.
+
 **`--lossy`** (Lossy in the SwarmUI backend's settings) computes the int8 blocks' SiTU activation,
 `4 tanh(g / 4) sigmoid(g) * 25 tanh(h / 25)`, with the GPU's approximate tanh, fast exponential and fast division. Its
 kernel is compute-bound, and the result is rounded to int8 right after. Measured on the int8 ConvRot base checkpoint at
@@ -907,6 +926,14 @@ VAE decode ran out of VRAM whole and took 16.5 s in tiles of 1024. The same seed
 and text encoder take 16 GB of page-locked RAM; from a hard drive the first picture took 3 to 5 minutes more. The pictures
 weren't compared with ComfyUI's there. The VAE in tiles shifts a picture's brightness smoothly: on one of these, tiles of
 512 were 41.6 dB from whole, 41.7 dB in ComfyUI, and the tiled ones 50.3 dB from each other.
+
+On the same 2060, two CLI runs of the int8 checkpoint at 1024x1024, 12 steps, CFG 1, seed 42 and
+26 text tokens gave byte-identical PNGs. Sampling went from 34.51 to 24.07 s after increasing the
+Turing flash attention query tile, splitting wide int8 products by column and sharing the QKV and
+gate/up buffers and the quantization and attention scratch. The shared buffers saved 157 MiB by
+their dimensions. The second run held 10 blocks in VRAM instead of 9 and streamed 78.59 GB over
+PCIe against 81.24 GB. Loading, text encoding and VAE decoding are outside those sampling times.
+The new path hasn't been timed through the server or tested with edits.
 
 **Edits.** Pictures reach the model two ways, both as in ComfyUI, and SwarmUI's Prompt Images use both:
 
@@ -1679,7 +1706,9 @@ confirmed both steps, and the CFG refusal and the early head check, in SwarmUI i
 
 [MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) is text to image on H3's transformer without its
 audio stream, step-distilled to 6 steps. It runs from `--h3-image` on the CLI, or from `comfy-server` with ComfyUI's
-`MiniMaxH3ImageConditioning` node. It uses the int8 ConvRot release, H3's nvfp4 text encoder, and its own VAE.
+`MiniMaxH3ImageConditioning` node. It accepts ComfyUI's int8 ConvRot and NVFP4 releases, with H3's NVFP4 text
+encoder and the image model's own VAE. The CLI defaults to int8. For the smaller checkpoint, pass
+`--dit` with the path to `minimax_h3_image_pruned_nvfp4.safetensors`.
 
 ```bash
 target/release/diffusion.exe --h3-image --width 2048 --height 2048 -p "a stone lighthouse on a sea cliff at dawn, waves crashing on the rocks below, soft golden light, no people" -o image.png
@@ -1687,7 +1716,11 @@ target/release/diffusion.exe --h3-image --width 2048 --height 2048 -p "a stone l
 
 `--steps` defaults to the model's 6 there, with `euler`, `simple` and CFG 1, as the release asks. It reuses H3's code:
 
-* The blocks are ComfyUI's int8 ConvRot, run like HyperFlow's int8 linears. The token refiner is plain bf16 and goes
+* Int8 ConvRot blocks run like HyperFlow's int8 linears. NVFP4 blocks stay packed in RAM and across PCIe.
+  The engine expands groups of output columns to bf16. Activations stay in bf16. On the 2060,
+  `--fp16-shortcuts` decodes large products directly to scaled fp16 with the same intermediate bf16
+  rounding. The image checkpoint needs no FP4 tensor cores. The separate NVFP4 video release does.
+* The token refiner is plain bf16 and goes
   through HyperFlow's bf16 refiner path. The packing, rope and modulation are H3's, with no audio rows.
 * The output head is a bank of 6 PDD heads, each distilled for one interval of the sigma grid in the file's metadata. A
   step takes the dt-weighted mean of the heads its interval spans, as ComfyUI's `_pdd_head` does. That head is combined
@@ -1697,6 +1730,64 @@ target/release/diffusion.exe --h3-image --width 2048 --height 2048 -p "a stone l
 * The VAE decoder is H3's ViT decoder at half the width (1024, 16 heads, 24 layers), with fp16 weights run as bf16, one
   frame per latent, and rope over height and width. It decodes in H3's 256px tiles, with exact attention, as ComfyUI does
   for this unquantized decoder. The file has no latent statistics, so ComfyUI's constants are used.
+
+### RTX 2060, NVFP4 image checkpoint
+
+On Linux with 6 GB of VRAM, 24 GB of RAM and NVMe, the ComfyUI NVFP4 checkpoint ran through the CLI
+at 1024x1024, six steps, CFG 1, seed 42, 22 text tokens, `--threads 1 --fp16-shortcuts`. The encoder
+streamed through staging buffers. The denoiser kept 16 of 50 blocks in VRAM on the final run.
+After the first evaluation, the rest could be copied from pinned RAM during computation.
+
+| CLI run | Sampling | Evaluations 2 to 6, mean | Whole run |
+|---|---:|---:|---:|
+| Initial NVFP4 implementation, decoded through bf16 | 26.89 s | 3.82 s | 38.6 s |
+| Direct scaled fp16 decode and reuse of staged blocks | 19.60 s | 2.46 s | 30.9 s |
+
+Both produced byte-identical PNGs. The first evaluation took 7.77 and 7.33 s respectively.
+
+At 512x512 with the same prompt, seed and six steps, default precision took 31.09 s for sampling
+and 45.5 s overall. With `--fp16-shortcuts` those times were 14.00 s and 27.4 s. Evaluations 2 to 6
+averaged 3.36 s and 0.98 s respectively. Changing the precision changed pixel values (31.07 dB PSNR
+between the two images). The composition was similar.
+
+These are individual runs, with file caching and other activity on the machine uncontrolled.
+
+**Single-image edit.** The same 2060 edited a 1024x1024 lighthouse picture at its original size with
+`--image`, six steps, CFG 1, seed 42 and `--threads 1 --fp16-shortcuts`. The prompt asked for broad red
+and white stripes on the tower. Both builds added the stripes and kept the layout of the scene.
+Both also changed the contrast and left some blocky texture in the sky.
+
+| CLI run | Prompt including vision | Sampling | Evaluations 2 to 6, mean | Whole run |
+|---|---:|---:|---:|---:|
+| Before | 30.52 s | 51.22 s | 7.24 s | 87.6 s |
+| After | 23.68 s | 45.52 s | 6.60 s | 75.8 s |
+| Before with `--dump` | 30.91 s | 47.65 s | 7.16 s | 85.1 s |
+| After with `--dump` | 19.19 s | 50.39 s | 6.68 s | 76.9 s |
+
+The 1066-token prompt includes 1024 vision tokens. With the shortcut enabled, the encoder now decodes
+NVFP4 weights directly into scaled fp16 tiles, avoiding a 500 MiB f32 weight buffer. Long packed
+products use 128-aligned tiles and reuse converted input rows when they fit. In the runs with dumps,
+the language encoder alone took 20.61 s before and 8.39 s after. First-step waits for streamed
+weights varied from 4.51 to 10.30 s between those runs. Each row is a separate process with
+uncontrolled file caching. Both final runs produced the same PNG. Host RAM was tight during
+the final run without dumps. System swap use rose from 1.8 to 3.9 GiB during the run on the
+24 GB machine, and the desktop may stall while the model streams.
+
+The vision embeddings and reference latent matched exactly. Relative L2 differences were 0.0235%
+for the encoder's hidden states and 2.46% for the first denoised prediction. The PNGs were 43.26 dB
+apart (0.70 mean absolute difference per channel out of 255). These comparisons are against the earlier
+build with the same flag. NVFP4 edits haven't been checked at default precision, against ComfyUI,
+with multiple references or in SwarmUI.
+
+**Pinned RAM limit.** Repeating the same edit without dumps with `--max-pinned-ram 4096` produced
+a byte-identical PNG to the optimised run. Backend pin reservations peaked at 4087.95 MiB.
+Evaluations 2 to 6 averaged 6.78 s and sampling took 42.10 s. The full run took 96.1 s, including
+31.58 s encoding the reference in the VAE, against 1.48 s for that stage in the earlier uncapped run.
+The reason for the delay is unclear. Linux recorded 62,708 pages written to swap (245 MiB) across
+the system during the capped run. This counts all processes and differs from the change in swap
+occupancy reported above. The cap leaves more RAM reclaimable but does not rule out paging.
+
+### Int8 ConvRot
 
 Compared with ComfyUI on the same noise at 1024x1024 (`tools/h3_image_ref.py`), the context is within 8.6e-4, the first
 evaluation within 2.5%, the final latent within 4.6%, and the images are 30.6 dB apart with the same composition.

@@ -51,3 +51,39 @@ fn dequant_and_in_place_residual_match_rounded_products() {
         }
     }
 }
+
+// A wide projection takes column tiles. Check the last, shorter tile, the
+// row stride, and both aligned and unaligned bias pointers.
+#[test]
+fn wide_projection_preserves_output_stride() {
+    cuda::init(0).unwrap();
+    if cuda::device_cc().unwrap() != 75 {
+        return;
+    }
+    let st = Stream::new().unwrap();
+    assert_eq!(unsafe { gpu_blas_init(64 << 20) }, 0);
+    let upload = |bytes: &[u8]| {
+        let buf = DevBuf::alloc(bytes.len()).unwrap();
+        buf.upload(0, bytes, &st).unwrap();
+        buf
+    };
+    let (m, n, k) = (2051usize, 8192usize, 64usize);
+    let x = upload(&(0..m).flat_map(|r| vec![(r % 7 + 1) as u8; k]).collect::<Vec<_>>());
+    let w = upload(&(0..n).flat_map(|c| vec![(c % 11 + 1) as u8; k]).collect::<Vec<_>>());
+    let xs = upload(&0.125f32.to_le_bytes().repeat(m));
+    let ws = upload(&(0..n).flat_map(|c| ((c % 3 + 1) as f32 / 8.0).to_le_bytes()).collect::<Vec<_>>());
+    let bias = upload(&(0..=n).flat_map(|c| ((c % 19) as f32).to_le_bytes()).collect::<Vec<_>>());
+    let out = DevBuf::alloc(m * n * 4).unwrap();
+    for offset in [0, 1] {
+        assert_eq!(unsafe { gpu_int8_gemm(x.ptr(), w.ptr(), xs.ptr(), ws.ptr(), bias.at(offset * 4), out.ptr(),
+            m as i64, n as i64, k as i64, DT_F32, st.raw()) }, 0);
+        let mut row = vec![0; n * 4];
+        for r in [0, 1, m - 1] {
+            out.download(r * n * 4, &mut row, &st).unwrap();
+            for (c, v) in row.chunks_exact(4).enumerate() {
+                let want = (r % 7 + 1) * (c % 11 + 1) * (c % 3 + 1) + (c + offset) % 19;
+                assert_eq!(v, (want as f32).to_le_bytes(), "row {r} column {c}");
+            }
+        }
+    }
+}

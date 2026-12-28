@@ -210,6 +210,25 @@ fn every_family_is_told_by_its_keys() {
 }
 
 #[test]
+fn h3_image_nvfp4_requires_both_scales() {
+    let files = Files::new("h3-image-nvfp4");
+    let tensors: Tensors = vec![
+        ("video_patch_proj.weight", "F32", &[1]),
+        ("condition_proj.weight", "BF16", &[1]),
+        ("blocks.0.attn.qkv_proj.weight", "U8", &[1]),
+        ("blocks.0.attn.qkv_proj.comfy_quant", "U8", &[1]),
+        ("blocks.0.attn.qkv_proj.weight_scale", "F8_E4M3", &[1]),
+        ("blocks.0.attn.qkv_proj.weight_scale_2", "F32", &[]),
+    ];
+    assert_eq!(check_dit(&files.file("fp4", &tensors)).unwrap(), Family::H3Image);
+    for missing in [4, 5] {
+        let mut broken = tensors.clone();
+        broken.remove(missing);
+        assert!(refusal(&files.file("missing", &broken)).contains("NVFP4"));
+    }
+}
+
+#[test]
 fn a_prefixed_checkpoint_is_the_same_family() {
     let files = Files::new("prefixed");
     for (family, name, tensors) in families() {

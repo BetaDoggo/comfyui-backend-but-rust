@@ -43,7 +43,7 @@ is recorded. See [What to do next](#what-to-do-next).
 | Ideogram 4.6 | Images, and edits | **Server** | **CLI**, **Server** | Text to image and an edit. Needs about 16 GB of page-locked RAM |
 | SeedVR2 3B | Restored pictures and clips | **SwarmUI** | **SwarmUI** | Up to 3072x3072, and a 9-frame clip, with the VAE in tiles |
 | Ming-Image 0.2 Design | Images with alpha | Untried | **SwarmUI** | |
-| MiniMax-H3-Image | Images, and edits | Untried | **SwarmUI** | In SwarmUI for edits; text to image ran on the CLI and server |
+| MiniMax-H3-Image | Images, and edits | **CLI** (NVFP4 text to image and one edit) | **SwarmUI** (int8) | Text to image at 512x512 with default precision and at 512x512 and 1024x1024 with `--fp16-shortcuts`. The 1024x1024 edit used `--fp16-shortcuts`. Int8 and default-precision edits untried on the 2060. NVFP4 untried on the 30, 40 and 50-series |
 | MiniMax H3, `w6a8` or int8 ConvRot | Video with audio | Untried | **SwarmUI** | Dense attention only |
 | MiniMax H3, tela's NVFP4 file | Video with audio | Blocked | **SwarmUI** | Needs the 50-series' FP4 tensor cores; refused as it loads. Use the `w6a8` file |
 | pi-H3 adapters | Video with audio, in 2 or 4 steps | Untried | **SwarmUI** | On the `w6a8` checkpoint; blocked on the NVFP4 one |
@@ -66,10 +66,11 @@ Ideogram 4.6 has no SwarmUI run recorded on either card.
 | Int8 attention (the default for most families) | Yes | Untried | Yes |
 | `--attention flash` | Yes, as tiled fp16 attention; slower than int8 | Untried, FlashAttention-2 | Yes, FlashAttention-2 |
 | `--attention fp4`, `--fp4-weights`, `--fp4-yolo` (Anima) | Blocked | Blocked | Yes, test options with worse pictures |
-| `--fp16-shortcuts` | Yes, on Anima and Steppe; untried on other families | Refused, not needed | Refused, not needed |
+| `--fp16-shortcuts` | Yes, on Anima, Steppe and MiniMax-H3-Image NVFP4 | Refused, not needed | Refused, not needed |
 | `--no-quant` (bf16 weights) | Yes, on Anima; slow without `--fp16-shortcuts` | Untried | Yes |
 | MiniMax H3 sparse attention (`--sparse`, `--sol3`, `--spark`) | Blocked | Untried | Yes |
 | Streaming blocks from RAM | Yes | Untried | Yes |
+| `--max-pinned-ram` | **CLI** on Anima (0 MiB) and MiniMax-H3-Image NVFP4 (4096 MiB) | Untried | Untried |
 | VAE tiling, and tiles by itself when VRAM runs out | Yes | Untried | Yes |
 | SnapRef Moss | Probably: it ran on a 6 GB card the notes don't name | Untried | v4 untried; the earlier adapter runs |
 | Text generation (Expand Prompt, Text Chat) | Written to work, one layer at a time on Qwen3.5; Krea 2's fp8 4B encoder writes text through the server, but the card isn't named | Untried | Yes |
@@ -94,12 +95,21 @@ benchmark of the two cards.
 | SenseNova U1.6, 8-step LoRA | 0.43 s/step | 0.14 s/step |
 | Ideogram 4.6 | 2.8 s/step | not measured |
 
-On the 2060, Krea 2, MOSS Image, Qwen Image 2.1 and Ideogram 4.6 stream blocks from RAM. How many fit in VRAM
+On the 2060, Krea 2, MOSS Image, Qwen Image 2.1, Ideogram 4.6 and MiniMax-H3-Image stream blocks from RAM. How many fit in VRAM
 depends on image size and available memory.
 
 The smaller [Anima prompt cache](MODELS.md#anima) and [MOSS Image denoiser buffers](MODELS.md#moss-image)
 were checked with the revised int8 GEMM on the 2060 through the CLI. Both fixed-seed PNGs matched the previous
 build. These memory changes are **Untried** on the 30, 40 and 50-series.
+
+On the 2060, the CLI also reproduced the Anima PNG after Qwen3 started sharing its attention and MLP
+buffers. Qwen3.5's Turing-only tiled weight expansion matched full f32 projections in GPU tests.
+The MOSS Image CLI check also reproduced its PNG. Both encoders' buffer changes are **Untried**
+on the 30, 40 and 50-series.
+
+The Turing flash attention and wide int8 GEMM changes reproduced the [Ideogram 4.6](MODELS.md#ideogram-46)
+CLI output on the 2060. Ideogram's smaller scratch allocations and H3's new staging policy are **Untried**
+on other cards.
 
 ## Why they differ
 
@@ -125,7 +135,7 @@ Suggested order. Update the tables above as each is settled.
 
 1. **Rebuild and check on the 5070.** Confirm that sm_120 on Windows still builds and gives the same pictures since the
    Linux and Turing work.
-2. **Try the untried image families on the 2060:** Ming-Image and MiniMax-H3-Image, which have no known kernel blocker.
+2. **Try Ming-Image and MiniMax-H3-Image int8 on the 2060.**
 3. **Try MiniMax H3 on the 2060:** the `w6a8` file at a small size and few frames, with dense attention. Ask before
    running it: the largest models can lock up a machine.
 4. **Fill in the 20-series gaps in families that run:** LoRAs on Krea 2, MOSS Image and Qwen Image 2.1, Krea 2 reference

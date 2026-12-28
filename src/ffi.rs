@@ -36,6 +36,8 @@ extern "C" {
         in_dt: i32, out_dt: i32, alpha: f32, beta: f32, s: PM) -> i32;
     pub fn gpu_rotate_rows_f32(prologue: i32, x: P, x_stride: i64, up_offset: i64, norm_w: P, eps: f32, out: PM,
         m: i32, k: i32, s: PM) -> i32;
+    /// f32 [m,k] times an int8 [n,k] weight expanded to f32 in column tiles, plus beta times the output.
+    pub fn gpu_dequant_gemm(x: P, w: P, scales: P, d: PM, m: i64, n: i64, k: i64, beta: f32, s: PM) -> i32;
     pub fn gpu_dequant_i8(q: P, s_: P, out: PM, n: i64, k: i64, s: PM) -> i32;
     pub fn gpu_int8_gemm(a: P, w: P, xs: P, ws: P, bias: P, d: PM, m: i64, n: i64, k: i64, out_dt: i32, s: PM) -> i32;
     pub fn gpu_int8_gemm_residual(a: P, w: P, xs: P, ws: P, bias: P, rscale: P, resid: P, d: PM, m: i64, n: i64,
@@ -241,6 +243,9 @@ extern "C" {
     pub fn gpu_int8_attn_d(q: P, k: P, v: P, o: PM, ws: PM, b: i32, lq: i32, lk: i32, h: i32, hk: i32, d: i32, q_bs: i64, q_rs: i64, q_hs: i64, k_bs: i64, k_rs: i64, k_hs: i64, v_bs: i64, v_rs: i64,
         v_hs: i64, o_bs: i64, o_rs: i64, o_hs: i64, scale: f32, s: PM) -> i32;
     pub fn gpu_w6_requant(w: P, q: PM, s_rel: PM, s_channel: PM, n: i64, k: i32, seed: u64, s: PM) -> i32;
+    pub fn gpu_h3_edit_gemm(x: P, w: P, scales: P, scale2: f32, pre: P, out: PM, m: i32, n: i32, k: i32, ldd: i32, beta: f32, s: PM) -> i32;
+    pub fn gpu_h3_image_gemm(x: P, w: P, scales: P, scale2: P, out: PM, scratch: PM, m: i32, n: i32, k: i32, ldd: i32, s: PM) -> i32;
+    pub fn gpu_h3_image_dequant(q: P, scales: P, scale2: P, out: PM, n: i32, k: i32, s: PM) -> i32;
     pub fn gpu_nvfp4_dequant(q: P, scales: P, scale2: f32, pre: P, out: PM, n: i64, k: i32, s: PM) -> i32;
     pub fn gpu_nvfp4_gemm(a: P, lda: i64, m: i32, k: i32, q: *const P, sc: *const P, pre: *const P, scale2: *const f32, n: *const i32, count: i32, out: PM, ldd: i64,
         beta: f32, ws: PM, ws_bytes: i64, s: PM) -> i32;

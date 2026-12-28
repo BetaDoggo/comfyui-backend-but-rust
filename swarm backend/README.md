@@ -67,8 +67,8 @@ in SwarmUI. Extra arguments go to the server, so `--models-root` can add a secon
 
 Extra flags: `--reserve-vram MB` (left for the desktop and other apps), `--max-side 2048`, `--live-previews` (off by default), `--no-quant` (runs bf16 Anima and MOSS Image checkpoints in bf16 instead of quantizing them to int8 as they load, and keeps SD 1.x and SDXL's transformer linears in fp16), `--lossy` (faster Anima cross-attention and MOSS Image activation, WeGen2's attention and shared experts in int8, and the
 prompt pictures' vision tower in bf16 flash attention,
-with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--fp16-shortcuts` (RTX 20-series only: large bf16 matrix multiplies in fp16,
-faster with `--no-quant` and not byte-identical; in SwarmUI, put it in ExtraArgs), `--fp4-yolo` (Anima's FP4 test,
+with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--fp16-shortcuts` (RTX 20-series only, runs large bf16 matrix multiplies in fp16,
+including those with `--no-quant`. It also accelerates MiniMax-H3-Image edit prompts and can change pixels. In SwarmUI, put it in ExtraArgs), `--fp4-yolo` (Anima's FP4 test,
 untested in SwarmUI: bf16 Anima checkpoints load with NVFP4 projections, and attention is FP4 unless a generation picks a
 backend; int8 Anima checkpoints, LoRAs and SnapRef on Anima are refused while it is on; see
 [FP4 weights](../docs/MODELS.md#fp4-weights-test)), `--override-attention` (int8 attention on every block of
@@ -87,6 +87,11 @@ VRAM is managed as ComfyUI's DynamicVRAM does (see
 [ComfyUI memory management](../docs/TECHNICAL_OVERVIEW.md#comfyui-memory-management)), and `--reserve-vram` defaults to
 256, as in ComfyUI. `--legacy-offload` plans residency from estimates instead, the older offloading, with
 `--reserve-vram` at 512. With SwarmUI starting the server, put flags in the backend's extra arguments.
+
+To limit the host RAM the native backend can lock for CUDA, put `--max-pinned-ram 4096` in ExtraArgs
+and restart the backend. This example allows 4 GiB across the entire server process. Use `0` to disable
+pinning or omit the flag for the normal policy. Smaller limits can mean more disk reads and slower
+transfers. The OS may still swap ordinary RAM. Each backend process has its own limit.
 
 The checkpoint's keys pick the family, and one family is loaded at a time. Switching took 4 s to Anima, 9 s to Krea 2 and
 about 3 s to MOSS Image with the files cached.

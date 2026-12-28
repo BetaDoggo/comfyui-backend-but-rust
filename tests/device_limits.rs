@@ -249,3 +249,33 @@ fn conv_takes_values_past_fp16() {
         }
     }
 }
+
+#[test]
+fn turing_query_tiles_cover_unaligned_rows_and_a_partial_tile() {
+    cuda::init(0).unwrap();
+    if cuda::device_cc().unwrap() != 75 {
+        return;
+    }
+    let st = Stream::new().unwrap();
+    for d in [128usize, 256] {
+        let (sq, sk) = (137usize, 73usize);
+        let stride = d + 1;
+        let mut seed = 17;
+        let values = random((sq + 2 * sk) * d, &mut seed);
+        let packed = upload(&bf16_bytes(&values), &st);
+        let padded: Vec<f32> = values.chunks_exact(d).flat_map(|row| std::iter::once(0.0).chain(row.iter().copied())).collect();
+        let unaligned = upload(&bf16_bytes(&padded), &st);
+        let out = DevBuf::alloc(sq * d * 2).unwrap();
+        let lse = DevBuf::alloc(sq * 4).unwrap();
+        let run = |input: &DevBuf, pitch: usize, offset: usize| {
+            let row = |r: usize| input.at((offset + r * pitch) * 2);
+            let (p, h) = (pitch as i64, d as i64);
+            assert_eq!(unsafe { gpu_flash_attn_d(row(0), row(sq), row(sq + sk), out.ptr(), lse.ptr(),
+                1, sq as i32, sk as i32, 1, 1, d as i32, 0, p, h, 0, p, h, 0, p, h, 0, h, h,
+                1.0 / (d as f32).sqrt(), 0, st.raw()) }, 0);
+            (read(&out, &st), read(&lse, &st))
+        };
+        let reference = run(&packed, d, 0);
+        assert!(run(&unaligned, stride, 1) == reference, "head width {d}");
+    }
+}

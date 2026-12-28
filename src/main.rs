@@ -64,6 +64,10 @@ struct Args {
     /// --legacy-offload)
     #[arg(long)]
     reserve_vram: Option<usize>,
+    /// Limit CUDA page-locked host RAM across all models and transfers. 0 disables pinning.
+    /// Omit for the usual automatic policy. This does not cap total system RAM.
+    #[arg(long, value_name = "MiB")]
+    max_pinned_ram: Option<usize>,
     /// Force the number of DiT blocks kept resident in VRAM (needs --legacy-offload)
     #[arg(long)]
     resident_blocks: Option<usize>,
@@ -226,7 +230,7 @@ struct Args {
     lossy: bool,
     /// RTX 20-series only: run large bf16 matrix multiplies in fp16, which their tensor cores have and bf16 they don't.
     /// Not byte-identical to the default, int8 checkpoints included: their small bf16 parts use it too. The speedup is for
-    /// weights that run in bf16 (--no-quant, SnapRef's LoRAs); int8 blocks take the same time
+    /// bf16 weights (--no-quant, SnapRef's LoRAs) and H3-Image edit prompts. Int8 blocks take the same time
     #[arg(long)]
     fp16_shortcuts: bool,
     /// MiniMax H3: drop a reference video's tokens that change by less than this many standard deviations of its latent
@@ -2247,6 +2251,17 @@ fn run_triposplat(args: &Args, image: &Path) -> Result<()> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(mib) = args.max_pinned_ram {
+        diffusion::cuda::set_max_pinned_ram(mib)?;
+        let result = run(args);
+        let (_, peak) = diffusion::cuda::pinned_usage();
+        eprintln!("Peak pinned host RAM: {:.2} MiB of {mib} MiB", peak as f64 / 1048576.);
+        return result;
+    }
+    run(args)
+}
+
+fn run(args: Args) -> Result<()> {
     if let Some(image) = &args.triposplat {
         return run_triposplat(&args, image);
     }

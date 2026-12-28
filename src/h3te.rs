@@ -1,6 +1,6 @@
 //! MiniMax H3 text encoder: Qwen3-VL 32B language model cut to 50 layers (nvfp4 AWQ weights), fp32
 //! activations like ComfyUI's full_precision_mm path. Conditioning is the hidden state after the
-//! last layer, with no final norm. Weights are decoded to f32 values for each use, as they are read for a short prompt,
+//! last layer, with no final norm. By default weights decode to f32, on the fly for short prompts,
 //! so the encoder only needs VRAM for one layer and streams the rest. Pictures come from the vision tower in the same file: their tokens
 //! take the place of `<|image_pad|>` ids, with MRoPE positions and DeepStack features, as in Qwen3-VL.
 
@@ -44,6 +44,8 @@ const PREFIX_MAX_BYTES: usize = 1 << 30;
 
 /// The last long prompt, as the tokens of a prompt that starts the same way read it.
 struct Prefix {
+    /// A prefix computed with tensor-core projections must not cross precision modes.
+    fp16: bool,
     /// its ids, pictures grown to their tokens
     ids: Vec<u32>,
     /// its pictures: the same picture is the same embeddings, not only the same pixels
@@ -127,6 +129,10 @@ impl TextEncoder {
         c
     }
 
+    pub(crate) fn leave_ram_for(&mut self, blocks: usize) {
+        self.ws.leave_ram_for(blocks);
+    }
+
     /// Text tokens' embeddings, f32 [ids.len(), 5120].
     fn embed(&self, ids: &[u32], st: &Stream) -> Result<DevBuf> {
         let emb = self.st.bytes(&format!("{PRE}embed_tokens.weight"))?;
@@ -155,6 +161,14 @@ impl TextEncoder {
     /// pictures, leaves its keys, values and final states behind ([`Prefix`]), and the next prompt that starts with
     /// the same tokens and pictures only runs its own text against them.
     pub fn encode(&mut self, ids: &[u32], images: &[Arc<Embeds>], st: &Stream) -> Result<DevBuf> {
+        self.encode_with_precision(ids, images, st, false)
+    }
+
+    /// Only H3-Image edits with --fp16-shortcuts take the scaled tensor-core path.
+    pub(crate) fn encode_with_precision(&mut self, ids: &[u32], images: &[Arc<Embeds>], st: &Stream, fp16: bool) -> Result<DevBuf> {
+        if self.prefix.as_ref().is_some_and(|p| p.fp16 != fp16) {
+            self.prefix = None;
+        }
         let pads: Vec<usize> = ids.iter().enumerate().filter(|(_, &t)| t == IMAGE_PAD).map(|(i, _)| i).collect();
         anyhow::ensure!(pads.len() == images.len(), "{} pictures for {} image pads", images.len(), pads.len());
         // the pictures' tokens in place of their pads, and where they went
@@ -206,17 +220,26 @@ impl TextEncoder {
         rope_d.upload(0, &crate::st::f32_bytes(&rope), st)?;
         let rope_rows = off(rope_d.ptr(), kept * HD * 4);
 
-        let n = DevBuf::alloc_async(rows * D * 4, st)?;
-        // a long prompt's f32 weights, or a short one's split sums
-        let wf = DevBuf::alloc_async(if rows <= FUSED_ROWS { 16 << 20 } else { FF * D * 4 }, st)?;
-        let qkv = DevBuf::alloc_async(rows * QKV * 4, st)?;
-        let attn = DevBuf::alloc_async(rows * HQ * HD * 4, st)?;
-        let gu = DevBuf::alloc_async(rows * 2 * FF * 4, st)?;
+        // Attention finishes before gate/up and SwiGLU. The norm output is only
+        // live at the inputs of QKV and gate/up, so it can share the SwiGLU buffer.
+        const _: () = assert!(QKV <= 2 * FF && HQ * HD <= FF && D <= FF);
         let act = DevBuf::alloc_async(rows * FF * 4, st)?;
+        let n = &act;
+        // A long edit with --fp16-shortcuts decodes directly into the GEMM's tiles.
+        // Short suffixes still run the fused f32 kernel against the cached prefix.
+        let wf = if rows <= FUSED_ROWS {
+            Some(DevBuf::alloc_async(16 << 20, st)?)
+        } else if fp16 {
+            None
+        } else {
+            Some(DevBuf::alloc_async(FF * D * 4, st)?)
+        };
+        let gu = DevBuf::alloc_async(rows * 2 * FF * 4, st)?;
+        let (qkv, attn) = (&gu, &act);
         // every token's keys and values, the kept ones first
         let kv = if kept > 0 { Some(DevBuf::alloc_async(l * KV, st)?) } else { None };
         // a long prompt run whole keeps its own
-        let keep = if kept == 0 && l >= PREFIX_MIN && LAYERS * l * KV <= PREFIX_MAX_BYTES { PinnedBuf::alloc(LAYERS * l * KV).ok() } else { None };
+        let keep = if kept == 0 && l >= PREFIX_MIN && LAYERS * l * KV <= PREFIX_MAX_BYTES { PinnedBuf::try_pinned(LAYERS * l * KV).ok().flatten() } else { None };
         let (m, xp, d) = (rows as i32, x.ptr(), D as i64);
         let (keys, values) = (off(qkv.ptr(), HQ * HD * 4), off(qkv.ptr(), (HQ + HK) * HD * 4));
         let mut host = 0.0;
@@ -233,6 +256,15 @@ impl TextEncoder {
             let sc2 = self.scales[i];
             // out[.., cols] = a[rows, kk] @ W^T for the weights `js` side by side, with a row stride of `ldd` in `out`
             let lin = |a: PM, js: &[usize], pre: P, kk: usize, out: PM, ldd: usize, beta: f32| -> Result<()> {
+                let Some(wf) = &wf else {
+                    let mut col = 0;
+                    for &j in js {
+                        k!(gpu_h3_edit_gemm(a, w(&format!("w{j}")), w(&format!("s{j}")), sc2[j], pre, off(out, col * 4),
+                            m, COLS[j] as i32, kk as i32, ldd as i32, beta, s(st)))?;
+                        col += COLS[j];
+                    }
+                    return prof.borrow_mut().mark("gemm", st);
+                };
                 if rows <= FUSED_ROWS {
                     // short prompts decode the weights as they read them, rather than writing and reading back f32 copies
                     let ptrs = |p: &str| -> Vec<P> { js.iter().map(|j| w(&format!("{p}{j}")) as P).collect() };
@@ -296,7 +328,7 @@ impl TextEncoder {
         if let Some(kv) = keep {
             let mut hidden = vec![0u8; l * row];
             x.download(0, &mut hidden, st)?;
-            self.prefix = Some(Prefix { ids: all, images: images.iter().map(Arc::downgrade).collect(), kv, hidden });
+            self.prefix = Some(Prefix { fp16, ids: all, images: images.iter().map(Arc::downgrade).collect(), kv, hidden });
         }
         let Some(p) = prefix else { return Ok(x) };
         let out = DevBuf::alloc_async(l * row, st)?;

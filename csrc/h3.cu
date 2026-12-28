@@ -88,6 +88,65 @@ GPU_API int gpu_nvfp4_dequant(const void* q, const void* scales, float scale2, c
     return 0;
 }
 
+// ComfyUI H3-Image uses high-nibble-first E2M1, without AWQ. Construct the
+// float bits directly to avoid divergent constant-memory lookups within a warp.
+__device__ __forceinline__ float image_e2m1(unsigned x) {
+    const unsigned mag = x & 7;
+    const unsigned bits = mag < 2 ? mag * 0x3f000000u : (mag + 252) << 22;
+    return __uint_as_float(bits | ((x & 8) << 28));
+}
+
+template <typename Out>
+__global__ void image_nvfp4_kernel(const uint8_t* q, const uint8_t* scales, const float* scale2, float encoder_scale, Out* out, float* inv,
+                                   int first, int count, int groups) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const int r = first + i / groups, c = i % groups;
+    const int tile = (r / 128) * (groups / 4) + c / 4;
+    const int flat = tile * 512 + (r % 32) * 16 + (r % 128 / 32) * 4 + c % 4;
+    const float global = scale2 ? rnd<bf16>(*scale2) : encoder_scale;
+    const float scale = rnd<bf16>(global * e4m3(scales[flat]));
+    // For --fp16-shortcuts, one power of two suffices for the whole tensor.
+    // Put the global scale in [8,16): even 6 * 448 * 16 fits, and the
+    // smallest nonzero product (0.5 * 2^-9 * 8) is normal in fp16.
+    float mul = 1.f;
+    if constexpr (std::is_same_v<Out, half>) {
+        const int shift = max(-110, min(110, 3 - ilogbf(fabsf(global))));
+        mul = ldexpf(1.f, shift);
+        if (!c) inv[r - first] = ldexpf(1.f, -shift);
+    }
+    const uint64_t packed = reinterpret_cast<const uint64_t*>(q)[first * groups + i];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        alignas(16) Out v[8];
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const unsigned x = packed >> (32 * j + 4 * (b ^ 1));
+            const float w = image_e2m1(x) * scale;
+            if constexpr (std::is_same_v<Out, half>) v[b] = __float2half_rn(rnd<bf16>(w) * mul);
+            else v[b] = __float2bfloat16_rn(w);
+        }
+        reinterpret_cast<uint4*>(out)[2 * i + j] = *reinterpret_cast<const uint4*>(v);
+    }
+}
+
+GPU_API int gpu_h3_image_dequant(const void* q, const void* scales, const float* scale2, void* out, int n, int k, void* stream) {
+    if (n <= 0 || n % 128 || k <= 0 || k % 64) return -1;
+    const int count = n * (k / 16);
+    image_nvfp4_kernel<<<count / 256, 256, 0, (cudaStream_t)stream>>>(
+        (const uint8_t*)q, (const uint8_t*)scales, scale2, 0.f, (bf16*)out, nullptr, 0, count, k / 16);
+    KCHECK();
+    return 0;
+}
+
+// A cuBLAS column chunk can begin partway through a 128-row scale tile.
+int h3_image_f16(const void* q, const void* scales, const float* scale2, float encoder_scale, half* out, float* inv, int first, int n, int k, cudaStream_t st) {
+    const int count = n * (k / 16);
+    image_nvfp4_kernel<<<(count + 255) / 256, 256, 0, st>>>(
+        (const uint8_t*)q, (const uint8_t*)scales, scale2, encoder_scale, out, inv, first, count, k / 16);
+    return (int)cudaGetLastError();
+}
+
 // ---------------------------------------------------------------------------------------------
 // out[M, N] = A[M, K] . W^T (+ beta * out), f32, with W decoded from nvfp4 on the fly, to the values
 // gpu_nvfp4_dequant writes: for short prompts, where writing and reading back the f32 weights costs far more than the

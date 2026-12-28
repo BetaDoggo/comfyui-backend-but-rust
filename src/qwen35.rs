@@ -165,14 +165,22 @@ impl TextEncoder {
         anyhow::ensure!(!row || l == 1, "{l} rows after a prompt");
         let n = DevBuf::alloc_async(l * D * 4, st)?;
         let xr = DevBuf::alloc_async(l * FF * 4, st)?;
-        let wf = DevBuf::alloc_async(if row { 4 } else { 2 * FF * D * 4 }, st)?; // largest dequantized weight
+        // Turing expands gate/up in two 192 MiB halves when cuBLASLt supports it.
+        // Its scratch follows the chosen plan. A single decoding row only needs GEMV.
+        let wf = if row || crate::cuda::device_cc()? == 75 {
+            None
+        } else {
+            Some(DevBuf::alloc_async(2 * FF * D * 4, st)?)
+        };
+        // Both attention variants finish before gate/up overwrites this storage.
+        const _: () = assert!(2 * CONV + 2 * VAL <= 2 * FF && 2 * HA * HD <= CONV && HA * HD <= VAL);
         let gu = DevBuf::alloc_async(l * 2 * FF * 4, st)?;
-        let proj = DevBuf::alloc_async(l * CONV * 4, st)?;
-        let mix = DevBuf::alloc_async(l * CONV * 4, st)?;
-        let z = DevBuf::alloc_async(l * VAL * 4, st)?;
+        let proj = gu.ptr();
+        let mix = gu.at(l * CONV * 4);
+        let z = gu.at(l * 2 * CONV * 4);
+        let delta = gu.at(l * (2 * CONV + VAL) * 4);
         let a = DevBuf::alloc_async(l * HV * 4, st)?;
         let b = DevBuf::alloc_async(l * HV * 4, st)?;
-        let delta = DevBuf::alloc_async(l * VAL * 4, st)?;
         let kv = DevBuf::alloc_async(l * 2 * HKV * HD * 4, st)?;
         let aw = DevBuf::alloc_async(HV * D * 4, st)?;
         let (m, xp, d) = (l as i32, x.ptr(), D as i64);
@@ -187,6 +195,9 @@ impl TextEncoder {
                 if row {
                     return k!(gpu_tg_gemv_i8(w(wq), w(sq), a, out, rows as i32, kk as i32, (beta != 0.0) as i32, s(st)));
                 }
+                let Some(wf) = &wf else {
+                    return k!(gpu_dequant_gemm(a, w(wq), w(sq), out, l as i64, rows as i64, kk as i64, beta, s(st)));
+                };
                 k!(gpu_dequant_i8(w(wq), w(sq), wf.ptr(), rows as i64, kk as i64, s(st)))?;
                 k!(gpu_gemm(a, kk as i64, wf.ptr(), kk as i64, out, rows as i64, null(), l as i64, rows as i64, kk as i64, 1, DT_F32, DT_F32,
                     1.0, beta, s(st)))
@@ -202,8 +213,8 @@ impl TextEncoder {
             }
             rotate(n.ptr(), D, D)?;
             if is_linear(i) {
-                lin(xr.ptr(), "wqkv", "sqkv", CONV, D, proj.ptr(), 0.0)?;
-                lin(xr.ptr(), "wz", "sz", VAL, D, z.ptr(), 0.0)?;
+                lin(xr.ptr(), "wqkv", "sqkv", CONV, D, proj, 0.0)?;
+                lin(xr.ptr(), "wz", "sz", VAL, D, z, 0.0)?;
                 for (key, out) in [("wa", &a), ("wb", &b)] {
                     k!(gpu_bf16_to_f32(w(key), aw.ptr(), (HV * D) as i64, s(st)))?;
                     k!(gpu_gemm(n.ptr(), d, aw.ptr(), d, out.ptr(), HV as i64, null(), l as i64, HV as i64, d, 1, DT_F32, DT_F32, 1.0, 0.0,
@@ -215,29 +226,28 @@ impl TextEncoder {
                     None => None,
                 };
                 match kept {
-                    Some((hist, _)) if row => k!(gpu_delta_conv_step(proj.ptr(), hist.ptr(), w("conv"), mix.ptr(), CONV as i32, s(st)))?,
-                    _ => k!(gpu_delta_conv(proj.ptr(), w("conv"), mix.ptr(), m, CONV as i32, s(st)))?,
+                    Some((hist, _)) if row => k!(gpu_delta_conv_step(proj, hist.ptr(), w("conv"), mix, CONV as i32, s(st)))?,
+                    _ => k!(gpu_delta_conv(proj, w("conv"), mix, m, CONV as i32, s(st)))?,
                 }
                 if let Some((hist, _)) = kept.filter(|_| !row) {
                     let rows = l.min(3);
                     k!(gpu_zero_f32(hist.ptr(), (3 * CONV) as i64, s(st)))?;
-                    crate::cuda::memcpy_d2d(hist.at((3 - rows) * CONV * 4), off(proj.ptr(), (l - rows) * CONV * 4), rows * CONV * 4, st)?;
+                    crate::cuda::memcpy_d2d(hist.at((3 - rows) * CONV * 4), off(proj, (l - rows) * CONV * 4), rows * CONV * 4, st)?;
                 }
-                k!(gpu_delta_rule(mix.ptr(), a.ptr(), b.ptr(), w("dt"), w("alog"), delta.ptr(), m, HV as i32, HK as i32, DV as i32,
+                k!(gpu_delta_rule(mix, a.ptr(), b.ptr(), w("dt"), w("alog"), delta, m, HV as i32, HK as i32, DV as i32,
                     kept.map_or(std::ptr::null_mut(), |(_, state)| state.ptr()), row as i32, s(st)))?;
-                k!(gpu_prologue_rows(DT_F32, PRO_RMS, delta.ptr(), DV as i64, null(), 0, 0, w("dn"), EPS, null(), null(), xr.ptr(), DV as i64,
+                k!(gpu_prologue_rows(DT_F32, PRO_RMS, delta, DV as i64, null(), 0, 0, w("dn"), EPS, null(), null(), proj, DV as i64,
                     (l * HV) as i32, DV as i32, s(st)))?;
-                k!(gpu_mul_silu(xr.ptr(), z.ptr(), (l * VAL) as i64, s(st)))?;
-                crate::cuda::memcpy_d2d(delta.ptr(), xr.ptr(), l * VAL * 4, st)?;
-                rotate(delta.ptr(), VAL, VAL)?;
+                k!(gpu_mul_silu(proj, z, (l * VAL) as i64, s(st)))?;
+                rotate(proj, VAL, VAL)?;
                 lin(xr.ptr(), "wo", "so", D, VAL, xp, 1.0)?;
             } else {
-                lin(xr.ptr(), "wq", "sq", 2 * attn_row, D, proj.ptr(), 0.0)?;
+                lin(xr.ptr(), "wq", "sq", 2 * attn_row, D, proj, 0.0)?;
                 lin(xr.ptr(), "wkv", "skv", 2 * HKV * HD, D, kv.ptr(), 0.0)?;
                 // each head's q row is followed by its gate row
-                let (qs, gs) = (mix.ptr(), delta.ptr());
-                memcpy_2d_d2d(qs, HD * 4, proj.ptr(), 2 * HD * 4, HD * 4, l * HA, st)?;
-                memcpy_2d_d2d(gs, HD * 4, off(proj.ptr(), HD * 4), 2 * HD * 4, HD * 4, l * HA, st)?;
+                let (qs, gs) = (mix, delta);
+                memcpy_2d_d2d(qs, HD * 4, proj, 2 * HD * 4, HD * 4, l * HA, st)?;
+                memcpy_2d_d2d(gs, HD * 4, off(proj, HD * 4), 2 * HD * 4, HD * 4, l * HA, st)?;
                 k!(gpu_partial_rope(qs, attn_row as i64, w("qn"), EPS, rope, m, HA as i32, HD as i32, ROPE_PAIRS as i32, s(st)))?;
                 k!(gpu_partial_rope(kv.ptr(), (2 * HKV * HD) as i64, w("kn"), EPS, rope, m, HKV as i32, HD as i32, ROPE_PAIRS as i32,
                     s(st)))?;
@@ -250,11 +260,11 @@ impl TextEncoder {
                     memcpy_2d_d2d(vc.at(at), HKV * HD * 4, values, stride * 4, HKV * HD * 4, l, st)?;
                     (keys, values, stride, lk) = (kc.ptr(), vc.ptr(), HKV * HD, p.pos + l);
                 }
-                k!(gpu_attn_small(DT_F32, qs, attn_row as i64, keys, values, stride as i64, HA as i32, HKV as i32, HD as i32, m, lk as i32, proj.ptr(),
+                k!(gpu_attn_small(DT_F32, qs, attn_row as i64, keys, values, stride as i64, HA as i32, HKV as i32, HD as i32, m, lk as i32, proj,
                     attn_row as i64, 1.0 / (HD as f32).sqrt(), (lk - l + 1) as i32, s(st)))?;
-                k!(gpu_prologue_rows(DT_F32, PRO_GATE, proj.ptr(), attn_row as i64, gs, attn_row as i64, 0, null(), 0.0, null(), null(),
-                    z.ptr(), attn_row as i64, m, attn_row as i32, s(st)))?;
-                rotate(z.ptr(), attn_row, attn_row)?;
+                k!(gpu_prologue_rows(DT_F32, PRO_GATE, proj, attn_row as i64, gs, attn_row as i64, 0, null(), 0.0, null(), null(),
+                    z, attn_row as i64, m, attn_row as i32, s(st)))?;
+                rotate(z, attn_row, attn_row)?;
                 lin(xr.ptr(), "wo", "so", D, attn_row, xp, 1.0)?;
             }
             if i == 0 {

@@ -478,12 +478,13 @@ impl H3 {
 
     /// Move the refined context of `key` to the end of the cache, encoding it if needed. A new one makes room by
     /// dropping the oldest that isn't in `keep`, the run's others.
-    fn context(&mut self, key: &H3Key, keep: &[&H3Key], threads: usize, st: &Stream, dump: Option<&mut Dump>) -> Result<()> {
+    fn context(&mut self, key: &H3Key, keep: &[&H3Key], env: &super::Env, dump: Option<&mut Dump>) -> Result<()> {
         if touch(&mut self.contexts, |(k, ..)| k == key) {
             return Ok(());
         }
         let t0 = Instant::now();
-        let embeds = self.vision_embeds(&key.1, threads, st)?;
+        let st = &env.st;
+        let embeds = self.vision_embeds(&key.1, env.threads, st)?;
         let refs: Vec<&vision::Embeds> = embeds.iter().map(|e| &**e).collect();
         let (ids, factors) = &key.0[0];
         // each picture's factor and tags cover its tokens
@@ -498,7 +499,13 @@ impl H3 {
         let tags: Vec<u8> = expanded.iter().map(|t| u8::from(!vision_ids.contains(t))).collect();
         let len = expanded.len();
         let (_, te) = self.te.as_mut().context("no H3 text encoder")?;
-        let cond = te.encode(ids, &embeds, st)?;
+        // Reserve host cache for the image blocks read again at every step.
+        let image_model = self.model.as_ref().filter(|m| m.dit.is_image());
+        let repeated = image_model
+            .map_or(0, |m| m.dit.blocks.layouts.iter().map(|l| l.size).sum());
+        te.leave_ram_for(repeated);
+        let fp16 = env.fp16_shortcuts && image_model.is_some() && !embeds.is_empty();
+        let cond = te.encode_with_precision(ids, &embeds, st, fp16)?;
         scale_rows(&cond, h3te::D, &grown, st)?;
         if let Some(d) = dump {
             let mut b = vec![0u8; len * h3te::D * 4];
@@ -796,7 +803,7 @@ impl Generator {
             if !f.contexts.iter().any(|(k, ..)| k == key) {
                 stage(H3Stage::EncodePrompt, u, units.len());
             }
-            f.context(key, &needed, env.threads, st, if u == main { dump.as_deref_mut() } else { None })?;
+            f.context(key, &needed, env, if u == main { dump.as_deref_mut() } else { None })?;
         }
         // per unit: keyframes, then the references, as they pack, and their embedded rows
         let mut packs: Vec<(h3::Extra, Option<DevBuf>)> = Vec::with_capacity(units.len());

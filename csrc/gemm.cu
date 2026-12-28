@@ -26,7 +26,7 @@ std::mutex g_mu;
 
 struct PlanKey {
     int64_t m, n, k, lda, ldb, ldd;
-    int transb, in_dt, out_dt, has_bias, beta_nz, pad;
+    int transb, in_dt, out_dt, has_bias, beta_nz, tiled;
     bool operator==(const PlanKey& o) const { return memcmp(this, &o, sizeof(PlanKey)) == 0; }
 };
 struct PlanKeyHash {
@@ -41,6 +41,7 @@ struct Plan {
     cublasLtMatmulDesc_t desc;
     cublasLtMatrixLayout_t a, b, c;
     cublasLtMatmulAlgo_t algo;
+    int64_t cols = 0;
 };
 std::unordered_map<PlanKey, Plan, PlanKeyHash> g_plans;
 
@@ -82,12 +83,15 @@ GPU_API int gpu_set_fp16_shortcuts(int on) {
     return 0;
 }
 
-// Row r of bf16 `in` [rows][stride] times a power of two, to fp16 [rows][k]; inv[r] undoes it. A block to a row.
-__global__ void bf16_rows_to_f16_kernel(const bf16* in, int64_t stride, half* out, float* inv, int64_t k) {
-    const bf16* x = in + (int64_t)blockIdx.x * stride;
+// Row r of `in` [rows][stride] times a power of two, to fp16 [rows][k]; inv[r] undoes it. A block to a row.
+template <typename In>
+__global__ void rows_to_f16_kernel(const In* in, int64_t stride, half* out, float* inv, int64_t k, const bf16* pre) {
+    const In* x = in + (int64_t)blockIdx.x * stride;
+    // H3's AWQ scale is per input channel. Applying it here keeps the decoded weights bf16-exact.
+    auto value = [&](int64_t i) { return float(x[i]) * (pre ? __bfloat162float(pre[i]) : 1.f); };
     half* o = out + (int64_t)blockIdx.x * k;
     float mx = 0.f;
-    for (int64_t i = threadIdx.x; i < k; i += blockDim.x) mx = fmaxf(mx, fabsf(__bfloat162float(x[i])));
+    for (int64_t i = threadIdx.x; i < k; i += blockDim.x) mx = fmaxf(mx, fabsf(value(i)));
     for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
     __shared__ float warp_max[8];
     if ((threadIdx.x & 31) == 0) warp_max[threadIdx.x >> 5] = mx;
@@ -98,7 +102,7 @@ __global__ void bf16_rows_to_f16_kernel(const bf16* in, int64_t stride, half* ou
     int e = 14;
     if (mx > 0.f && !isinf(mx)) e = max(-110, min(126, ilogbf(mx)));
     const float scale = ldexpf(1.f, 14 - e);
-    for (int64_t i = threadIdx.x; i < k; i += blockDim.x) o[i] = __float2half_rn(__bfloat162float(x[i]) * scale);
+    for (int64_t i = threadIdx.x; i < k; i += blockDim.x) o[i] = __float2half_rn(value(i) * scale);
     if (threadIdx.x == 0) inv[blockIdx.x] = ldexpf(1.f, e - 14);
 }
 
@@ -122,16 +126,31 @@ static bool fp16_gemm_pays(int64_t M, int64_t N, int64_t K) { return M >= 64 && 
 // Scratch each of the three buffers (A's rows, W's rows, the sums) stays under
 constexpr int64_t F16_GEMM_BYTES = 32 << 20;
 
-// gpu_gemm of bf16 A and W (transb = 1). Out: the output's and bias's type.
-template <typename Out>
-static int gemm_bf16_as_f16(const bf16* A, int64_t lda, const bf16* W, int64_t ldw, Out* D, int64_t ldd, const Out* bias,
-                            int64_t M, int64_t N, int64_t K, float alpha, float beta, cudaStream_t st) {
-    // both splits in multiples of 8, for cuBLASLt's sake
-    const int64_t cols = std::min(N, std::max<int64_t>(F16_GEMM_BYTES / (K * 2) / 8 * 8, 8));
-    // and a grid's y, the epilogue's rows, ends at 65535
-    const int64_t rows = std::min({M, std::max<int64_t>(std::min(F16_GEMM_BYTES / (K * 2), F16_GEMM_BYTES / (cols * 4)) / 8 * 8, 8), (int64_t)65528});
+struct ImageFp4 {
+    const void *q, *scales;
+    const float* scale2;
+    float encoder_scale = 0.f;
+    const bf16* pre = nullptr;
+};
+int h3_image_f16(const void*, const void*, const float*, float, half*, float*, int, int, int, cudaStream_t);
+
+// bf16 or packed H3 weights (transb = 1), with f32 activations for the H3 edit encoder.
+template <typename Out, typename In>
+static int gemm_as_f16(const In* A, int64_t lda, const bf16* W, int64_t ldw, Out* D, int64_t ldd, const Out* bias,
+                            int64_t M, int64_t N, int64_t K, float alpha, float beta, cudaStream_t st, const ImageFp4* fp4 = nullptr) {
+    // A long H3 sequence fills large tensor-core tiles. Keep their boundaries
+    // aligned so a 6144-column projection, for example, splits into 3072 + 3072.
+    // Smaller products keep their original cuBLAS shapes and reduction order.
+    const int64_t align = fp4 && M >= 2048 && N % 128 == 0 && K <= F16_GEMM_BYTES / 256 ? 128 : 8;
+    const int64_t cols = std::min(N, std::max(F16_GEMM_BYTES / (K * 2) / align * align, align));
+    // A grid's y, the epilogue's rows, ends at 65535.
+    const int64_t limit = std::min(F16_GEMM_BYTES / (K * 2), F16_GEMM_BYTES / (cols * 4));
+    const int64_t rows = std::min({M, std::max(limit / align * align, (int64_t)8), (int64_t)65528});
     auto up = [](int64_t b) { return (b + 255) / 256 * 256; };
-    const int64_t na = up(rows * K * 2), nw = up(cols * K * 2), ns = up(rows * cols * 4), nx = up(rows * 4);
+    // The accumulator can require a row split even when the entire input fits.
+    // Convert that input just once for all column tiles.
+    const int64_t arows = fp4 && N > cols && M * K * 2 <= F16_GEMM_BYTES ? M : rows;
+    const int64_t na = up(arows * K * 2), nw = up(cols * K * 2), ns = up(rows * cols * 4), nx = up(arows * 4);
     char* p = (char*)scratch_alloc(na + nw + ns + nx + up(cols * 4), st);
     if (!p) return (int)cudaErrorMemoryAllocation;
     half *a = (half*)p, *w = (half*)(p + na);
@@ -139,37 +158,77 @@ static int gemm_bf16_as_f16(const bf16* A, int64_t lda, const bf16* W, int64_t l
     int r = 0;
     for (int64_t c = 0; c < N && !r; c += cols) {
         const int64_t n = std::min(cols, N - c);
-        bf16_rows_to_f16_kernel<<<(unsigned)n, 256, 0, st>>>(W + c * ldw, ldw, w, ws, K);
+        if (fp4) {
+            r = h3_image_f16(fp4->q, fp4->scales, fp4->scale2, fp4->encoder_scale, w, ws, c, n, K, st);
+        } else {
+            rows_to_f16_kernel<<<(unsigned)n, 256, 0, st>>>(W + c * ldw, ldw, w, ws, K, nullptr);
+        }
         for (int64_t m = 0; m < M && !r; m += rows) {
             const int64_t h = std::min(rows, M - m);
-            // A whole in scratch is converted once for every column chunk
-            if (c == 0 || rows < M) bf16_rows_to_f16_kernel<<<(unsigned)h, 256, 0, st>>>(A + m * lda, lda, a, xs, K);
-            r = gpu_gemm(a, K, w, K, acc, n, nullptr, h, n, K, 1, DT_F16, DT_F32, 1.f, 0.f, st);
+            const int64_t at = arows == M ? m : 0;
+            if (c == 0 || arows < M) {
+                rows_to_f16_kernel<<<(unsigned)h, 256, 0, st>>>(A + m * lda, lda, a + at * K, xs + at, K, fp4 ? fp4->pre : nullptr);
+            }
+            r = gpu_gemm(a + at * K, K, w, K, acc, n, nullptr, h, n, K, 1, DT_F16, DT_F32, 1.f, 0.f, st);
             if (r) break;
             f16_gemm_epilogue_kernel<Out><<<dim3((unsigned)((n + 255) / 256), (unsigned)h), 256, 0, st>>>(
-                acc, xs, ws, bias ? bias + c : nullptr, D + m * ldd + c, n, ldd, alpha, beta);
+                acc, xs + at, ws, bias ? bias + c : nullptr, D + m * ldd + c, n, ldd, alpha, beta);
         }
     }
     scratch_free(p, st);
     return r ? r : (int)cudaGetLastError();
 }
 
-// Row-major D[M,N] = alpha * A[M,K] . op(B) (+ bias[N]) (+ beta * D)
-//   transb = 1: B is [N,K] (a Linear weight), transb = 0: B is [K,N].
-// A, B bf16, f16 or f32 (in_dt, fp32 is computed without TF32); D likewise (out_dt); bias in the output dtype.
-GPU_API int gpu_gemm(const void* A, int64_t lda, const void* B, int64_t ldb, void* D, int64_t ldd, const void* bias,
-                       int64_t M, int64_t N, int64_t K, int transb, int in_dt, int out_dt, float alpha, float beta,
-                       void* stream) {
-    if (!g_lt) return -100;
-    if (g_fp16_shortcuts && in_dt == DT_BF16 && transb && fp16_gemm_pays(M, N, K)) {
-        const bf16 *a = (const bf16*)A, *w = (const bf16*)B;
-        cudaStream_t st = (cudaStream_t)stream;
-        if (out_dt == DT_BF16) return gemm_bf16_as_f16(a, lda, w, ldb, (bf16*)D, ldd, (const bf16*)bias, M, N, K, alpha, beta, st);
-        if (out_dt == DT_F32) return gemm_bf16_as_f16(a, lda, w, ldb, (float*)D, ldd, (const float*)bias, M, N, K, alpha, beta, st);
+GPU_API int gpu_h3_image_dequant(const void*, const void*, const float*, void*, int, int, void*);
+
+// Decode directly into the fp16 GEMM's weight buffer where enabled, preserving
+// the same bf16 rounding and cuBLAS tiling as the two-stage path.
+GPU_API int gpu_h3_image_gemm(const bf16* x, const void* q, const void* scales, const float* scale2, bf16* out,
+                               bf16* scratch, int m, int n, int k, int ldd, void* stream) {
+    if (g_fp16_shortcuts && fp16_gemm_pays(m, n, k)) {
+        const ImageFp4 fp4{q, scales, scale2};
+        return gemm_as_f16<bf16>(x, k, nullptr, k, out, ldd, nullptr, m, n, k, 1.f, 0.f, (cudaStream_t)stream, &fp4);
     }
+    const int err = gpu_h3_image_dequant(q, scales, scale2, scratch, n, k, stream);
+    return err ? err : gpu_gemm(x, k, scratch, k, out, ldd, nullptr, m, n, k, 1, DT_BF16, DT_BF16, 1.f, 0.f, stream);
+}
+
+// H3-Image editing: the NVFP4 AWQ encoder stores scale2 on the host in f32.
+// Only the inputs to the tensor-core product are rounded. Accumulation and residuals stay f32.
+GPU_API int gpu_h3_edit_gemm(const float* x, const void* q, const void* scales, float scale2, const bf16* pre,
+                             float* out, int m, int n, int k, int ldd, float beta, void* stream) {
+    if (!g_fp16_shortcuts || m <= 0 || n <= 0 || n % 128 || k <= 0 || k % 64 || ldd < n) return -1;
+    const ImageFp4 fp4{q, scales, nullptr, scale2, pre};
+    return gemm_as_f16<float>(x, k, nullptr, k, out, ldd, nullptr, m, n, k, 1.f, beta, (cudaStream_t)stream, &fp4);
+}
+
+// Qwen3.5 expands int8 weights to f32. Split only the output columns and keep the full
+// product's algorithm: asking cuBLASLt about the smaller shape can change the reduction order.
+// If this algorithm cannot run the smaller product, keep the full layouts and scratch.
+static void tile_dequant_plan(Plan& plan, int64_t M, int64_t N, int64_t K) {
+    // Gate/up is twice the size of the next largest projection (down, 192 MiB).
+    // Smaller tiles cost extra launches without reducing the peak set by down.
+    if (N * K <= (192 << 20) / sizeof(float) || N % 2) return;
+    const int64_t cols = N / 2;
+
+    cublasLtMatrixLayout_t a = nullptr, c = nullptr;
+    cublasLtMatmulHeuristicResult_t check{};
+    if (cublasLtMatrixLayoutCreate(&a, CUDA_R_32F, K, cols, K) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, cols, M, N) == CUBLAS_STATUS_SUCCESS &&
+        cublasLtMatmulAlgoCheck(g_lt, plan.desc, a, plan.b, c, c, &plan.algo, &check) == CUBLAS_STATUS_SUCCESS &&
+        check.state == CUBLAS_STATUS_SUCCESS && check.workspaceSize <= g_ws_size) {
+        std::swap(plan.a, a);
+        std::swap(plan.c, c);
+        plan.cols = cols;
+    }
+    if (a) cublasLtMatrixLayoutDestroy(a);
+    if (c) cublasLtMatrixLayoutDestroy(c);
+}
+
+static int gemm_plan(Plan& plan, int64_t lda, int64_t ldb, int64_t ldd, const void* bias, int64_t M, int64_t N,
+                     int64_t K, int transb, int in_dt, int out_dt, float beta, bool tiled) {
     // Column-major view: D^T[N,M] = op(B)^T-ish[N,K] x A^T[K,M]
-    PlanKey key{N, M, K, lda, ldb, ldd, transb, in_dt, out_dt, bias != nullptr, beta != 0.f, 0};
-    Plan plan;
+    PlanKey key{N, M, K, lda, ldb, ldd, transb, in_dt, out_dt, bias != nullptr, beta != 0.f, tiled};
     {
         std::lock_guard<std::mutex> lock(g_mu);
         auto it = g_plans.find(key);
@@ -203,11 +262,32 @@ GPU_API int gpu_gemm(const void* A, int64_t lda, const void* B, int64_t ldb, voi
             cublasLtMatmulPreferenceDestroy(pref);
             if (s != CUBLAS_STATUS_SUCCESS || got == 0) return -101;
             plan.algo = res[0].algo;
+            plan.cols = N;
+            if (tiled) tile_dequant_plan(plan, M, N, K);
             g_plans.emplace(key, plan);
         } else {
             plan = it->second;
         }
     }
+    return 0;
+}
+
+// Row-major D[M,N] = alpha * A[M,K] . op(B) (+ bias[N]) (+ beta * D)
+//   transb = 1: B is [N,K] (a Linear weight), transb = 0: B is [K,N].
+// A, B bf16, f16 or f32 (in_dt, fp32 is computed without TF32); D likewise (out_dt); bias in the output dtype.
+GPU_API int gpu_gemm(const void* A, int64_t lda, const void* B, int64_t ldb, void* D, int64_t ldd, const void* bias,
+                       int64_t M, int64_t N, int64_t K, int transb, int in_dt, int out_dt, float alpha, float beta,
+                       void* stream) {
+    if (!g_lt) return -100;
+    if (g_fp16_shortcuts && in_dt == DT_BF16 && transb && fp16_gemm_pays(M, N, K)) {
+        const bf16 *a = (const bf16*)A, *w = (const bf16*)B;
+        cudaStream_t st = (cudaStream_t)stream;
+        if (out_dt == DT_BF16) return gemm_as_f16(a, lda, w, ldb, (bf16*)D, ldd, (const bf16*)bias, M, N, K, alpha, beta, st);
+        if (out_dt == DT_F32) return gemm_as_f16(a, lda, w, ldb, (float*)D, ldd, (const float*)bias, M, N, K, alpha, beta, st);
+    }
+    Plan plan;
+    int err = gemm_plan(plan, lda, ldb, ldd, bias, M, N, K, transb, in_dt, out_dt, beta, false);
+    if (err) return err;
     if (bias) {
         const void* bp = bias;
         cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bp, sizeof(bp));
@@ -215,6 +295,31 @@ GPU_API int gpu_gemm(const void* A, int64_t lda, const void* B, int64_t ldb, voi
     const cublasStatus_t s = cublasLtMatmul(g_lt, plan.desc, &alpha, B, plan.a, A, plan.b, &beta, D, plan.c, D, plan.c,
                                             &plan.algo, g_ws, g_ws_size, (cudaStream_t)stream);
     return s == CUBLAS_STATUS_SUCCESS ? 0 : -(int)s - 1000;
+}
+
+GPU_API int gpu_dequant_i8(const int8_t* q, const float* s, float* out, int64_t N, int64_t K, void* stream);
+
+// D[M,N] = X[M,K] @ dequant(W[N,K])^T + beta * D, all arithmetic in f32.
+GPU_API int gpu_dequant_gemm(const float* x, const int8_t* w, const float* scales, float* d, int64_t M,
+                             int64_t N, int64_t K, float beta, void* stream) {
+    if (!g_lt) return -100;
+    if (M <= 0 || N <= 0 || K <= 0 || K % 4) return -1;
+    Plan plan;
+    int err = gemm_plan(plan, K, K, N, nullptr, M, N, K, 1, DT_F32, DT_F32, beta, true);
+    if (err) return err;
+    auto st = (cudaStream_t)stream;
+    auto wf = (float*)scratch_alloc(plan.cols * K * sizeof(float), st);
+    if (!wf) return (int)cudaErrorMemoryAllocation;
+    const float alpha = 1.f;
+    for (int64_t c = 0; c < N && !err; c += plan.cols) {
+        err = gpu_dequant_i8(w + c * K, scales + c, wf, plan.cols, K, st);
+        if (err) break;
+        const auto status = cublasLtMatmul(g_lt, plan.desc, &alpha, wf, plan.a, x, plan.b, &beta, d + c, plan.c,
+                                            d + c, plan.c, &plan.algo, g_ws, g_ws_size, st);
+        if (status != CUBLAS_STATUS_SUCCESS) err = -(int)status - 1000;
+    }
+    scratch_free(wf, st);
+    return err;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -379,7 +484,24 @@ GPU_API int gpu_int8_gemm(const int8_t* A, const int8_t* W, const float* xs, con
                             void* D, int64_t M, int64_t N, int64_t K, int out_dt, void* stream) {
     if (M == 0 || N == 0) return 0;
     cudaStream_t st = (cudaStream_t)stream;
-    if (device_cc() < 80) return K == 0 ? 0 : int8_gemm_below_sm80(A, W, xs, ws, bias, nullptr, nullptr, D, M, N, K, N, out_dt, st);
+    if (device_cc() < 80) {
+        if (K == 0) return 0;
+        // For wide QKV and gate/up projections, splitting rows rereads the larger
+        // weight at each chunk. Split output columns instead, keeping D's row stride.
+        int64_t cols = N;
+        if (device_cc() == 75 && M >= 2048 && N >= 8192 && N >= 2 * M && N % 128 == 0 && K % 16 == 0) {
+            const int64_t tile = INT8_ACC_BYTES / (M * 4) / 128 * 128;
+            if (tile > 0) cols = std::min(N, tile);
+        }
+        const int bytes = out_dt == DT_F32 ? 4 : 2;
+        for (int64_t c = 0; c < N; c += cols) {
+            const void* b = bias ? (const char*)bias + c * bytes : nullptr;
+            const int err = int8_gemm_below_sm80(A, W + c * K, xs, ws + c, b, nullptr, nullptr, (char*)D + c * bytes,
+                                                M, std::min(cols, N - c), K, N, out_dt, st);
+            if (err) return err;
+        }
+        return 0;
+    }
     if (!launch_cutlass_int8_dequant(A, W, xs, ws, bias, D, M, N, K, out_dt, st)) return -200;
     KCHECK();
     return 0;

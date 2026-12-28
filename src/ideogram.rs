@@ -238,7 +238,7 @@ pub fn globals_layout(st: &SafeTensors) -> Result<Layout> {
 /// Rough activation footprint of one denoising step (bytes) over `l` tokens.
 pub fn step_activation_bytes(l: usize) -> usize {
     let int8_attn = unsafe { crate::ffi::gpu_int8_attn_workspace_d(1, H as i32, H as i32, l as i32, l as i32, HD as i32) as usize };
-    l * (F * 2 /*x*/ + QKV * 2 + F * 2 /*attn*/ + 2 * MLP * 2 + MLP /*int8*/ + 8) + int8_attn.max(H * l * 4) + (128 << 20)
+    l * (F * 2 /*x*/ + F * 2 /*attn*/ + 2 * MLP * 2 + 8) + int8_attn.max(H * l * 4).max(l * MLP) + (128 << 20)
 }
 
 /// Activation footprint of encoding a prompt of `len` tokens' taps through the context projection.
@@ -365,10 +365,8 @@ pub struct Dit {
 struct Work {
     a8: DevBuf,
     asc: DevBuf,
-    qkv: DevBuf,
     attn: DevBuf,
     gu: DevBuf,
-    ws: DevBuf,
 }
 
 impl Dit {
@@ -481,14 +479,14 @@ impl Dit {
     }
 
     fn work(&self, batch: usize, l: usize, st: &Stream) -> Result<Work> {
+        // QKV is dead before gate/up, and attention runs between uses of the quantized input.
+        const _: () = assert!(QKV <= 2 * MLP);
         let rows = batch * l;
         Ok(Work {
-            a8: DevBuf::alloc_async(rows * MLP, st)?,
+            a8: DevBuf::alloc_async((rows * MLP).max(self.attn_workspace(batch, l)), st)?,
             asc: DevBuf::alloc_async(rows * 4, st)?,
-            qkv: DevBuf::alloc_async(rows * QKV * 2, st)?,
             attn: DevBuf::alloc_async(rows * F * 2, st)?,
             gu: DevBuf::alloc_async(rows * 2 * MLP * 2, st)?,
-            ws: DevBuf::alloc_async(self.attn_workspace(batch, l), st)?,
         })
     }
 
@@ -517,8 +515,8 @@ impl Dit {
         let zero = self.g("zero") as P;
         let (a8, asc) = (w.a8.ptr(), w.asc.ptr());
         k!(gpu_quant_rows(DT_BF16, PRO_RMS, x, fi, null(), 0, 0, wp("n1"), EPS, md(0), zero, a8, asc, m, F as i32, 1, s(st)))?;
-        k!(gpu_int8_gemm(a8, wp("wqkv"), asc, wp("sqkv"), null(), w.qkv.ptr(), r, QKV as i64, fi, DT_BF16, s(st)))?;
-        self.attention(w.qkv.ptr(), w.attn.ptr(), w.ws.ptr(), batch, l, int8, (wp("qn"), wp("kn"), rope), st)?;
+        k!(gpu_int8_gemm(a8, wp("wqkv"), asc, wp("sqkv"), null(), w.gu.ptr(), r, QKV as i64, fi, DT_BF16, s(st)))?;
+        self.attention(w.gu.ptr(), w.attn.ptr(), a8, batch, l, int8, (wp("qn"), wp("kn"), rope), st)?;
         k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, w.attn.ptr(), fi, null(), 0, 0, null(), 0.0, null(), null(), a8, asc, m, F as i32, 1, s(st)))?;
         k!(gpu_int8_gemm(a8, wp("wo"), asc, wp("so"), null(), w.attn.ptr(), r, fi, fi, DT_BF16, s(st)))?;
         mk!(gpu_ming_norm_add(x, fi, w.attn.ptr(), fi, wp("n2"), md(1), EPS, m, F as i32, s(st)))?;

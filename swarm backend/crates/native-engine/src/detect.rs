@@ -198,8 +198,11 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         return Ok(Family::Sd);
     }
     if h3::is_h3_image(|k| h.get(k).is_some()) {
-        if h["blocks.0.attn.qkv_proj.weight"]["dtype"] != "I8" || h.get("blocks.0.attn.qkv_proj.weight_scale").is_none() {
-            return Err(unsupported(format!("{}: this backend only runs the int8 ConvRot MiniMax-H3-Image release", file.name)));
+        let dt = &h["blocks.0.attn.qkv_proj.weight"]["dtype"];
+        let fp4 = dt == "U8" && h["blocks.0.attn.qkv_proj.weight_scale"]["dtype"] == "F8_E4M3"
+            && h["blocks.0.attn.qkv_proj.weight_scale_2"]["dtype"] == "F32" && h.get("blocks.0.attn.qkv_proj.comfy_quant").is_some();
+        if !fp4 && !(dt == "I8" && h.get("blocks.0.attn.qkv_proj.weight_scale").is_some()) {
+            return Err(unsupported(format!("{}: this backend runs int8 ConvRot MiniMax-H3-Image or ComfyUI NVFP4", file.name)));
         }
         return Ok(Family::H3Image);
     }

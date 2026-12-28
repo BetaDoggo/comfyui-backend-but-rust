@@ -49,6 +49,11 @@ pub struct Config {
     #[arg(long)]
     pub reserve_vram: Option<usize>,
 
+    /// Native engine process limit for CUDA page-locked host RAM. 0 disables pinning.
+    /// Omit for the usual automatic policy. This does not cap total system RAM.
+    #[arg(long, value_name = "MiB")]
+    pub max_pinned_ram: Option<usize>,
+
     /// native engine: plan block residency from activation estimates, the older offloading, instead of the default
     /// ComfyUI DynamicVRAM policy (weights fault into VRAM as they run while there is room, and activations push
     /// them back out).
@@ -80,7 +85,7 @@ pub struct Config {
 
     /// native engine: RTX 20-series only. Runs large bf16 matrix multiplies in fp16, which their tensor cores have and
     /// bf16 they don't. Not byte-identical to the default, int8 checkpoints included: their small bf16 parts use it too.
-    /// The speedup is for weights that run in bf16 (--no-quant, SnapRef's LoRAs); int8 blocks take the same time.
+    /// Speeds up bf16 weights (--no-quant, SnapRef's LoRAs) and H3-Image edit prompts. Int8 blocks take the same time.
     #[arg(long, default_value_t = false)]
     pub fp16_shortcuts: bool,
 
@@ -185,6 +190,7 @@ impl Config {
             canvas_dir: None,
             engine: "mock".into(),
             reserve_vram: None,
+            max_pinned_ram: None,
             legacy_offload: false,
             comfy_memory_mode: false,
             max_side: 2048,

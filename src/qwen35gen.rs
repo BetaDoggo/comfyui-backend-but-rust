@@ -78,7 +78,7 @@ impl TextEncoder {
     pub fn generate_bytes(&self, prompt: usize, cap: usize) -> Result<usize> {
         let linear = (0..LAYERS).filter(|i| is_linear(*i)).count();
         let memory = linear * (3 * CONV + HV * DV * DV) + (LAYERS - linear) * 2 * cap * HKV * HD;
-        let scratch = prompt * (2 * D + 3 * FF + 2 * CONV + 2 * VAL + 2 * HV + 2 * HKV * HD) + 2 * FF * D + HV * D;
+        let scratch = prompt * (2 * D + 3 * FF + 2 * HV + 2 * HKV * HD) + 2 * FF * D + HV * D;
         Ok(head_layout(&self.st)?.size + (memory + scratch) * 4)
     }
 

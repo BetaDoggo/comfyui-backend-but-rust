@@ -11,20 +11,28 @@ in the computer by default, and `CUDA_ARCH` changes that. Kernels written for sm
 RelayVSR, WeGen2, Sol3 and Spark units) sit behind `HAS_SM80` (`csrc/common.cuh`): a device pass has them for its own
 architecture, and a build with no such pass leaves them out, their launchers returning -402. WeGen2,
 RelayVSR and H3's sparse attention are refused before that, by `needs_sm80` (`src/pipeline/mod.rs`). Below sm_80 the
-int8 GEMM multiplies to int32 through cuBLASLt, some rows at a time so the accumulators take at most 32 MB, and applies its
-epilogue in a separate kernel. Full chunks use multiples of 128 rows where possible. Aligned rows use four-column
+int8 GEMM multiplies to int32 through cuBLASLt with up to 32 MiB of accumulators and applies its
+epilogue in a separate kernel. Full chunks use multiples of 128 rows where possible. On Turing,
+wide QKV and gate/up products can split by output column so each chunk reads just its part of the weight. Aligned rows use four-column
 loads and stores for the scales, residual and output. Other layouts use scalar accesses (`tests/turing_int8.rs`).
 Convolutions in the VAEs and SD UNet run in fp16 on CUTLASS's two-stage sm_75 kernel. A bf16 `gpu_gemm` runs
 off the tensor cores there, unless
 `--fp16-shortcuts` sends the large ones through fp16: every row of both matrices scaled by a power of two, an fp16 GEMM
 into f32, and an epilogue that scales back (`tests/fp16_shortcuts.rs`). On sm_75 `gpu_flash_attn_d` runs `gpu_tiled`
 (`csrc/attn.cu`): FlashAttention's online softmax in f32 on fp16 tensor-core tiles, q, k, v and P rounded to fp16, and
-below sm_75 exact attention in f32. Both write FlashAttention's LSE. A kernel's scratch comes through
+below sm_75 exact attention in f32. Both write FlashAttention's LSE. Turing's 128- and 256-wide heads read
+128 query rows straight into registers, leaving shared memory for the keys and transposed values. A kernel's scratch comes through
 `gpu_set_scratch_allocator` from Rust's [`DevBuf`], so under the VRAM policy it frees model weights to make room, as
 the engine's own allocations do; the delta rule (`csrc/kernels.cu`) keeps its state in registers below sm_80, where
 64 KB of shared memory doesn't hold it at head width 128. Kernels with larger tiles ask `device_smem_max()`: the
 text encoders' tiled attention takes 32 query rows instead of 64 at head width 128, and int8 attention 64 keys instead
 of 128 at head width 256. `tests/device_limits.rs` checks these.
+
+For H3-Image edits on Turing, `--fp16-shortcuts` also accelerates the Qwen3-VL 32B encoder when more than
+128 new rows run. The AWQ input scale multiplies the activation before its row is scaled into fp16. The
+kernel decodes the packed weights into fp16 tiles using the encoder's f32 tensor scale and bf16 rounding.
+Sums, residuals and the prefix cache stay in f32. Switching precision drops the cached prefix. Short text
+suffixes still use the fused f32 kernel. See [the projection check](../tests/h3_edit_gemm.rs).
 
 Weights quantized as they load live in anonymous memory, not a file's mapping. `SafeTensors::evict` leaves them alone
 on Linux, where giving their pages back would zero them.
@@ -139,6 +147,7 @@ the baked weights match ComfyUI's bit for bit. Sampling then runs the normal int
 | Qwen Image 2.1 | `src/qwen21.rs`, int8 ConvRot | Qwen3-VL 8B, `src/te.rs` and `src/vision.rs` | RGBA Wan 2.2 layout, `src/vae21.rs` |
 | Ming-Image | `src/ming.rs`, int8 ConvRot | Ling-mini 2.0, a mixture of experts, and a Qwen2 connector, `src/mingte.rs` | RGBA Wan 2.1 layout, `src/vae.rs` |
 | SenseNova U1.6 | `src/sensenova.rs`, the generation tower, W8A8 int8 | the text tower in the same file, int8 ConvRot dequantized to f32, `src/sensenova.rs`; its keys and values are the generation tower's context | none: it samples pixels |
+| MiniMax-H3-Image | `src/h3.rs`, int8 ConvRot or ComfyUI NVFP4 | Qwen3-VL 32B, `src/h3te.rs` | Image VAE, `src/h3vae.rs` |
 | MiniMax H3 | `src/h3.rs`, w6a8 | Qwen3-VL 32B, `src/h3te.rs` | Video and audio, `src/h3vae.rs` |
 | Pixal3D | `src/trellis.rs`, int8 ConvRot | DINOv3 ViT-L and NAF, `src/dino3.rs` | Sparse convolution shape and texture decoders, `src/trellis_vae.rs` |
 | SeedVR2 3B | `src/seedvr.rs`, int8 ConvRot | none: a fixed prompt stored in the checkpoint | Causal video VAE, a frame at a time, `src/seedvr_vae.rs` |
@@ -157,6 +166,13 @@ zero padding after the queries in the same buffer before cross-attention, except
 the softmax denominator. MOSS Image uses one buffer in turn for QKV, the separate output projection when needed,
 and the MLP's up and gate projections. Attention borrows the projection input buffer as scratch between projections.
 All those operations run in order on the same compute stream.
+
+Qwen3 and Qwen3.5 also share storage between attention and the MLP. Qwen3 writes the attention result
+directly to the output projection's input. Qwen3.5 reuses the convolution input after saving any history
+needed for text generation. On Turing, Qwen3.5 expands int8 weights to f32 in groups of output columns
+for prompt encoding. Each group uses the full inner dimension and the cuBLASLt algorithm chosen for the
+whole matrix. Selecting a fresh algorithm for a smaller matrix can change rounding. If cuBLASLt rejects
+that algorithm for the group, the encoder expands the full weight. Single-token decoding still uses GEMV.
 
 Each family's defaults are in [`src/families.rs`](../src/families.rs): the files the CLI loads from a models folder, its
 model sampling (the shift when SwarmUI sends none), and the CLI's default sampler, steps and CFG. The CLI and the
@@ -257,9 +273,19 @@ What differs from ComfyUI: residency moves by block, not by 32 MB page, so a blo
 the watermark runs over the blocks in bit-reversed order, so the streamed ones lie between resident ones and each copy
 overlaps compute (Krea 2 at 512x512: 190 to 150 ms per evaluation, the same images); the
 small weights outside the blocks, the image VAEs and encoded prompts are plain allocations, where ComfyUI streams those
-models too; one copy stream carries both cast buffers; host copies are packed and pinned for every block at load,
+models too; one copy stream carries both cast buffers; most models pack and pin host copies at load by default,
 without ComfyUI's RAM-pressure pin eviction; and CFG's two halves still run one after the other, where ComfyUI batches
 them when they fit.
+
+The optional `--max-pinned-ram` budget applies to the whole process. The CLI and native server set it
+before the first host allocation. Each loader reserves space rounded up to 4 KiB before calling CUDA
+and returns it on failure or when the buffer is freed. Capped runs skip direct file registration,
+whose 64 MiB pieces can outlive individual weights. With the default VRAM policy, a weight set too
+large for the remaining budget keeps a view of the same mappings and packs blocks on demand. The
+reader can reuse pinned staging buffers, and the OS can reclaim clean checkpoint pages and reread them
+later. Optional caches can be skipped. Rewritten weights, required buffers and eager copies under
+`--legacy-offload` may use pageable RAM. The cap covers engine allocations only. It cannot prevent
+swapping or limit total RAM, driver overhead or VRAM.
 
 Text encoders, and H3's token refiner, run once per prompt, and are treated apart
 ([`WeightSet::once_per_prompt`](../src/offload.rs)):
@@ -269,12 +295,17 @@ Text encoders, and H3's token refiner, run once per prompt, and are treated apar
   before the next prompt. On MOSS Image at 1024x1024 a prompt change went from 0.36 to 0.65 s of text encoding and 3.9
   to 10 s of sampling to 0.25 s and 2.2 s, and on Krea 2 from 200 to 166 ms of text encoding, with the same images byte
   for byte.
-* A model read on use (H3's) keeps its streamed units in RAM from their first read, while that leaves 8 GB available.
+* Without a pin limit, a model read on use (H3's) keeps its streamed units in RAM from their first read, while that leaves 8 GB available.
   The units aren't copied: the file's mapping is page-locked for the device in 64 MB pieces
   (`cudaHostRegister`, read-only) and copies go from it at the speed of pinned memory, 28 GB/s here. Only what the file
   doesn't hold as the unit reads it, such as norm weights, is packed into a small pinned buffer. A unit that is mostly
   such data, or one a LoRA rewrote, keeps a pinned copy as before. With a second copy in RAM, Windows dropped the file
   from its cache and every new process read it from the disk again.
+* H3-Image checks whether the 32B encoder and denoiser blocks fit together in available system RAM with
+  8 GiB left. When they don't, the encoder reads one pass through staging buffers and stops read-ahead at
+  the last layer. For a denoiser block that turns out to be streamed, the engine can retain the pinned
+  staging buffer itself while RAM permits. The next evaluation can then copy it without reading the file
+  again or registering its mapping. A block held in VRAM returns its staging buffer as usual.
 * The threads that read weights from disk ask for very low I/O priority, and a model read on use has one reader. Read at
   normal priority from the drive that also held the pagefile, a model froze the desktop until it was in. How much
   slower a load is with one low-priority reader wasn't measured.

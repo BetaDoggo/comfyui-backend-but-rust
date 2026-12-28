@@ -525,6 +525,8 @@ enum Lin {
     LowRank,
     /// tela's SVDQuant NVFP4: `fp4(x / smooth) . fp4(w) + (x . down') . up`, the rank-32 pair bf16, W4A4
     Nvfp4,
+    /// ComfyUI H3-Image: packed NVFP4 weights with bf16 activations, no low-rank pair.
+    ImageFp4,
 }
 
 /// Where each linear's low-rank pairs start among a block's six (q, k, v, o, up, d).
@@ -769,14 +771,27 @@ fn refiner_layout(st: &SafeTensors, i: usize) -> Result<Layout> {
     Ok(l)
 }
 
-/// A MiniMax H3 video or image block: ComfyUI's int8 ConvRot, run like HyperFlow's int8 linears.
-fn int8_block_layout(st: &SafeTensors, i: usize) -> Result<Layout> {
+/// A MiniMax H3 video or image block, with either ConvRot int8 or ComfyUI's NVFP4 weights.
+fn quant_block_layout(st: &SafeTensors, i: usize, image_fp4: bool) -> Result<Layout> {
     let n = |x: &str| format!("blocks.{i}.{x}");
     let mut l = Layout::new();
     for ((key, m), (rows, cols)) in MODULES.into_iter().zip([(QKV, F), (F, INNER), (2 * FFN, F), (F, FFN)]) {
         let w = n(&format!("{m}.weight"));
         let scale = n(&format!("{m}.weight_scale"));
         let (wi, si) = (st.info(&w)?, st.info(&scale)?);
+        if image_fp4 {
+            let quant: serde_json::Value = serde_json::from_slice(st.bytes(&n(&format!("{m}.comfy_quant")))?)?;
+            let scale2 = n(&format!("{m}.weight_scale_2"));
+            let global = st.info(&scale2)?;
+            anyhow::ensure!(wi.dtype == Dt::U8 && wi.shape == [rows, cols / 2] && si.dtype == Dt::F8
+                && si.shape == [rows, cols / 16] && global.dtype == Dt::F32 && global.numel() == 1
+                && quant["format"] == "nvfp4" && !quant["convrot"].as_bool().unwrap_or(false),
+                "{w}: expected {rows}x{cols} NVFP4 with tiled E4M3 scales and one f32 tensor scale");
+            l.raw(st, &format!("w_{key}"), &[w])?;
+            l.raw(st, &format!("s_{key}"), &[scale])?;
+            l.raw(st, &format!("c_{key}"), &[scale2])?;
+            continue;
+        }
         if wi.dtype != Dt::I8 || wi.shape != [rows, cols] || si.dtype != Dt::F32 || si.numel() != rows
             || !is_convrot256(st, &n(&format!("{m}.comfy_quant"))) {
             bail!("{w}: expected {rows}x{cols} int8 ConvRot with groups of 256 and one float32 scale per row");
@@ -1174,6 +1189,21 @@ impl SparseAttn {
     }
 }
 
+// One tile of decoded image weights. Scales cover complete groups of 128 output columns.
+const IMAGE_FP4_TILE: usize = 64 << 20;
+
+fn image_fp4_linear(x: PM, w: PM, scales: PM, scale2: PM, out: PM, scratch: &DevBuf, rows: usize,
+    n: usize, k: usize, st: &Stream) -> Result<()> {
+    let cols = scratch.size() / (2 * k) / 128 * 128;
+    anyhow::ensure!(cols > 0 && n % 128 == 0 && k % 64 == 0, "H3-Image NVFP4 tile for {n} by {k}");
+    for c in (0..n).step_by(cols) {
+        let width = (n - c).min(cols);
+        k!(gpu_h3_image_gemm(x, off(w, c * (k / 2)), off(scales, c * (k / 16)), scale2, off(out, c * 2), scratch.ptr(),
+            rows as i32, width as i32, k as i32, n as i32, s(st)))?;
+    }
+    Ok(())
+}
+
 pub fn step_activation_bytes(l: usize) -> usize {
     l * (F * 2 + INNER * 2 + 2 * FFN * 2 + FFN + 1024) + 4 * 28672 * F / 3 + (128 << 20)
 }
@@ -1415,8 +1445,10 @@ impl Dit {
             } else {
                 gl = globals_layout(st, n, None, true)?.0;
             }
-            layouts = (0..n).map(|i| int8_block_layout(st, i)).collect::<Result<Vec<_>>>()?;
-            units = vec![Unit { lins: [Lin::Int8; 4], ranks: [0; 6] }; n];
+            let image_fp4 = pdd.is_some() && st.info("blocks.0.attn.qkv_proj.weight")?.dtype == Dt::U8;
+            layouts = (0..n).map(|i| quant_block_layout(st, i, image_fp4)).collect::<Result<Vec<_>>>()?;
+            let lin = if image_fp4 { Lin::ImageFp4 } else { Lin::Int8 };
+            units = vec![Unit { lins: [lin; 4], ranks: [0; 6] }; n];
             ref_layouts = (0..REFINER).map(|i| bf16_refiner_layout(st, i)).collect::<Result<Vec<_>>>()?;
             table = st.f32_vec("adaln_t_table", false)?;
             inv_freq = st.f32_vec("rope.inv_freq", false)?;
@@ -1442,9 +1474,15 @@ impl Dit {
         let mid_width = units.iter().map(Unit::mid_width).max().unwrap_or(0);
         let nvfp4 = units.iter().any(|u| u.lins.contains(&Lin::Nvfp4));
         let float_video_head = hyper.is_some() || nvfp4 || int8_video;
-        let blocks = WeightSet::lazy("h3 blocks", st.clone(), layouts, Plan { resident: 0, slots: 0 }, threads)?;
-        let refiner = WeightSet::lazy("h3 refiner", st.clone(), ref_layouts, Plan { resident: 0, slots: 0 }, threads)?;
+        let mut blocks = WeightSet::lazy("h3 blocks", st.clone(), layouts, Plan { resident: 0, slots: 0 }, threads)?;
+        if pdd.is_some() {
+            blocks.keep_staged_blocks();
+        }
+        let mut refiner = WeightSet::lazy("h3 refiner", st.clone(), ref_layouts, Plan { resident: 0, slots: 0 }, threads)?;
         refiner.once_per_prompt();
+        if pdd.is_some() && crate::cuda::pinned_remaining().is_some() {
+            refiner.leave_ram_for(blocks.layouts.iter().map(|l| l.size).sum());
+        }
         Ok(Dit { globals, gl, blocks, units, refiner, table, inv_freq, tdim, hyper, mid_width, int8_attn: true, attn_variant: 0,
             sparse: None, sparse_logged: Vec::new(), spark_plan: None, block_ids, shifts: (SHIFT_VIDEO as f32, SHIFT_AUDIO as f32), float_video_head, pdd, dense_refiner,
             dwd: None, dwd_features: None, ref_kv_refresh: 0, ref_kv: Vec::new(), nvfp4, branches: Vec::new(), replaced: Vec::new(), prof: crate::prof::Prof::new() })
@@ -1526,9 +1564,18 @@ impl Dit {
         self.hyper.is_some()
     }
 
+    fn image_fp4(&self) -> bool {
+        self.units.first().is_some_and(|u| u.lins[0] == Lin::ImageFp4)
+    }
+
+    fn decode_bytes(&self) -> usize {
+        if self.image_fp4() { IMAGE_FP4_TILE } else if self.is_image() { 0 } else { 2 * FFN * F }
+    }
+
     /// Rough activation footprint of one evaluation (bytes) for `l` tokens.
     pub fn step_activation_bytes(&self, l: usize) -> usize {
-        step_activation_bytes(l)
+        step_activation_bytes(l) - 2 * FFN * F + self.decode_bytes()
+            + if self.image_fp4() { l * (FFN - INNER) * 2 } else { 0 }
             + self.attn_workspace(l).saturating_sub(l * FFN)
             + if self.hyper.is_some() || self.nvfp4 { l * (FFN - INNER + self.mid_width.max(self.branch_rank())) * 2 } else { 0 }
             + if self.nvfp4 { FFN / 16 * l.next_multiple_of(128) } else { 0 }
@@ -2091,9 +2138,9 @@ impl Dit {
         let ws = &a8;
         let asc = DevBuf::alloc_async(l * 4, st)?;
         // The attention output is dead by the time SwiGLU writes its low-rank input.
-        let low_rank_input = self.hyper.is_some() || self.nvfp4;
+        let low_rank_input = self.hyper.is_some() || self.nvfp4 || self.image_fp4();
         let attn = DevBuf::alloc_async(l * (if low_rank_input { FFN } else { INNER }) * 2, st)?;
-        let wdec = DevBuf::alloc_async(2 * FFN * F, st)?;
+        let wdec = DevBuf::alloc_async(self.decode_bytes(), st)?;
         let sparse = self.sparse_work(l, sigma, (sh.t, th, tw), st)?;
         let modf = DevBuf::alloc_async(trows * MODS * 4, st)?;
         let modb = DevBuf::alloc_async(trows * MODS * 2, st)?;
@@ -2193,7 +2240,7 @@ impl Dit {
                         k!(gpu_h3_quant(PRO_ADALN, xs, sc, sh, EPS, smooth, off(attn.ptr(), seg.0 * F * 2),
                             off(a8.ptr(), seg.0 * F / 2), off(sfa.ptr(), seg.0 * 8), off(asc.ptr(), seg.0 * 4),
                             rows, F as i32, lpad as i32, s(st)))?;
-                    } else if matches!(u.lins[m], Lin::LowRank | Lin::Nvfp4) {
+                    } else if matches!(u.lins[m], Lin::LowRank | Lin::Nvfp4 | Lin::ImageFp4) {
                         k!(gpu_prologue_rows(DT_BF16, PRO_ADALN, xs, fi, null(), 0, 0, null(), EPS, sc, sh, off(attn.ptr(), seg.0 * F * 2), fi, rows, F as i32, s(st)))?;
                     } else {
                         k!(gpu_quant_rows(DT_BF16, PRO_ADALN, xs, fi, null(), 0, 0, null(), EPS, sc, sh, off(a8.ptr(), seg.0 * F), off(asc.ptr(), seg.0 * 4), rows, F as i32, 1, s(st)))?;
@@ -2217,6 +2264,10 @@ impl Dit {
             let branch = self.branches.get(b);
             let mut nvfp4 = |m: usize, x: PM, k: usize, n: usize, out: PM, ldo: usize| -> Result<()> {
                 let (key, slot) = (MODULES[m].0, RANK_SLOT[m]);
+                if u.lins[m] == Lin::ImageFp4 {
+                    return image_fp4_linear(x, wp(&format!("w_{key}")), wp(&format!("s_{key}")), wp(&format!("c_{key}")),
+                        out, &wdec, l, n, k, st);
+                }
                 let adapter = branch.and_then(|a| a[m].as_ref());
                 if let Some(rp) = replaced.and_then(|a| a[m].as_ref()) {
                     // a LakonLab adapter's int8 ConvRot weight in its place, at full strength, W8A8 behind the rotation
@@ -2266,7 +2317,7 @@ impl Dit {
             }
             modulate(0, 0)?;
             self.prof.mark("quant", st)?;
-            if u.lins[0] == Lin::Nvfp4 {
+            if matches!(u.lins[0], Lin::Nvfp4 | Lin::ImageFp4) {
                 nvfp4(0, attn.ptr(), F, QKV, q, QKV)?;
                 self.prof.mark("fp4", st)?;
             } else if u.lins[0] == Lin::LowRank {
@@ -2320,7 +2371,7 @@ impl Dit {
                     p("b0.q", qkv, l * QKV * 2);
                 }
             }
-            if u.lins[1] == Lin::Nvfp4 {
+            if matches!(u.lins[1], Lin::Nvfp4 | Lin::ImageFp4) {
                 // q, k and v are spent, so their buffer takes the output
                 nvfp4(1, attn.ptr(), INNER, F, hid.ptr(), F)?;
                 add_gated(hid.ptr(), 2)?;
@@ -2340,7 +2391,7 @@ impl Dit {
             self.prof.mark("gemm", st)?;
             modulate(2, 1)?;
             self.prof.mark("quant", st)?;
-            if u.lins[2] == Lin::Nvfp4 {
+            if matches!(u.lins[2], Lin::Nvfp4 | Lin::ImageFp4) {
                 nvfp4(2, attn.ptr(), F, 2 * FFN, hid.ptr(), 2 * FFN)?;
                 self.prof.mark("fp4", st)?;
             } else if u.lins[2] == Lin::LowRank {
@@ -2354,7 +2405,7 @@ impl Dit {
                 k!(gpu_int8_gemm(a8.ptr(), w, asc.ptr(), wp("c_up"), null(), hid.ptr(), l as i64, (2 * FFN) as i64, fi, DT_BF16, s(st)))?;
                 self.prof.mark("gemm", st)?;
             }
-            if u.lins[3] == Lin::Nvfp4 {
+            if matches!(u.lins[3], Lin::Nvfp4 | Lin::ImageFp4) {
                 let lrin = lrin.as_ref().context("NVFP4 layers without their buffers")?;
                 if pi_fp4(3) {
                     k!(gpu_h3_quant(PRO_SWIGLU, hid.ptr(), null(), null(), 0.0, wp("sm_d"), lrin.ptr(), a8.ptr(),
@@ -2490,7 +2541,7 @@ mod tests {
         assert!(float);
         gl.pack(&st, &mut vec![0; gl.size])?;
         for i in 0..n {
-            int8_block_layout(&st, i)?;
+            quant_block_layout(&st, i, false)?;
         }
         for i in 0..REFINER {
             bf16_refiner_layout(&st, i)?;

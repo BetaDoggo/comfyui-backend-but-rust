@@ -82,7 +82,7 @@ pub struct LoadOptions {
     /// shared experts are int8, and the Qwen3-VL vision tower's attention runs in bf16 flash attention.
     pub lossy: bool,
     /// `--fp16-shortcuts`: large bf16 GEMMs run in fp16 on an RTX 20-series, whose tensor cores have no bf16. Faster, not
-    /// byte-identical, and for the whole process; refused on other GPUs.
+    /// byte-identical. Also accelerates H3-Image edit prompt projections. Refused on other GPUs.
     pub fp16_shortcuts: bool,
     /// `--prune-refs`: MiniMax H3 drops a reference video's tokens that change by less than this many standard
     /// deviations of its latent from their last kept copy (0 keeps every token; see [`crate::h3::prune_mask`]).
@@ -583,6 +583,7 @@ struct Env {
     fp4_weights: bool,
     override_attn: bool,
     lossy: bool,
+    fp16_shortcuts: bool,
     prune_refs: f32,
     ref_kv_refresh: usize,
     /// Re-plan DiT block residency from live free VRAM (--legacy-offload, unless --resident-blocks is forced).
@@ -939,6 +940,7 @@ impl Generator {
             fp4_weights: false,
             override_attn: o.override_attention,
             lossy: o.lossy,
+            fp16_shortcuts: o.fp16_shortcuts,
             prune_refs: o.prune_refs,
             ref_kv_refresh: o.ref_kv_refresh,
             dynamic: o.resident_blocks.is_none() && o.comfy_memory.is_none(),

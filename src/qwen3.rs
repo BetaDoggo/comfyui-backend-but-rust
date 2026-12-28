@@ -2,7 +2,7 @@
 //! conditioning is the final-norm output of the last layer.
 
 use crate::cuda::{DevBuf, Stream};
-use crate::ffi::{k, null, off, s, DT_F32, PM, PRO_PLAIN, PRO_RMS, PRO_SWIGLU};
+use crate::ffi::{k, null, off, s, DT_F32, PM, PRO_RMS, PRO_SWIGLU};
 use crate::offload::{plan, Layout, WeightSet};
 use crate::st::SafeTensors;
 use anyhow::Result;
@@ -94,11 +94,12 @@ impl TextEncoder {
         let rope_d = DevBuf::alloc_async(rope.len() * 4, st)?;
         rope_d.upload(0, &crate::st::f32_bytes(&rope), st)?;
 
-        let h = DevBuf::alloc_async(l * FF * 4, st)?;
+        // Attention finishes before the MLP starts. Reuse its two buffers for QKV and
+        // the attention result, which the output projection can read directly.
+        let h = DevBuf::alloc_async(l * FF.max(HQ * HD) * 4, st)?;
         let wf = DevBuf::alloc_async(2 * FF * D * 4, st)?; // largest weight as f32
-        let qkv = DevBuf::alloc_async(l * QKV * 4, st)?;
-        let attn = DevBuf::alloc_async(l * HQ * HD * 4, st)?;
-        let gu = DevBuf::alloc_async(l * 2 * FF * 4, st)?;
+        let gu = DevBuf::alloc_async(l * (2 * FF).max(QKV) * 4, st)?;
+        let q = gu.ptr();
         let (m, xp, d) = (l as i32, x.ptr(), D as i64);
 
         for i in 0..LAYERS {
@@ -112,14 +113,11 @@ impl TextEncoder {
             };
             k!(gpu_prologue_rows(DT_F32, PRO_RMS, xp, d, null(), 0, 0, w("ln1"), EPS, null(), null(), h.ptr(), d, m,
                 D as i32, s(st)))?;
-            lin(h.ptr(), "wqkv", QKV, D, qkv.ptr(), 0.0)?;
-            let q = qkv.ptr();
+            lin(h.ptr(), "wqkv", QKV, D, q, 0.0)?;
             k!(gpu_qk_norm_rope(DT_F32, HD as i32, q, QKV as i64, 0, (HQ * HD) as i32, HQ as i32, HK as i32, w("qn"),
                 w("kn"), EPS, rope_d.ptr(), 2, m, s(st)))?;
             k!(gpu_attn_small(DT_F32, q, QKV as i64, off(q, HQ * HD * 4), off(q, (HQ + HK) * HD * 4), QKV as i64,
-                HQ as i32, HK as i32, HD as i32, m, m, attn.ptr(), (HQ * HD) as i64, 1.0 / (HD as f32).sqrt(), 1, s(st)))?;
-            k!(gpu_prologue_rows(DT_F32, PRO_PLAIN, attn.ptr(), (HQ * HD) as i64, null(), 0, 0, null(), 0.0, null(),
-                null(), h.ptr(), (HQ * HD) as i64, m, (HQ * HD) as i32, s(st)))?;
+                HQ as i32, HK as i32, HD as i32, m, m, h.ptr(), (HQ * HD) as i64, 1.0 / (HD as f32).sqrt(), 1, s(st)))?;
             lin(h.ptr(), "wo", D, HQ * HD, xp, 1.0)?;
             k!(gpu_prologue_rows(DT_F32, PRO_RMS, xp, d, null(), 0, 0, w("ln2"), EPS, null(), null(), h.ptr(), d, m,
                 D as i32, s(st)))?;

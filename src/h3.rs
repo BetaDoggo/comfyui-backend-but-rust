@@ -918,6 +918,9 @@ fn globals_layout(st: &SafeTensors, blocks: usize, ad: Option<&SafeTensors>, flo
     for &(key, name) in heads.iter().chain(video) {
         match from(name) {
             Some(a) => g.bytes(key, row_bytes(a, name)?),
+            // Preserve the full precision of tela's f32 heads and biases. Layout::f32
+            // rounds through bf16, which is only needed here for the ConvRot base.
+            None if float_base && st.has("blocks.0.attn.qkv_proj.smooth_scale") => g.bytes(key, row_bytes(st, name)?),
             None if float_base => g.f32(st, key, name, 0.0)?,
             None => g.raw(st, key, &[name.to_string()])?,
         }
@@ -1275,6 +1278,8 @@ pub struct Dit {
     ref_kv: Vec<(usize, RefKv)>,
     /// tela's SVDQuant NVFP4 release: every block linear is [`Lin::Nvfp4`]
     nvfp4: bool,
+    /// Decode the packed operands in tiles on devices without native FP4.
+    tiled_fp4: bool,
     /// LoRAs on the NVFP4 linears, run beside them as tela's `:branch` runs them: per block, per linear
     branches: Vec<[Option<Branch>; 4]>,
     /// a LakonLab adapter's int8 ConvRot replacements of NVFP4 linears, run in their place: per block, per linear
@@ -1416,12 +1421,11 @@ impl Dit {
             table = Vec::new();
             inv_freq = st.f32_vec("rope.inv_freq", false)?;
         } else if st.has("blocks.0.attn.qkv_proj.smooth_scale") {
-            if unsafe { crate::ffi::gpu_fp4_gemm_supported() } != 1 {
-                bail!("tela's NVFP4 MiniMax H3 needs an RTX 50-series GPU and a build for CUDA_ARCH 120 or 121");
-            }
             let n = n_blocks(st);
             block_ids = (0..n).collect();
-            gl = hfc_globals_layout(st, n)?;
+            // The NVFP4 release can store the patch projections and heads in bf16.
+            // Pack them as f32 just as when installing or removing an adapter.
+            gl = globals_layout(st, n, None, true)?.0;
             (layouts, units) = (0..n).map(|i| nvfp4_block_layout(st, i, [false; 4])).collect::<Result<Vec<_>>>()?.into_iter().unzip();
             ref_layouts = (0..REFINER).map(|i| bf16_refiner_layout(st, i)).collect::<Result<Vec<_>>>()?;
             dense_refiner = true;
@@ -1473,19 +1477,23 @@ impl Dit {
         s0.sync()?;
         let mid_width = units.iter().map(Unit::mid_width).max().unwrap_or(0);
         let nvfp4 = units.iter().any(|u| u.lins.contains(&Lin::Nvfp4));
+        let tiled_fp4 = nvfp4 && unsafe { crate::ffi::gpu_fp4_gemm_supported() } != 1;
+        if tiled_fp4 {
+            eprintln!("MiniMax H3 NVFP4: tiled fp16 products, f32 accumulation");
+        }
         let float_video_head = hyper.is_some() || nvfp4 || int8_video;
         let mut blocks = WeightSet::lazy("h3 blocks", st.clone(), layouts, Plan { resident: 0, slots: 0 }, threads)?;
-        if pdd.is_some() {
+        if pdd.is_some() || tiled_fp4 {
             blocks.keep_staged_blocks();
         }
         let mut refiner = WeightSet::lazy("h3 refiner", st.clone(), ref_layouts, Plan { resident: 0, slots: 0 }, threads)?;
         refiner.once_per_prompt();
-        if pdd.is_some() && crate::cuda::pinned_remaining().is_some() {
+        if (pdd.is_some() || tiled_fp4) && crate::cuda::pinned_remaining().is_some() {
             refiner.leave_ram_for(blocks.layouts.iter().map(|l| l.size).sum());
         }
         Ok(Dit { globals, gl, blocks, units, refiner, table, inv_freq, tdim, hyper, mid_width, int8_attn: true, attn_variant: 0,
             sparse: None, sparse_logged: Vec::new(), spark_plan: None, block_ids, shifts: (SHIFT_VIDEO as f32, SHIFT_AUDIO as f32), float_video_head, pdd, dense_refiner,
-            dwd: None, dwd_features: None, ref_kv_refresh: 0, ref_kv: Vec::new(), nvfp4, branches: Vec::new(), replaced: Vec::new(), prof: crate::prof::Prof::new() })
+            dwd: None, dwd_features: None, ref_kv_refresh: 0, ref_kv: Vec::new(), nvfp4, tiled_fp4, branches: Vec::new(), replaced: Vec::new(), prof: crate::prof::Prof::new() })
     }
 
     /// Apply a LakonLab adapter's small tensors (`ad`) over the w6a8 checkpoint `st`, or take them back out (`None`). Its
@@ -1850,6 +1858,9 @@ impl Dit {
             }).collect::<Result<Vec<_>>>()?;
             self.blocks.quiesce()?;
             self.blocks = WeightSet::lazy("h3 blocks", file, layouts, Plan { resident: 0, slots: 0 }, 1)?;
+            if self.tiled_fp4 {
+                self.blocks.keep_staged_blocks();
+            }
         }
         self.replaced = replacements;
         self.branches = branches;
@@ -2200,8 +2211,12 @@ impl Dit {
 
         let extra = self.replaced.iter().flat_map(|block| block.iter().enumerate())
             .filter_map(|(m, r)| r.as_ref().filter(|_| m != 2).map(|r| r.w.size())).max().unwrap_or(0);
-        let spare = if extra > 0 { crate::comfy_memory::spare_async(extra, st)? } else { None };
+        // The tiled product uses wdec between replacements. A concurrent prefetch
+        // of the next fc1 into the same slot would overwrite its operands.
+        let spare = if extra > 0 && !self.tiled_fp4 { crate::comfy_memory::spare_async(extra, st)? } else { None };
         let mut copies = spare.as_ref().map(|small| ReplacementCopies::new(&self.replaced, &wdec, small, st)).transpose()?;
+        let fused_f16 = self.tiled_fp4 && self.dwd.is_some() && unsafe { crate::ffi::gpu_fp16_shortcuts_enabled() } == 1
+            && crate::cuda::device_cc()? == 75;
         if self.prof.on() && !self.replaced.is_empty() {
             eprintln!("[prof] H3 replacement copies: {}", if copies.is_some() { "overlapped" } else { "serial" });
         }
@@ -2286,7 +2301,12 @@ impl Dit {
                     if !pi_fp4(m) || m == 1 {
                         k!(gpu_quant_rows_fp4_smooth(x, k as i64, wp(&format!("sm_{key}")), a8.ptr(), sfa.ptr(), asc.ptr(), l as i32, k as i32, lpad as i32, s(st)))?;
                     }
-                    if pi_fp4(m) && ldo == n && r[slot] == 32 && adapter.is_none_or(|br| br.rank == 64) {
+                    let fuse = if self.tiled_fp4 {
+                        fused_f16 && adapter.is_some_and(|br| br.rank == 64)
+                    } else {
+                        adapter.is_none_or(|br| br.rank == 64)
+                    };
+                    if fuse && pi_fp4(m) && ldo == n && r[slot] == 32 {
                         // Preserve cuBLAS's original down-projection shapes. A single 96-wide
                         // product changes the reduction order. Both up projections share the FP4 tile.
                         let down = |w: PM, rank: i64, dst: PM| {
@@ -2296,13 +2316,24 @@ impl Dit {
                         down(dn(slot), 32, mid)?;
                         if let Some(br) = adapter {
                             down(br.down.ptr(), 64, off(mid, l * 32 * 2))?;
+                            if self.tiled_fp4 {
+                                return k!(gpu_h3_fp4_f16(a8.ptr(), sfa.ptr(), asc.ptr(), wp(&format!("w_{key}")),
+                                    wp(&format!("sf_{key}")), wp(&format!("ws_{key}")), out, ldo as i32, l as i32, n as i32, k as i32,
+                                    wdec.ptr(), wdec.size(), mid, up(slot), br.up.ptr(), s(st)));
+                            }
                         }
                         return k!(gpu_h3_fp4_gemm(a8.ptr(), sfa.ptr(), asc.ptr(), wp(&format!("w_{key}")),
                             wp(&format!("sf_{key}")), wp(&format!("ws_{key}")), mid, up(slot),
                             adapter.map_or(null(), |br| br.up.ptr()), out, l as i32, n as i32, k as i32, s(st)));
                     }
-                    k!(gpu_fp4_gemm(a8.ptr(), sfa.ptr(), asc.ptr(), wp(&format!("w_{key}")), wp(&format!("sf_{key}")), wp(&format!("ws_{key}")), null(), null(), null(), out,
-                        ldo as i64, l as i64, n as i64, k as i64, s(st)))?;
+                    let (w, sf, ws) = (wp(&format!("w_{key}")), wp(&format!("sf_{key}")), wp(&format!("ws_{key}")));
+                    if self.tiled_fp4 {
+                        k!(gpu_h3_fp4_f16(a8.ptr(), sfa.ptr(), asc.ptr(), w, sf, ws, out, ldo as i32, l as i32, n as i32, k as i32,
+                            wdec.ptr(), wdec.size(), null(), null(), null(), s(st)))?;
+                    } else {
+                        k!(gpu_fp4_gemm(a8.ptr(), sfa.ptr(), asc.ptr(), w, sf, ws, null(), null(), null(), out,
+                            ldo as i64, l as i64, n as i64, k as i64, s(st)))?;
+                    }
                     let rk = r[slot];
                     low_rank(x, k, k, dn(slot), rk, &[Up { col: 0, rank: rk, w: up(slot), first: 0, rows: n, out, ldo, acc: true }], mid, l, st)?;
                 }

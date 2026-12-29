@@ -120,6 +120,33 @@ pub fn device_cc() -> Result<i32> {
     Ok(major * 10 + minor)
 }
 
+fn use_fp16_shortcuts(requested: Option<bool>, cc: i32) -> bool {
+    requested.unwrap_or(cc == 75)
+}
+
+/// Configure the process-wide GEMM path at startup, including for CLI tools without a Generator.
+/// Always write both states so that a previous generator cannot leave shortcuts enabled.
+pub fn configure_fp16_shortcuts(requested: Option<bool>) -> Result<bool> {
+    let cc = device_cc()?;
+    let enabled = use_fp16_shortcuts(requested, cc);
+    if unsafe { crate::ffi::gpu_set_fp16_shortcuts(i32::from(enabled)) } != 0 {
+        anyhow::bail!("--fp16-shortcuts requires Volta or Turing tensor cores (got sm_{cc})");
+    }
+    eprintln!("FP16 shortcuts: {} (sm_{cc}, {})", if enabled { "on" } else { "off" }, if requested.is_some() { "explicit" } else { "default" });
+    Ok(enabled)
+}
+
+#[test]
+fn fp16_shortcuts_default_only_on_turing() {
+    for cc in [61, 70, 72, 75, 80, 86, 89, 90, 120, 121] {
+        assert_eq!(use_fp16_shortcuts(None, cc), cc == 75);
+        assert!(!use_fp16_shortcuts(Some(false), cc));
+    }
+    // Explicit enablement still goes through the kernel's capability check.
+    assert!(use_fp16_shortcuts(Some(true), 70));
+    assert!(use_fp16_shortcuts(Some(true), 75));
+}
+
 pub fn init(device: i32) -> Result<()> {
     ck!(cudaSetDevice(device))?;
     // Keep freed stream-ordered allocations cached in the pool (fast reuse between steps).

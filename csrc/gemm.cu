@@ -79,6 +79,8 @@ GPU_API int gpu_gemm(const void* A, int64_t lda, const void* B, int64_t ldb, voi
 // ---------------------------------------------------------------------------------------------
 static bool g_fp16_shortcuts = false;
 
+GPU_API int gpu_fp16_shortcuts_enabled() { return g_fp16_shortcuts ? 1 : 0; }
+
 // Refuses (-402) a GPU that isn't a Turing or Volta: older ones have no tensor cores, newer ones have bf16 ones.
 GPU_API int gpu_set_fp16_shortcuts(int on) {
     if (on && (device_cc() < 70 || device_cc() >= 80)) return -402;

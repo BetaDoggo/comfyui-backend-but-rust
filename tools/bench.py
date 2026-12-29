@@ -107,8 +107,8 @@ def prepare(name, root, args):
              "--steps", str(case.steps), "--sampler", case.sampler, "--scheduler", case.scheduler,
              "--cfg", "1", "--seed", "42", "--attention", "int8", "--threads", "1",
              "--max-pinned-ram", str(cap)]
-    if case == H3 and not args.no_fp16_shortcuts:
-        flags.append("--fp16-shortcuts")
+    if args.fp16_shortcuts is not None:
+        flags.append("--fp16-shortcuts" if args.fp16_shortcuts else "--no-fp16-shortcuts")
     settings = dict(flags=flags, files=identity, profile=args.profile, runs=args.runs,
                     prompt=EDIT if name == "h3-edit" else PROMPT)
     return settings, files
@@ -286,8 +286,6 @@ def run(args):
         raise ValueError("--runs must be positive and --max-pinned-ram nonnegative")
     if bool(args.image) != ("h3-edit" in names):
         raise ValueError("use --image with h3-edit only")
-    if args.no_fp16_shortcuts and not any(CASES[n] == H3 for n in names):
-        raise ValueError("--no-fp16-shortcuts applies to H3 only")
     binary = args.binary.resolve(strict=True)
     root = models_root(args.models)
     jobs = {name: prepare(name, root, args) for name in names}
@@ -369,7 +367,11 @@ def main():
     p.add_argument("--runs", type=int, default=3, help="warm images after the first (default 3)")
     p.add_argument("--image", type=Path, help="fixed lighthouse PNG for h3-edit")
     p.add_argument("--max-pinned-ram", type=int, metavar="MIB", help="override each preset's pin cap")
-    p.add_argument("--no-fp16-shortcuts", action="store_true", help="use default precision for H3, e.g. on newer GPUs")
+    precision = p.add_mutually_exclusive_group()
+    precision.add_argument("--fp16-shortcuts", "--fp16-shortcut", action="store_true", default=None,
+                           help="enable fp16 shortcuts for all cases (automatic on Turing)")
+    precision.add_argument("--no-fp16-shortcuts", dest="fp16_shortcuts", action="store_false",
+                           help="disable fp16 shortcuts for all cases")
     p.add_argument("--profile", action="store_true", help="enable PROFILE=1 for detailed stage timings")
     p.add_argument("--check", action="store_true", help="resolve files without running the engine")
     p = commands.add_parser("compare", help="compare two completed runs without loading the models")

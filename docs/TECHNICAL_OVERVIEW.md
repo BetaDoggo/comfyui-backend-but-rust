@@ -20,10 +20,10 @@ The fallback below sm_80 multiplies to int32 through cuBLASLt with up to 32 MiB 
 epilogue in a separate kernel. Full chunks use multiples of 128 rows where possible. On Turing,
 wide QKV and gate/up products can split by output column so each chunk reads just its part of the weight. Aligned rows use four-column
 loads and stores for the scales, residual and output. Other layouts use scalar accesses (`tests/turing_int8.rs`).
-Convolutions in the VAEs and SD UNet run in fp16 on CUTLASS's two-stage sm_75 kernel. A bf16 `gpu_gemm` runs
-off the tensor cores there, unless
-`--fp16-shortcuts` sends the large ones through fp16: every row of both matrices scaled by a power of two, an fp16 GEMM
-into f32, and an epilogue that scales back (`tests/fp16_shortcuts.rs`). On sm_75 `gpu_flash_attn_d` runs `gpu_tiled`
+Convolutions in the VAEs and SD UNet run in fp16 on CUTLASS's two-stage sm_75 kernel. On sm_75 the CLI and native server enable
+`--fp16-shortcuts` by default. The runtime checks the selected GPU at startup. For large bf16 products,
+`gpu_gemm` scales each row of both matrices by a power of two, multiplies in fp16 with f32 accumulation
+and scales the result back (`tests/fp16_shortcuts.rs`). With `--no-fp16-shortcuts` these products stay in bf16. On sm_75 `gpu_flash_attn_d` runs `gpu_tiled`
 (`csrc/attn.cu`): FlashAttention's online softmax in f32 on fp16 tensor-core tiles, q, k, v and P rounded to fp16, and
 below sm_75 exact attention in f32. Both write FlashAttention's LSE. Turing's 128- and 256-wide heads read
 128 query rows straight into registers, leaving shared memory for the keys and transposed values. A kernel's scratch comes through
@@ -153,7 +153,7 @@ the baked weights match ComfyUI's bit for bit. Sampling then runs the normal int
 | Ming-Image | `src/ming.rs`, int8 ConvRot | Ling-mini 2.0, a mixture of experts, and a Qwen2 connector, `src/mingte.rs` | RGBA Wan 2.1 layout, `src/vae.rs` |
 | SenseNova U1.6 | `src/sensenova.rs`, the generation tower, W8A8 int8 | the text tower in the same file, int8 ConvRot dequantized to f32, `src/sensenova.rs`; its keys and values are the generation tower's context | none: it samples pixels |
 | MiniMax-H3-Image | `src/h3.rs`, int8 ConvRot or ComfyUI NVFP4 | Qwen3-VL 32B, `src/h3te.rs` | Image VAE, `src/h3vae.rs` |
-| MiniMax H3 | `src/h3.rs`, w6a8 | Qwen3-VL 32B, `src/h3te.rs` | Video and audio, `src/h3vae.rs` |
+| MiniMax H3 | `src/h3.rs`, w6a8, int8 ConvRot or tela NVFP4 | Qwen3-VL 32B, `src/h3te.rs` | Video and audio, `src/h3vae.rs` |
 | Pixal3D | `src/trellis.rs`, int8 ConvRot | DINOv3 ViT-L and NAF, `src/dino3.rs` | Sparse convolution shape and texture decoders, `src/trellis_vae.rs` |
 | SeedVR2 3B | `src/seedvr.rs`, int8 ConvRot | none: a fixed prompt stored in the checkpoint | Causal video VAE, a frame at a time, `src/seedvr_vae.rs` |
 | RelayVSR | `src/relayvsr.rs`, int8 ConvRot Wan 2.2 TI2V 5B over keyframes | none: a fixed prompt stored in the checkpoint | The Flash decoder, fp16, which also reads the low-quality frames, `src/relayvsr.rs` |
@@ -525,7 +525,24 @@ A bake packs each block's pinned copy from the file on several threads, since a 
 page faults, and reads the weights it patches from that copy rather than from the mapping; that took the pi-H3 adapter's
 bake from 9.4 s to 5.2 s with the file cached.
 
-On tela's NVFP4 base, pi-H3's int8 replacement weights stay in pinned RAM. A copy stream stages two weights
+On tela's NVFP4 base the engine reserves host cache space for the denoiser by staging the text encoder
+when both sets would exceed the RAM budget. On GPUs without native FP4, the denoiser can retain pinned
+staging buffers for streamed blocks, including after the adapter changes the block layouts.
+
+Without native FP4, `gpu_h3_fp4_f16` in `csrc/h3.cu` reads low-nibble-first E2M1 and the tiled E4M3 scales
+for each group of 16. Their products fit exactly in fp16. cuBLASLt accumulates in f32 before the row
+and column scales and bf16 rounding. The default tiles have at most 2048 rows and 2048 columns, with
+separate GEMMs for the low-rank corrections. These tiles reuse the w6a8 decode buffer, so the int8
+replacement copies run on the compute stream to avoid overwriting a live tile.
+
+On sm_75 with `--fp16-shortcuts`, pi-H3's rank-32 base and rank-64 adapter up projections share the
+output kernel. Each operand row gets a separate power-of-two scale for each rank. A warp multiplies
+eight columns at a time on fp16 tensor cores with f32 sums and rounds to bf16 after the base product
+and each addition. This saves two passes over the output. The tiles take up to 4096 rows (2304 in the
+MLP down projection) to reuse each unpacked weight across more tokens. The packed corrections and
+larger tiles fit in the same 147 MiB. The reduction order and the resulting frames can change.
+
+With native FP4, pi-H3's int8 replacement weights normally stay in pinned RAM. A copy stream stages two weights
 at a time. The MLP input projection uses the 147 MiB buffer normally used to decode w6a8. The other
 projections share a second buffer sized to the largest of them (73.5 MiB for pi-H3 1.5's 2-step adapter).
 Events make the GEMM wait for its weight and the next copy wait for that GEMM. If the second buffer
@@ -538,7 +555,7 @@ keeps its patches. Repeated requests with the same LoRA paths and strengths reus
 and pinned replacements.
 
 For pi-H3 with a DWD head, AdaLN and SwiGLU each write both the bf16 activation for the low-rank
-projections and the smoothed FP4 input for the main GEMM. The GEMM groups eight row tiles per weight
+projections and the smoothed FP4 input for the main GEMM. The native FP4 GEMM groups eight row tiles per weight
 tile and reuses shared memory for the rank-32 SVDQuant correction and optional rank-64 adapter correction.
 It rounds to bf16 after the base product and each addition. The two down projections stay separate to
 preserve their cuBLAS reduction shapes. Other ranks use separate correction GEMMs.

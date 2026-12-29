@@ -228,11 +228,13 @@ struct Args {
     /// MiniMax H3) runs its attention in bf16 flash attention instead of f32
     #[arg(long)]
     lossy: bool,
-    /// RTX 20-series only: run large bf16 matrix multiplies in fp16, which their tensor cores have and bf16 they don't.
-    /// Not byte-identical to the default, int8 checkpoints included: their small bf16 parts use it too. The speedup is for
-    /// bf16 weights (--no-quant, SnapRef's LoRAs) and H3-Image edit prompts. Int8 blocks take the same time
-    #[arg(long)]
+    /// Use scaled fp16 for large bf16 products and fuse pi-H3 corrections.
+    /// On by default on Turing (sm_75). Rounding can change generated images.
+    #[arg(long, visible_alias = "fp16-shortcut", conflicts_with = "no_fp16_shortcuts")]
     fp16_shortcuts: bool,
+    /// Disable fp16 shortcuts, including on Turing.
+    #[arg(long)]
+    no_fp16_shortcuts: bool,
     /// MiniMax H3: drop a reference video's tokens that change by less than this many standard deviations of its latent
     /// from their last kept copy, so still parts are read once (the first latent frame stays whole). Not byte-identical
     /// to the default; 0, the default, keeps every token
@@ -622,6 +624,16 @@ fn apply_loras(gen: &mut pipeline::Generator, args: &Args) -> Result<()> {
 
 
 impl Args {
+    fn fp16_shortcuts(&self) -> Option<bool> {
+        (self.fp16_shortcuts || self.no_fp16_shortcuts).then_some(self.fp16_shortcuts)
+    }
+
+    // Standalone CUDA tools start without Generator::new.
+    fn standalone(&self, run: impl FnOnce() -> Result<()>) -> Result<()> {
+        diffusion::cuda::configure_fp16_shortcuts(self.fp16_shortcuts())?;
+        run()
+    }
+
     /// `--attention`: INT8 unless flash is asked for. FP4 is Anima's alone, and set apart (`fp4_attention`).
     fn int8_attention(&self) -> Result<bool> {
         match self.attention.as_deref().unwrap_or("int8") {
@@ -2263,42 +2275,42 @@ fn main() -> Result<()> {
 
 fn run(args: Args) -> Result<()> {
     if let Some(image) = &args.triposplat {
-        return run_triposplat(&args, image);
+        return args.standalone(|| run_triposplat(&args, image));
     }
     if let Some(image) = &args.pixal3d {
-        return run_pixal3d(&args, image);
+        return args.standalone(|| run_pixal3d(&args, image));
     }
     if let Some(image) = &args.remove_background {
-        return run_remove_background(&args, image);
+        return args.standalone(|| run_remove_background(&args, image));
     }
     if let Some(image) = &args.super_res {
         return run_super_res(&args, image);
     }
     if let Some(reference) = &args.qwen21_vae_check {
-        return diffusion::vae21::check(&args.vae_of(&families::QWEN21), reference);
+        return args.standalone(|| diffusion::vae21::check(&args.vae_of(&families::QWEN21), reference));
     }
     if let Some(reference) = &args.ming_vae_check {
-        return diffusion::vae::check(&args.vae_of(&families::MING), reference);
+        return args.standalone(|| diffusion::vae::check(&args.vae_of(&families::MING), reference));
     }
     if let Some(reference) = &args.seedvr_check {
-        return diffusion::seedvr::check(&args.model(&args.dit, families::SEEDVR2_DIT), &args.model(&args.vae, families::SEEDVR2_VAE), reference);
+        return args.standalone(|| diffusion::seedvr::check(&args.model(&args.dit, families::SEEDVR2_DIT), &args.model(&args.vae, families::SEEDVR2_VAE), reference));
     }
     if let Some(reference) = &args.relayvsr_check {
-        return diffusion::relayvsr::check(&args.model(&args.dit, families::RELAYVSR_DIT), &args.model(&args.vae, families::RELAYVSR_VAE), reference);
+        return args.standalone(|| diffusion::relayvsr::check(&args.model(&args.dit, families::RELAYVSR_DIT), &args.model(&args.vae, families::RELAYVSR_VAE), reference));
     }
     if let Some(reference) = &args.steppe_check {
-        return diffusion::steppe::check(args.dit.as_deref(), &args.model(&args.vae, families::AYVAE), reference);
+        return args.standalone(|| diffusion::steppe::check(args.dit.as_deref(), &args.model(&args.vae, families::AYVAE), reference));
     }
     if let Some(reference) = &args.flux2_vae_check {
-        return diffusion::flux2vae::check(&args.model(&args.vae, families::FLUX2_VAE), reference);
+        return args.standalone(|| diffusion::flux2vae::check(&args.model(&args.vae, families::FLUX2_VAE), reference));
     }
     if let Some(reference) = &args.isnetis_check {
         diffusion::cuda::init(0)?;
-        return diffusion::isnetis::check(&args.model(&None, families::ISNETIS), reference);
+        return args.standalone(|| diffusion::isnetis::check(&args.model(&None, families::ISNETIS), reference));
     }
     if args.birefnet_check.is_some() {
         diffusion::cuda::init(0)?;
-        return diffusion::birefnet::check(&args.model(&args.birefnet, families::BIREFNET), args.birefnet_check.as_ref().unwrap());
+        return args.standalone(|| diffusion::birefnet::check(&args.model(&args.birefnet, families::BIREFNET), args.birefnet_check.as_ref().unwrap()));
     }
     if args.skip_layers.is_some() && !args.moss {
         bail!("--skip-layers is for MOSS Image (--moss)");
@@ -2340,7 +2352,7 @@ fn run(args: Args) -> Result<()> {
         int8_weights: !args.no_quant,
         override_attention: args.override_attention,
         lossy: args.lossy,
-        fp16_shortcuts: args.fp16_shortcuts,
+        fp16_shortcuts: args.fp16_shortcuts(),
         prune_refs: args.prune_refs.unwrap_or(0.0),
         ref_kv_refresh: args.ref_kv_refresh.unwrap_or(0),
         comfy_memory: (!args.legacy_offload).then(|| args.reserve_vram.unwrap_or(diffusion::comfy_memory::DEFAULT_HEADROOM_MB)),
@@ -2451,4 +2463,14 @@ fn run_krea(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     }
     eprintln!("total {:.1}s", t_start.elapsed().as_secs_f64());
     Ok(())
+}
+
+#[test]
+fn fp16_shortcut_flags() {
+    let parse = |flags: &[&str]| Args::try_parse_from(std::iter::once("test").chain(flags.iter().copied()));
+    assert_eq!(parse(&[]).unwrap().fp16_shortcuts(), None);
+    assert_eq!(parse(&["--fp16-shortcuts"]).unwrap().fp16_shortcuts(), Some(true));
+    assert_eq!(parse(&["--fp16-shortcut"]).unwrap().fp16_shortcuts(), Some(true));
+    assert_eq!(parse(&["--no-fp16-shortcuts"]).unwrap().fp16_shortcuts(), Some(false));
+    assert_eq!(parse(&["--fp16-shortcuts", "--no-fp16-shortcuts"]).unwrap_err().kind(), clap::error::ErrorKind::ArgumentConflict);
 }

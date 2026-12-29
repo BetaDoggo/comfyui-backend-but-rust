@@ -109,8 +109,10 @@ attention with the engine's normal per-block exceptions.
 | `h3` | MiniMax-H3-Image pruned NVFP4 | 1024 | 6 | euler / simple | 4096 MiB |
 | `h3-edit` | Same H3 file, with a reference picture | 1024 | 6 | euler / simple | 4096 MiB |
 
-Pick one or more cases by name. H3 uses `--fp16-shortcuts` on the assumption of a Turing GPU.
-Pass `--no-fp16-shortcuts` on newer cards. H3 can take several minutes and put pressure on RAM.
+Pick one or more cases by name. The benchmark follows the CLI's GPU default for every case.
+Pass `--fp16-shortcuts` or `--no-fp16-shortcuts` to pin the precision across runs. When comparing
+Turing builds from before and after the default changed, pass `--fp16-shortcuts` on both builds.
+H3 can take several minutes and put pressure on RAM.
 For edits use the same reference on both builds, such as the lighthouse saved in the first run.
 
 ```bash

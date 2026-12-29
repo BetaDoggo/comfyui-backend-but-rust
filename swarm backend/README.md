@@ -67,8 +67,10 @@ in SwarmUI. Extra arguments go to the server, so `--models-root` can add a secon
 
 Extra flags: `--reserve-vram MB` (left for the desktop and other apps), `--max-side 2048`, `--live-previews` (off by default), `--no-quant` (runs bf16 Anima and MOSS Image checkpoints in bf16 instead of quantizing them to int8 as they load, and keeps SD 1.x and SDXL's transformer linears in fp16), `--lossy` (faster Anima cross-attention and MOSS Image activation, WeGen2's attention and shared experts in int8, and the
 prompt pictures' vision tower in bf16 flash attention,
-with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--fp16-shortcuts` (RTX 20-series only, runs large bf16 matrix multiplies in fp16,
-including those with `--no-quant`. It also accelerates MiniMax-H3-Image edit prompts and can change pixels. In SwarmUI, put it in ExtraArgs), `--fp4-yolo` (Anima's FP4 test,
+with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--fp16-shortcuts` (alias `--fp16-shortcut`, on by default for Turing sm_75 only,
+runs large bf16 products in scaled fp16, speeds up MiniMax-H3-Image edits and fuses pi-H3 NVFP4 corrections),
+`--no-fp16-shortcuts` (restores the previous precision on Turing. Rounding can change pixels. In SwarmUI,
+replace any enable flag in ExtraArgs with this flag and restart the backend), `--fp4-yolo` (Anima's FP4 test,
 untested in SwarmUI: bf16 Anima checkpoints load with NVFP4 projections, and attention is FP4 unless a generation picks a
 backend; int8 Anima checkpoints, LoRAs and SnapRef on Anima are refused while it is on; see
 [FP4 weights](../docs/MODELS.md#fp4-weights-test)), `--override-attention` (int8 attention on every block of
@@ -92,6 +94,12 @@ To limit the host RAM the native backend can lock for CUDA, put `--max-pinned-ra
 and restart the backend. This example allows 4 GiB across the entire server process. Use `0` to disable
 pinning or omit the flag for the normal policy. Smaller limits can mean more disk reads and slower
 transfers. The OS may still swap ordinary RAM. Each backend process has its own limit.
+
+For [pi-H3 1.5](../docs/MODELS.md#pi-h3) on the RTX 2060, put `minimax-h3-fl2va-nvfp4.safetensors` in
+`diffusion_models/` and `pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` in `Lora/`. Use the
+MiniMax H3 text encoder and VAEs. If SwarmUI filters the adapter out of the LoRA list, set its architecture
+to `minimax-h3/lora`. Choose the adapter at strength 1, Euler, `piflow_1_5`, 2 steps and CFG 1. Start with
+256x192 and 5 Text2Video Frames at 24 fps. The tested backend used `--fp16-shortcuts --max-pinned-ram 4096`.
 
 The checkpoint's keys pick the family, and one family is loaded at a time. Switching took 4 s to Anima, 9 s to Krea 2 and
 about 3 s to MOSS Image with the files cached.

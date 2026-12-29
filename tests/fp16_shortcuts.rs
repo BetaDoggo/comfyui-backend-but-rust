@@ -1,4 +1,4 @@
-//! `--fp16-shortcuts`' GEMM against the default bf16 one: the same product to within bf16's rounding, for values far past
+//! `--fp16-shortcuts`' GEMM against the bf16 one: the same product to within bf16's rounding, for values far past
 //! fp16's range, with strides, a bias, alpha and beta, whole and in chunks. Skipped on GPUs the option refuses.
 use diffusion::cuda::{self, DevBuf, Event, Stream};
 use diffusion::ffi::{self, DT_BF16, DT_F32};
@@ -42,7 +42,14 @@ fn matches_the_bf16_gemm() {
     cuda::init(0).unwrap();
     let st = Stream::new().unwrap();
     assert_eq!(unsafe { ffi::gpu_blas_init(64 << 20) }, 0);
-    if unsafe { ffi::gpu_set_fp16_shortcuts(1) } != 0 {
+    // Exercise startup and reconfiguration in one process. The same switch
+    // gates the general GEMM path and pi-H3's fused corrections.
+    let turing = cuda::device_cc().unwrap() == 75;
+    for (requested, expected) in [(None, turing), (Some(false), false), (None, turing)] {
+        assert_eq!(cuda::configure_fp16_shortcuts(requested).unwrap(), expected);
+        assert_eq!(unsafe { ffi::gpu_fp16_shortcuts_enabled() }, i32::from(expected));
+    }
+    if cuda::configure_fp16_shortcuts(Some(true)).is_err() {
         eprintln!("skipped: --fp16-shortcuts isn't for this GPU");
         return;
     }

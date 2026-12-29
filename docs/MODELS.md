@@ -376,18 +376,19 @@ Anima drifts towards explicit images even on neutral prompts, so choose prompts 
 
 ### fp16 shortcuts on an RTX 20-series
 
-`--fp16-shortcuts` (CLI and server, off by default) runs large bf16 matrix multiplies in fp16 on an RTX 20-series, whose
-tensor cores have fp16 but no bf16. Other GPUs refuse it. Each row is scaled into fp16's range and back, so large values
-don't overflow; the sums round differently, so images aren't byte-identical. Small multiplies, such as the second half of
-a rank 64 LoRA, stay in bf16, and so does LoRA baking.
+The CLI and server enable `--fp16-shortcuts` by default on Turing (sm_75) only. Use `--no-fp16-shortcuts`
+to restore the previous precision setting. Turing tensor cores support fp16 and lack bf16, so the engine
+scales each row into fp16 range, multiplies in fp16 with f32 accumulation and scales the result back.
+Different rounding can change the image. Small products and LoRA baking generally stay in bf16.
+The fused pi-H3 NVFP4 up projections are an exception.
 
 On an RTX 2060 (6 GB, Linux), Anima turbo v1.2 through the CLI at 1024x1024, 8 steps, CFG 1, one prompt and seed:
 
-| | Per evaluation | Against `--no-quant` |
+| | Per evaluation | Against `--no-quant --no-fp16-shortcuts` |
 |---|---:|---:|
-| `--no-quant` | 3.69 s | |
+| `--no-quant --no-fp16-shortcuts` | 3.69 s | |
 | `--no-quant --fp16-shortcuts` | 0.86 s | 33.6 dB |
-| int8 (the default) | 0.46 s | 26.3 dB |
+| int8 with shortcuts disabled | 0.46 s | 26.3 dB |
 
 Int8 blocks take the same time with the option, but the picture still moves, by 36.6 dB here, because the parts around
 them that stay in bf16 use it too: on Anima the final layer at every step, the VAE's attention, and the text adapter for
@@ -1327,18 +1328,76 @@ does (0.3% of the output's range with flash attention, 2% with int8). No clip ha
 measured speed, no quality comparison and no recommended N yet.
 
 tela's NVFP4 release (`minimax-h3-fl2va-nvfp4.safetensors` from `sfumato-ai/MiniMax-H3-NVFP4`) loads as well, from the
-CLI and the server. Its block linears are SVDQuant NVFP4. Each is run as tela runs it in W4A4:
-- the input is divided by its `smooth_scale` and quantized to NVFP4;
-- it is multiplied on the FP4 tensor cores by the same GEMM as Anima's `--fp4-weights` test;
-- the rank-32 bf16 pair is added, with `1/smooth_scale` folded into `lora_down` when the file loads.
+CLI and the server. Its block linears use SVDQuant NVFP4 (W4A4). The engine divides the input by
+`smooth_scale`, quantizes it to NVFP4 and multiplies it by the packed weight. It then adds the rank-32
+bf16 correction, with `1/smooth_scale` folded into `lora_down` when the file loads.
 
-The file is only read. Its block scales are rearranged into the GEMM's tile order in RAM (about 1.2 GB). The refiner is
-bf16 and the video head float32, as in HyperFlow's file. It needs an RTX 50-series GPU. LoRAs on the block linears run
+The engine reads the file in place. Its block scales are rearranged into the GEMM's tile order in RAM (about 1.2 GB). The refiner is
+bf16. The patch projections and output heads run in float32 even when stored in bf16. The RTX 50-series uses
+native FP4. On builds or GPUs without that kernel the engine unpacks tiles of both operands into fp16 on the GPU,
+accumulates in float32 and applies the same row scales and low-rank corrections. LoRAs on the block linears run
 beside them as bf16 pairs in VRAM, as tela's `:branch` does; only plain LoRA pairs can, and others are refused. LoRAs
 on any other tensor bake as usual. A LakonLab adapter such as pi-H3's DWD adapter works too:
 - its small tensors and head replace the file's;
 - its LoRA pairs run as branches;
 - its int8 ConvRot replacements of four blocks' linears run in place of the NVFP4 ones, W8A8, from page-locked RAM.
+
+On Linux with an RTX 2060 (6 GB) and 24 GB of RAM, SwarmUI generated a 256x192 lighthouse clip with
+pi-H3 1.5's two-step DWD adapter at strength 1, `euler`, `piflow_1_5`, CFG 1 and seed 42. The backend used
+`--fp16-shortcuts --max-pinned-ram 4096` and dense int8 attention. SwarmUI reported 3.02 s preparation and
+37.36 s generation on the first successful request. An identical request with the model loaded took 0.81 s
+and 6.50 s. The repeat also used a 14 GiB systemd MemoryHigh setting. Both runs disabled swap for the
+backend. Disk swap stayed unused, though system-wide zram use rose by about 1 GiB during the first request.
+The MP4 contained five frames at 24 fps and stereo AAC. The lighthouse held steady as waves moved.
+
+Before the up projections were fused, a fresh SwarmUI backend ran these requests with the same prompt,
+seed and settings. The 14 GiB soft limit and backend swap restriction applied throughout. Each time covers one SwarmUI API request
+including encoding the MP4. The first includes model loading. The rest reuse the model and prompt.
+VRAM is the highest reading for the whole GPU, including the desktop, sampled about every 200 ms.
+
+| Resolution | Frames at 24 fps | Elapsed | Sampled VRAM |
+|---|---:|---:|---:|
+| 320x224 | 5 | 26.58 s | 5220 MiB |
+| 320x224 | 22 | 4.11 s | 5237 MiB |
+| 448x320 | 22 | 6.49 s | 5120 MiB |
+| 448x320 | 39 | 9.28 s | 5191 MiB |
+| 576x384 | 39 | 14.16 s | 5103 MiB |
+| 576x384 | 56 | 19.15 s | 5240 MiB |
+| 768x448 | 56 | 29.62 s | 5271 MiB |
+| 768x448 | 73 | 38.80 s | 5263 MiB |
+
+All clips decoded with the requested frame counts and stereo AAC. Backend swap and disk swap stayed
+at zero. System-wide zram use rose by about 181 MiB on the first request. Audio quality, longer clips
+and parity with ComfyUI on this GPU remain untested.
+
+A separate CLI profile on the 2060 (`PROFILE=1`, 448x320, 39 frames, the same prompt and memory
+limits) took 35.4 s from a fresh process. Text encoding took 10.54 s, including 7.07 s waiting on
+weights. The first evaluation took 7.10 s, including 2.91 s waiting for blocks. The second took
+4.06 s, of which 3.83 s went to projections, 0.14 s to attention and under 1 ms to block waits.
+The `fp4` timer includes low-rank corrections, int8 replacements and their serial copies. The DWD
+head took 1.15 s and audio decoding 0.83 s. These are separate measurements from the SwarmUI runs.
+
+For one synthetic block at 1,833 rows, the four tiled base products took 64.0 ms in total and
+the rank-32 and rank-64 corrections took 14.4 ms (sums of seven-run medians). In a separate
+comparison at 7,659 rows, increasing the row tile from 2,048 to 4,096 (2,560 for the MLP down
+projection) reduced the four base products from 263.8 to 254.3 ms, medians of nine alternating
+pairs. Some bf16 results changed.
+
+On the RTX 2060 with `--fp16-shortcuts`, the output kernel now combines the rank-32 and rank-64 up
+projections and uses up to 4,096 rows (2,304 for MLP down) within the existing 147 MiB buffer.
+With the same CLI settings above, the second evaluation fell from 4.06 to 3.58 s, including 3.37 s
+for projections. Waiting for blocks took under 1 ms. The two evaluations together took 10.25 s
+against 11.15 s. The fresh process took 40.9 s overall against 35.4 s. Text encoding still took
+10.01 s, including 6.62 s waiting for weights. The two runs had different free VRAM and held 15
+and 14 blocks respectively. The decoded clips measured 25.81 dB PSNR against each other. The
+lighthouse stayed in place but its details and the breaking waves changed.
+
+With the fused kernel, SwarmUI took 34.63 s for the first request at 448x320 and 39 frames
+(5226 MiB peak device usage). The next request at 576x384 and 56 frames took 17.62 s
+(5110 MiB), down 8% from 19.15 s for the earlier warm request. These are single runs.
+Both clips decoded with stereo AAC, with 25.80 and 25.86 dB PSNR against the corresponding
+earlier SwarmUI clips. Backend swap and disk swap stayed at zero. System-wide zram use
+rose by 90 MiB and 44 MiB respectively.
 
 W4A8 isn't built. On an RTX 5070 (12 GB), one CLI run of NVFP4 with pi-H3 1.5's 2-step DWD adapter,
 `euler`, `piflow_1_5`, CFG 1, seed 42 and `PROFILE=1` made a 512x384 clip of 22 frames at 24 fps with stereo
@@ -1633,13 +1692,14 @@ own checkpoint. The int8 ConvRot DWD adapters, `pi_h3_2step_dwd_adapter_int8_con
 refused. pi-H3 1.5's, `pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` and
 `pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors`, have the same tensors (names, shapes and types) and metadata as
 1.0's and load the same way, but take their own schedule, `piflow_1_5`. Only the 2-step 1.5 adapter has been run here. Put one in
-`Lora/` and load it like a LoRA on `minimax_h3_fl2va_pruned_w6a8`: `--lora` on the CLI, a LoRA in SwarmUI, or
+`Lora/` and load it like a LoRA on `minimax_h3_fl2va_pruned_w6a8` or `minimax-h3-fl2va-nvfp4`: `--lora` on the CLI, a LoRA in SwarmUI, or
 `LoraLoaderModelOnly` or ComfyUI-piFlow's `Load LakonLab Adapter` in a workflow. A file is read as a LakonLab adapter by
 its `policy_config` metadata or its `dwd_` tensors, and the whole file applies, as `Load LakonLab Adapter` applies it:
 
 * LoRA pairs on blocks 0 to 45, at the given strength.
-* Replacements of blocks 46 to 49's linears (int8 ConvRot, dequantized and requantized to w6 as ComfyUI's set patch
-  does), every block's AdaLN and the final layer. The video head then runs in float32 instead of w6.
+* Replacements of blocks 46 to 49's linears, every block's AdaLN and the final layer. The NVFP4 base runs
+  the replacement linears as int8 ConvRot. The w6a8 base requantizes them to w6 as ComfyUI's set patch does.
+  The video head runs in float32.
 * The DWD pixel head: at the last step the DiT's video features go through a LayerNorm and an 8-layer windowed ViT
   (int8 ConvRot, as in ComfyUI-piFlow) that writes the frames directly, so the video VAE never runs. Audio still decodes
   through the audio VAE.
@@ -1748,7 +1808,7 @@ target/release/diffusion.exe --h3-image --width 2048 --height 2048 -p "a stone l
 * Int8 ConvRot blocks run like HyperFlow's int8 linears. NVFP4 blocks stay packed in RAM and across PCIe.
   The engine expands groups of output columns to bf16. Activations stay in bf16. On the 2060,
   `--fp16-shortcuts` decodes large products directly to scaled fp16 with the same intermediate bf16
-  rounding. The image checkpoint needs no FP4 tensor cores. The separate NVFP4 video release does.
+  rounding. The image checkpoint needs no FP4 tensor cores. The separate NVFP4 video release uses a different tiled fallback.
 * The token refiner is plain bf16 and goes
   through HyperFlow's bf16 refiner path. The packing, rope and modulation are H3's, with no audio rows.
 * The output head is a bank of 6 PDD heads, each distilled for one interval of the sigma grid in the file's metadata. A
@@ -1774,7 +1834,7 @@ After the first evaluation, the rest could be copied from pinned RAM during comp
 
 Both produced byte-identical PNGs. The first evaluation took 7.77 and 7.33 s respectively.
 
-At 512x512 with the same prompt, seed and six steps, default precision took 31.09 s for sampling
+At 512x512 with the same prompt, seed and six steps, sampling with shortcuts disabled took 31.09 s
 and 45.5 s overall. With `--fp16-shortcuts` those times were 14.00 s and 27.4 s. Evaluations 2 to 6
 averaged 3.36 s and 0.98 s respectively. Changing the precision changed pixel values (31.07 dB PSNR
 between the two images). The composition was similar.
@@ -1805,7 +1865,7 @@ the final run without dumps. System swap use rose from 1.8 to 3.9 GiB during the
 The vision embeddings and reference latent matched exactly. Relative L2 differences were 0.0235%
 for the encoder's hidden states and 2.46% for the first denoised prediction. The PNGs were 43.26 dB
 apart (0.70 mean absolute difference per channel out of 255). These comparisons are against the earlier
-build with the same flag. NVFP4 edits haven't been checked at default precision, against ComfyUI,
+build with the same flag. NVFP4 edits haven't been checked with shortcuts disabled, against ComfyUI,
 with multiple references or in SwarmUI.
 
 **Pinned RAM limit.** Repeating the same edit without dumps with `--max-pinned-ram 4096` produced
@@ -2275,7 +2335,7 @@ Single runs on an RTX 2060 (6 GB), model already loaded:
 `--fp16-shortcuts` speeds the upscalers up on an RTX 20-series. The same picture and seed with 500M is 59.1 dB from the one
 without it, and 20M's 4x is 55.8 dB:
 
-| | Without | With `--fp16-shortcuts` |
+| | `--no-fp16-shortcuts` | `--fp16-shortcuts` |
 |---|---|---|
 | 500M, 1024x1024 to 2048x2048 | 14.6 s | 4.2 to 4.6 s |
 | 500M, 768x512 to 1536x1024 | 5.4 s | 1.8 s |

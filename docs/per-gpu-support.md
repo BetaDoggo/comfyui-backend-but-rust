@@ -9,7 +9,7 @@ which was the only one in use until 2026-12-22.
 
 | Mark | Meaning |
 |---|---|
-| **SwarmUI** | Real output in SwarmUI itself, per the maintainer |
+| **SwarmUI** | Real output in SwarmUI itself, tested directly or confirmed by the maintainer |
 | **Server** or **CLI** | Real output through `comfy-server` over HTTP, or the command line; not recorded in SwarmUI on that GPU |
 | **Untried** | No known blocker in the kernels, but nothing has been recorded running there. It may not fit or may fail |
 | **Blocked** | Its kernels don't exist for that GPU, so it returns an error |
@@ -21,8 +21,8 @@ which was the only one in use until 2026-12-22.
 | Architecture | sm_75 (Turing) | sm_86, sm_89 | sm_120 |
 | Tested on | RTX 2060 6 GB, Linux | Nothing | RTX 5070 12 GB, Windows |
 | Image families | Most, see below | Untried | All |
-| Video (MiniMax H3) | Untried; sparse attention and the NVFP4 checkpoint are blocked | Untried; the NVFP4 checkpoint is blocked | Yes |
-| FP4 options | Blocked | Blocked | Yes |
+| Video (MiniMax H3) | **SwarmUI** with pi-H3 on NVFP4, dense attention only | Untried | Yes |
+| Anima FP4 options | Blocked | Blocked | Yes |
 
 The 50-series column was mostly recorded before 2026-12-22, when `build.rs` and the kernel guards were reworked for
 Linux and Turing. That change was not compiled or tested for sm_120 or on Windows when it was made, and no check since
@@ -43,10 +43,10 @@ is recorded. See [What to do next](#what-to-do-next).
 | Ideogram 4.6 | Images, and edits | **Server** | **CLI**, **Server** | Text to image and an edit. Needs about 16 GB of page-locked RAM |
 | SeedVR2 3B | Restored pictures and clips | **SwarmUI** | **SwarmUI** | Up to 3072x3072, and a 9-frame clip, with the VAE in tiles |
 | Ming-Image 0.2 Design | Images with alpha | Untried | **SwarmUI** | |
-| MiniMax-H3-Image | Images, and edits | **CLI** (NVFP4 text to image and one edit) | **SwarmUI** (int8) | Text to image at 512x512 with default precision and at 512x512 and 1024x1024 with `--fp16-shortcuts`. The 1024x1024 edit used `--fp16-shortcuts`. Int8 and default-precision edits untried on the 2060. NVFP4 untried on the 30, 40 and 50-series |
+| MiniMax-H3-Image | Images, and edits | **CLI** (NVFP4 text to image and one edit) | **SwarmUI** (int8) | Text to image at 512x512 with shortcuts disabled and at 512x512 and 1024x1024 with `--fp16-shortcuts`. The 1024x1024 edit used `--fp16-shortcuts`. Int8 and edits with shortcuts disabled untried on the 2060. NVFP4 untried on the 30, 40 and 50-series |
 | MiniMax H3, `w6a8` or int8 ConvRot | Video with audio | Untried | **SwarmUI** | Dense attention only |
-| MiniMax H3, tela's NVFP4 file | Video with audio | Blocked | **SwarmUI** | Needs the 50-series' FP4 tensor cores; refused as it loads. Use the `w6a8` file |
-| pi-H3 adapters | Video with audio, in 2 or 4 steps | Untried | **SwarmUI** | On the `w6a8` checkpoint; blocked on the NVFP4 one |
+| MiniMax H3, tela's NVFP4 file | Video with audio | **SwarmUI** with pi-H3 | **SwarmUI** | Tiled fp16 products with f32 accumulation. Without an adapter **Untried** |
+| pi-H3 adapters | Video with audio, in 2 or 4 steps | **SwarmUI** | **SwarmUI** | 1.5 two-step DWD on NVFP4 from 256x192 at 5 frames through [768x448 at 73 frames](MODELS.md#minimax-h3) with stereo audio. Other adapters and the w6a8 base **Untried** on the 2060 |
 | HyperFlow H3 Flash (`ref2va`) | Video with audio, in 6 steps | Untried | **SwarmUI** | |
 | Pixal3D, with BiRefNet | A 3D mesh from an image | Untried | **CLI**, **Server** | |
 | Idol (TripoSplat) | A 3D gaussian splat from an image | Untried | **CLI**, **Server** | |
@@ -66,11 +66,12 @@ Ideogram 4.6 has no SwarmUI run recorded on either card.
 | Int8 attention (the default for most families) | Yes | Untried | Yes |
 | `--attention flash` | Yes, as tiled fp16 attention; slower than int8 | Untried, FlashAttention-2 | Yes, FlashAttention-2 |
 | `--attention fp4`, `--fp4-weights`, `--fp4-yolo` (Anima) | Blocked | Blocked | Yes, test options with worse pictures |
-| `--fp16-shortcuts` | Yes, on Anima, Steppe and MiniMax-H3-Image NVFP4 | Refused, not needed | Refused, not needed |
+| `--fp16-shortcuts` | **Default** on sm_75. Tested on Anima, Steppe, MiniMax-H3-Image NVFP4 and pi-H3 NVFP4 | Off, explicit enable refused | Off, explicit enable refused |
+| `--no-fp16-shortcuts` | Restores the previous precision setting | Already off | Already off |
 | `--no-quant` (bf16 weights) | Yes, on Anima; slow without `--fp16-shortcuts` | Untried | Yes |
 | MiniMax H3 sparse attention (`--sparse`, `--sol3`, `--spark`) | Blocked | Untried | Yes |
 | Streaming blocks from RAM | Yes | Untried | Yes |
-| `--max-pinned-ram` | **CLI** on Anima (0 MiB) and MiniMax-H3-Image NVFP4 (4096 MiB) | Untried | Untried |
+| `--max-pinned-ram` | **CLI** on Anima (0 MiB) and MiniMax-H3-Image NVFP4 (4096 MiB), **SwarmUI** on pi-H3 NVFP4 (4096 MiB) | Untried | Untried |
 | VAE tiling, and tiles by itself when VRAM runs out | Yes | Untried | Yes |
 | SnapRef Moss | Probably: it ran on a 6 GB card the notes don't name | Untried | v4 untried; the earlier adapter runs |
 | Text generation (Expand Prompt, Text Chat) | Written to work, one layer at a time on Qwen3.5; Krea 2's fp8 4B encoder writes text through the server, but the card isn't named | Untried | Yes |
@@ -122,10 +123,11 @@ ran end to end for Anima and MOSS Image on the 2060 under Linux. Other cards are
 | Operation | Below sm_80 (20-series) | sm_80 and newer | sm_120 only |
 |---|---|---|---|
 | Int8 matrix multiply | Fused CUTLASS for selected sm_75 projections, otherwise cuBLASLt to int32 then dequantization | CUTLASS, in one kernel | |
-| bf16 matrix multiply | Off the tensor cores, which have no bf16; `--fp16-shortcuts` runs large ones in fp16 | On the tensor cores | |
+| bf16 matrix multiply | Large products use scaled fp16 by default. `--no-fp16-shortcuts` keeps them in bf16 off the tensor cores | On the tensor cores | |
 | Convolutions (VAEs, SD's UNet) | fp16, on CUTLASS's sm_75 kernel, with an extra copy of the input | bf16 VAEs, fp16 UNet | |
 | Exact attention | Tiled fp16 | FlashAttention-2 | |
-| FP4 matrix multiply and attention | None | None | Yes |
+| Native FP4 matrix multiply and attention | None | None | Yes |
+| MiniMax H3 video NVFP4 | Decode packed operands in tiles to fp16. With `--fp16-shortcuts`, fuse the two pi-H3 up projections (ranks 32 and 64) | Tiled fp16 with separate corrections where native FP4 is unavailable, **Untried** on 30 and 40-series | Native FP4 |
 | Shared memory a block | 64 KB, so some kernels use smaller tiles | More | |
 
 Kernels that need sm_80 sit behind `HAS_SM80` ([`csrc/common.cuh`](../csrc/common.cuh)) and return -402 without it. The
@@ -142,8 +144,8 @@ Suggested order. Update the tables above as each is settled.
 1. **Rebuild and check on the 5070.** Confirm that sm_120 on Windows still builds and gives the same pictures since the
    Linux and Turing work.
 2. **Try Ming-Image and MiniMax-H3-Image int8 on the 2060.**
-3. **Try MiniMax H3 on the 2060:** the `w6a8` file at a small size and few frames, with dense attention. Ask before
-   running it: the largest models can lock up a machine.
+3. **Try MiniMax H3 w6a8 on the 2060** at a small size and few frames, with dense attention.
+   Ask before running it because the largest models can lock up a machine.
 4. **Fill in the 20-series gaps in families that run:** LoRAs on Krea 2, MOSS Image and Qwen Image 2.1, Krea 2 reference
    images, and MOSS Image and Ideogram 4.6 in SwarmUI.
 5. **Try Pixal3D, Idol, TIPO and text generation on the 2060,** and record the card.

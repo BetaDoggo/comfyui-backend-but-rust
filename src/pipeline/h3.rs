@@ -499,12 +499,11 @@ impl H3 {
         let tags: Vec<u8> = expanded.iter().map(|t| u8::from(!vision_ids.contains(t))).collect();
         let len = expanded.len();
         let (_, te) = self.te.as_mut().context("no H3 text encoder")?;
-        // Reserve host cache for the image blocks read again at every step.
-        let image_model = self.model.as_ref().filter(|m| m.dit.is_image());
-        let repeated = image_model
+        // Keep the one-pass encoder from crowding out blocks read at every step.
+        let repeated = self.model.as_ref().filter(|m| m.dit.is_image() || m.dit.is_nvfp4())
             .map_or(0, |m| m.dit.blocks.layouts.iter().map(|l| l.size).sum());
         te.leave_ram_for(repeated);
-        let fp16 = env.fp16_shortcuts && image_model.is_some() && !embeds.is_empty();
+        let fp16 = env.fp16_shortcuts && self.model.as_ref().is_some_and(|m| m.dit.is_image()) && !embeds.is_empty();
         let cond = te.encode_with_precision(ids, &embeds, st, fp16)?;
         scale_rows(&cond, h3te::D, &grown, st)?;
         if let Some(d) = dump {

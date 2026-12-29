@@ -83,11 +83,13 @@ pub struct Config {
     #[arg(long, default_value_t = false)]
     pub lossy: bool,
 
-    /// native engine: RTX 20-series only. Runs large bf16 matrix multiplies in fp16, which their tensor cores have and
-    /// bf16 they don't. Not byte-identical to the default, int8 checkpoints included: their small bf16 parts use it too.
-    /// Speeds up bf16 weights (--no-quant, SnapRef's LoRAs) and H3-Image edit prompts. Int8 blocks take the same time.
-    #[arg(long, default_value_t = false)]
+    /// Native engine only. Use scaled fp16 for large bf16 products and fuse pi-H3 corrections.
+    /// On by default on Turing (sm_75). Rounding can change generated images.
+    #[arg(long, visible_alias = "fp16-shortcut", conflicts_with = "no_fp16_shortcuts")]
     pub fp16_shortcuts: bool,
+    /// Native engine only. Disable fp16 shortcuts, including on Turing.
+    #[arg(long)]
+    pub no_fp16_shortcuts: bool,
 
     /// native engine: Anima's FP4 test, both halves. bf16 Anima checkpoints load with their projections over the image's
     /// tokens in NVFP4 (the rest int8), and attention is FP4 unless a generation picks another backend. Int8 Anima
@@ -176,6 +178,10 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn fp16_shortcuts(&self) -> Option<bool> {
+        (self.fp16_shortcuts || self.no_fp16_shortcuts).then_some(self.fp16_shortcuts)
+    }
+
     /// Config for tests: everything under one temp directory, no mock delay.
     pub fn for_tests(root: &std::path::Path) -> Self {
         Self {
@@ -198,6 +204,7 @@ impl Config {
             no_quant: false,
             lossy: false,
             fp16_shortcuts: false,
+            no_fp16_shortcuts: false,
             fp4_yolo: false,
             override_attention: false,
             prune_refs: 0.0,
@@ -218,4 +225,14 @@ impl Config {
             advertise_todo_nodes: false,
         }
     }
+}
+
+#[test]
+fn fp16_shortcut_flags() {
+    let parse = |flags: &[&str]| Config::try_parse_from(std::iter::once("test").chain(flags.iter().copied()));
+    assert_eq!(parse(&[]).unwrap().fp16_shortcuts(), None);
+    assert_eq!(parse(&["--fp16-shortcuts"]).unwrap().fp16_shortcuts(), Some(true));
+    assert_eq!(parse(&["--fp16-shortcut"]).unwrap().fp16_shortcuts(), Some(true));
+    assert_eq!(parse(&["--no-fp16-shortcuts"]).unwrap().fp16_shortcuts(), Some(false));
+    assert_eq!(parse(&["--fp16-shortcuts", "--no-fp16-shortcuts"]).unwrap_err().kind(), clap::error::ErrorKind::ArgumentConflict);
 }

@@ -32,6 +32,7 @@ extern "C" {
     pub fn gpu_blas_init(workspace: usize) -> i32;
     /// Large bf16 `gpu_gemm`s with `transb` in fp16 from now on (`--fp16-shortcuts`); -402 on a GPU it isn't for
     pub fn gpu_set_fp16_shortcuts(on: i32) -> i32;
+    pub fn gpu_fp16_shortcuts_enabled() -> i32;
     pub fn gpu_gemm(a: P, lda: i64, b: P, ldb: i64, d: PM, ldd: i64, bias: P, m: i64, n: i64, k: i64, transb: i32,
         in_dt: i32, out_dt: i32, alpha: f32, beta: f32, s: PM) -> i32;
     pub fn gpu_rotate_rows_f32(prologue: i32, x: P, x_stride: i64, up_offset: i64, norm_w: P, eps: f32, out: PM,
@@ -92,6 +93,10 @@ extern "C" {
     /// H3 AdaLN or SwiGLU, writing both the unsmoothed bf16 rows and their smoothed FP4 representation.
     pub fn gpu_h3_quant(pro: i32, x: P, scale: P, shift: P, eps: f32, smooth: P, activation: PM, q: PM, sf: PM, scales: PM,
         m: i32, k: i32, sf_rows: i32, s: PM) -> i32;
+    /// H3 block-scaled FP4 product via tiled fp16 inputs and f32 accumulation.
+    /// For sm_75 fp16 shortcuts, pass both corrections as below. Otherwise pass three nulls.
+    pub fn gpu_h3_fp4_f16(a: P, sfa: P, xs: P, w: P, sfw: P, ws: P, d: PM, ldd: i32, m: i32, n: i32, k: i32,
+        scratch: PM, bytes: usize, mid: P, up: P, adapter: P, s: PM) -> i32;
     /// FP4 GEMM with bf16 corrections. mid holds [m,32] followed by [m,64] when adapter is non-null.
     /// up and adapter hold [n,32] and [n,64] respectively. Output is contiguous [m,n].
     pub fn gpu_h3_fp4_gemm(a: P, sfa: P, xs: P, w: P, sfw: P, ws: P, mid: P, up: P, adapter: P, d: PM,

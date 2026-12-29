@@ -17,7 +17,7 @@ class BenchmarkTests(unittest.TestCase):
     def test_preflight_and_preset_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            args = Namespace(profile=False, runs=3, max_pinned_ram=None, no_fp16_shortcuts=False)
+            args = Namespace(profile=False, runs=3, max_pinned_ram=None, fp16_shortcuts=None)
             with self.assertRaisesRegex(ValueError, "anima-turbo"):
                 bench.prepare("anima", root, args)
             for role, folders in bench.FOLDERS.items():
@@ -31,6 +31,11 @@ class BenchmarkTests(unittest.TestCase):
             limited, _ = bench.prepare("anima", root, args)
             self.assertNotEqual(settings["flags"], limited["flags"])
             self.assertIn("0", limited["flags"])
+            self.assertFalse(any("fp16-shortcut" in flag for flag in settings["flags"]))
+            for enabled, flag in [(True, "--fp16-shortcuts"), (False, "--no-fp16-shortcuts")]:
+                args.fp16_shortcuts = enabled
+                override, _ = bench.prepare("anima", root, args)
+                self.assertEqual([f for f in override["flags"] if "fp16-shortcut" in f], [flag])
 
     def test_timing_warnings_preserve_outliers(self):
         case = dict(first=dict(wall_s=10, sampling_s=2),

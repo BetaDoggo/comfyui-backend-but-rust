@@ -178,7 +178,7 @@ fn wegen2_and_relayvsr_refuse_older_gpus() {
         int8_weights: true,
         override_attention: false,
         lossy: false,
-        fp16_shortcuts: false,
+        fp16_shortcuts: None,
         prune_refs: 0.0,
         ref_kv_refresh: 0,
         comfy_memory: None,

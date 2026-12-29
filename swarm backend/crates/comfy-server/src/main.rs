@@ -26,8 +26,8 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
     if cfg.max_pinned_ram.is_some() && cfg.engine != "native" {
         anyhow::bail!("--max-pinned-ram needs --engine native");
     }
-    if cfg.fp16_shortcuts && cfg.engine != "native" {
-        anyhow::bail!("--fp16-shortcuts needs --engine native");
+    if cfg.fp16_shortcuts().is_some() && cfg.engine != "native" {
+        anyhow::bail!("--fp16-shortcuts and --no-fp16-shortcuts need --engine native");
     }
     if cfg.fp4_yolo && cfg.engine != "native" {
         anyhow::bail!("--fp4-yolo needs --engine native");
@@ -50,7 +50,7 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
                 live_previews: cfg.live_previews,
                 int8_weights: !cfg.no_quant,
                 lossy: cfg.lossy,
-                fp16_shortcuts: cfg.fp16_shortcuts,
+                fp16_shortcuts: cfg.fp16_shortcuts(),
                 prune_refs: cfg.prune_refs,
                 ref_kv_refresh: cfg.ref_kv_refresh,
                 fp4_yolo: cfg.fp4_yolo,

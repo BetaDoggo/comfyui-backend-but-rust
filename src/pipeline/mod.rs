@@ -81,9 +81,9 @@ pub struct LoadOptions {
     /// skips the prompt's zero padding, MOSS Image's int8 blocks take a fast SiTU activation, WeGen2's attention and
     /// shared experts are int8, and the Qwen3-VL vision tower's attention runs in bf16 flash attention.
     pub lossy: bool,
-    /// `--fp16-shortcuts`: large bf16 GEMMs run in fp16 on an RTX 20-series, whose tensor cores have no bf16. Faster, not
-    /// byte-identical. Also accelerates H3-Image edit prompt projections. Refused on other GPUs.
-    pub fp16_shortcuts: bool,
+    /// None enables scaled fp16 products only on Turing (sm_75). Explicit overrides come from
+    /// `--fp16-shortcuts` and `--no-fp16-shortcuts`. Rounding can change the output.
+    pub fp16_shortcuts: Option<bool>,
     /// `--prune-refs`: MiniMax H3 drops a reference video's tokens that change by less than this many standard
     /// deviations of its latent from their last kept copy (0 keeps every token; see [`crate::h3::prune_mask`]).
     pub prune_refs: f32,
@@ -913,9 +913,7 @@ impl Generator {
     pub fn new(o: &LoadOptions) -> Result<Self> {
         cuda::init(0)?;
         ffi::ok(unsafe { ffi::gpu_blas_init(64 * MB) }, "cublasLt init")?;
-        if o.fp16_shortcuts && unsafe { ffi::gpu_set_fp16_shortcuts(1) } != 0 {
-            bail!("--fp16-shortcuts is for RTX 20-series GPUs, whose tensor cores have no bf16; this GPU doesn't need it or can't run it");
-        }
+        let fp16_shortcuts = cuda::configure_fp16_shortcuts(o.fp16_shortcuts)?;
         let st = Stream::new()?;
         let (_, total) = cuda::mem_info()?;
         eprintln!("GPU memory: {} MB free (device-wide) / {} MB total", cuda::device_free()? / MB, total / MB);
@@ -940,7 +938,7 @@ impl Generator {
             fp4_weights: false,
             override_attn: o.override_attention,
             lossy: o.lossy,
-            fp16_shortcuts: o.fp16_shortcuts,
+            fp16_shortcuts,
             prune_refs: o.prune_refs,
             ref_kv_refresh: o.ref_kv_refresh,
             dynamic: o.resident_blocks.is_none() && o.comfy_memory.is_none(),

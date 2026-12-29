@@ -177,12 +177,22 @@ impl Qwen21 {
             bail!("this text encoder is not Qwen Image 2.1's (the 8B)");
         }
         let m = self.model.as_mut().context("no diffusion model loaded")?;
-        let mut conds = Vec::with_capacity(prompt.chunks.len());
-        for segments in &prompt.chunks {
+        // Leave the limited pinned cache for blocks that stream on every evaluation.
+        let stage = env.comfy && te.enc.ws.shares_pin_budget_with(&m.dit.blocks);
+        if stage {
+            te.enc.ws.leave_ram_for(m.dit.blocks.layouts.iter().map(|l| l.size).sum());
+        }
+        let conds = prompt.chunks.iter().map(|segments| {
             let (ids, weights) = te.enc.qwen21_tokens(segments, images.len())?;
             let rows = chunk_weights(segments, &weights, te::qwen21_rows(&ids, images.len())).rows;
-            conds.push(te.enc.encode_qwen21(&ids, &refs, false, &rows, prompt.scale, st)?);
+            te.enc.encode_qwen21(&ids, &refs, false, &rows, prompt.scale, st)
+        }).collect::<Result<Vec<_>>>();
+        if stage {
+            // Restore the shared encoder policy even on an encoding error.
+            te.enc.ws.leave_ram_for(0);
+            te.enc.ws.replan(offload::Plan { resident: 0, slots: 0 })?;
         }
+        let conds = conds?;
         let slots = conds[0].slots.clone();
         let mut cond = te::Cond::concat(conds, st)?;
         cond.slots = slots;

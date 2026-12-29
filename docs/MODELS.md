@@ -105,6 +105,32 @@ from 29.95 to 31.48 s despite faster sampling. File caching and desktop activity
 The maintainer confirmed this build works in SwarmUI on the RTX 2060. The timings and image comparisons
 above are from the CLI. Other Turing cards remain untested.
 
+A later change extended the fused int8 kernel to more projections and smaller images and sped up
+conversion for aligned bf16 inputs with FP16 shortcuts. The following are isolated products on the
+same card, measured with CUDA events on synthetic inputs. Each time is the median of 11 alternating
+measurements after warmup. FP16 times include packing and average three calls per measurement.
+
+| Product | Rows × output columns × input columns | Before | After |
+|---|---|---:|---:|
+| Anima int8 QKV | 512 × 6144 × 2048 | 0.395 ms | 0.209 ms |
+| Qwen Image 2.1 int8 gate and up | 1024 × 24576 × 4096 | 3.541 ms | 2.622 ms |
+| Krea 2 int8 MLP input | 4096 × 32768 × 6144 | 26.243 ms | 22.870 ms |
+| H3 int8 MLP input | 1833 × 28672 × 5376 | 9.714 ms | 7.910 ms |
+| pi-H3 rank-32 FP16 shortcut | 1833 × 32 × 5376 | 0.373 ms | 0.293 ms |
+| pi-H3 rank-64 FP16 shortcut | 1833 × 64 × 14336 | 1.223 ms | 0.811 ms |
+
+Some wider FP16 products changed little or ran slightly slower. These measurements do not predict
+whole-clip time. H3 and Krea 2 were not run end to end for this change.
+
+With the same CLI settings as the lighthouse runs above, a 4096 MiB pin limit and process swap disabled,
+Anima turbo v1.2 at 384×384 (six steps, `er_sde`) produced identical PNGs. The median evaluation after
+the first fell from 64 to 60 ms, with sampling rounding to 0.42 s in both runs.
+Qwen Image 2.1 Turbo at 512×512 (eight steps, `euler`) also reproduced the PNG byte for byte. Its
+median QKV and gate/up times after the first step fell from 52 and 109 ms to 44 and 88 ms. The total
+interval between blocks, including waiting for weights, rose from 358 to 435 ms per evaluation.
+Sampling took 5.60 s before and 5.64 s after. Each build ran once per model in a fresh process, the
+new build first for Qwen. Both Qwen runs preceded the change to encoder staging under a pin limit.
+
 The [standard CLI benchmark](TESTING.md#benchmarking-the-rust-cli) on this 2060 with the fused build,
 profiling off and the default pinned RAM limits gave the following results. Each row is one fresh process
 and three repeats of the same prompt and seed. All four PNGs for each model matched byte for byte.
@@ -649,6 +675,40 @@ drives with one loader thread. Its model, text encoder and VAE load times totale
 and 13.0 s on NVMe (5.5 s, 7.1 s and 0.4 s respectively), with no model files cached before the SSD run.
 On NVMe, evaluations 2 and 3 averaged 605.5 ms on the original build and 608.5 ms on the updated build.
 The original build streamed 14 blocks and the updated build streamed 11.
+
+### MOSS int8 with a pinned RAM limit
+
+On the RTX 2060 (6 GB, Linux), the CLI ran the base int8 ConvRot checkpoint with the Qwen3.5 9B int8
+encoder and Flux 2 small VAE. Both builds included the fused small int8 projections and the same
+`PROFILE=1` timings. The change gave the denoiser priority over the prompt encoder in pinned RAM and
+specialized ConvRot quantization for Turing. The 384×384 run used the initial four groups per warp
+for SiTU. The 512×512 and 1024×1024 runs used the final two groups per warp for exact SiTU.
+Each pair gave byte-identical PNGs. The CLI ran in fresh processes with a 35-token lighthouse prompt,
+seed 42, eight Euler steps, simple scheduler, CFG 1, int8 attention, one loader thread, DynamicVRAM,
+`--max-pinned-ram 4096`, a 14 GiB memory high threshold and process swap disabled.
+
+| Size | Median evaluation 2–8 | Sampling | CLI prompt through save | Peak pinned RAM | Streamed blocks |
+|---|---:|---:|---:|---:|---:|
+| 384×384, baseline first | 249 → 138 ms | 6.12 → 2.50 s | 12.56 → 5.33 s | 4049 → 1298 MiB | 13 → 12 |
+| 512×512, optimized first | 256 → 243 ms | 3.72 → 4.14 s | 6.77 → 5.83 s | 4049 → 1622 MiB | 12 → 15 |
+| 1024×1024, baseline first | 1029 → 1010 ms | 9.19 → 8.46 s | 12.51 → 10.55 s | 4049 → 1730 MiB | 14 → 16 |
+| 1024×1024, optimized first | 1037 → 1022 ms | 8.85 → 8.50 s | 12.12 → 10.28 s | 4049 → 1730 MiB | 14 → 16 |
+
+**At 1 MP**, all four PNGs matched byte for byte. The average prompt-to-save time fell 15.4%,
+with text encoding down from 2.83 to 1.48 s. Sampling fell 6.0% and the mean of the two later-step
+medians fell 1.6%. Despite streaming two more blocks, the median wait for blocks rounded to 0 ms
+in both builds after the first step. The optimized runs spent 645–655 ms per evaluation on the four
+int8 matrix products combined and 254–258 ms on attention (medians for evaluations 2–8). SiTU
+quantization fell from 85–86 to 59 ms. Device-wide VRAM usage sampled every 200 ms peaked at
+5144–5270 MiB before and 5236–5244 MiB after. All four process groups recorded zero swap and
+no memory high events. These CLI runs did not measure prompt cache reuse or SwarmUI latency.
+
+File caching and block residency varied. The 384×384 baseline spent 3.90 s acquiring blocks on the
+first evaluation alone. At 512×512 the optimized run spent 511 ms acquiring blocks on evaluation two,
+which outweighed the later sampling gains. Text encoding fell from 2.94 to 1.59 s. Across evaluations
+2–8, median block acquisition time fell from 15 ms to less than 1 ms and SiTU quantization from
+22 to 15 ms. The up/gate product took 74 ms, the largest remaining stage. A different prompt can
+require another read of the encoder weights.
 
 On Turing, Qwen3.5 can expand its int8 gate and up weights in two halves, reducing the largest temporary
 f32 weight from 384 to 192 MiB. The full weight is the fallback if cuBLASLt rejects the smaller shape

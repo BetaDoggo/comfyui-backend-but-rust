@@ -11,7 +11,9 @@ in the computer by default, and `CUDA_ARCH` changes that. Kernels written for sm
 RelayVSR, WeGen2, Sol3 and Spark units) sit behind `HAS_SM80` (`csrc/common.cuh`): a device pass has them for its own
 architecture, and a build with no such pass leaves them out, their launchers returning -402. WeGen2,
 RelayVSR and H3's sparse attention are refused before that, by `needs_sm80` (`src/pipeline/mod.rs`). On sm_75, selected bias-free int8 projections with bf16
-output in Anima, MOSS Image and Ideogram 4.6 use a two-stage CUTLASS main loop in `csrc/gemm.cu`.
+output use a two-stage CUTLASS main loop in `csrc/gemm.cu`. This covers selected Anima, MOSS Image,
+Ideogram 4.6, Qwen Image 2.1, Krea 2 and H3 products from 256 through 65536 rows. In pi-H3 this
+includes the int8 MLP input replacements. Longer reductions (K above 6144) stay on cuBLASLt.
 Four warps compute a 128×128 tile. Each lane applies the scales and optional gated residual to its own
 accumulators, preserving the intermediate bf16 rounding. Four adjacent column tiles run together for L2 reuse.
 The [RTX 2060 measurements](MODELS.md#fused-int8-on-the-rtx-2060) cover the CLI.
@@ -23,7 +25,13 @@ loads and stores for the scales, residual and output. Other layouts use scalar a
 Convolutions in the VAEs and SD UNet run in fp16 on CUTLASS's two-stage sm_75 kernel. On sm_75 the CLI and native server enable
 `--fp16-shortcuts` by default. The runtime checks the selected GPU at startup. For large bf16 products,
 `gpu_gemm` scales each row of both matrices by a power of two, multiplies in fp16 with f32 accumulation
-and scales the result back (`tests/fp16_shortcuts.rs`). With `--no-fp16-shortcuts` these products stay in bf16. On sm_75 `gpu_flash_attn_d` runs `gpu_tiled`
+and scales the result back. On sm_75, a thread reads aligned bf16 inputs eight values at a time and
+keeps them through the row maximum reduction, avoiding a second input read. The aligned path needs
+a multiple of eight columns, at most 16384, and a row stride divisible by eight. The scalar path
+also handles the H3 edit encoder's f32 input and AWQ scale. The two bf16 packing paths give identical
+f32 outputs in `tests/fp16_shortcuts.rs`. With `--no-fp16-shortcuts` these products stay in bf16.
+
+On sm_75 `gpu_flash_attn_d` runs `gpu_tiled`
 (`csrc/attn.cu`): FlashAttention's online softmax in f32 on fp16 tensor-core tiles, q, k, v and P rounded to fp16, and
 below sm_75 exact attention in f32. Both write FlashAttention's LSE. Turing's 128- and 256-wide heads read
 128 query rows straight into registers, leaving shared memory for the keys and transposed values. A kernel's scratch comes through
@@ -172,6 +180,14 @@ the softmax denominator. MOSS Image uses one buffer in turn for QKV, the separat
 and the MLP's up and gate projections. Attention borrows the projection input buffer as scratch between projections.
 All those operations run in order on the same compute stream.
 
+On sm_75, MOSS's int8 ConvRot quantizer specializes contiguous 3072-column bf16 projection inputs
+and 8192-column SiTU activations. SiTU reads up and gate from the two halves of a 16384-column row.
+The exact activation runs two groups of 256 columns per warp to lower register pressure. The
+`--lossy` activation and the normalization kernels keep four groups per warp. Only a maximum crosses
+groups in SiTU. Padded rows use the general kernel. The [GPU test](../tests/turing_int8.rs) compares
+every output code and scale. With `PROFILE=1`, MOSS reports time waiting for blocks under `acquire`,
+separately from attention, quantization and the projections.
+
 Qwen3 and Qwen3.5 also share storage between attention and the MLP. Qwen3 writes the attention result
 directly to the output projection's input. Qwen3.5 reuses the convolution input after saving any history
 needed for text generation. On Turing, Qwen3.5 expands int8 weights to f32 in groups of output columns
@@ -311,6 +327,10 @@ Text encoders, and H3's token refiner, run once per prompt, and are treated apar
   the last layer. For a denoiser block that turns out to be streamed, the engine can retain the pinned
   staging buffer itself while RAM permits. The next evaluation can then copy it without reading the file
   again or registering its mapping. A block held in VRAM returns its staging buffer as usual.
+* Under DynamicVRAM with a pinned RAM limit, Qwen Image 2.1 and MOSS Image int8 give the denoiser
+  priority when both it and the text encoder read weights on demand. The encoder stages the prompt chunks, then releases
+  idle transfer buffers and restores its usual caching policy. Already cached weights stay valid.
+  A new prompt may need to read encoder weights again.
 * The threads that read weights from disk ask for very low I/O priority, and a model read on use has one reader. Read at
   normal priority from the drive that also held the pagefile, a model froze the desktop until it was in. How much
   slower a load is with one low-priority reader wasn't measured.

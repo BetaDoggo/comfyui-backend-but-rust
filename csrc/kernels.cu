@@ -87,16 +87,22 @@ constexpr int kMaxGroupsPerWarp = 4;
 // Floats of a warp's ConvRot buffer: 256 values, one pad after every 8.
 constexpr int kRotPad = 288;
 
+// MOSS's exact SiTU uses more registers than its fast approximation. Give
+// each warp two groups there. Only the row maximum crosses groups in SiTU.
+template <int PRO, int Width>
+constexpr int quant_groups = Width && PRO == PRO_SITU ? 2 : kMaxGroupsPerWarp;
+
 template <typename T, int PRO, bool H3 = false, int Width = 0>
-__global__ void __launch_bounds__(Width ? Width / 32 : 1024) quant_rows_kernel(QuantParams p, bf16* activation = nullptr) {
+__global__ void __launch_bounds__(Width ? Width / (8 * quant_groups<PRO, Width>) : 1024) quant_rows_kernel(QuantParams p, bf16* activation = nullptr) {
     extern __shared__ float wbuf[];  // [nwarps][kRotPad]
     __shared__ float red[33];
-    constexpr int G = kMaxGroupsPerWarp;
-    // Anima's contiguous int8 projections have four groups per warp. Specialize
-    // their widths without changing the LayerNorm reduction or rounding order.
+    constexpr int G = quant_groups<PRO, Width>;
+    // Preserve the generic norm reduction and rounding order for Anima and MOSS.
     if constexpr (Width) {
         p.K = Width;
-        p.x_stride = Width;
+        constexpr bool situ = PRO == PRO_SITU || PRO == PRO_SITU_FAST;
+        p.x_stride = situ ? 2 * Width : Width;
+        if constexpr (situ) p.up_offset = Width;
         p.rotate = 1;
         p.idx = nullptr;
         p.smooth = nullptr;
@@ -105,7 +111,7 @@ __global__ void __launch_bounds__(Width ? Width / 32 : 1024) quant_rows_kernel(Q
     }
     const int K = p.K;
     const int ngroups = K >> 8;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarps = Width ? Width / 1024 : blockDim.x >> 5;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nwarps = Width ? Width / (256 * G) : blockDim.x >> 5;
     const int64_t m = blockIdx.x;
     const T* x = (const T*)p.x + (PRO == PRO_PLAIN && p.idx ? (int64_t)p.idx[m] : m) * p.x_stride;
     float v[G][8];
@@ -186,7 +192,7 @@ __global__ void __launch_bounds__(Width ? Width / 32 : 1024) quant_rows_kernel(Q
             if (g >= ngroups) break;
             const int c = (g << 8) + lane * 8;
             float msv[8], shv[8];
-            if (Width ? PRO == PRO_LAYERNORM : ms != nullptr) {
+            if (Width ? (PRO == PRO_LAYERNORM || PRO == PRO_ADALN) : ms != nullptr) {
                 load8(ms + c, msv);
                 load8(sh + c, shv);
             }
@@ -342,8 +348,8 @@ __global__ void __launch_bounds__(Width ? Width / 32 : 1024) quant_rows_kernel(Q
 }
 
 template <int PRO, int Width>
-static int anima_quant(const QuantParams& p, int rows, cudaStream_t st) {
-    constexpr int warps = Width / (256 * kMaxGroupsPerWarp);
+static int fixed_quant(const QuantParams& p, int rows, cudaStream_t st) {
+    constexpr int warps = Width / (256 * quant_groups<PRO, Width>);
     quant_rows_kernel<bf16, PRO, false, Width><<<rows, warps * 32, warps * kRotPad * sizeof(float), st>>>(p);
     KCHECK();
     return 0;
@@ -353,9 +359,9 @@ GPU_API int gpu_anima_quant(int pro, const void* x, const void* scale, const voi
                             int8_t* q, float* scales, int rows, int width, void* stream) {
     QuantParams p{x, width, nullptr, 0, 0, nullptr, eps, scale, shift, q, scales, width, 1, nullptr};
     auto st = (cudaStream_t)stream;
-    if (pro == PRO_LAYERNORM && width == 2048 && scale && shift) return anima_quant<PRO_LAYERNORM, 2048>(p, rows, st);
-    if (pro == PRO_PLAIN && width == 2048) return anima_quant<PRO_PLAIN, 2048>(p, rows, st);
-    if (pro == PRO_GELU && width == 8192) return anima_quant<PRO_GELU, 8192>(p, rows, st);
+    if (pro == PRO_LAYERNORM && width == 2048 && scale && shift) return fixed_quant<PRO_LAYERNORM, 2048>(p, rows, st);
+    if (pro == PRO_PLAIN && width == 2048) return fixed_quant<PRO_PLAIN, 2048>(p, rows, st);
+    if (pro == PRO_GELU && width == 8192) return fixed_quant<PRO_GELU, 8192>(p, rows, st);
     return -1;
 }
 
@@ -376,6 +382,17 @@ GPU_API int gpu_quant_rows(int dtype, int prologue, const void* x, int64_t x_str
     if ((K % 256) != 0) return -1;
     QuantParams p{x, x_stride, g, g_stride, up_offset, norm_w, eps, mod_scale, mod_shift, q, scales, K, rotate, nullptr};
     cudaStream_t st = (cudaStream_t)stream;
+    // MOSS int8 on Turing. The up and gate halves occupy one interleaved row.
+    if (dtype == DT_BF16 && rotate && (K == 3072 || K == 8192) && device_cc() == 75) {
+        if (K == 3072 && x_stride == K) {
+            if (prologue == PRO_ADALN && mod_scale && mod_shift) return fixed_quant<PRO_ADALN, 3072>(p, M, st);
+            if (prologue == PRO_PLAIN) return fixed_quant<PRO_PLAIN, 3072>(p, M, st);
+        }
+        if (K == 8192 && x_stride == 2 * K && up_offset == K) {
+            if (prologue == PRO_SITU) return fixed_quant<PRO_SITU, 8192>(p, M, st);
+            if (prologue == PRO_SITU_FAST) return fixed_quant<PRO_SITU_FAST, 8192>(p, M, st);
+        }
+    }
 #define QDISPATCH(T)                                                   \
     switch (prologue) {                                                \
         case PRO_PLAIN: return launch_quant<T, PRO_PLAIN>(p, M, st);   \

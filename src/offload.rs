@@ -928,6 +928,11 @@ impl WeightSet {
         }
     }
 
+    /// A lazy denoiser under a pin limit competes with a lazy prompt encoder for the same buffers.
+    pub(crate) fn shares_pin_budget_with(&self, other: &Self) -> bool {
+        self.lazy.is_some() && other.lazy.is_some() && pinned_remaining().is_some()
+    }
+
     /// Before encoding, leave the frequently used model's file pages room in RAM.
     /// If both weights won't fit, use only the reader's staging buffers for this pass.
     /// Already cached or rewritten units remain valid.
@@ -1416,6 +1421,12 @@ mod tests {
                     assert!(lazy.asked.is_empty());
                     assert!(lazy.images.iter().all(|img| img.read().unwrap().is_none()));
                 }
+            }
+            if encoder {
+                weights.leave_ram_for(0);
+                let lazy = weights.lazy.as_ref().unwrap();
+                assert!(!lazy.stage_only);
+                assert!(lazy.streams.iter().all(|s| s.load(Ordering::Relaxed)));
             }
             weights.replan(Plan { resident: 0, slots: 0 })?;
         }

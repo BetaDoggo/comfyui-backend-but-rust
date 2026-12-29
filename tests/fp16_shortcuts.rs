@@ -53,6 +53,9 @@ fn matches_the_bf16_gemm() {
         eprintln!("skipped: --fp16-shortcuts isn't for this GPU");
         return;
     }
+    if turing {
+        packed_rows_match_scalar(&st);
+    }
     let mut rng = Rng(12345);
     // (m, n, k, extra stride, bias, output, alpha, beta, largest activation, largest weight)
     let cases: [(usize, usize, usize, usize, bool, i32, f32, f32, f32, f32); 10] = [
@@ -110,4 +113,32 @@ fn matches_the_bf16_gemm() {
         assert!(worst < 2e-3, "{m}x{n}x{k}: a row is {worst:e} off");
     }
     unsafe { ffi::gpu_set_fp16_shortcuts(0) };
+}
+
+// Offset both inputs by one bf16 to force the old scalar conversion. cuBLAS
+// sees the same aligned fp16 tiles in both runs, so even f32 outputs must match.
+fn packed_rows_match_scalar(st: &Stream) {
+    let mut rng = Rng(762);
+    let (m, n) = (513usize, 384usize);
+    for k in [768usize, 3072, 5376, 14336, 16384] {
+        let stride = k + 8;
+        let x = rows(&mut rng, m, stride, |r| [0., 1e-12, 1., 1e8][r % 4]);
+        let w = rows(&mut rng, n, stride, |r| [0.5, 1e-9, 1e6][r % 3]);
+        let a = DevBuf::alloc(x.len() + 2).unwrap();
+        let b = DevBuf::alloc(w.len() + 2).unwrap();
+        let out = DevBuf::alloc(m * n * 4).unwrap();
+        let run = |offset: usize| {
+            a.upload(offset, &x, st).unwrap();
+            b.upload(offset, &w, st).unwrap();
+            let rc = unsafe {
+                ffi::gpu_gemm(a.at(offset), stride as i64, b.at(offset), stride as i64, out.ptr(), n as i64, null(),
+                    m as i64, n as i64, k as i64, 1, DT_BF16, DT_F32, 1.0, 0.0, st.raw())
+            };
+            assert_eq!(rc, 0);
+            let mut bytes = vec![0; out.size()];
+            out.download(0, &mut bytes, st).unwrap();
+            bytes
+        };
+        assert!(run(2) == run(0), "row packing changed the product for k={k}");
+    }
 }

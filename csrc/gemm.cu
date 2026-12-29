@@ -7,6 +7,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <cstring>
+#include <type_traits>
 
 #include "cutlass/cutlass.h"
 #ifdef FUSED_INT8_SM75
@@ -88,6 +89,25 @@ GPU_API int gpu_set_fp16_shortcuts(int on) {
     return 0;
 }
 
+template <typename T, int Width>
+struct alignas(sizeof(T) * Width) Columns {
+    T v[Width];
+};
+
+// Both packing kernels use one block of 256 threads per row.
+__device__ __forceinline__ int row_exponent(float mx) {
+    for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+    __shared__ float warp_max[8];
+    if ((threadIdx.x & 31) == 0) warp_max[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    mx = 0.f;
+    for (int w = 0; w < 8; ++w) mx = fmaxf(mx, warp_max[w]);
+    // 2^e <= mx < 2^(e + 1); a row of zeros or with an infinity is left alone, and e is held where 2^+-(14 - e) is normal
+    int e = 14;
+    if (mx > 0.f && !isinf(mx)) e = max(-110, min(126, ilogbf(mx)));
+    return e;
+}
+
 // Row r of `in` [rows][stride] times a power of two, to fp16 [rows][k]; inv[r] undoes it. A block to a row.
 template <typename In>
 __global__ void rows_to_f16_kernel(const In* in, int64_t stride, half* out, float* inv, int64_t k, const bf16* pre) {
@@ -97,18 +117,53 @@ __global__ void rows_to_f16_kernel(const In* in, int64_t stride, half* out, floa
     half* o = out + (int64_t)blockIdx.x * k;
     float mx = 0.f;
     for (int64_t i = threadIdx.x; i < k; i += blockDim.x) mx = fmaxf(mx, fabsf(value(i)));
-    for (int d = 16; d; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
-    __shared__ float warp_max[8];
-    if ((threadIdx.x & 31) == 0) warp_max[threadIdx.x >> 5] = mx;
-    __syncthreads();
-    mx = 0.f;
-    for (int w = 0; w < (int)blockDim.x / 32; ++w) mx = fmaxf(mx, warp_max[w]);
-    // 2^e <= mx < 2^(e + 1); a row of zeros or with an infinity is left alone, and e is held where 2^+-(14 - e) is normal
-    int e = 14;
-    if (mx > 0.f && !isinf(mx)) e = max(-110, min(126, ilogbf(mx)));
+    const int e = row_exponent(mx);
     const float scale = ldexpf(1.f, 14 - e);
     for (int64_t i = threadIdx.x; i < k; i += blockDim.x) o[i] = __float2half_rn(value(i) * scale);
     if (threadIdx.x == 0) inv[blockIdx.x] = ldexpf(1.f, e - 14);
+}
+
+// Keep the row in registers across the maximum reduction. On aligned bf16
+// inputs a thread reads and writes eight elements per 128-bit access.
+template <int Packs>
+__global__ void bf16_rows_to_f16(const Columns<bf16, 8>* in, int64_t stride, Columns<half, 8>* out, float* inv, int width) {
+    const int row = blockIdx.x;
+    Columns<bf16, 8> x[Packs];
+    float mx = 0.f;
+#pragma unroll
+    for (int i = 0; i < Packs; ++i) {
+        int col = threadIdx.x + i * blockDim.x;
+        if (col >= width) break;
+        x[i] = in[row * stride + col];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) mx = fmaxf(mx, fabsf(float(x[i].v[j])));
+    }
+    const int e = row_exponent(mx);
+    const float scale = ldexpf(1.f, 14 - e);
+#pragma unroll
+    for (int i = 0; i < Packs; ++i) {
+        int col = threadIdx.x + i * blockDim.x;
+        if (col >= width) break;
+        Columns<half, 8> v;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) v.v[j] = __float2half_rn(float(x[i].v[j]) * scale);
+        out[row * width + col] = v;
+    }
+    if (threadIdx.x == 0) inv[row] = ldexpf(1.f, e - 14);
+}
+
+template <typename In>
+static void pack_rows(const In* in, int64_t stride, half* out, float* inv, int64_t k, const bf16* pre, int rows, cudaStream_t st) {
+    if constexpr (std::is_same_v<In, bf16>) {
+        if (device_cc() == 75 && !pre && k <= 16384 && k % 8 == 0 && stride % 8 == 0 && !(((uintptr_t)in | (uintptr_t)out) & 15)) {
+            auto kernel = k <= 2048 ? bf16_rows_to_f16<1> : k <= 4096 ? bf16_rows_to_f16<2> :
+                          k <= 8192 ? bf16_rows_to_f16<4> : bf16_rows_to_f16<8>;
+            kernel<<<rows, 256, 0, st>>>(reinterpret_cast<const Columns<bf16, 8>*>(in), stride / 8,
+                                         reinterpret_cast<Columns<half, 8>*>(out), inv, k / 8);
+            return;
+        }
+    }
+    rows_to_f16_kernel<<<rows, 256, 0, st>>>(in, stride, out, inv, k, pre);
 }
 
 // out = alpha * acc * xs[m] * ws[n] + bias[n] + beta * out
@@ -166,13 +221,13 @@ static int gemm_as_f16(const In* A, int64_t lda, const bf16* W, int64_t ldw, Out
         if (fp4) {
             r = h3_image_f16(fp4->q, fp4->scales, fp4->scale2, fp4->encoder_scale, w, ws, c, n, K, st);
         } else {
-            rows_to_f16_kernel<<<(unsigned)n, 256, 0, st>>>(W + c * ldw, ldw, w, ws, K, nullptr);
+            pack_rows(W + c * ldw, ldw, w, ws, K, nullptr, n, st);
         }
         for (int64_t m = 0; m < M && !r; m += rows) {
             const int64_t h = std::min(rows, M - m);
             const int64_t at = arows == M ? m : 0;
             if (c == 0 || arows < M) {
-                rows_to_f16_kernel<<<(unsigned)h, 256, 0, st>>>(A + m * lda, lda, a + at * K, xs + at, K, fp4 ? fp4->pre : nullptr);
+                pack_rows(A + m * lda, lda, a + at * K, xs + at, K, fp4 ? fp4->pre : nullptr, h, st);
             }
             r = gpu_gemm(a + at * K, K, w, K, acc, n, nullptr, h, n, K, 1, DT_F16, DT_F32, 1.f, 0.f, st);
             if (r) break;
@@ -349,11 +404,6 @@ __device__ __forceinline__ Out int8_epilogue(int32_t acc, float x, float w, cons
     return round_out<Out>(__fadd_rn(__fmul_rn(float(b), float(*rscale)), float(resid)));
 }
 
-template <typename T, int Width>
-struct alignas(sizeof(T) * Width) Columns {
-    T v[Width];
-};
-
 #ifdef FUSED_INT8_SM75
 namespace {
 // Four 64x64 warps, with the accumulator in registers through both bf16 roundings.
@@ -402,13 +452,16 @@ __global__ void turing_int8(const int8_t* a, const int8_t* w, const float* xs, c
 #endif
 }
 
-// Only the tested Anima, MOSS and Ideogram projection shapes. Their K bounds also keep every
-// partial sum within int32. Long reductions and small products stay on cuBLASLt.
+// Measured projection shapes only. N must fill groups of four 128-column tiles.
+// Long reductions and short prompts stay on cuBLASLt. K <= 6144 keeps every partial sum in int32.
 static bool turing_projection(int64_t m, int64_t n, int64_t k) {
-    if (m < 1024 || m > 65536) return false;
+    if (m < 256 || m > 65536) return false;
     return (k == 2048 && (n == 2048 || n == 6144 || n == 8192)) ||
            (k == 3072 && (n == 3072 || n == 9216 || n == 16384)) ||
-           (k == 4608 && (n == 4608 || n == 13824 || n == 24576));
+           (k == 4096 && (n == 4096 || n == 12288 || n == 24576)) || // Qwen Image 2.1
+           (k == 4608 && (n == 4608 || n == 13824 || n == 24576)) ||
+           (k == 5376 && (n == 21504 || n == 28672)) || // H3, including pi-H3's int8 replacements
+           (k == 6144 && (n == 15360 || n == 32768));   // Krea 2
 }
 
 template <bool Residual>

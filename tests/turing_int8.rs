@@ -25,7 +25,12 @@ fn fused_projections_match_separate_epilogue() -> anyhow::Result<()> {
             (seed >> 24) as u8
         }).collect::<Vec<_>>())
     };
-    for (m, n, k) in [(1025usize, 2048usize, 2048usize), (1152, 3072, 3072), (1087, 13824, 4608)] {
+    for (m, n, k) in [
+        (1025usize, 2048usize, 2048usize), (1152, 3072, 3072), (1087, 13824, 4608),
+        (256, 6144, 2048), (513, 16384, 3072), (385, 4608, 4608),
+        (257, 4096, 4096), (512, 12288, 4096), (1024, 24576, 4096),
+        (587, 21504, 5376), (257, 28672, 5376), (385, 15360, 6144), (259, 32768, 6144),
+    ] {
         let a = matrix(m * k)?;
         let w = matrix(n * k)?;
         let xs = upload(&(0..m).flat_map(|i| ((i % 131) as f32 * 0.00003).to_le_bytes()).collect::<Vec<_>>())?;
@@ -142,4 +147,54 @@ fn wide_projection_preserves_output_stride() {
             }
         }
     }
+}
+
+// Padding the input forces the generic kernel. Compare every int8 code and
+// every f32 scale, including SiTU's second half and the optional lossy path.
+#[test]
+fn moss_quantization_matches_padded_rows() -> anyhow::Result<()> {
+    cuda::init(0)?;
+    if cuda::device_cc()? != 75 {
+        return Ok(());
+    }
+    let st = Stream::new()?;
+    let rows = 129;
+    let mut seed = 42u32;
+    let mut values = |n: usize| (0..n).flat_map(|_| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        bf16::from_f32((seed as i32 as f32) / 536870912.).to_le_bytes()
+    }).collect::<Vec<_>>();
+    for pro in [PRO_ADALN, PRO_PLAIN, PRO_SITU, PRO_SITU_FAST] {
+        let (width, offset) = if matches!(pro, PRO_SITU | PRO_SITU_FAST) { (8192, 8192) } else { (3072, 0) };
+        let stride = width + offset;
+        let mut data = values(rows * stride);
+        data[..stride * 2].fill(0);
+        let modulation = DevBuf::alloc(width * 4)?;
+        modulation.upload(0, &values(width * 2), &st)?;
+        let (scale, shift) = if pro == PRO_ADALN {
+            (modulation.ptr() as P, modulation.at(width * 2) as P)
+        } else {
+            (null(), null())
+        };
+        let run = |padding: usize| -> anyhow::Result<Vec<u8>> {
+            let mut input = Vec::new();
+            for row in data.chunks_exact(stride * 2) {
+                input.extend_from_slice(row);
+                input.resize(input.len() + padding * 2, 0);
+            }
+            let x = DevBuf::alloc(input.len())?;
+            x.upload(0, &input, &st)?;
+            let out = DevBuf::alloc(rows * (width + 4))?;
+            let rc = unsafe {
+                gpu_quant_rows(DT_BF16, pro, x.ptr(), (stride + padding) as i64, null(), 0, offset as i64, null(),
+                    1e-6, scale, shift, out.ptr(), out.at(rows * width), rows as i32, width as i32, 1, st.raw())
+            };
+            assert_eq!(rc, 0);
+            let mut bytes = vec![0; out.size()];
+            out.download(0, &mut bytes, &st)?;
+            Ok(bytes)
+        };
+        assert!(run(0)? == run(8)?, "prologue {pro}");
+    }
+    Ok(())
 }

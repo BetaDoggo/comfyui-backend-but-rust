@@ -74,7 +74,7 @@ pub struct Dit {
     gl: Layout,
     pub blocks: WeightSet,
     /// int8 ConvRot block weights; bf16 otherwise.
-    int8: bool,
+    pub(crate) int8: bool,
     pub attn_variant: i32,
     pub int8_attn: bool,
     /// `--lossy`: the int8 blocks' SiTU activation with hardware tanh and fast exponentials; the image isn't
@@ -485,6 +485,8 @@ impl Dit {
     /// `skip`: blocks left out of this evaluation, each passing its input on unchanged (skip-layer guidance's negative).
     pub fn predict(&mut self, latent: &DevBuf, batch: usize, h: usize, w: usize, c: &Context, rope: &DevBuf, sigma: f32, den: &DevBuf,
         read: Option<&Read>, skip: &[usize], bias: Option<&DevBuf>, st: &Stream, mut probe: Option<&mut dyn FnMut(&str, &DevBuf, usize)>) -> Result<()> {
+        let mut prof = crate::prof::Prof::new();
+        prof.mark("start", st)?;
         let li = h * w;
         let l = li + c.len;
         let rows = batch * l;
@@ -553,9 +555,11 @@ impl Dit {
             None => None,
         };
 
+        prof.mark("setup", st)?;
         for b in 0..self.blocks.len() {
             let base = self.blocks.acquire(b, st)?;
-            let lay = self.blocks.layouts[b].clone();
+            prof.mark("acquire", st)?;
+            let lay = &self.blocks.layouts[b];
             let wp = |key: &str| off(base, lay.off(key));
             let scale = |j: usize| off(mods.scales.ptr(), (b * 2 + j) * F * 2);
             if !hit {
@@ -573,12 +577,14 @@ impl Dit {
             if self.int8 {
                 k!(gpu_quant_rows(DT_BF16, PRO_ADALN, xp, fi, null(), 0, 0, null(), EPS, scale(0), shared(0), a8.ptr(), asc.ptr(), m, F as i32,
                     1, s(st)))?;
+                prof.mark("quant", st)?;
                 k!(gpu_int8_gemm(a8.ptr(), wp("w_qkv"), asc.ptr(), wp("s_qkv"), null(), q, rows as i64, QKV as i64, fi, DT_BF16, s(st)))?;
             } else {
                 k!(gpu_prologue_rows(DT_BF16, PRO_ADALN, xp, fi, null(), 0, 0, null(), EPS, scale(0), shared(0), a8.ptr(), fi, m, F as i32,
                     s(st)))?;
                 self.gemm(a8.ptr(), wp("w_qkv"), nil, q, rows, QKV, F, QKV, st)?;
             }
+            prof.mark("qkv", st)?;
             // each read's queries: W_q h + dW_q h on the image tokens, taken before anything normalizes q
             if let (Some(r), Some((yb, sides, _))) = (read, &rd) {
                 for i in 0..batch {
@@ -596,6 +602,7 @@ impl Dit {
                 }
             }
             self.attention(q, attn.ptr(), a8.ptr(), batch, l, (wp("qn"), wp("kn"), rope.ptr()), bias, st)?;
+            prof.mark("attention", st)?;
             // each read: one softmax over its reference keys alone, times its gain, added to the image's attention
             if let (Some(r), Some((_, sides, turn))) = (read, &rd) {
                 for (sd, (qt, rr, _, _, kr, outs, lses, rws)) in r.sides.iter().zip(sides.iter()) {
@@ -638,6 +645,7 @@ impl Dit {
             } else if self.int8 {
                 k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, attn.ptr(), fi, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), m, F as i32,
                     1, s(st)))?;
+                prof.mark("quant", st)?;
                 k!(gpu_int8_gemm_residual(a8.ptr(), wp("w_o"), asc.ptr(), wp("s_o"), null(), shared(2), xp, xp, rows as i64, fi, fi, DT_BF16,
                     s(st)))?;
             } else {
@@ -645,20 +653,25 @@ impl Dit {
                 self.gemm(attn.ptr(), wp("w_o"), nil, ob.ptr(), rows, F, F, F, st)?;
                 k!(gpu_add_gated_bf16(xp, fi, ob.ptr(), fi, shared(2), m, F as i32, s(st)))?;
             }
+            prof.mark("out", st)?;
             if self.int8 {
                 k!(gpu_quant_rows(DT_BF16, PRO_ADALN, xp, fi, null(), 0, 0, null(), EPS, scale(1), shared(3), a8.ptr(), asc.ptr(), m, F as i32,
                     1, s(st)))?;
+                prof.mark("quant", st)?;
                 k!(gpu_int8_gemm(a8.ptr(), wp("w_ug"), asc.ptr(), wp("s_ug"), null(), hid.ptr(), rows as i64, (2 * MLP) as i64, fi, DT_BF16,
                     s(st)))?;
+                prof.mark("up gate", st)?;
                 let situ = if self.lossy { PRO_SITU_FAST } else { PRO_SITU };
                 k!(gpu_quant_rows(DT_BF16, situ, hid.ptr(), (2 * MLP) as i64, null(), 0, MLP as i64, null(), 0.0, null(), null(), a8.ptr(),
                     asc.ptr(), m, MLP as i32, 1, s(st)))?;
+                prof.mark("situ quant", st)?;
                 k!(gpu_int8_gemm_residual(a8.ptr(), wp("w_d"), asc.ptr(), wp("s_d"), null(), shared(5), xp, xp, rows as i64, fi, MLP as i64,
                     DT_BF16, s(st)))?;
             } else {
                 self.mlp_bf16(&wp, xp, a8.ptr(), hid.ptr(), rows, (scale(1), shared(3), shared(5)), st)?;
             }
             self.blocks.release(b, st)?;
+            prof.mark("down", st)?;
             if let Some(p) = probe.as_mut() {
                 p(&format!("block{b}"), &x, l * F * 2);
             }
@@ -680,6 +693,8 @@ impl Dit {
                 h as i32, w as i32, 1, sigma, s(st)))?;
         }
         self.mods.insert(sigma.to_bits(), mods);
+        prof.mark("head", st)?;
+        prof.report("moss step", st)?;
         Ok(())
     }
 
@@ -754,7 +769,7 @@ impl Dit {
         let nb = self.blocks.len();
         for b in 0..nb {
             let base = self.blocks.acquire(b, st)?;
-            let lay = self.blocks.layouts[b].clone();
+            let lay = &self.blocks.layouts[b];
             let wp = |key: &str| off(base, lay.off(key));
             ad.stage(b, st)?;
             k!(gpu_adaln_weight(wp("n1"), shared(1), sc0, F as i32, s(st)))?;

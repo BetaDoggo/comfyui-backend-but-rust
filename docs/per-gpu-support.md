@@ -118,6 +118,19 @@ SwarmUI on that card. Other Turing cards are **Untried** with this kernel.
 Newer GPUs keep their existing kernels. The [standard benchmark](TESTING.md#benchmarking-the-rust-cli)
 ran end to end for Anima and MOSS Image on the 2060 under Linux. Other cards are **Untried** with the runner.
 
+The later expansion of fused int8 to more shapes and the aligned bf16-to-fp16 packing path reproduced
+[Anima and Qwen Image 2.1 CLI output](MODELS.md#fused-int8-on-the-rtx-2060) byte for byte on the 2060.
+The new H3 and Krea 2 shapes have kernel checks only. Other Turing cards and SwarmUI are **Untried**
+with these changes. Qwen Image 2.1's encoder staging under a pin limit applies across GPU generations.
+Its staging and cache restoration have synthetic tests on the 2060. Real output with the staging change
+is **Untried** on every card.
+
+[MOSS Image int8 under a pin limit](MODELS.md#moss-int8-with-a-pinned-ram-limit) reproduced the CLI
+images byte for byte on the 2060 at 384×384, 512×512 and 1024×1024. The two larger sizes used
+the final SiTU kernel. The fixed-width
+quantizers select sm_75 only. Encoder staging applies across generations with DynamicVRAM and a shared
+pin limit. Other cards and SwarmUI are **Untried** with the MOSS changes.
+
 ## Why they differ
 
 | Operation | Below sm_80 (20-series) | sm_80 and newer | sm_120 only |

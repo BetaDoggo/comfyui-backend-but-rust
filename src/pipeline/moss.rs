@@ -243,6 +243,7 @@ impl Moss {
         let mut key_bias = Vec::with_capacity(total);
         let hidden = DevBuf::alloc_async(total * qwen35::D * 4, st)?;
         let mut at = 0;
+        let stage = m.dit.int8 && te.ws.shares_pin_budget_with(&m.dit.blocks);
         for (chunk, ((ids, factors), (prefix, bias))) in key.tokens.iter().zip(&prefixes).enumerate() {
             if !prefix.is_empty() {
                 hidden.upload(at * qwen35::D * 4, &st::f32_bytes(prefix), st)?;
@@ -256,7 +257,19 @@ impl Moss {
                 probes.push((name.to_string(), v));
             };
             let probe_ref: Option<&mut dyn FnMut(&str, &DevBuf, usize)> = if chunk == 0 && dump.is_some() { Some(&mut probe) } else { None };
-            let h = te.encode(ids, st, probe_ref)?;
+            // Under a pin limit, leave the cache to the blocks read on every evaluation.
+            if stage {
+                te.ws.leave_ram_for(m.dit.blocks.layouts.iter().map(|l| l.size).sum());
+            }
+            let encoded = te.encode(ids, st, probe_ref);
+            if stage {
+                // Restore the policy for text generation even if encoding failed.
+                te.ws.leave_ram_for(0);
+                if chunk + 1 == key.tokens.len() || encoded.is_err() {
+                    te.ws.replan(offload::Plan { resident: 0, slots: 0 })?;
+                }
+            }
+            let h = encoded?;
             scale_rows(&h, qwen35::D, factors, st)?;
             cuda::memcpy_d2d(ffi::off(hidden.ptr(), at * qwen35::D * 4), h.ptr(), ids.len() * qwen35::D * 4, st)?;
             at += ids.len();

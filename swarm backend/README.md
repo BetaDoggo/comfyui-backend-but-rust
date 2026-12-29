@@ -41,16 +41,17 @@ build into the root's `target/`. Without the CUDA toolkit, the mock-only server 
 cargo run --release -p comfy-server --bin comfy-server-mock -- --models-root "C:/path/to/SwarmUI/Models"
 ```
 
-Flags: `--engine mock --listen 127.0.0.1 --port 8188 --models-root <dir> (repeatable) --output-dir --input-dir --temp-dir --ffmpeg ffmpeg --mock-step-ms 40 --mock-native-only --advertise-todo-nodes --max-history 1000`. `--max-history` is how many finished
+Flags: `--engine mock --listen 127.0.0.1 --port 8188 --models-root <dir> (repeatable) --output-dir --input-dir --temp-dir --ffmpeg ffmpeg --mock-step-ms 40 --mock-native-only --advertise-todo-nodes --max-history 1000`. `--max-history` sets the maximum number of finished
 prompts `/history` keeps.
 Set `RUST_LOG=debug` for per-node logs. The mock engine logs every typed request it receives at `info`.
 
-Point `--models-root` at the **same** folder SwarmUI uses, so model names match. The server searches
+Use relative model names from the catalog in prompts, chat and TIPO requests. Absolute paths and parent
+directory components are refused. Point `--models-root` at the **same** folder SwarmUI uses, so model names match. The server searches
 both ComfyUI and SwarmUI folder names (`diffusion_models`/`unet`/`Stable-Diffusion`, `text_encoders`/`clip`,
 `vae`/`VAE`, `loras`/`Lora`/`LyCORIS`, `embeddings`/`Embeddings`, …).
 
-ffmpeg (on PATH, or `--ffmpeg`) is needed for mp4/webm/mov video output (MiniMax H3), mp3/flac/ogg audio,
-and video inputs. PNG/JPEG/GIF/WAV are handled natively.
+ffmpeg (on PATH, or `--ffmpeg`) is needed for animated WebP, high-quality GIF, MP4, WebM, MOV,
+compressed audio and video inputs. PNG, JPEG, standard GIF and PCM WAV are handled natively.
 
 ## Run the native engine
 
@@ -282,12 +283,26 @@ NVIDIA's `nvngx_vsr.dll`, with its runtime from the `nvidia-vfx` wheel beside it
 SwarmUI's Python for this backend: the engine loads NVIDIA's libraries itself. The effect stays loaded while its mode and
 sizes repeat, and is freed when the server goes idle or is asked to free memory.
 
+## Queue and media limits
+
+* Upload requests have a 100 MiB limit including multipart headers. Other HTTP request bodies have a 512 MiB limit.
+* The shared queue accepts up to 256 waiting requests and an estimated 512 MiB of pending data. A full queue
+  returns HTTP 429. After four consecutive chat or TIPO calls, a waiting generation gets a turn.
+* History also has a 256 MiB estimated data budget. A single larger latest result remains available if history
+  is enabled. Payload estimates do not include all process memory.
+* Each WebSocket holds at most one preview of up to 8 MiB in flight. Its send queue holds up to 512 messages with a separate 256 MiB
+  media budget. One large final frame can use the entire budget. A client that cannot keep up with final output
+  or control messages disconnects. Check `/history/{prompt_id}` for the job status.
+* `POST /interrupt` accepts an empty body or `{}` for the current prompt. Send a UUID string in `prompt_id`
+  to target a particular prompt. Malformed requests return HTTP 400.
+* Animated WebP needs FFmpeg with `libwebp_anim`. Encoding errors fail the job. GIF and WebP cannot carry
+  audio. Use a video container for sound or save a separate audio output.
+
 ## Text generation
 
 The server answers the part of OpenAI's API that prompt-expanding clients use: `GET /v1/models` lists the text encoders
 that can write text (the Qwen3-VL 4B and 8B and the Qwen3.5 9B), and `POST /v1/chat/completions` replies with one
-([Models](../docs/MODELS.md#text-generation) has speeds and limits). A reply waits for the prompt that is running, not for
-those queued after it, and stops if the client disconnects.
+([Models](../docs/MODELS.md#text-generation) has speeds and limits). A reply shares the queue described above and stops if the client disconnects.
 
 In SwarmUI, the [Expand Prompt extension](promptexpand-extension/README.md) adds a button that rewrites the prompt, an
 **Auto Expand Prompt** switch in the sidebar that has SwarmUI do the same for every image before it is made, and a Text

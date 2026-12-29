@@ -60,7 +60,7 @@ fn gpu_archs(cuda: &Path, windows: bool) -> Vec<String> {
     if let Some(a) = std::env::var_os("CUDA_ARCH") {
         let archs: Vec<String> = a.to_string_lossy().split([',', ' ', ';']).map(str::trim).filter(|s| !s.is_empty())
             .map(str::to_string).collect();
-        assert!(archs.iter().all(|a| digits(a)), "CUDA_ARCH lists compute capabilities, such as \"120\" or \"75,120\"");
+        assert!(!archs.is_empty() && archs.iter().all(|a| digits(a)), "CUDA_ARCH lists compute capabilities, such as \"120\" or \"75,120\"");
         return archs;
     }
     let query = cuda.join("bin").join(if windows { "__nvcc_device_query.exe" } else { "__nvcc_device_query" });
@@ -71,8 +71,7 @@ fn gpu_archs(cuda: &Path, windows: bool) -> Vec<String> {
 }
 
 /// Adds the headers in `dirs` that `file` includes, and theirs in turn, to `found`. Includes under an `#if` count too,
-/// which at worst compiles a unit again for nothing. Headers outside `dirs` (CUDA, CUTLASS, flash-attention) are keyed
-/// by their version instead.
+/// which at worst compiles a unit again for nothing. External header trees are fingerprinted once per build.
 fn local_includes(file: &Path, dirs: &[PathBuf], found: &mut BTreeSet<PathBuf>) {
     let text = std::fs::read(file).unwrap();
     for line in String::from_utf8_lossy(&text).lines() {
@@ -94,11 +93,41 @@ fn local_includes(file: &Path, dirs: &[PathBuf], found: &mut BTreeSet<PathBuf>) 
     }
 }
 
+// Cargo uses both build/package-hash/out and build/package/hash/out.
+fn object_cache(out: &Path) -> PathBuf {
+    out.ancestors().find(|p| p.file_name().is_some_and(|s| s == "build"))
+        .and_then(|p| p.parent()?.parent()).unwrap_or(out).join("cuda-objs")
+}
+
+fn compiler_key(path: &Path, args: &[&str], hash: &mut DefaultHasher) {
+    println!("cargo:rerun-if-changed={}", path.display());
+    path.hash(hash);
+    let version = Command::new(path).args(args).output().unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    // MSVC writes its version to stderr.
+    version.stdout.hash(hash);
+    version.stderr.hash(hash);
+}
+
+fn header_key(dir: &Path, hash: &mut DefaultHasher, seen: &mut BTreeSet<PathBuf>) {
+    if !seen.insert(dir.canonicalize().unwrap()) {
+        return;
+    }
+    let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+    paths.sort();
+    for path in paths {
+        path.hash(hash);
+        if path.is_dir() {
+            header_key(&path, hash, seen);
+        } else if path.is_file() {
+            std::fs::read(&path).unwrap().hash(hash);
+        }
+    }
+}
+
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    // OUT_DIR is <target>/<profile>/build/diffusion-<hash>/out
-    let cache = out.ancestors().nth(4).map_or_else(|| out.clone(), |t| t.join("cuda-objs"));
+    let cache = object_cache(&out);
     std::fs::create_dir_all(&cache).unwrap();
     let csrc = root.join("csrc");
     println!("cargo:rerun-if-changed=csrc");
@@ -135,9 +164,21 @@ fn main() {
 
     // Object cache key, with each unit's command, source and local headers added below
     let mut base_hash = DefaultHasher::new();
-    nvcc.hash(&mut base_hash);
+    compiler_key(&nvcc, &["--version"], &mut base_hash);
     if let Some(cl) = &cl {
-        cl.path().hash(&mut base_hash);
+        compiler_key(cl.path(), &[], &mut base_hash);
+    } else {
+        for var in ["PATH", "NVCC_CCBIN", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS"] {
+            println!("cargo:rerun-if-env-changed={var}");
+            std::env::var_os(var).hash(&mut base_hash);
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let host = std::env::var("NVCC_CCBIN").unwrap_or_else(|_| "gcc".into());
+        for name in [host.as_str(), "g++"] {
+            if let Some(bin) = std::env::split_paths(&path).map(|dir| dir.join(name)).find(|p| p.is_file()) {
+                compiler_key(&bin, &["--version"], &mut base_hash);
+            }
+        }
     }
     let lineinfo = std::env::var_os("KERNEL_LINEINFO").is_some();
     println!("cargo:rerun-if-env-changed=KERNEL_LINEINFO");
@@ -224,7 +265,15 @@ fn main() {
     includes.extend([cutlass.join("include"), cutlass.join("tools/util/include"), flash_src.clone()]);
     let obj_ext = if windows { "obj" } else { "o" };
 
-    let mut handles = Vec::new();
+    let mut seen = BTreeSet::new();
+    for dir in includes[local_dirs.len()..].iter().chain([&cuda.join("include")]) {
+        if dir.is_dir() {
+            println!("cargo:rerun-if-changed={}", dir.display());
+            header_key(dir, &mut base_hash, &mut seen);
+        }
+    }
+    let mut jobs = Vec::new();
+    let mut objs = Vec::new();
     for u in units {
         let rel = u.src.strip_prefix(&csrc).unwrap().to_string_lossy().replace('\\', "/");
         let defines: Vec<Option<&str>> = match parts.iter().find(|p| p.0 == rel) {
@@ -281,10 +330,10 @@ fn main() {
                 stem = format!("{stem}.part{part}");
             }
             let obj = cache.join(format!("{stem}-{key:016x}.{obj_ext}"));
+            objs.push(obj.clone());
             if obj.exists() {
                 // last used now, for the pruning below; an object another build has open just keeps its old time
                 let _ = std::fs::File::options().write(true).open(&obj).and_then(|f| f.set_modified(SystemTime::now()));
-                handles.push((obj, None));
                 continue;
             }
             // written under another name, then renamed: a build running beside this one never links half an object
@@ -313,39 +362,40 @@ fn main() {
                 Some(d) => format!("{rel} ({d})"),
                 None => rel.clone(),
             };
-            handles.push((
-                obj.clone(),
-                Some(std::thread::spawn(move || {
-                    let t = std::time::Instant::now();
-                    let o = cmd.output().expect("failed to run nvcc");
-                    let ok = o.status.success();
-                    if ok && std::fs::rename(&tmp, &obj).is_err() {
-                        // another build finished the same unit first
-                        assert!(obj.exists(), "couldn't move {} to {}", tmp.display(), obj.display());
-                    }
-                    let _ = std::fs::remove_file(&tmp);
-                    (name, o, t.elapsed())
-                })),
-            ));
+            jobs.push(move || {
+                let t = std::time::Instant::now();
+                let o = cmd.output().expect("failed to run nvcc");
+                if o.status.success() && std::fs::rename(&tmp, &obj).is_err() {
+                    // Another build may have completed the same unit.
+                    assert!(obj.exists(), "couldn't move {} to {}", tmp.display(), obj.display());
+                }
+                let _ = std::fs::remove_file(&tmp);
+                (name, o, t.elapsed())
+            });
         }
     }
 
-    let mut objs = Vec::new();
-    let mut failed = false;
-    for (obj, h) in handles {
-        if let Some(h) = h {
-            let (name, o, dt) = h.join().unwrap();
-            if o.status.success() {
-                println!("cargo:warning=compiled {name} in {:.0}s", dt.as_secs_f64());
-            } else {
-                failed = true;
-                eprintln!("nvcc failed for {name}:\n{}\n{}", String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr));
-            }
+    // Large template instantiations can consume several GiB each. Respect lower Cargo job limits.
+    let limit = std::env::var("NUM_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 4);
+    let workers = limit.min(jobs.len());
+    let jobs = std::sync::Mutex::new(jobs.into_iter());
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let next = jobs.lock().unwrap().next();
+                let Some(job) = next else { break };
+                let (name, o, dt) = job();
+                if o.status.success() {
+                    println!("cargo:warning=compiled {name} in {:.0}s", dt.as_secs_f64());
+                } else {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("nvcc failed for {name}:\n{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                }
+            });
         }
-        objs.push(obj);
-    }
-    if failed {
+    });
+    if failed.into_inner() {
         panic!("CUDA compilation failed (architectures {})", archs.join(", "));
     }
     // Drop objects, and leftovers of killed builds, that no build has used for a week
@@ -354,7 +404,8 @@ fn main() {
     for e in std::fs::read_dir(&cache).unwrap().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         let keyed = |n: &str| n.rsplit_once('-').is_some_and(|(_, k)| k.len() == 16 && k.chars().all(|c| c.is_ascii_hexdigit()));
-        let ours = name.ends_with(".tmp") || name.strip_suffix(&obj_ext).is_some_and(keyed);
+        let ours = name.strip_suffix(&format!(".{obj_ext}")).is_some_and(keyed)
+            || name.strip_suffix(".tmp").and_then(|n| n.rsplit_once('.')).is_some_and(|(stem, pid)| keyed(stem) && pid.parse::<u32>().is_ok());
         let unused = e.metadata().and_then(|m| m.modified()).ok()
             .and_then(|t| SystemTime::now().duration_since(t).ok())
             .is_some_and(|age| age > week);
@@ -392,5 +443,49 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib=stdc++");
         // libcublasLt from this toolkit, wherever it was unpacked
         println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib_dir.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn compiler_update_at_the_same_path_changes_the_key() {
+        let key = |command: &str| {
+            let mut hash = DefaultHasher::new();
+            compiler_key(Path::new("/bin/sh"), &["-c", command], &mut hash);
+            hash.finish()
+        };
+        let before = key("echo version1");
+        assert_eq!(before, key("echo version1"));
+        assert_ne!(before, key("echo version2"));
+        assert_ne!(before, key("echo version1 >&2"));
+    }
+
+    #[test]
+    fn dirty_external_headers_change_the_key() {
+        let root = std::env::temp_dir().join(format!("cuda-header-key-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        let hash = || {
+            let mut hash = DefaultHasher::new();
+            header_key(&root, &mut hash, &mut BTreeSet::new());
+            hash.finish()
+        };
+        let file = root.join("nested/header.cuh");
+        std::fs::write(&file, "value1").unwrap();
+        let before = hash();
+        assert_eq!(before, hash());
+        std::fs::write(&file, "value2").unwrap();
+        assert_ne!(before, hash());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_cache_for_both_layouts() {
+        for path in ["target/debug/build/diffusion-abc/out", "target/release/build/diffusion/abc/out"] {
+            assert_eq!(object_cache(Path::new(path)), Path::new("target/cuda-objs"));
+        }
     }
 }

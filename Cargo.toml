@@ -2,9 +2,9 @@
 # one Cargo.lock and one target folder, so the CUDA kernels and common dependencies are built once.
 [workspace]
 resolver = "2"
-members = [".", "swarm backend/crates/engine-api", "swarm backend/crates/comfy-server", "swarm backend/crates/native-engine"]
-# `cargo test --release` runs every crate's tests. Without the CUDA toolkit, pick the server crates with
-# `-p comfy-server -p swarm-engine-api`, which don't depend on this one.
+members = [".", "tests/host", "swarm backend/crates/engine-api", "swarm backend/crates/comfy-server", "swarm backend/crates/native-engine"]
+# The release suite includes the original golden tests. Without CUDA, run the same host checks with
+# `cargo test -p diffusion-host-tests -p comfy-server -p swarm-engine-api`.
 default-members = [".", "swarm backend/crates/engine-api", "swarm backend/crates/comfy-server", "swarm backend/crates/native-engine"]
 
 [workspace.package]

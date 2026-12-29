@@ -15,6 +15,23 @@ pub(crate) fn check_sample(req: &SampleRequest) -> EngineResult<()> {
     if !samplers::SCHEDULERS.contains(&req.scheduler.as_str()) {
         return Err(unsupported(format!("scheduler {}", req.scheduler)));
     }
+    if req.model_negative.is_some() {
+        return Err(unsupported("a separate Negative Model"));
+    }
+    match (req.sigma_min, req.sigma_max) {
+        (None, None) => {}
+        (Some(_), Some(_)) if !matches!(req.scheduler.as_str(), "karras" | "exponential") => {
+            return Err(unsupported("sigma overrides outside Karras and exponential schedules"));
+        }
+        (Some(lo), Some(hi)) if lo > 0.0 && lo <= hi && hi.is_finite() => {}
+        _ => return Err(EngineError::InvalidInput("set both sigma limits with 0 < min <= max, or neither".into())),
+    }
+    if !(req.rho.is_finite() && req.rho > 0.0) {
+        return Err(EngineError::InvalidInput("rho must be finite and positive".into()));
+    }
+    if req.rho != 7.0 && (req.scheduler != "karras" || req.sigma_min.is_none()) {
+        return Err(unsupported("custom rho without a Karras sigma range"));
+    }
     if req.tile_size.is_some() {
         return Err(unsupported("tiled sampling"));
     }
@@ -126,6 +143,30 @@ pub(crate) fn report(mode: PreviewMode, progress: &mut dyn ProgressSink, batch: 
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn refuses_ignored_sampler_inputs() {
+        let mut req = SampleRequest {
+            model: ModelHandle::new(None, Some("primary".into()), Opaque::none()),
+            model_negative: Some(ModelHandle::new(None, Some("secondary".into()), Opaque::none())),
+            positive: Conditioning::default(), negative: Conditioning::default(),
+            latent: Latent::single(LatentTensor { format: LatentFormat::Image16Ch, shape: vec![1, 16, 8, 8], data: Opaque::none() }, PixelInfo::image(64, 64, 1)),
+            noise_seed: 1, add_noise: true, steps: 1, start_at_step: 0, end_at_step: 1, return_with_leftover_noise: false,
+            denoise: 1., cfg: 1., sampler: "euler".into(), scheduler: "simple".into(), variation: None,
+            sigma_min: None, sigma_max: None, rho: 7., previews: PreviewMode::None, tile_size: None,
+        };
+        assert!(matches!(check_sample(&req), Err(EngineError::Unsupported(_))));
+        req.model_negative = None;
+        check_sample(&req).unwrap();
+        req.sigma_min = Some(0.1);
+        assert!(matches!(check_sample(&req), Err(EngineError::InvalidInput(_))));
+        req.sigma_max = Some(1.);
+        assert!(matches!(check_sample(&req), Err(EngineError::Unsupported(_))));
+        req.scheduler = "karras".into();
+        check_sample(&req).unwrap();
+        req.rho = 0.;
+        assert!(matches!(check_sample(&req), Err(EngineError::InvalidInput(_))));
+    }
 
     #[test]
     fn preview_modes_pick_images_like_swarm() {

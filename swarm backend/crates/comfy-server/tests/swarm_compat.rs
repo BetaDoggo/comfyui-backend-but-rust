@@ -91,6 +91,15 @@ const MODEL_FILES: &[&str] = &[
 struct TestServer {
     addr: SocketAddr,
     http: reqwest::Client,
+    handle: tokio::task::JoinHandle<()>,
+    root: PathBuf,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
 }
 
 impl TestServer {
@@ -117,8 +126,8 @@ impl TestServer {
         let mut cfg = Config::for_tests(&root);
         cfg.mock_step_ms = step_ms;
         cfg.advertise_todo_nodes = advertise_todo_nodes;
-        let (addr, _) = comfy_server::spawn(&cfg, engine).await.unwrap();
-        Self { addr, http: reqwest::Client::new() }
+        let (addr, handle) = comfy_server::spawn(&cfg, engine).await.unwrap();
+        Self { addr, http: reqwest::Client::new(), handle, root }
     }
 
     fn url(&self, path: &str) -> String {
@@ -636,6 +645,10 @@ async fn model_preload_and_loader_cache() {
     let mut cached = second.cached_nodes.clone();
     cached.sort();
     assert_eq!(cached, vec!["100", "101", "4"]);
+    std::fs::write(s.root.join("models").join(MODEL_FILES[0]), b"changed placeholder").unwrap();
+    let changed = run_like_swarm(&s, fixture("model_preload.json"), |_| {}).await;
+    assert_eq!(changed.status(), "success");
+    assert!(changed.cached_nodes.is_empty(), "a replaced file must invalidate loaders");
     s.post("free", json!({ "unload_models": true, "free_memory": true })).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     let third = run_like_swarm(&s, fixture("model_preload.json"), |_| {}).await;
@@ -673,6 +686,7 @@ struct Recorded {
     vae_patches: Vec<String>,
     /// `(noise_mask, audio_noise_mask)` of every latent handed to `sample`, in order.
     sample_masks: Vec<(Option<Mask>, Option<Mask>)>,
+    negative_models: Vec<String>,
     /// Durations (seconds) of every clip handed to `vae_encode_audio`.
     encoded_audio: Vec<f64>,
     /// Metadata of every positive conditioning entry handed to the last `sample`.
@@ -742,6 +756,9 @@ impl Engine for RecordingEngine {
     fn sample(&self, r: &SampleRequest, progress: &mut dyn ProgressSink) -> EngineResult<Latent> {
         if let LatentSamples::Single(t) = &r.latent.samples {
             self.seen.lock().unwrap().sample_shapes.push(t.shape.clone());
+        }
+        if let Some(file) = r.model_negative.as_ref().and_then(|m| m.source.as_ref()) {
+            self.seen.lock().unwrap().negative_models.push(file.name.clone());
         }
         self.seen.lock().unwrap().sample_masks.push((r.latent.noise_mask.clone(), r.latent.audio_noise_mask.clone()));
         self.seen.lock().unwrap().positive = r.positive.entries.iter().map(|e| e.meta.clone()).collect();
@@ -832,17 +849,40 @@ fn gif_frames(bytes: &[u8]) -> usize {
 }
 
 // The video fixtures below were captured from SwarmUI for MiniMax H3 (22 frames at 448x256),
-// with the save format switched from h264-mp4 to gif so they don't need ffmpeg.
+// with the save format switched from h264-mp4 to GIF so they don't need ffmpeg.
+// Route audio to a WAV output to exercise both branches without requesting a silent discard.
+fn gif_fixture(name: &str) -> Value {
+    let mut wf = fixture(name);
+    let mut audio = Vec::new();
+    for (id, node) in wf.as_object_mut().unwrap() {
+        if node["class_type"] == "SwarmSaveAnimationWS" && node["inputs"]["format"] == "gif" {
+            let link = node["inputs"].as_object_mut().unwrap().remove("audio").unwrap();
+            audio.push((format!("audio_{id}"), json!({"class_type":"SwarmSaveAudioWS", "inputs":{"audio":link, "format":"wav"}})));
+        }
+    }
+    wf.as_object_mut().unwrap().extend(audio);
+    wf
+}
+
+#[tokio::test]
+async fn gif_with_audio_returns_an_explicit_error() {
+    let s = TestServer::start(0).await;
+    let r = run_like_swarm(&s, fixture("h3_boomerang_trim.json"), |_| {}).await;
+    assert_eq!(r.status(), "error");
+    assert!(r.history.to_string().contains("gif cannot carry audio"));
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn h3_trim_then_boomerang() {
     let s = TestServer::start(0).await;
     // Trim Video Start Frames 2, End Frames 3, Video Boomerang. SwarmUI also leaves an unused
     // boomerang node on the untrimmed frames, which must not run or break anything.
-    let r = run_like_swarm(&s, fixture("h3_boomerang_trim.json"), |_| {}).await;
+    let r = run_like_swarm(&s, gif_fixture("h3_boomerang_trim.json"), |_| {}).await;
     assert_eq!(r.status(), "success", "{:#}", r.history);
-    assert_eq!(r.outputs.len(), 1);
-    assert_eq!(gif_frames(&r.outputs[0].bytes), (22 - 2 - 3) * 2);
+    assert_eq!(r.outputs.len(), 2);
+    let gif = r.outputs.iter().find(|o| o.format == 4).unwrap();
+    assert_eq!(gif_frames(&gif.bytes), (22 - 2 - 3) * 2);
+    assert!(r.outputs.iter().any(|o| o.format == 9 && o.bytes.starts_with(b"RIFF")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -906,7 +946,7 @@ async fn h3_context_windows_validate_like_comfy() {
 async fn h3_video_audio_input_is_encoded_and_kept() {
     let engine = RecordingEngine::new();
     let s = TestServer::start_engine(engine.clone(), 0, false).await;
-    let r = run_like_swarm(&s, fixture("h3_audio_input.json"), |_| {}).await;
+    let r = run_like_swarm(&s, gif_fixture("h3_audio_input.json"), |_| {}).await;
     assert_eq!(r.status(), "success", "{:#}", r.history);
     let seen = engine.seen.lock().unwrap();
     // The 1 s test clip is already longer than SwarmEnsureAudio's 0.1 s minimum.
@@ -923,7 +963,7 @@ async fn h3_silent_prefix_and_suffix_mask_the_audio_ends() {
     let engine = RecordingEngine::new();
     let s = TestServer::start_engine(engine.clone(), 0, false).await;
     // Audio Silent Prefix Duration 0.5 s, Suffix 0.25 s.
-    let r = run_like_swarm(&s, fixture("h3_silent_prefix_suffix.json"), |_| {}).await;
+    let r = run_like_swarm(&s, gif_fixture("h3_silent_prefix_suffix.json"), |_| {}).await;
     assert_eq!(r.status(), "success", "{:#}", r.history);
     let seen = engine.seen.lock().unwrap();
     let (video_mask, audio_mask) = &seen.sample_masks[0];
@@ -942,11 +982,12 @@ async fn h3_extend_chains_a_second_clip() {
     // `a cat walks <extend:20> the cat runs`: frame-count math with SwarmCountFrames/IntAdd/
     // ImageWidth/ImageHeight feeding INT inputs, a second keyframed H3 run, then the clips
     // (and their audio, via AudioConcat) joined.
-    let r = run_like_swarm(&s, fixture("h3_extend.json"), |_| {}).await;
+    let r = run_like_swarm(&s, gif_fixture("h3_extend.json"), |_| {}).await;
     assert_eq!(r.status(), "success", "{:#}", r.history);
     assert_eq!(engine.seen.lock().unwrap().sample_masks.len(), 2);
-    assert_eq!(r.outputs.len(), 2);
-    let frames: Vec<usize> = r.outputs.iter().map(|o| gif_frames(&o.bytes)).collect();
+    assert_eq!(r.outputs.len(), 4);
+    assert_eq!(r.outputs.iter().filter(|o| o.format == 9).count(), 2);
+    let frames: Vec<usize> = r.outputs.iter().filter(|o| o.format == 4).map(|o| gif_frames(&o.bytes)).collect();
     // Intermediate first clip, then first clip + the 11 new frames of the extension.
     assert!(frames.contains(&22) && frames.contains(&33), "{frames:?}");
 }
@@ -956,9 +997,10 @@ async fn krea2_to_h3_with_video_end_image() {
     let s = TestServer::start(0).await;
     // Krea 2 image, then MiniMax H3 image-to-video with Video End Image: BatchImagesNode joins
     // the start and end images (different sizes) as text-encoder references.
-    let r = run_like_swarm(&s, fixture("krea2_i2v_end_image.json"), |_| {}).await;
+    let r = run_like_swarm(&s, gif_fixture("krea2_i2v_end_image.json"), |_| {}).await;
     assert_eq!(r.status(), "success", "{:#}", r.history);
-    assert_eq!(r.outputs.len(), 2);
+    assert_eq!(r.outputs.len(), 3);
+    assert!(r.outputs.iter().any(|o| o.format == 9));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1121,6 +1163,13 @@ async fn stock_schema_parity() {
             }
             for k in keys(si) {
                 if allowed.contains(&(name.as_str(), k.as_str())) {
+                    continue;
+                }
+                if si[&k][0] == "INT" && si[&k][1]["max"].as_u64() == Some(u64::MAX) {
+                    // The graph rejects values above i64::MAX. Compare every other field as usual.
+                    let mut expected = si[&k].clone();
+                    expected[1]["max"] = json!(i64::MAX);
+                    assert_eq!(norm(&expected), norm(&oi[&k]), "{name}.{k}");
                     continue;
                 }
                 if norm(&si[&k]) != norm(&oi[&k]) {
@@ -1733,7 +1782,7 @@ async fn kandinsky_style_video_latent_frame_swap() {
     // NormalizeVideoLatentStart(4, 5), grafted onto the H3 video latent (7 latent frames).
     let engine = RecordingEngine::new();
     let s = TestServer::start_engine(engine.clone(), 0, false).await;
-    let mut wf = fixture("h3_boomerang_trim.json");
+    let mut wf = gif_fixture("h3_boomerang_trim.json");
     wf["900"] = json!({ "class_type": "ReplaceVideoLatentFrames", "inputs": { "destination": ["104", 0], "source": ["104", 0], "index": 0 } });
     wf["901"] = json!({ "class_type": "NormalizeVideoLatentStart", "inputs": { "latent": ["900", 0], "start_frame_count": 4, "reference_frame_count": 5 } });
     // A source that doesn't fit at index -3 is skipped (ComfyUI warns and passes the destination on).
@@ -2693,4 +2742,85 @@ async fn swarm_inputs_and_file_nodes() {
     assert_eq!(out["6"]["files"], json!([{ "filename": "n_00001.txt", "subfolder": "notes", "type": "output" }]));
     let saved = s.http.get(s.url("view?filename=n_00001.txt&subfolder=notes&type=output")).send().await.unwrap().text().await.unwrap();
     assert_eq!(saved, "5-b");
+}
+
+#[tokio::test]
+async fn stale_links_and_large_counters_survive_two_jobs() {
+    let s = TestServer::start(0).await;
+    let dir = s.root.join("output");
+    for name in ["series_99999_.png", "series_100000_.png"] {
+        std::fs::write(dir.join(name), b"sentinel").unwrap();
+    }
+    let mut wf = json!({
+        "1":{"class_type":"EmptyImage","inputs":{"width":8,"height":8,"batch_size":2,"color":255}},
+        "2":{"class_type":"SaveImage","inputs":{"images":["1",0],"filename_prefix":"series","obsolete":["removed",0],"cycle":["2",0]}}
+    });
+    for _ in 0..2 {
+        let r = run_like_swarm(&s, wf.clone(), |_| {}).await;
+        assert_eq!(r.status(), "success", "{:#}", r.history);
+        wf["2"]["inputs"].as_object_mut().unwrap().remove("obsolete");
+    }
+    for name in ["series_99999_.png", "series_100000_.png"] {
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"sentinel");
+    }
+    for num in 100001..=100004 {
+        assert!(dir.join(format!("series_{num}_.png")).is_file());
+    }
+    assert_eq!(s.get("prompt").await["exec_info"]["queue_remaining"], 0);
+}
+
+#[tokio::test]
+async fn concurrent_uploads_keep_both_files() {
+    let s = TestServer::start(0).await;
+    let s = &s;
+    let upload = |byte: u8| async move {
+        let part = reqwest::multipart::Part::bytes(vec![byte]).file_name("same.png");
+        let form = reqwest::multipart::Form::new().part("image", part);
+        let reply: Value = s.http.post(s.url("upload/image")).multipart(form).send().await.unwrap().json().await.unwrap();
+        reply["name"].as_str().unwrap().to_string()
+    };
+    let (a, b) = tokio::join!(upload(1), upload(2));
+    assert_ne!(a, b);
+    for (name, byte) in [(a, 1), (b, 2)] {
+        assert_eq!(std::fs::read(s.root.join("input").join(name)).unwrap(), [byte]);
+    }
+}
+
+#[tokio::test]
+async fn invalid_interrupt_is_a_bad_request() {
+    let s = TestServer::start(0).await;
+    for body in ["{", "null", "[]", r#"{"prompt_id":5}"#, r#"{"prompt_id":"bad"}"#, r#"{"other":true}"#] {
+        assert_eq!(s.http.post(s.url("interrupt")).body(body).send().await.unwrap().status(), 400, "{body}");
+    }
+    for body in ["", "{}", r#"{"prompt_id":"00000000000000000000000000000000"}"#] {
+        assert_eq!(s.http.post(s.url("interrupt")).body(body).send().await.unwrap().status(), 200);
+    }
+}
+
+#[tokio::test]
+async fn stopping_server_releases_worker_and_engine() {
+    let engine = Arc::new(MockEngine::new(0));
+    let weak = Arc::downgrade(&engine);
+    let server = TestServer::start_engine(engine, 0, false).await;
+    let mut cfg = Config::for_tests(&server.root);
+    cfg.port = server.addr.port();
+    assert!(comfy_server::spawn(&cfg, Arc::new(MockEngine::new(0))).await.is_err());
+    drop(server);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while weak.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("engine outlived its server");
+}
+
+#[tokio::test]
+async fn negative_model_reaches_the_engine_unchanged() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    let mut wf = fixture("krea2_t2i.json");
+    wf["second"] = json!({"class_type":"UNETLoader","inputs":{"unet_name":"anima/anima-preview.safetensors","weight_dtype":"default"}});
+    wf["10"]["inputs"]["model_negative"] = json!(["second", 0]);
+    let r = run_like_swarm(&s, wf, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    assert_eq!(engine.seen.lock().unwrap().negative_models, ["anima/anima-preview.safetensors"]);
 }

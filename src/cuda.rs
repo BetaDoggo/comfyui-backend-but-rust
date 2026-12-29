@@ -394,6 +394,11 @@ pub struct DevBuf {
 }
 unsafe impl Send for DevBuf {}
 
+fn check_range(offset: usize, len: usize, size: usize) -> Result<()> {
+    anyhow::ensure!(offset <= size && len <= size - offset, "copy of {len} bytes at {offset} exceeds {size} bytes");
+    Ok(())
+}
+
 impl DevBuf {
     pub fn alloc(size: usize) -> Result<Self> {
         if crate::comfy_memory::enabled() {
@@ -431,38 +436,39 @@ impl DevBuf {
         self.ptr
     }
     pub fn at(&self, byte_off: usize) -> *mut c_void {
-        debug_assert!(byte_off <= self.size);
+        assert!(byte_off <= self.size);
         unsafe { (self.ptr as *mut u8).add(byte_off) as *mut c_void }
     }
     pub fn size(&self) -> usize {
         self.size
     }
-    /// `src` may be freed on return. CUDA buffers small copies itself, but a larger copy from
-    /// pageable memory can still be pending behind earlier work, so that case waits for it.
+    /// The caller may reuse the host slice when this returns, including registered memory.
     pub fn upload(&self, off: usize, src: &[u8], s: &Stream) -> Result<()> {
-        assert!(off + src.len() <= self.size);
+        check_range(off, src.len(), self.size)?;
         ck!(cudaMemcpyAsync(self.at(off), src.as_ptr() as *const c_void, src.len(), H2D, s.0))?;
-        if src.len() > 64 << 10 {
-            s.sync()?;
-        }
-        Ok(())
+        s.sync()
     }
     /// From a host buffer kept alive until the copy finishes on `s`.
     pub fn upload_pinned(&self, off: usize, src: &PinnedBuf, at: usize, len: usize, s: &Stream) -> Result<()> {
-        assert!(off + len <= self.size && at + len <= src.size);
-        let p = unsafe { src.ptr().add(at) };
-        ck!(cudaMemcpyAsync(self.at(off), p as *const c_void, len, H2D, s.0))
+        check_range(off, len, self.size)?;
+        check_range(at, len, src.size)?;
+        src.transfer(s, || {
+            let p = unsafe { src.ptr().add(at) };
+            ck!(cudaMemcpyAsync(self.at(off), p as *const c_void, len, H2D, s.0))
+        })
     }
-    /// To a host buffer, issued on `s`. The host memory is stream-ordered only for
-    /// the copies this signs on `s`: read it after a sync, or in a later copy on the same stream.
+    /// Copy into a host buffer. Subsequent safe host access and transfers wait for the copy.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn download_pinned(&self, off: usize, dst: &PinnedBuf, at: usize, len: usize, s: &Stream) -> Result<()> {
-        assert!(off + len <= self.size && at + len <= dst.size);
-        let p = unsafe { dst.ptr().add(at) };
-        ck!(cudaMemcpyAsync(p as *mut c_void, self.at(off), len, D2H, s.0))
+        check_range(off, len, self.size)?;
+        check_range(at, len, dst.size)?;
+        dst.transfer(s, || {
+            let p = unsafe { dst.ptr().add(at) };
+            ck!(cudaMemcpyAsync(p as *mut c_void, self.at(off), len, D2H, s.0))
+        })
     }
     pub fn download(&self, off: usize, dst: &mut [u8], s: &Stream) -> Result<()> {
-        assert!(off + dst.len() <= self.size);
+        check_range(off, dst.len(), self.size)?;
         ck!(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, self.at(off), dst.len(), D2H, s.0))?;
         s.sync()
     }
@@ -583,6 +589,7 @@ pub struct PinnedBuf {
     ptr: *mut u8,
     size: usize,
     backing: HostBacking,
+    pending: Mutex<Option<Event>>,
 }
 
 enum HostBacking {
@@ -600,23 +607,65 @@ impl PinnedBuf {
         if !WARNED.swap(true, Ordering::Relaxed) {
             eprintln!("Pinned host RAM budget exhausted. Using pageable transfer buffers as needed.");
         }
+        Self::pageable(size)
+    }
+
+    fn pageable(size: usize) -> Result<Self> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(size)?;
         bytes.resize(size, 0);
-        Ok(Self { ptr: bytes.as_mut_ptr(), size, backing: HostBacking::Pageable { _bytes: bytes } })
+        Ok(Self { ptr: bytes.as_mut_ptr(), size, pending: Mutex::new(None), backing: HostBacking::Pageable { _bytes: bytes } })
     }
 
     pub(crate) fn try_pinned(size: usize) -> Result<Option<Self>> {
+        anyhow::ensure!(size <= isize::MAX as usize, "host buffer too large");
         let Some(charge) = PinCharge::reserve(size) else { return Ok(None) };
         let mut p = std::ptr::null_mut();
         ck!(cudaHostAlloc(&mut p, size.max(1), 0))?;
-        Ok(Some(Self { ptr: p as *mut u8, size, backing: HostBacking::Locked { _charge: charge } }))
+        // cudaHostAlloc gives us uninitialized storage. Safe host slices must be readable
+        // even when the caller has only filled part of the buffer.
+        unsafe { p.cast::<u8>().write_bytes(0, size) };
+        Ok(Some(Self { ptr: p as *mut u8, size, pending: Mutex::new(None), backing: HostBacking::Locked { _charge: charge } }))
+    }
+
+    // Keep transfers ordered even when the host budget makes this a Vec.
+    // Record the fence before handing ownership back to the caller.
+    fn transfer(&self, stream: &Stream, issue: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(event) = pending.as_ref() {
+            stream.wait(event)?;
+        } else {
+            *pending = Some(Event::new()?);
+        }
+        issue()?;
+        if let Err(e) = pending.as_ref().unwrap().record(stream) {
+            stream.sync()?;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn wait_for_transfers(&self) -> Result<std::sync::MutexGuard<'_, Option<Event>>> {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(event) = pending.as_ref() {
+            event.sync()?;
+        }
+        Ok(pending)
+    }
+
+    pub(crate) fn copy_to(&self, off: usize, dst: &mut [u8]) -> Result<()> {
+        check_range(off, dst.len(), self.size)?;
+        // Keep the lock across the read so another stream cannot begin a download.
+        let _guard = self.wait_for_transfers()?;
+        dst.copy_from_slice(unsafe { std::slice::from_raw_parts(self.ptr.add(off), dst.len()) });
+        Ok(())
     }
 
     pub fn is_pinned(&self) -> bool {
         matches!(self.backing, HostBacking::Locked { .. })
     }
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        drop(self.wait_for_transfers().expect("host transfer failed"));
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size) }
     }
     pub fn ptr(&self) -> *mut u8 {
@@ -628,6 +677,7 @@ impl PinnedBuf {
 }
 impl Drop for PinnedBuf {
     fn drop(&mut self) {
+        drop(self.wait_for_transfers());
         if self.is_pinned() {
             unsafe { cudaFreeHost(self.ptr as *mut c_void) };
         }
@@ -707,4 +757,47 @@ pub fn host_register(ptr: *const u8, len: usize, read_only: bool) -> std::result
 /// Undo [`host_register`]. Copies from the range must be finished.
 pub fn host_unregister(ptr: *const u8) {
     unsafe { cudaHostUnregister(ptr as *mut c_void) };
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    #[test]
+    fn checked_ranges_allow_empty_tail_and_reject_wraparound() {
+        check_range(4, 0, 4).unwrap();
+        assert!(check_range(usize::MAX, 2, 4).is_err());
+        assert!(check_range(1, usize::MAX, 4).is_err());
+    }
+
+    #[test]
+    fn host_storage_can_be_reused_immediately_after_borrowed_and_fenced_copies() -> Result<()> {
+        init(0)?;
+        let (write, read) = (Stream::new()?, Stream::new()?);
+        let dev = DevBuf::alloc(65537)?;
+        for len in [65535, 65536, 65537] {
+            let mut src = vec![53; len];
+            dev.upload(0, &src, &write)?;
+            src.fill(0);
+            dev.download(0, &mut src, &read)?;
+            assert!(src.iter().all(|&v| v == 53));
+            for mut host in [PinnedBuf::alloc(len)?, PinnedBuf::pageable(len)?] {
+                assert!(host.as_mut_slice().iter().all(|&v| v == 0));
+                assert!(host.copy_to(1, &mut src).is_err());
+                host.as_mut_slice().fill(97);
+                dev.upload_pinned(0, &host, 0, len, &write)?;
+                host.as_mut_slice().fill(0);
+                dev.download_pinned(0, &host, 0, len, &read)?;
+                host.copy_to(0, &mut src)?;
+                assert!(src.iter().all(|&v| v == 97));
+                assert!(host.as_mut_slice().iter().all(|&v| v == 97));
+                dev.upload_pinned(0, &host, 0, len, &write)?;
+                src.fill(0);
+                drop(host);
+                dev.download(0, &mut src, &read)?;
+                assert!(src.iter().all(|&v| v == 97));
+            }
+        }
+        Ok(())
+    }
 }

@@ -74,6 +74,18 @@ CUDA runtime, cuBLASLt, GPU
 The real engine sits behind a Cargo feature (`--features native`). A default build of the server needs no CUDA toolkit and
 serves only the mock engine.
 
+### Request lifetime
+
+The server keeps the submitted JSON for history. It resolves recognized inputs against the current schemas for
+validation, then repeats that check when the job reaches the worker. Scheduling and execution both use the resolved
+edges. Validation lists only the model folders requested by those schemas, once per folder key. Execution takes
+a fresh catalog and checks paths, sizes and modification times across all folders. On Unix it also checks device,
+inode and file status change time. A change clears cached loader outputs and requests a model unload. Replacing
+a file without changing any of the checked metadata requires an explicit unload.
+
+The router owns the worker shutdown guard. Dropping the last router interrupts the current prompt, cancels queued
+work and wakes the worker. A separate thread joins it so waiting for GPU work does not block Tokio.
+
 ## What it is built on
 
 ### Rust
@@ -247,6 +259,10 @@ CUDA generator, so seeds give the same noise as ComfyUI. Images are close but no
 at some steps. [Models](MODELS.md) gives the measured PSNR for each one.
 
 ## System-memory offloading
+
+Copies from borrowed host slices synchronize before the caller can reuse the slice. Explicit host buffers start zeroed and keep
+a CUDA event for pending transfers, including when the pinned memory budget makes them pageable. A failed LoRA
+update unloads the generator so the next job starts with fresh weights.
 
 [`src/offload.rs`](../src/offload.rs) packs every block once into a contiguous image in the exact device layout the
 kernels read, and keeps a copy in page-locked RAM. Which blocks stay in VRAM is decided by ComfyUI's own policy by
@@ -651,6 +667,10 @@ into VRAM over the diffusion model's, and they go when the next image needs the 
 diffusion blocks are demoted to make room and the encoder returns to streaming after.
 
 ## Source layout
+
+The build runs at most four nvcc jobs at a time and respects a lower Cargo job limit. The shared object cache
+key includes compiler versions, external include trees, command flags, source and local includes. Changing an
+external header can rebuild every kernel. Changing a local header rebuilds the units that include it.
 
 ```
 build.rs            nvcc build of csrc/ (works around vcvars by passing a clean MSVC env), cached in target/cuda-objs;

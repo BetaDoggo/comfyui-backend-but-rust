@@ -1,7 +1,9 @@
 //! Model folder scanning and name resolution (the equivalent of ComfyUI's `folder_paths`).
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, OnceLock};
+use std::path::{Component, Path, PathBuf};
 
 use swarm_engine_api::{ModelFile, ModelFolder, NVIDIA_VSR_MODEL};
 
@@ -89,13 +91,73 @@ fn read_config(path: &Path) -> std::io::Result<Vec<(ModelFolder, PathBuf)>> {
 #[derive(Clone, Debug)]
 pub struct ModelPaths {
     roots: Vec<PathBuf>,
+    snapshot: Option<Arc<Catalog>>,
     /// From `extra_model_paths` files, searched first.
     configured: Vec<(ModelFolder, PathBuf)>,
 }
 
+#[derive(Debug, Default)]
+struct Catalog {
+    names: HashMap<ModelFolder, OnceLock<Vec<String>>>,
+    // Only execution needs a fingerprint across all folders for loader invalidation.
+    generation: Option<u64>,
+}
+
 impl ModelPaths {
+    /// A partial schema request only needs the folders its nodes actually list.
+    pub fn for_schema(&self) -> Self {
+        if self.snapshot.is_some() {
+            return self.clone();
+        }
+        let names = ModelFolder::ALL.into_iter().map(|f| (f, OnceLock::new())).collect();
+        let catalog = Catalog { names, generation: None };
+        Self { snapshot: Some(Arc::new(catalog)), ..self.clone() }
+    }
+
+    /// Full catalog for execution. A directory can feed multiple folder keys.
+    pub fn snapshot(&self) -> Self {
+        if self.generation().is_some() {
+            return self.clone();
+        }
+        let mut catalog = Catalog::default();
+        let mut generation = DefaultHasher::new();
+        let mut scanned = BTreeMap::new();
+        for folder in ModelFolder::ALL {
+            let mut names = BTreeSet::new();
+            for dir in self.dirs(folder) {
+                folder.hash(&mut generation);
+                dir.hash(&mut generation);
+                let files = scanned.entry(dir.clone()).or_insert_with(|| {
+                    let mut files = BTreeSet::new();
+                    walk(&dir, &dir, None, &mut files, &mut BTreeSet::new());
+                    for file in &files {
+                        file.hash(&mut generation);
+                        if let Ok(meta) = dir.join(file).metadata() {
+                            meta.len().hash(&mut generation);
+                            meta.modified().ok().hash(&mut generation);
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::MetadataExt;
+                                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()).hash(&mut generation);
+                            }
+                        }
+                    }
+                    files
+                });
+                names.extend(files.iter().filter(|f| is_model(folder, Path::new(f))).cloned());
+            }
+            catalog.names.insert(folder, OnceLock::from(names.into_iter().collect::<Vec<_>>()));
+        }
+        catalog.generation = Some(generation.finish());
+        Self { snapshot: Some(Arc::new(catalog)), ..self.clone() }
+    }
+
+    pub fn generation(&self) -> Option<u64> {
+        self.snapshot.as_ref().and_then(|s| s.generation)
+    }
+
     pub fn new(roots: Vec<PathBuf>) -> Self {
-        Self { roots, configured: Vec::new() }
+        Self { roots, configured: Vec::new(), snapshot: None }
     }
 
     pub fn with_configs(roots: Vec<PathBuf>, configs: &[PathBuf]) -> std::io::Result<Self> {
@@ -103,7 +165,7 @@ impl ModelPaths {
         for path in configs {
             configured.extend(read_config(path)?);
         }
-        Ok(Self { roots, configured })
+        Ok(Self { roots, configured, snapshot: None })
     }
 
     pub fn dirs(&self, folder: ModelFolder) -> Vec<PathBuf> {
@@ -127,9 +189,16 @@ impl ModelPaths {
 
     /// Sorted, de-duplicated model names (relative paths with `/`), like `folder_paths.get_filename_list`.
     pub fn list(&self, folder: ModelFolder) -> Vec<String> {
+        if let Some(catalog) = &self.snapshot {
+            return catalog.names[&folder].get_or_init(|| self.scan(folder)).clone();
+        }
+        self.scan(folder)
+    }
+
+    fn scan(&self, folder: ModelFolder) -> Vec<String> {
         let mut names = BTreeSet::new();
         for dir in self.dirs(folder) {
-            walk(&dir, &dir, folder, &mut names);
+            walk(&dir, &dir, Some(folder), &mut names, &mut BTreeSet::new());
         }
         names.into_iter().collect()
     }
@@ -137,7 +206,8 @@ impl ModelPaths {
     /// Resolves a workflow model name to a file. Accepts `/` or `\` separators.
     pub fn resolve(&self, folder: ModelFolder, name: &str) -> Option<ModelFile> {
         let normalized = name.replace('\\', "/");
-        if normalized.split('/').any(|part| part == "..") {
+        // Model names come from relative catalog entries, including for chat and TIPO.
+        if !Path::new(&normalized).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {
             return None;
         }
         for dir in self.dirs(folder) {
@@ -167,23 +237,80 @@ fn is_model(folder: ModelFolder, path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| MODEL_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-fn walk(base: &Path, dir: &Path, folder: ModelFolder, out: &mut BTreeSet<String>) {
+fn walk(base: &Path, dir: &Path, folder: Option<ModelFolder>, out: &mut BTreeSet<String>, parents: &mut BTreeSet<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(identity) = dir.canonicalize() else { return };
+    if !parents.insert(identity.clone()) {
+        return;
+    }
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            walk(base, &path, folder, out);
-        } else if is_model(folder, &path) {
+            walk(base, &path, folder, out, parents);
+        } else if is_model(folder.unwrap_or(ModelFolder::UpscaleModels), &path) {
             if let Ok(rel) = path.strip_prefix(base) {
                 out.insert(rel.to_string_lossy().replace('\\', "/"));
             }
         }
     }
+    parents.remove(&identity);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_schemas_only_scan_requested_folders_once() {
+        let root = std::env::temp_dir().join(format!("schema-catalog-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("checkpoints");
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = ModelPaths::new(vec![root.clone()]);
+        let view = paths.for_schema();
+        let key = ModelFolder::Checkpoints;
+        let catalog = view.snapshot.as_ref().unwrap();
+        let scanned = || catalog.names.values().filter(|cell| cell.get().is_some()).count();
+        assert_eq!(scanned(), 0);
+        assert!(view.list(key).is_empty());
+        let file = dir.join("new.bin");
+        std::fs::write(&file, b"test").unwrap();
+        assert!(view.clone().list(key).is_empty());
+        assert_eq!(scanned(), 1);
+        assert!(view.generation().is_none());
+        let execution = view.snapshot();
+        assert!(execution.generation().is_some());
+        assert_eq!(execution.list(key), ["new.bin"]);
+        assert_eq!(paths.for_schema().list(key), ["new.bin"]);
+        assert!(paths.resolve(key, &file.to_string_lossy()).is_none());
+        assert!(paths.resolve(key, "../checkpoints/new.bin").is_none());
+        assert_eq!(paths.resolve(key, "new.bin").unwrap().path, file);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_tracks_root_precedence_and_file_changes() {
+        let root = std::env::temp_dir().join(format!("model-catalog-{}", uuid::Uuid::new_v4()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        let paths = ModelPaths::new(vec![a.clone(), b.clone()]);
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir.join("Stable-Diffusion")).unwrap();
+        }
+        let key = ModelFolder::Checkpoints;
+        let name = "sample.bin";
+        let file = |dir: &Path| dir.join("Stable-Diffusion").join(name);
+        std::fs::write(file(&b), b"test").unwrap();
+        let first = paths.snapshot();
+        assert_eq!(first.resolve(key, name).unwrap().path, file(&b));
+        assert_eq!(first.generation(), paths.snapshot().generation());
+        std::fs::write(file(&a), b"test").unwrap();
+        let second = paths.snapshot();
+        assert_eq!(first.list(key), second.list(key));
+        assert_ne!(first.generation(), second.generation());
+        assert_eq!(second.resolve(key, name).unwrap().path, file(&a));
+        std::fs::write(file(&a), b"updated").unwrap();
+        assert_ne!(second.generation(), paths.snapshot().generation());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn reads_swarm_model_paths_file() {

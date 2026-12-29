@@ -31,7 +31,9 @@ clip that gets the end of the section before it as a reference video. It runs on
 * **Run all** runs every section in order, each as a new take (a first section of your own footage stays as it is). **Run
   remaining** runs those that haven't been run or are out of date. Changing a prompt or a setting doesn't put a section out of
   date; changing the take it was made from does. Both join the video at the end, and stop at the first section that fails.
-  **Stop all**, or the running section's **Stop**, ends the row.
+  **Stop all**, or the running section's **Stop**, ends the row. A stop requested while connecting is sent when
+  the socket opens. Cancellation also covers waiting for FFmpeg, conversion and joining. The server checks again
+  before saving. A save already in progress can still finish.
 * **Pictures of your own**: paste pictures into a section's prompt box, or drop files or pictures from SwarmUI's history on it.
   They are that section's references, after those it gets from other sections, named `<Picture 1>` and so on in the prompt.
   Webp, gif and other formats are sent as PNG, and an animation as its first frame. MiniMax H3 takes 9 in all. They can be
@@ -127,6 +129,11 @@ A section:
 
 With an aspect ratio, a size given only by `side` is worked out as SwarmUI does, rounded to multiples of 32. Paths must be
 SwarmUI's (`View/...`, `Output/...`) or the tab's own store (`LongVideoFile/...`); others are dropped.
+
+## Checking Stop
+
+Run `node --test tests/stop.test.cjs` from this folder to check the tab's connection and cancellation logic
+with a simulated socket. These checks do not exercise the extension server or FFmpeg.
 
 ## Files
 

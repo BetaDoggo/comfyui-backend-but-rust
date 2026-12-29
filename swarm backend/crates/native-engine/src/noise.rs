@@ -71,18 +71,21 @@ fn slerp(val: f32, low: &[f32], high: &[f32], channels: usize, h: usize, w: usiz
             }
             low_norms[j] = low_norms[j].sqrt();
             high_norms[j] = high_norms[j].sqrt();
-            dots[j] /= low_norms[j] * high_norms[j];
+            let norm = low_norms[j] * high_norms[j];
+            dots[j] = if norm > 0.0 { dots[j] / norm } else { 1.0 };
         }
-    }
-    if dots.iter().sum::<f32>() / columns as f32 > 0.9995 {
-        return low.iter().zip(high).map(|(l, r)| l * val + r * (1.0 - val)).collect();
     }
     let mut out = vec![0f32; low.len()];
     for c in 0..channels {
         for x in 0..w {
-            let omega = dots[c * w + x].acos();
-            let so = omega.sin();
-            let (a, b) = (((1.0 - val) * omega).sin() / so, (val * omega).sin() / so);
+            let dot = dots[c * w + x].clamp(-1.0, 1.0);
+            let (a, b) = if !dot.is_finite() || dot.abs() > 0.9995 {
+                (1.0 - val, val)
+            } else {
+                let omega = dot.acos();
+                let so = omega.sin();
+                (((1.0 - val) * omega).sin() / so, (val * omega).sin() / so)
+            };
             for y in 0..h {
                 out[at(c, y, x)] = a * low[at(c, y, x)] + b * high[at(c, y, x)];
             }
@@ -94,6 +97,19 @@ fn slerp(val: f32, low: &[f32], high: &[f32], channels: usize, h: usize, w: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degenerate_columns_interpolate_without_affecting_other_columns() {
+        let noise = swarm_noise(1, Some(VariationSeed { seed: 2, strength: 0.5 }), 0, 16, 1, 128);
+        assert!(noise.iter().all(|v| v.is_finite()));
+        let a = [0., 1., 1., 0., 0., 0.];
+        let b = [1., -1., 0., 0., 0., 1.];
+        assert_eq!(slerp(0., &a, &b, 1, 2, 3), a);
+        assert_eq!(slerp(1., &a, &b, 1, 2, 3), b);
+        let mid = slerp(0.5, &a, &b, 1, 2, 3);
+        assert_eq!(&mid[..2], &[0.5, 0.]);
+        assert!((mid[2] - 0.5f32.sqrt()).abs() < 1e-6);
+    }
 
     #[test]
     fn batch_images_use_consecutive_seeds() {

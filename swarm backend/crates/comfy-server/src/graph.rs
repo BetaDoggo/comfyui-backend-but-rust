@@ -106,15 +106,28 @@ pub fn convert_literal(spec: &InputSpec, v: &Json) -> Result<Value, Json> {
         return match v {
             Json::Bool(b) => Ok(Value::Bool(*b)),
             Json::String(s) => Ok(Value::Str(s.clone())),
-            Json::Number(n) => Ok(n.as_i64().map(Value::Int).unwrap_or_else(|| Value::Float(n.as_f64().unwrap_or(f64::NAN)))),
+            Json::Number(n) if n.is_f64() => n.as_f64().filter(|v| v.is_finite()).map(Value::Float).ok_or_else(|| bad_type("FLOAT")),
+            Json::Number(n) => n.as_i64().map(Value::Int).ok_or_else(|| bad_type("INT")),
             _ => Err(bad_type("number")),
         };
     }
-    let as_f64 = |v: &Json| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()));
+    let as_f64 = |v: &Json| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok())).filter(|x| x.is_finite());
     match &spec.kind {
         InputKind::Int { min, max, .. } => {
-            let n = v.as_i64().or_else(|| as_f64(v).map(|f| f as i64)).ok_or_else(|| bad_type("INT"))?;
-            range_check(name, n as f64, *min as f64, *max as f64, v)?;
+            let n = match v {
+                Json::String(s) => s.trim().parse::<i64>().ok(),
+                Json::Number(n) if n.is_f64() => n.as_f64()
+                    .filter(|f| f.fract() == 0.0 && *f >= i64::MIN as f64 && *f < -(i64::MIN as f64)).map(|f| f as i64),
+                _ => v.as_i64(),
+            }.ok_or_else(|| bad_type("INT"))?;
+            if n < *min || n > *max {
+                let (kind, detail) = if n < *min {
+                    ("value_smaller_than_min", format!("Value {n} smaller than min of {min}"))
+                } else {
+                    ("value_bigger_than_max", format!("Value {n} bigger than max of {max}"))
+                };
+                return Err(err_item(kind, &detail, name, json!({ "input_name": name, "received_value": v })));
+            }
             Ok(Value::Int(n))
         }
         InputKind::Float { min, max, .. } => {
@@ -199,6 +212,26 @@ fn widget_link_type(spec: &InputSpec) -> &str {
 
 /// Validates the graph; returns the output node ids to execute.
 pub fn validate(graph: &PromptGraph, schemas: &HashMap<String, NodeSchema>) -> Result<Vec<String>, PromptError> {
+    resolve(graph.clone(), schemas).map(|(_, outputs)| outputs)
+}
+
+/// Ignore obsolete inputs exactly once before any dependency traversal. Keep the original JSON for history.
+pub fn resolve(mut graph: PromptGraph, schemas: &HashMap<String, NodeSchema>) -> Result<(PromptGraph, Vec<String>), PromptError> {
+    for node in graph.nodes.values_mut() {
+        if let Some(schema) = schemas.get(&node.class_type) {
+            let obsolete: Vec<_> = node.inputs.keys()
+                .filter(|name| schema.resolve_input(name, &node.inputs).is_none())
+                .cloned().collect();
+            for name in obsolete {
+                node.inputs.shift_remove(&name);
+            }
+        }
+    }
+    let outputs = validate_resolved(&graph, schemas)?;
+    Ok((graph, outputs))
+}
+
+fn validate_resolved(graph: &PromptGraph, schemas: &HashMap<String, NodeSchema>) -> Result<Vec<String>, PromptError> {
     let missing: Vec<(&String, &GraphNode)> = graph.nodes.iter().filter(|(_, n)| !schemas.contains_key(&n.class_type)).collect();
     if let Some(&(id, node)) = missing.first() {
         let message = TodoCatalog::get()
@@ -224,7 +257,8 @@ pub fn validate(graph: &PromptGraph, schemas: &HashMap<String, NodeSchema>) -> R
             good_outputs.push(out.clone());
         } else {
             // Record which outputs depend on each failing node, as ComfyUI does.
-            for (_, entry) in node_errors.iter_mut() {
+            for id in execution_order(graph, std::slice::from_ref(out)) {
+                let Some(entry) = node_errors.get_mut(&id) else { continue };
                 if let Some(list) = entry.get_mut("dependent_outputs").and_then(Json::as_array_mut) {
                     if !list.iter().any(|v| v == out) {
                         list.push(json!(out));
@@ -403,4 +437,40 @@ pub fn execution_order(graph: &PromptGraph, outputs: &[String]) -> Vec<String> {
         visit(graph, out, &mut seen, &mut order);
     }
     order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{float, int, link, MAX_SEED};
+
+    #[test]
+    fn numeric_literals_preserve_precision_or_fail() {
+        let seed = int("seed", 0, 0, MAX_SEED);
+        for value in [json!("9007199254740993"), json!(9007199254740993u64)] {
+            assert!(matches!(convert_literal(&seed, &value), Ok(Value::Int(9007199254740993))));
+        }
+        for value in [json!("NaN"), json!("inf"), json!(u64::MAX), json!(-1)] {
+            assert!(convert_literal(&seed, &value).is_err(), "{value}");
+        }
+        assert!(convert_literal(&float("value", 0., 0., 1., 0.01), &json!("NaN")).is_err());
+    }
+
+    #[test]
+    fn errors_only_name_reachable_outputs() {
+        let schemas = HashMap::from([
+            ("Out".into(), NodeSchema::new("Out", "Out", "").input(link("x", "IMAGE")).output_node()),
+            ("Src".into(), NodeSchema::new("Src", "Src", "").input(int("count", 1, 0, 5)).output("IMAGE", "image")),
+        ]);
+        let graph = parse(&json!({
+            "x":{"class_type":"Src","inputs":{"count":6}},
+            "y":{"class_type":"Src","inputs":{"count":7}},
+            "a":{"class_type":"Out","inputs":{"x":["x",0]}},
+            "b":{"class_type":"Out","inputs":{"x":["y",0]}},
+            "c":{"class_type":"Out","inputs":{"x":["x",0]}}
+        })).unwrap();
+        let errors = validate(&graph, &schemas).unwrap_err().node_errors;
+        assert_eq!(errors["x"]["dependent_outputs"], json!(["a", "c"]));
+        assert_eq!(errors["y"]["dependent_outputs"], json!(["b"]));
+    }
 }

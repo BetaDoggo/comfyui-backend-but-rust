@@ -160,6 +160,7 @@ impl NodeRegistry {
     /// All nodes this server supports: the native ones, plus the backlog nodes `engine` claims
     /// (see `generic.rs`).
     pub fn standard(env: &ServerEnv, engine: &dyn Engine) -> Self {
+        let env = &env.for_schema();
         let mut r = Self::native(env);
         let added = generic::register_supported(&mut r, env, engine);
         if !added.is_empty() {
@@ -181,6 +182,7 @@ impl NodeRegistry {
 
     /// Only the natively implemented nodes.
     pub fn native(env: &ServerEnv) -> Self {
+        let env = &env.for_schema();
         let mut r = Self::default();
         loaders::register(&mut r, env);
         masks::register(&mut r, env);
@@ -248,12 +250,32 @@ impl NodeRegistry {
 
     /// Schemas for every node, rendered fresh (model lists are rescanned each call).
     pub fn schemas(&self, env: &ServerEnv) -> HashMap<String, NodeSchema> {
+        let env = &env.for_schema();
         self.nodes.iter().map(|(k, d)| (k.clone(), (d.schema)(env))).collect()
     }
 
+    pub fn schemas_for(&self, env: &ServerEnv, graph: &crate::graph::PromptGraph) -> HashMap<String, NodeSchema> {
+        let env = &env.for_schema();
+        let mut schemas = HashMap::new();
+        for node in graph.nodes.values() {
+            if let Some(def) = self.nodes.get(&node.class_type) {
+                schemas.entry(node.class_type.clone()).or_insert_with(|| (def.schema)(env));
+            }
+        }
+        schemas
+    }
+
     pub fn object_info(&self, env: &ServerEnv) -> Json {
+        self.object_info_for(env, None)
+    }
+
+    pub fn object_info_for(&self, env: &ServerEnv, class: Option<&str>) -> Json {
+        let env = &env.for_schema();
         let mut m = Map::new();
         for (k, d) in &self.nodes {
+            if class.is_some_and(|name| name != k) {
+                continue;
+            }
             let mut info = (d.schema)(env).to_v1();
             if let Some(why) = self.refused.get(k) {
                 info["unsupported"] = why.as_str().into();
@@ -272,6 +294,9 @@ impl NodeRegistry {
         }
         if env.advertise_todo_nodes {
             for (k, n) in &TodoCatalog::get().nodes {
+                if class.is_some_and(|name| name != k) {
+                    continue;
+                }
                 if let (false, Some(info)) = (m.contains_key(k), &n.object_info) {
                     m.insert(k.clone(), info.clone());
                 }
@@ -357,19 +382,19 @@ impl NodeInputs {
     pub fn int(&self, name: &str) -> Result<i64, NodeError> {
         match self.values.get(name) {
             Some(Value::Int(v)) => Ok(*v),
-            Some(Value::Float(v)) => Ok(*v as i64),
+            Some(Value::Float(v)) if v.fract() == 0.0 && *v >= i64::MIN as f64 && *v < -(i64::MIN as f64) => Ok(*v as i64),
             Some(other) => Err(input_err(format!("input '{name}' expected INT but got {}", other.type_name()))),
             None => Err(input_err(format!("required input '{name}' is missing"))),
         }
     }
 
     pub fn uint(&self, name: &str) -> Result<u32, NodeError> {
-        Ok(self.int(name)?.clamp(0, u32::MAX as i64) as u32)
+        u32::try_from(self.int(name)?).map_err(|_| input_err(format!("{name} is outside the unsigned 32-bit range")))
     }
 
     pub fn float(&self, name: &str) -> Result<f64, NodeError> {
         match self.values.get(name) {
-            Some(Value::Float(v)) => Ok(*v),
+            Some(Value::Float(v)) if v.is_finite() => Ok(*v),
             Some(Value::Int(v)) => Ok(*v as f64),
             Some(other) => Err(input_err(format!("input '{name}' expected FLOAT but got {}", other.type_name()))),
             None => Err(input_err(format!("required input '{name}' is missing"))),
@@ -426,6 +451,9 @@ pub trait EventSink: Send {
     fn stage(&mut self, node: &str, name: &str, value: u32, max: u32);
     /// A binary websocket frame: 4-byte big-endian event id, then `payload`.
     fn binary(&mut self, event: u32, payload: Vec<u8>);
+    fn preview_frame(&mut self, event: u32, payload: Vec<u8>) {
+        self.binary(event, payload);
+    }
     fn interrupted(&self) -> bool;
 }
 
@@ -498,7 +526,7 @@ impl ProgressSink for ExecContext<'_> {
         let mut payload = Vec::with_capacity(bytes.len() + 4);
         payload.extend_from_slice(&code.to_be_bytes());
         payload.extend_from_slice(&bytes);
-        self.events.binary(EVENT_PREVIEW_IMAGE, payload);
+        self.events.preview_frame(EVENT_PREVIEW_IMAGE, payload);
     }
 
     fn interrupted(&self) -> bool {

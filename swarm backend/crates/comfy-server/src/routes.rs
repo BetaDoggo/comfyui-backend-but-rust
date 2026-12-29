@@ -46,7 +46,7 @@ pub fn router(state: AppState, canvas_dir: Option<&std::path::Path>) -> Router {
         .route("/history", get(get_history).post(post_history))
         .route("/history/{prompt_id}", get(get_history_one))
         .route("/view", get(view))
-        .route("/upload/image", post(upload_image))
+        .route("/upload/image", post(upload_image).layer(axum::extract::DefaultBodyLimit::max(crate::ws::UPLOAD_LIMIT)))
         .route("/v1/models", get(crate::chat::models))
         .route("/v1/chat/completions", post(crate::chat::chat_completions))
         .route("/tipo", get(crate::chat::tipo_models).post(crate::chat::tipo))
@@ -99,16 +99,12 @@ async fn object_info(State(s): State<AppState>) -> AxJson<Json> {
 }
 
 async fn object_info_one(State(s): State<AppState>, Path(class): Path<String>) -> AxJson<Json> {
-    let all = object_info(State(s)).await.0;
-    AxJson(match all.get(&class) {
-        Some(v) => json!({ class: v }),
-        None => json!({}),
-    })
+    AxJson(tokio::task::spawn_blocking(move || s.registry.object_info_for(&s.env, Some(&class))).await.unwrap_or(Json::Null))
 }
 
 async fn embeddings(State(s): State<AppState>) -> AxJson<Json> {
-    let names: Vec<String> = s.env.models.list(ModelFolder::Embeddings).into_iter().map(|n| n.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or(n)).collect();
-    AxJson(json!(names))
+    let names = tokio::task::spawn_blocking(move || s.env.models.list(ModelFolder::Embeddings)).await.unwrap_or_default();
+    AxJson(json!(names.into_iter().map(|n| n.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or(n)).collect::<Vec<_>>()))
 }
 
 async fn model_types() -> AxJson<Json> {
@@ -117,7 +113,10 @@ async fn model_types() -> AxJson<Json> {
 
 async fn models_in_folder(State(s): State<AppState>, Path(folder): Path<String>) -> Response {
     match ModelFolder::from_comfy_key(&folder) {
-        Some(f) => AxJson(json!(s.env.models.list(f))).into_response(),
+        Some(f) => match tokio::task::spawn_blocking(move || s.env.models.list(f)).await {
+            Ok(names) => AxJson(json!(names)).into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -148,8 +147,9 @@ async fn get_prompt(State(s): State<AppState>) -> AxJson<Json> {
 }
 
 async fn post_prompt(State(s): State<AppState>, body: Bytes) -> Response {
-    let body = body_json(&body);
-    let Some(prompt) = body.get("prompt").cloned() else {
+    // Prompts often contain base64 media. Transfer ownership through validation and into the queue.
+    let mut body = body_json(&body);
+    let Some(prompt) = body.get_mut("prompt").map(Json::take) else {
         let e = json!({ "error": { "type": "no_prompt", "message": "No prompt provided", "details": "No prompt provided", "extra_info": {} }, "node_errors": {} });
         return (StatusCode::BAD_REQUEST, AxJson(e)).into_response();
     };
@@ -165,14 +165,16 @@ async fn post_prompt(State(s): State<AppState>, body: Bytes) -> Response {
     };
     let reg = s.registry.clone();
     let env = s.env.clone();
-    let p = prompt.clone();
     let validated = tokio::task::spawn_blocking(move || {
-        let g = graph::parse(&p)?;
-        graph::validate(&g, &reg.schemas(&env))
+        let g = graph::parse(&prompt)?;
+        let schemas = reg.schemas_for(&env, &g);
+        graph::resolve(g, &schemas).map(|(_, outputs)| (prompt, outputs))
     })
-    .await
-    .expect("validation task panicked");
-    let outputs = match validated {
+    .await;
+    let Ok(validated) = validated else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let (prompt, outputs) = match validated {
         Ok(o) => o,
         Err(e) => {
             tracing::warn!("invalid prompt: {}", e.error);
@@ -184,11 +186,13 @@ async fn post_prompt(State(s): State<AppState>, body: Bytes) -> Response {
         None => s.queue.next_number(body.get("front").and_then(Json::as_bool).unwrap_or(false)),
     };
     let client_id = body.get("client_id").and_then(Json::as_str).map(str::to_string);
-    let mut extra = body.get("extra_data").cloned().unwrap_or_else(|| json!({}));
+    let mut extra = body.get_mut("extra_data").map(Json::take).unwrap_or_else(|| json!({}));
     if let (Some(cid), Some(obj)) = (&client_id, extra.as_object_mut()) {
         obj.insert("client_id".into(), json!(cid));
     }
-    s.queue.push(QueueItem { number, prompt_id: prompt_id.clone(), prompt, extra_data: extra, outputs, client_id });
+    if !s.queue.push(QueueItem { number, prompt_id: prompt_id.clone(), prompt, extra_data: extra, outputs, client_id }) {
+        return (StatusCode::TOO_MANY_REQUESTS, AxJson(json!({ "error": { "type": "queue_full", "message": "engine queue full" } }))).into_response();
+    }
     s.hub.send_json("status", json!({ "status": { "exec_info": { "queue_remaining": s.queue.remaining() } } }), None);
     AxJson(json!({ "prompt_id": prompt_id, "number": number, "node_errors": {} })).into_response()
 }
@@ -212,9 +216,24 @@ async fn post_queue(State(s): State<AppState>, body: Bytes) -> StatusCode {
     StatusCode::OK
 }
 
+fn interrupt_id(body: &[u8]) -> Result<Option<String>, ()> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    let object: serde_json::Map<String, Json> = serde_json::from_slice(body).map_err(|_| ())?;
+    if object.is_empty() {
+        return Ok(None);
+    }
+    let raw = object.get("prompt_id").and_then(Json::as_str).ok_or(())?;
+    Ok(Some(uuid::Uuid::parse_str(raw).map_err(|_| ())?.to_string()))
+}
+
 async fn post_interrupt(State(s): State<AppState>, body: Bytes) -> StatusCode {
-    let body = body_json(&body);
-    s.queue.interrupt(body.get("prompt_id").and_then(Json::as_str));
+    let id = match interrupt_id(&body) {
+        Ok(id) => id,
+        Err(()) => return StatusCode::BAD_REQUEST,
+    };
+    s.queue.interrupt(id.as_deref());
     StatusCode::OK
 }
 
@@ -290,19 +309,32 @@ async fn upload_image(State(s): State<AppState>, mut form: Multipart) -> Respons
     let mut overwrite = false;
     let mut subfolder = String::new();
     let mut ty = "input".to_string();
-    while let Ok(Some(field)) = form.next_field().await {
+    loop {
+        let field = match form.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(e) => return e.into_response(),
+        };
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "image" => {
                 let fname = field.file_name().unwrap_or("upload.png").to_string();
                 match field.bytes().await {
                     Ok(b) => file = Some((fname, b)),
-                    Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                    Err(e) => return e.into_response(),
                 }
             }
-            "overwrite" => overwrite = matches!(field.text().await.as_deref(), Ok("true") | Ok("1")),
-            "subfolder" => subfolder = field.text().await.unwrap_or_default(),
-            "type" => ty = field.text().await.unwrap_or_else(|_| "input".into()),
+            "overwrite" | "subfolder" | "type" => {
+                let text = match field.text().await {
+                    Ok(text) => text,
+                    Err(e) => return e.into_response(),
+                };
+                match name.as_str() {
+                    "overwrite" => overwrite = matches!(text.as_str(), "true" | "1"),
+                    "subfolder" => subfolder = text,
+                    _ => ty = text,
+                }
+            }
             _ => {}
         }
     }
@@ -315,20 +347,31 @@ async fn upload_image(State(s): State<AppState>, mut form: Multipart) -> Respons
     let Some(mut path) = ServerEnv::safe_join(dir, &subfolder, &fname) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    if !overwrite {
-        // ComfyUI renames to "name (1).ext" on collision.
-        let (stem, ext) = fname.rsplit_once('.').map(|(a, b)| (a.to_string(), format!(".{b}"))).unwrap_or((fname.clone(), String::new()));
-        let mut i = 1;
-        while path.exists() {
-            fname = format!("{stem} ({i}){ext}");
-            path = ServerEnv::safe_join(dir, &subfolder, &fname).unwrap();
-            i += 1;
+    use tokio::io::AsyncWriteExt;
+    if let Some(parent) = path.parent() {
+        if tokio::fs::create_dir_all(parent).await.is_err() {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
-    if let Some(parent) = path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    if tokio::fs::write(&path, &bytes).await.is_err() {
+    let (stem, ext) = fname.rsplit_once('.').map(|(a, b)| (a.to_string(), format!(".{b}"))).unwrap_or((fname.clone(), String::new()));
+    let mut i = 0u64;
+    let mut out = loop {
+        match tokio::fs::OpenOptions::new().write(true).create(overwrite).truncate(overwrite).create_new(!overwrite).open(&path).await {
+            Ok(f) => break f,
+            Err(e) if !overwrite && e.kind() == std::io::ErrorKind::AlreadyExists => {
+                i += 1;
+                fname = format!("{stem} ({i}){ext}");
+                let Some(next) = ServerEnv::safe_join(dir, &subfolder, &fname) else { return StatusCode::FORBIDDEN.into_response() };
+                path = next;
+            }
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    };
+    if out.write_all(&bytes).await.is_err() || out.flush().await.is_err() {
+        drop(out);
+        if !overwrite {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     AxJson(json!({ "name": fname, "subfolder": subfolder, "type": ty })).into_response()

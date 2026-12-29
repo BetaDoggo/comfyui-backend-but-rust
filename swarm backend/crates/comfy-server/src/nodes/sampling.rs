@@ -34,7 +34,7 @@ fn swarm_schedulers() -> Vec<&'static str> {
 }
 
 fn opt_sigma(v: f64) -> Option<f64> {
-    (v >= 0.0).then_some(v)
+    (v != -1.0).then_some(v)
 }
 
 fn run_sampler(ctx: &mut ExecContext, req: SampleRequest) -> NodeResult {
@@ -69,7 +69,11 @@ fn exec_swarm_ksampler(i: &NodeInputs, ctx: &mut ExecContext) -> NodeResult {
         cfg: i.float("cfg")?,
         sampler: i.string("sampler_name")?.to_string(),
         scheduler: i.string("scheduler")?.to_string(),
-        variation: (var_strength > 0.0).then(|| VariationSeed { seed: i.int("var_seed").unwrap_or(0) as u64, strength: var_strength }),
+        variation: if var_strength > 0.0 {
+            Some(VariationSeed { seed: i.int("var_seed")? as u64, strength: var_strength })
+        } else {
+            None
+        },
         sigma_min: opt_sigma(i.float("sigma_min")?),
         sigma_max: opt_sigma(i.float("sigma_max")?),
         rho: i.float("rho")?,

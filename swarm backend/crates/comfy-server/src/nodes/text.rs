@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value as Json};
 
-use super::output::output_slot;
+use super::output::OutputSeries;
 use super::stock::{add, read_annotated};
 use super::{input_err, NodeError, NodeInputs, NodeOutput, NodeRegistry, NodeResult};
 use crate::encode;
@@ -286,10 +286,10 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
     });
     add(r, env, "SaveText", |i, ctx| {
         let (content, format) = (i.string("text")?, i.string("format")?);
-        let (dir, subfolder, stem, counter) = output_slot(&ctx.env.output_dir, i.string("filename_prefix")?)?;
-        let filename = format!("{stem}_{counter:05}.{format}");
+        let mut series = OutputSeries::new(&ctx.env.output_dir, i.string("filename_prefix")?)?;
         let pretty = (format == "json").then(|| serde_json::from_str::<Json>(content).ok()).flatten().map(|v| python::dumps(&v, 2));
-        std::fs::write(dir.join(&filename), pretty.as_deref().unwrap_or(content)).map_err(anyhow::Error::from)?;
+        let filename = series.save(&format!(".{format}"), pretty.as_deref().unwrap_or(content).as_bytes())?;
+        let subfolder = series.subfolder;
         let ui = json!({ "text": [content], "files": [{ "filename": filename, "subfolder": subfolder, "type": "output" }] });
         Ok(NodeOutput { ui: Some(ui), ..NodeOutput::one(Value::Str(content.into())) })
     });

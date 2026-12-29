@@ -122,10 +122,14 @@ impl SigmaGrid {
         if !(1..=16).contains(&n) {
             bail!("a sigma grid of {} points (2 to 17 are supported)", sigmas.len());
         }
+        check_sigmas(sigmas)?;
         let mut points = [0f32; 17];
         points[..=n].copy_from_slice(sigmas);
         if points[0] > points[n] {
             points[..=n].reverse();
+        }
+        if points[..=n].windows(2).any(|pair| pair[0] >= pair[1]) {
+            bail!("a sigma grid must be strictly monotonic");
         }
         Ok(SigmaGrid { points, n })
     }
@@ -324,23 +328,27 @@ impl Inpaint {
 /// `None` when no step is left, and the latent comes back as it is.
 pub fn ksampler_sigmas(steps: usize, denoise: f64, start: usize, end: usize, leftover_noise: bool, schedule: impl Fn(usize) -> Result<V>)
     -> Result<Option<V>> {
+    if !denoise.is_finite() {
+        bail!("denoise must be finite");
+    }
     let mut s = if denoise > 0.9999 {
         schedule(steps)?
     } else if denoise <= 0.0 {
         V::new()
     } else {
         let all = schedule((steps as f64 / denoise) as usize)?;
-        all[all.len().saturating_sub(steps + 1)..].to_vec()
+        all[all.len().saturating_sub(steps.saturating_add(1))..].to_vec()
     };
-    if end + 1 < s.len() {
+    if end.saturating_add(1) < s.len() {
         s.truncate(end + 1);
         if !leftover_noise {
             *s.last_mut().unwrap() = 0.0;
         }
     }
-    if start + 1 >= s.len() {
+    if start.saturating_add(1) >= s.len() {
         return Ok(None);
     }
+    check_sigmas(&s[start..])?;
     Ok(Some(s.split_off(start)))
 }
 
@@ -529,7 +537,7 @@ fn comfy_scheduler(ms: ModelSampling, name: &str, steps: usize) -> Result<V> {
         "kl_optimal" => {
             let (lo, hi) = ((sigma_min as f64).atan() as f32, (sigma_max as f64).atan() as f32);
             let mut s: V = (0..steps).map(|i| {
-                let a = i as f32 / (steps - 1) as f32;
+                let a = if steps == 1 { 0.0 } else { i as f32 / (steps - 1) as f32 };
                 (a * lo + (1.0 - a) * hi).tan()
             }).collect();
             s.push(0.0);
@@ -604,6 +612,33 @@ pub struct SigmaRange {
 
 /// `KSampler.calculate_sigmas` and `SwarmKSampler`'s extra schedulers. `(lw, lh)` is the latent's size.
 pub fn sigmas(ms: ModelSampling, sampler: &str, scheduler: &str, steps: usize, (lw, lh): (usize, usize), range: Option<SigmaRange>) -> Result<V> {
+    if steps == 0 || steps == usize::MAX {
+        bail!("invalid schedule length {steps}");
+    }
+    if let Some(r) = range {
+        if !matches!(scheduler, "karras" | "exponential") {
+            bail!("sigma overrides require karras or exponential");
+        }
+        if !(r.sigma_min.is_finite() && r.sigma_max.is_finite() && r.sigma_min > 0.0 && r.sigma_min <= r.sigma_max) {
+            bail!("expected finite 0 < sigma_min <= sigma_max");
+        }
+        if scheduler == "karras" && !(r.rho.is_finite() && r.rho > 0.0) {
+            bail!("Karras rho must be finite and positive");
+        }
+    }
+    let grid = make_sigmas(ms, sampler, scheduler, steps, (lw, lh), range)?;
+    check_sigmas(&grid)?;
+    Ok(grid)
+}
+
+fn check_sigmas(grid: &[f32]) -> Result<()> {
+    if let Some(i) = grid.iter().position(|s| !s.is_finite() || *s < 0.0) {
+        bail!("invalid sigma {} at index {i}", grid[i]);
+    }
+    Ok(())
+}
+
+fn make_sigmas(ms: ModelSampling, sampler: &str, scheduler: &str, steps: usize, (lw, lh): (usize, usize), range: Option<SigmaRange>) -> Result<V> {
     let (w, h) = (lw as f64 * 16.0, lh as f64 * 16.0);
     match scheduler {
         "turbo" => {
@@ -1430,7 +1465,10 @@ impl Run<'_> {
         let u1 = lc(&[(x, 1.0), (eps, -(sig(s1) * (r1 * h).exp_m1()))]);
         let eps_r1 = self.dpm_eps(&u1, s1)?;
         let (a, b) = (sig(next) * h.exp_m1(), sig(next) / (2.0 * r1) * h.exp_m1());
-        Ok((lc(&[(x, 1.0), (eps, -a), (&eps_r1, -b), (eps, b)]), eps_r1))
+        // Form the difference before scaling, as in the reference solver. Expanding
+        // this product loses precision in the adaptive error estimate.
+        let y = x.iter().zip(eps).zip(&eps_r1).map(|((&x, &e), &r)| x - a * e - b * (r - e)).collect();
+        Ok((y, eps_r1))
     }
 
     fn dpm_solver_3(&mut self, x: &[f32], t: f32, next: f32, eps: &[f32], eps_r1: Option<V>) -> Result<V> {
@@ -1446,10 +1484,11 @@ impl Run<'_> {
             }
         };
         let c = sig(s2) * (r2 / r1) * ((r2 * h).exp_m1() / (r2 * h) - 1.0);
-        let u2 = lc(&[(x, 1.0), (eps, -(sig(s2) * (r2 * h).exp_m1())), (&eps_r1, -c), (eps, c)]);
+        let gain = sig(s2) * (r2 * h).exp_m1();
+        let u2: V = x.iter().zip(eps).zip(&eps_r1).map(|((&x, &e), &r)| x - gain * e - c * (r - e)).collect();
         let eps_r2 = self.dpm_eps(&u2, s2)?;
         let (a, b) = (sig(next) * h.exp_m1(), sig(next) / r2 * (h.exp_m1() / h - 1.0));
-        Ok(lc(&[(x, 1.0), (eps, -a), (&eps_r2, -b), (eps, b)]))
+        Ok(x.iter().zip(eps).zip(&eps_r2).map(|((&x, &e), &r)| x - a * e - b * (r - e)).collect())
     }
 
     fn dpm_fast(&mut self, mut x: V, s: &[f32]) -> Result<V> {
@@ -1489,8 +1528,15 @@ impl Run<'_> {
         let mut t = t_start;
         let mut x_prev = x.clone();
         let mut steps = 0;
+        let mut rejected = 0;
+        if !t.is_finite() || !t_end.is_finite() {
+            bail!("dpm_adaptive needs positive start and end noise levels");
+        }
         while t < t_end - 1e-5 {
             let next = t_end.min(t + h as f32);
+            if !h.is_finite() || next <= t {
+                bail!("dpm_adaptive cannot advance from {t} with step {h}");
+            }
             let eps = self.dpm_eps(&x, t)?;
             let (low, eps_r1) = self.dpm_solver_2(&x, t, next, 1.0 / 3.0, &eps)?;
             let high = self.dpm_solver_3(&x, t, next, &eps, Some(eps_r1))?;
@@ -1500,6 +1546,9 @@ impl Run<'_> {
                 (e * e) as f64
             }).sum();
             let error = (sum.sqrt() as f32 / (x.len() as f64).sqrt() as f32) as f64;
+            if !error.is_finite() {
+                bail!("dpm_adaptive nonfinite error estimate at {t} with step {h}");
+            }
             let inv = 1.0 / (error + 1e-8);
             let e = errs.get_or_insert([inv; 3]);
             e[0] = inv;
@@ -1511,6 +1560,12 @@ impl Run<'_> {
                 x_prev = low;
                 x = high;
                 t = next;
+                rejected = 0;
+            } else {
+                rejected += 1;
+                if rejected >= 32 {
+                    bail!("dpm_adaptive rejected {rejected} consecutive steps at {t}, last error {error}");
+                }
             }
             h *= factor;
             self.done(steps)?;
@@ -2325,6 +2380,7 @@ pub fn sample(sampler: &str, ms: ModelSampling, sigmas: &[f32], noise: &[f32], l
     let Some(&s0) = sigmas.first() else {
         return Ok(latent.map_or_else(|| vec![0.0; noise.len()], <[f32]>::to_vec));
     };
+    check_sigmas(sigmas)?;
     // KSampler.max_denoise: math.isclose(sigma_max, sigmas[0], rel_tol=1e-05) or above
     let top = ms.sigma_max();
     let max_denoise = (top - s0).abs() <= 1e-5 * top.abs().max(s0.abs()) || s0 > top;
@@ -2386,6 +2442,48 @@ pub fn sample(sampler: &str, ms: ModelSampling, sigmas: &[f32], noise: &[f32], l
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_boundaries() {
+        let ms = ModelSampling::Flow { shift: 5.0 };
+        for scheduler in SCHEDULERS {
+            assert!(sigmas(ms, "euler", scheduler, 0, (128, 128), None).is_err());
+            for steps in [1, 2] {
+                if let Ok(s) = sigmas(ms, "euler", scheduler, steps, (128, 128), None) {
+                    assert!(s.iter().all(|v| v.is_finite()), "{scheduler}: {s:?}");
+                }
+            }
+        }
+        assert_eq!(sigmas(ms, "euler", "kl_optimal", 1, (128, 128), None).unwrap(), [1., 0.]);
+        let range = SigmaRange { sigma_min: 0.0, sigma_max: 1.0, rho: 7.0 };
+        assert!(sigmas(ms, "euler", "exponential", 2, (128, 128), Some(range)).is_err());
+        let range = SigmaRange { sigma_min: 0.1, rho: 0., ..range };
+        assert!(sigmas(ms, "euler", "karras", 2, (128, 128), Some(range)).is_err());
+        assert!(check_sigmas(&[f32::INFINITY, 0.]).is_err());
+        assert!(SigmaGrid::new(&[1., f32::NAN, 0.]).is_err());
+        assert!(SigmaGrid::new(&[0., 1., 0.5]).is_err());
+        assert_eq!(SigmaGrid::new(&[0., 0.5, 1.]).unwrap().descending(), [1., 0.5, 0.]);
+        let custom = |_| Ok(vec![1., 0.]);
+        assert!(ksampler_sigmas(1, f64::NAN, 0, 1, false, custom).is_err());
+        assert_eq!(ksampler_sigmas(1, 1., 0, usize::MAX, true, custom).unwrap(), Some(vec![1., 0.]));
+        assert_eq!(ksampler_sigmas(1, 1., usize::MAX, usize::MAX, true, custom).unwrap(), None);
+    }
+
+    #[test]
+    fn adaptive_sampling_stops_on_nonfinite_predictions() {
+        let mut predict = |x: &[f32], _: f32, _| Ok(Eval { denoised: vec![f32::NAN; x.len()], uncond: None });
+        let mut attempts = 0;
+        let mut guard = |_, _| {
+            attempts += 1;
+            anyhow::ensure!(attempts < 50, "test guard fired");
+            Ok(())
+        };
+        let result = sample("dpm_adaptive", ModelSampling::Flow { shift: 1. }, &[1., 0.1, 0.], &[1.; 16], None,
+            1, Batch::single(73728), &mut predict, &mut guard);
+        assert!(attempts < 50 && result.is_err(), "{attempts} attempts, {result:?}");
+    }
+
     #[test]
     fn piflow_matches_comfyui_piflow() {
         // pi-Flow Scheduler's sigmas for 2 steps on MiniMax H3 (shift 12), as ComfyUI-piFlow returns them
@@ -2402,7 +2500,6 @@ mod tests {
         assert_eq!(s, vec![1.0, 0.9677419662475586, 0.9000000357627869, 0.6666666865348816, 0.0]);
     }
 
-    use super::*;
 
     #[test]
     fn seed_sequence_matches_numpy() {

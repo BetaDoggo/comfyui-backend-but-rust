@@ -107,6 +107,10 @@ per option between the loader and the sampler, in a fixed order, and each one ap
 
 ### Shared features
 
+Graph integers use signed 64-bit values. Decimal seed strings are parsed exactly. Seeds must be between zero and
+`9223372036854775807`. The native sampler accepts sigma limits in pairs for Karras and exponential, with
+`0 < min <= max`. Leave both at `-1` for defaults. A nondefault `rho` requires a Karras pair and must be positive.
+
 These work the same way for every model. Each row was verified live through SwarmUI and is covered by a
 test in [`swarm_compat.rs`](../crates/comfy-server/tests/swarm_compat.rs).
 
@@ -175,6 +179,7 @@ VAELoader ───────────────────────�
 | LoRAs | `LoraLoader` (model+clip) | `ModelPatch::Lora`, `TextEncoderPatch::Lora` |
 | `<lora:…//hook=N//>` in prompt | `CreateHookLora` chain → `lora_hooks` | `SwarmTextEncode.lora_hooks` |
 | Init image + Creativity | `SwarmLoadImageB64` → `VAEEncode` → sampler `start_at_step = round(steps·(1−creativity))` | `vae_encode`, `SampleRequest.start_at_step` |
+| Negative Model | `SwarmKSampler.model_negative` | A separate handle reaches `SampleRequest`. The native engine refuses it. |
 | Tile sample / sigma min/max / rho / previews | `SwarmKSampler` extras | `tile_size`, `sigma_min/max`, `rho`, `previews` |
 
 Krea 2 chat template (from `SwarmTextHandling.py`), with `{}` replaced by the prompt:
@@ -371,6 +376,12 @@ Verified live: SwarmUI saved a 1024×768 RGBA PNG with the mock's alpha gradient
 ---
 
 ## 7. What the server sends back (return types)
+
+`SwarmSaveAnimationWS` passes lossless mode, quality and method to animated WebP. The fastest, default and
+slowest methods map to compression levels 0, 4 and 6. Other formats accept the standard placeholder settings
+sent by SwarmUI (`false, 95, default`) or the node (`true, 80, default`). Other combinations return an unsupported
+error. The encoder preserves the requested format even for one frame. GIF and WebP reject attached audio.
+Video decoding selects the first video and first audio streams and uses FFmpeg's autorotated output dimensions.
 
 SwarmUI never reads files for these models. It gets outputs inline over the websocket:
 

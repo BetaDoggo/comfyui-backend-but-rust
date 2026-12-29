@@ -83,55 +83,53 @@ impl Layout {
         Self::default()
     }
 
-    fn push(&mut self, key: &str, src: Src, len: usize) {
-        self.size = (self.size + ALIGN - 1) / ALIGN * ALIGN;
-        self.offsets.insert(key.to_string(), self.size);
-        self.entries.push(Entry { src, off: self.size, len });
-        self.size += len;
+    fn push(&mut self, key: &str, src: Src, len: usize) -> Result<()> {
+        let off = self.size.checked_next_multiple_of(ALIGN).context("weight alignment overflow")?;
+        self.size = off.checked_add(len).context("weight layout overflow")?;
+        self.offsets.insert(key.to_string(), off);
+        self.entries.push(Entry { src, off, len });
+        Ok(())
     }
 
     pub fn raw(&mut self, st: &SafeTensors, key: &str, names: &[String]) -> Result<()> {
-        let mut len = 0;
+        let mut len = 0usize;
         for n in names {
-            len += st.info(n)?.len;
+            len = len.checked_add(st.info(n)?.len).context("raw weight size overflow")?;
         }
-        self.push(key, Src::Raw(names.to_vec()), len);
-        Ok(())
+        self.push(key, Src::Raw(names.to_vec()), len)
     }
 
     pub fn bf16(&mut self, st: &SafeTensors, key: &str, names: &[String]) -> Result<()> {
-        let mut len = 0;
+        let mut len = 0usize;
         for n in names {
-            len += st.packed_len(n, Dt::BF16)?;
+            len = len.checked_add(st.packed_len(n, Dt::BF16)?).context("bf16 weight size overflow")?;
         }
-        self.push(key, Src::Bf16(names.to_vec()), len);
-        Ok(())
+        self.push(key, Src::Bf16(names.to_vec()), len)
     }
 
     pub fn f32(&mut self, st: &SafeTensors, key: &str, name: &str, add: f32) -> Result<()> {
         let len = st.packed_len(name, Dt::F32)?;
-        self.push(key, Src::F32(name.to_string(), add), len);
-        Ok(())
+        self.push(key, Src::F32(name.to_string(), add), len)
     }
 
     /// 2D tensors zero-padded to `(rows, cols)` each, one after another. Padding with zeros leaves their products as
     /// they are; it only aligns the strides.
     pub fn padded(&mut self, st: &SafeTensors, key: &str, parts: &[(String, usize, usize)]) -> Result<()> {
-        let mut len = 0;
+        let mut len = 0usize;
         for (n, rows, cols) in parts {
             let i = st.info(n)?;
             if i.shape.len() != 2 || i.shape[0] > *rows || i.shape[1] > *cols {
                 anyhow::bail!("{n}: {:?} doesn't pad to {rows}x{cols}", i.shape);
             }
-            len += rows * cols * i.dtype.size();
+            len = rows.checked_mul(*cols).and_then(|n| n.checked_mul(i.dtype.size()))
+                .and_then(|n| len.checked_add(n)).context("padded weight size overflow")?;
         }
-        self.push(key, Src::Padded(parts.to_vec()), len);
-        Ok(())
+        self.push(key, Src::Padded(parts.to_vec()), len)
     }
 
     pub fn bytes(&mut self, key: &str, b: Vec<u8>) {
         let len = b.len();
-        self.push(key, Src::Bytes(b), len);
+        self.push(key, Src::Bytes(b), len).expect("in-memory weight layout overflow");
     }
 
     /// Bytes of one entry.
@@ -504,6 +502,19 @@ struct Lazy {
     readers: Vec<std::thread::JoinHandle<()>>,
 }
 
+impl Lazy {
+    fn reset_requests(&mut self) {
+        self.generation += 1;
+        self.staging.start(self.generation);
+        self.asked.clear();
+        for (_, buf) in self.staged.drain() {
+            if buf.is_some() {
+                self.staging.put((buf, None));
+            }
+        }
+    }
+}
+
 impl Drop for Lazy {
     fn drop(&mut self) {
         // The readers share the images and the staging buffers, and would free the last of them as they stop. Page-locked
@@ -541,6 +552,28 @@ pub struct WeightSet {
 struct Comfy {
     id: u64,
     held: HashMap<usize, Option<usize>>,
+}
+
+/// A fault or cast belongs here until the copy and stream dependency have succeeded.
+struct Reservation {
+    id: u64,
+    unit: usize,
+    cast: Option<usize>,
+    committed: bool,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            let result = match self.cast {
+                Some(idx) => comfy_memory::cast_abandon(idx),
+                None => crate::cuda::device_sync().and_then(|_| comfy_memory::unpin(self.id, self.unit)),
+            };
+            if let Err(e) = result {
+                eprintln!("failed to release weight reservation: {e:#}");
+            }
+        }
+    }
 }
 
 impl Comfy {
@@ -1014,7 +1047,7 @@ impl WeightSet {
                 let l = self.lazy.as_mut().unwrap();
                 // A skipped or out-of-order layer may still have a ticket. Leave one free
                 // for fill() to request the current layer even if all predictions missed.
-                if l.asked.len() >= STAGING - 1 && pinned_remaining().is_some() {
+                if l.asked.len() >= STAGING - 1 {
                     break;
                 }
                 if l.asked.insert(v) {
@@ -1039,11 +1072,19 @@ impl WeightSet {
         }
         while !l.staged.contains_key(&unit) {
             let (u, generation, r) = l.done.recv()?;
-            let buf = r?;
-            if generation == l.generation {
-                l.staged.insert(u, buf);
-            } else if buf.is_some() {
-                l.staging.put((buf, None));
+            if generation != l.generation {
+                if let Ok(Some(buf)) = r {
+                    l.staging.put((Some(buf), None));
+                }
+                continue;
+            }
+            match r {
+                Ok(buf) => { l.staged.insert(u, buf); }
+                Err(e) => {
+                    // The reader has returned the ticket. Never wait for this response again.
+                    l.reset_requests();
+                    return Err(e);
+                }
             }
         }
         let buf = l.staged.remove(&unit).unwrap();
@@ -1068,10 +1109,21 @@ impl WeightSet {
             return self.copy_direct(unit, &[(0, src, size)], dst);
         }
         // SAFETY: `buf` goes back to the staging pool with the copy's event, so it isn't reused early
-        unsafe { memcpy_h2d(dst, buf.ptr(), size, &self.copy) }?;
-        let done = Event::new()?;
-        done.record(&self.copy)?;
-        l.staging.put((Some(buf), Some(Event::new_like(&done, &self.copy)?)));
+        let transfer = (|| {
+            let done = Event::new()?;
+            unsafe { memcpy_h2d(dst, buf.ptr(), size, &self.copy) }?;
+            done.record(&self.copy)?;
+            Ok((Event::new_like(&done, &self.copy)?, done))
+        })();
+        let (reuse, done) = match transfer {
+            Ok(events) => events,
+            Err(e) => {
+                let _ = self.copy.sync();
+                l.staging.put((None, None));
+                return Err(e);
+            }
+        };
+        l.staging.put((Some(buf), Some(reuse)));
         self.copied_bytes += size;
         Ok(done)
     }
@@ -1159,14 +1211,7 @@ impl WeightSet {
     /// Forget what the ring holds. Compute and copy streams must be idle.
     pub fn restart_ring(&mut self) -> Result<()> {
         if let Some(l) = &mut self.lazy {
-            l.generation += 1;
-            l.staging.start(l.generation);
-            l.asked.clear();
-            for (_, buf) in l.staged.drain() {
-                if buf.is_some() {
-                    l.staging.put((buf, None));
-                }
-            }
+            l.reset_requests();
         }
         self.slot_of.clear();
         for s in &mut self.slots {
@@ -1322,8 +1367,9 @@ impl WeightSet {
     /// Mark `unit` finished on `compute`; freed slots are refilled with upcoming units.
     pub fn release(&mut self, unit: usize, compute: &Stream) -> Result<()> {
         if let Some(c) = &mut self.comfy {
-            if let Some(h) = c.held.remove(&unit) {
+            if let Some(&h) = c.held.get(&unit) {
                 c.drop_hold(unit, h, Some(compute))?;
+                c.held.remove(&unit);
             }
             return Ok(());
         }
@@ -1343,8 +1389,10 @@ impl WeightSet {
     /// VRAM. Anything still held from a failed run is let go. Does nothing under `--legacy-offload`.
     pub fn prioritize(&mut self) -> Result<()> {
         let Some(c) = &mut self.comfy else { return Ok(()) };
-        for (u, h) in std::mem::take(&mut c.held) {
+        // Keep failed and unvisited holds visible for the next cleanup attempt.
+        while let Some((&u, &h)) = c.held.iter().next() {
             c.drop_hold(u, h, None)?;
+            c.held.remove(&u);
         }
         comfy_memory::prioritize(c.id)
     }
@@ -1371,30 +1419,31 @@ impl WeightSet {
         if self.lazy.is_some() {
             self.read_ahead(unit)?;
         }
-        let (ptr, hold) = match comfy_memory::fault(id, unit)? {
-            Some((ptr, valid)) => {
-                if !valid {
-                    let done = self.copy_unit(unit, ptr)?;
-                    compute.wait(&done)?;
-                    comfy_memory::mark_valid(id, unit)?;
-                }
-                (ptr, None)
-            }
+        let (ptr, hold, valid) = match comfy_memory::fault(id, unit)? {
+            Some((ptr, valid)) => (ptr, None, valid),
             None => {
                 if let Some(l) = &self.lazy {
                     l.streams[unit].store(!l.stage_only, Ordering::Relaxed);
                 }
                 let (idx, ptr) = comfy_memory::cast_take(self.layouts[unit].size, &self.copy)?;
-                let done = self.copy_unit(unit, ptr)?;
-                compute.wait(&done)?;
-                (ptr, Some(idx))
+                (ptr, Some(idx), false)
             }
         };
+        let mut reservation = Reservation { id, unit, cast: hold, committed: false };
+        if !valid {
+            let done = self.copy_unit(unit, ptr)?;
+            compute.wait(&done)?;
+            if hold.is_none() {
+                comfy_memory::mark_valid(id, unit)?;
+            }
+        }
         let c = self.comfy.as_mut().unwrap();
-        if let Some(old) = c.held.insert(unit, hold) {
+        if let Some(&old) = c.held.get(&unit) {
             // acquired again without a release: the earlier use is over on this stream
             c.drop_hold(unit, old, Some(compute))?;
         }
+        c.held.insert(unit, hold);
+        reservation.committed = true;
         Ok(ptr)
     }
 }
@@ -1402,6 +1451,29 @@ impl WeightSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_staging_retires_the_request_before_retry() -> Result<()> {
+        crate::cuda::init(0)?;
+        let path = std::env::temp_dir().join(format!("offload_error_{}.bin", std::process::id()));
+        std::fs::write(&path, [2u64.to_le_bytes().as_slice(), b"{}"].concat())?;
+        let file = Arc::new(SafeTensors::open(&path)?);
+        let mut layout = Layout::new();
+        layout.push("test", Src::Raw(vec!["missing".into()]), 16)?;
+        let mut weights = WeightSet::lazy("test", file, vec![layout], Plan { resident: 0, slots: 0 }, 1)?;
+        let out = DevBuf::alloc(16)?;
+        for generation in 1..=2 {
+            let error = weights.fill(0, out.ptr()).err().expect("missing tensor was packed");
+            assert!(format!("{error:#}").contains("missing tensor"));
+            let lazy = weights.lazy.as_ref().unwrap();
+            assert_eq!(lazy.generation, generation);
+            assert!(lazy.asked.is_empty() && lazy.staged.is_empty());
+            assert_eq!(lazy.staging.tickets.lock().unwrap().len(), STAGING);
+        }
+        drop(weights);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 
     #[test]
     fn staged_prompt_and_repeated_blocks_survive_multiple_passes() -> Result<()> {

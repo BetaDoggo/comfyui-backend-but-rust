@@ -97,17 +97,16 @@ fn samplers_match_comfy() {
         // cancellation there moves its step sizes by a few 1e-5
         let loose = sampler == "dpm_adaptive" && c["kind"] == "eps";
         let (eval_tol, latent_tol) = if loose { (1e-3, 1e-3) } else { (2e-5, LATENT_TOLERANCE) };
-        let close = mock.evals.iter().zip(&want_evals).all(|(a, b)| (a - b).abs() <= eval_tol * b.abs().max(1e-3));
-        if n != want_evals.len() || !close {
-            failed.push(format!("{name}: {n} evals vs {}\n  ours {:?}\n  ref  {:?}", want_evals.len(), mock.evals, want_evals));
-            continue;
-        }
+        let worst_step = mock.evals.iter().zip(&want_evals).enumerate()
+            .map(|(i, (a, b))| (i, (a - b).abs() / b.abs().max(1e-3)))
+            .max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((0, 0.0));
         let norm: f64 = want.iter().map(|v| (*v as f64).powi(2)).sum::<f64>().sqrt();
         let err: f64 = x[..want.len()].iter().zip(&want).map(|(a, b)| ((a - b) as f64).powi(2)).sum::<f64>().sqrt() / norm;
         let w = worst.entry(sampler.to_string()).or_default();
         *w = w.max(err);
-        if err > latent_tol || err.is_nan() {
-            failed.push(format!("{name}: relative error {err:.2e}"));
+        if n != want_evals.len() || !worst_step.1.is_finite() || worst_step.1 > eval_tol || err > latent_tol || !err.is_finite() {
+            failed.push(format!("{name}: {n} evals vs {}, worst eval {} error {:.6e}, latent error {err:.6e}",
+                want_evals.len(), worst_step.0 + 1, worst_step.1));
         }
     }
     for (name, e) in &worst {

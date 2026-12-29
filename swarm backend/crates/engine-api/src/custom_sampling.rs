@@ -85,7 +85,7 @@ impl Sigmas {
     /// `SplitSigmas`: `(sigmas[..=step], sigmas[step..])`.
     pub fn split(&self, step: usize) -> (Sigmas, Sigmas) {
         let n = self.0.len();
-        (Sigmas(self.0[..(step + 1).min(n)].to_vec()), Sigmas(self.0[step.min(n)..].to_vec()))
+        (Sigmas(self.0[..step.saturating_add(1).min(n)].to_vec()), Sigmas(self.0[step.min(n)..].to_vec()))
     }
 
     /// Steps this schedule runs (one fewer than its length).
@@ -111,7 +111,9 @@ mod tests {
 
     #[test]
     fn split_shares_the_boundary() {
-        let (hi, lo) = Sigmas(vec![3.0, 2.0, 1.0, 0.0]).split(1);
+        let sigmas = Sigmas(vec![3.0, 2.0, 1.0, 0.0]);
+        assert_eq!(sigmas.split(usize::MAX), (sigmas.clone(), Sigmas(Vec::new())));
+        let (hi, lo) = sigmas.split(1);
         assert_eq!((hi.0, lo.0), (vec![3.0, 2.0], vec![2.0, 1.0, 0.0]));
     }
 }

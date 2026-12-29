@@ -41,6 +41,9 @@ On Windows, the toolkit's `bin` folder must be on `PATH` at run time, because th
 it. On Linux, `comfy-server` needs the toolkit's `lib64` folder in `LD_LIBRARY_PATH`, which
 [`selfstart.sh`](swarm%20backend/selfstart.sh) sets from `CUDA_HOME`.
 
+For quick CPU checks, run `cargo test --locked -p diffusion-host-tests -p comfy-server -p swarm-engine-api`.
+These tests use recorded outputs and the mock server. See [Testing](docs/TESTING.md) for the GPU checks.
+
 ### Build by hand
 
 Set `CUDA_PATH` to the toolkit (or `CUDA_HOME` on Linux). The build takes CUTLASS and FlashAttention-2 from a

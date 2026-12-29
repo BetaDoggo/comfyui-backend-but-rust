@@ -61,18 +61,55 @@ pub struct FreeRequest {
 pub type Call = Box<dyn FnOnce(&dyn Engine) + Send>;
 
 pub enum Work {
+    Shutdown,
     Prompt(QueueItem),
     Call(Call),
     Free(FreeRequest),
 }
 
+const MAX_PENDING: usize = 256;
+const PENDING_BYTES: usize = 512 << 20;
+const HISTORY_BYTES: usize = 256 << 20;
+const CALL_BURST: usize = 4;
+
+// Approximate retained heap size without serializing large embedded media again.
+fn json_size(value: &Json) -> usize {
+    std::mem::size_of::<Json>() + match value {
+        Json::String(s) => s.capacity(),
+        Json::Array(a) => a.iter().map(json_size).sum(),
+        Json::Object(o) => map_size(o),
+        _ => 0,
+    }
+}
+
+fn map_size(o: &Map<String, Json>) -> usize {
+    o.iter().map(|(k, v)| k.capacity() + 32 + json_size(v)).sum()
+}
+
+impl QueueItem {
+    fn size(&self) -> usize {
+        json_size(&self.prompt) + json_size(&self.extra_data) + self.outputs.iter().map(String::len).sum::<usize>()
+            + self.prompt_id.len() + self.client_id.as_ref().map_or(0, String::len)
+    }
+}
+
+#[derive(Default)]
 struct Inner {
-    pending: Vec<QueueItem>,
-    calls: VecDeque<Call>,
+    stopped: bool,
+    call_streak: usize,
+    pending: Vec<(usize, QueueItem)>,
+    calls: VecDeque<(usize, Call)>,
     running: Option<QueueItem>,
-    history: VecDeque<HistoryEntry>,
+    history: VecDeque<(usize, HistoryEntry)>,
     next_number: i64,
     free: Option<FreeRequest>,
+}
+
+impl Inner {
+    fn accepts(&self, bytes: usize) -> bool {
+        let used = self.pending.iter().map(|p| p.0).chain(self.calls.iter().map(|c| c.0)).sum::<usize>();
+        !self.stopped && self.pending.len() + self.calls.len() < MAX_PENDING && bytes <= PENDING_BYTES.saturating_sub(used)
+    }
 }
 
 pub struct PromptQueue {
@@ -85,7 +122,7 @@ pub struct PromptQueue {
 impl PromptQueue {
     pub fn new(max_history: usize) -> Self {
         Self {
-            inner: Mutex::new(Inner { pending: Vec::new(), calls: VecDeque::new(), running: None, history: VecDeque::new(), next_number: 0, free: None }),
+            inner: Mutex::new(Inner::default()),
             cv: Condvar::new(),
             max_history,
             interrupt: AtomicBool::new(false),
@@ -103,16 +140,34 @@ impl PromptQueue {
         }
     }
 
-    pub fn push(&self, item: QueueItem) {
+    pub fn push(&self, item: QueueItem) -> bool {
+        let size = item.size();
         let mut g = self.inner.lock().unwrap();
-        let pos = g.pending.partition_point(|p| p.number <= item.number);
-        g.pending.insert(pos, item);
-        self.cv.notify_all();
+        if !g.accepts(size) {
+            return false;
+        }
+        let pos = g.pending.partition_point(|(_, p)| p.number <= item.number);
+        g.pending.insert(pos, (size, item));
+        self.cv.notify_one();
+        true
     }
 
-    /// Run `call` on the worker thread once what runs now is done, ahead of the pending prompts.
-    pub fn call(&self, call: Call) {
-        self.inner.lock().unwrap().calls.push_back(call);
+    pub fn call(&self, bytes: usize, call: Call) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if !g.accepts(bytes) {
+            return false;
+        }
+        g.calls.push_back((bytes, call));
+        self.cv.notify_one();
+        true
+    }
+
+    pub fn shutdown(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.stopped = true;
+        self.interrupt.store(true, Ordering::SeqCst);
+        g.pending.clear();
+        g.calls.clear();
         self.cv.notify_all();
     }
 
@@ -122,14 +177,21 @@ impl PromptQueue {
         let deadline = wait.map(|w| Instant::now() + w);
         let mut g = self.inner.lock().unwrap();
         loop {
+            if g.stopped {
+                return Some(Work::Shutdown);
+            }
             if let Some(f) = g.free.take() {
                 return Some(Work::Free(f));
             }
-            if let Some(c) = g.calls.pop_front() {
-                return Some(Work::Call(c));
+            if g.pending.is_empty() || g.call_streak < CALL_BURST {
+                if let Some((_, c)) = g.calls.pop_front() {
+                    g.call_streak = g.call_streak.saturating_add(1);
+                    return Some(Work::Call(c));
+                }
             }
             if !g.pending.is_empty() {
-                let item = g.pending.remove(0);
+                let (_, item) = g.pending.remove(0);
+                g.call_streak = 0;
                 g.running = Some(item.clone());
                 self.interrupt.store(false, Ordering::SeqCst);
                 return Some(Work::Prompt(item));
@@ -148,14 +210,18 @@ impl PromptQueue {
     }
 
     pub fn finish(&self, entry: HistoryEntry) {
+        let size = entry.item.size() + map_size(&entry.outputs) + map_size(&entry.meta)
+            + entry.messages.iter().map(|(k, v)| k.len() + json_size(v)).sum::<usize>();
         let mut g = self.inner.lock().unwrap();
         g.running = None;
-        if let Some(pos) = g.history.iter().position(|h| h.item.prompt_id == entry.item.prompt_id) {
+        if let Some(pos) = g.history.iter().position(|(_, h)| h.item.prompt_id == entry.item.prompt_id) {
             g.history.remove(pos);
         }
-        g.history.push_back(entry);
-        while g.history.len() > self.max_history {
-            g.history.pop_front();
+        g.history.push_back((size, entry));
+        let mut bytes = g.history.iter().map(|h| h.0).sum::<usize>();
+        // Always keep the latest accepted result available for the client's follow-up GET.
+        while g.history.len() > self.max_history || (bytes > HISTORY_BYTES && g.history.len() > 1) {
+            bytes -= g.history.pop_front().unwrap().0;
         }
     }
 
@@ -181,7 +247,7 @@ impl PromptQueue {
     }
 
     pub fn delete_pending(&self, ids: &[String]) {
-        self.inner.lock().unwrap().pending.retain(|p| !ids.contains(&p.prompt_id));
+        self.inner.lock().unwrap().pending.retain(|(_, p)| !ids.contains(&p.prompt_id));
     }
 
     pub fn clear_pending(&self) {
@@ -197,7 +263,7 @@ impl PromptQueue {
         let g = self.inner.lock().unwrap();
         json!({
             "queue_running": g.running.iter().map(QueueItem::to_json).collect::<Vec<_>>(),
-            "queue_pending": g.pending.iter().map(QueueItem::to_json).collect::<Vec<_>>(),
+            "queue_pending": g.pending.iter().map(|(_, p)| p.to_json()).collect::<Vec<_>>(),
         })
     }
 
@@ -206,7 +272,7 @@ impl PromptQueue {
         let mut out = Map::new();
         match prompt_id {
             Some(id) => {
-                if let Some(h) = g.history.iter().find(|h| h.item.prompt_id == id) {
+                if let Some((_, h)) = g.history.iter().find(|(_, h)| h.item.prompt_id == id) {
                     out.insert(id.to_string(), h.to_json());
                 }
             }
@@ -214,7 +280,7 @@ impl PromptQueue {
                 let total = g.history.len();
                 let max = max_items.unwrap_or(total);
                 let start = offset.unwrap_or_else(|| total.saturating_sub(max));
-                for h in g.history.iter().skip(start).take(max) {
+                for (_, h) in g.history.iter().skip(start).take(max) {
                     out.insert(h.item.prompt_id.clone(), h.to_json());
                 }
             }
@@ -223,10 +289,37 @@ impl PromptQueue {
     }
 
     pub fn delete_history(&self, ids: &[String]) {
-        self.inner.lock().unwrap().history.retain(|h| !ids.contains(&h.item.prompt_id));
+        self.inner.lock().unwrap().history.retain(|(_, h)| !ids.contains(&h.item.prompt_id));
     }
 
     pub fn clear_history(&self) {
         self.inner.lock().unwrap().history.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompts_get_a_turn_and_shutdown_wakes_worker() {
+        let queue = PromptQueue::new(2);
+        assert!(!queue.call(PENDING_BYTES + 1, Box::new(|_| {})));
+        for _ in 0..CALL_BURST + 1 {
+            assert!(queue.call(1, Box::new(|_| {})));
+        }
+        assert!(queue.push(QueueItem {
+            number: 0, prompt_id: "p".into(), prompt: json!({}), outputs: vec![], extra_data: Json::Null, client_id: None,
+        }));
+        for _ in 0..CALL_BURST {
+            assert!(matches!(queue.next_work(Some(Duration::ZERO)), Some(Work::Call(_))));
+        }
+        assert!(matches!(queue.next_work(Some(Duration::ZERO)), Some(Work::Prompt(_))));
+        queue.interrupt(Some("other"));
+        assert!(!queue.is_interrupted());
+        queue.shutdown();
+        assert!(queue.is_interrupted());
+        assert!(matches!(queue.next_work(None), Some(Work::Shutdown)));
+        assert!(!queue.call(1, Box::new(|_| {})));
     }
 }

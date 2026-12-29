@@ -522,3 +522,12 @@ pub fn null() -> P {
 pub fn off(p: PM, bytes: usize) -> PM {
     unsafe { (p as *mut u8).add(bytes) as PM }
 }
+
+#[test]
+fn only_cuda_allocation_failures_report_out_of_memory() {
+    use crate::cuda::{is_out_of_memory, OOM};
+    assert!(is_out_of_memory(&ok(OOM, "workspace").unwrap_err()));
+    for code in [1, -300, -402] {
+        assert!(!is_out_of_memory(&ok(code, "workspace").unwrap_err()));
+    }
+}

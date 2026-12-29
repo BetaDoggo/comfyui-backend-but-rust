@@ -1002,20 +1002,30 @@ impl Generator {
     /// Bake `loras` into the loaded diffusion model, in place of any others. Prompts encoded through
     /// the old weights are dropped: their contexts come out of the diffusion model.
     pub fn set_loras(&mut self, loras: &[lora::Lora]) -> Result<()> {
-        match self.family.state() {
+        let result = match self.family.state() {
             Some(f) => f.set_loras(loras, &self.env.st),
             None => nothing_for(loras, "diffusion model"),
+        };
+        if result.is_err() {
+            // A failed write may have invalidated contexts in another store too.
+            self.unload()?;
         }
+        result
     }
 
     /// Bake `loras` into the loaded text encoder, in place of any others, at their clip strengths.
     /// A strength of 0 skips a LoRA, as ComfyUI's loader does. Encoded prompts are then dropped.
     pub fn set_text_encoder_loras(&mut self, loras: &[lora::Lora]) -> Result<()> {
         let loras: Vec<_> = loras.iter().filter(|l| l.strength != 0.0).cloned().collect();
-        match self.family.state() {
+        let result = match self.family.state() {
             Some(f) => f.set_text_encoder_loras(self.te.as_mut(), &loras, &self.env.st),
             None => shared_te_loras(self.te.as_mut(), &loras, &self.env.st).map(|_| ()),
+        };
+        if result.is_err() {
+            // A failed write may have invalidated contexts in another store too.
+            self.unload()?;
         }
+        result
     }
 
     /// Choose the DiT attention: INT8 (fastest) or bf16 FlashAttention. Takes effect on the next step.

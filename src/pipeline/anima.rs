@@ -607,6 +607,8 @@ impl Generator {
         }
         env.st.sync()?;
         a.clear_prompts();
+        // Adapter matrices use the loaded model's physical block indices (28 vs 40).
+        a.snapref = None;
         a.model = None;
         let t0 = Instant::now();
         let mut dst = st::SafeTensors::open(path)?;

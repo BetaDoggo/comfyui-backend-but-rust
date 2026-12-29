@@ -4,7 +4,7 @@
 use serde_json::json;
 use swarm_engine_api::WarmupRequest;
 
-use super::{input_err, NodeError, NodeOutput, NodeRegistry, NodeResult, ADD_METADATA, SWARM_OUTPUT_IMAGE, SWARM_OUTPUT_TEXT, SWARM_OUTPUT_VIDEO};
+use super::{input_err, NodeOutput, NodeRegistry, NodeResult, ADD_METADATA, SWARM_OUTPUT_IMAGE, SWARM_OUTPUT_TEXT, SWARM_OUTPUT_VIDEO};
 use crate::encode;
 use crate::env::ServerEnv;
 use crate::schema::*;
@@ -15,41 +15,63 @@ const EVENT_RAW_BMP: u32 = 10;
 /// ComfyUI `BinaryEventTypes.TEXT`.
 const EVENT_TEXT: u32 = 3;
 
+/// A directory scan gives a starting point. Exclusive creation reserves each name.
+pub(super) struct OutputSeries {
+    target: std::path::PathBuf,
+    pub subfolder: String,
+    stem: String,
+    counter: u64,
+}
 
-/// Saves `images` as `{prefix}_{counter:05}_.png` in `dir`, ComfyUI style. Returns the `ui` entries.
-/// ComfyUI's `get_save_image_path`: the target folder, subfolder, file stem and next free counter
-/// for `prefix` under `dir`.
-pub(super) fn output_slot(dir: &std::path::Path, prefix: &str) -> Result<(std::path::PathBuf, String, String, u32), NodeError> {
-    let prefix = prefix.replace('\\', "/");
-    let (subfolder, stem) = match prefix.rsplit_once('/') {
-        Some((s, f)) => (s.to_string(), f.to_string()),
-        None => (String::new(), prefix.clone()),
-    };
-    let target = ServerEnv::safe_join(dir, &subfolder, "x").and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_else(|| dir.to_path_buf());
-    std::fs::create_dir_all(&target).map_err(anyhow::Error::from)?;
-    let counter = std::fs::read_dir(&target)
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    name.strip_prefix(&format!("{stem}_"))?.get(..5)?.parse::<u32>().ok()
-                })
-                .max()
-                .unwrap_or(0)
-        })
-        .unwrap_or(0)
-        + 1;
-    Ok((target, subfolder, stem, counter))
+impl OutputSeries {
+    pub fn new(dir: &std::path::Path, prefix: &str) -> anyhow::Result<Self> {
+        let prefix = prefix.replace('\\', "/");
+        let (subfolder, stem) = prefix.rsplit_once('/').unwrap_or(("", &prefix));
+        let mut target = ServerEnv::safe_join(dir, subfolder, "x").ok_or_else(|| anyhow::anyhow!("invalid output folder"))?;
+        target.pop();
+        std::fs::create_dir_all(&target)?;
+        let start = format!("{stem}_");
+        let mut counter = 0;
+        for item in std::fs::read_dir(&target)? {
+            let name = item?.file_name();
+            let name = name.to_string_lossy();
+            if let Some((digits, _)) = name.strip_prefix(&start).and_then(|tail| tail.split_once(['_', '.'])) {
+                if let Ok(n) = digits.parse::<u64>() {
+                    counter = counter.max(n);
+                }
+            }
+        }
+        Ok(Self { target, subfolder: subfolder.into(), stem: stem.into(), counter })
+    }
+
+    pub fn save(&mut self, suffix: &str, bytes: &[u8]) -> anyhow::Result<String> {
+        use std::io::{ErrorKind, Write};
+        anyhow::ensure!(!suffix.contains(['/', '\\', ':']), "invalid output suffix");
+        loop {
+            self.counter = self.counter.checked_add(1).ok_or_else(|| anyhow::anyhow!("output counter exhausted"))?;
+            let name = format!("{}_{:05}{suffix}", self.stem, self.counter);
+            let path = self.target.join(&name);
+            let mut file = match std::fs::File::create_new(&path) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                result => result?,
+            };
+            if let Err(e) = file.write_all(bytes) {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Err(e.into());
+            }
+            return Ok(name);
+        }
+    }
 }
 
 pub(super) fn save_pngs(dir: &std::path::Path, type_name: &str, prefix: &str, images: &swarm_engine_api::ImageBatch) -> NodeResult {
-    let (target, subfolder, stem, mut counter) = output_slot(dir, prefix)?;
+    let mut series = OutputSeries::new(dir, prefix)?;
     let mut results = Vec::new();
     for idx in 0..images.count {
-        let filename = format!("{stem}_{counter:05}_.png");
-        std::fs::write(target.join(&filename), encode::png8(images, idx)?).map_err(anyhow::Error::from)?;
+        let filename = series.save("_.png", &encode::png8(images, idx)?)?;
+        let subfolder = &series.subfolder;
         results.push(json!({ "filename": filename, "subfolder": subfolder, "type": type_name }));
-        counter += 1;
     }
     Ok(NodeOutput { lists: Default::default(), values: vec![Value::Image(images.clone())], ui: Some(json!({ "images": results })) })
 }
@@ -125,22 +147,16 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
             if images.count == 0 {
                 return Ok(NodeOutput::empty());
             }
-            if images.count == 1 {
-                ctx.send_output(SWARM_OUTPUT_IMAGE, 2, &encode::png8(images, 0)?);
-                return Ok(NodeOutput::empty());
-            }
-            let fps = i.float("fps")?;
-            let format = i.string("format")?;
-            let audio = i.opt_audio("audio")?;
-            let (code, bytes) = match encode::encode_video(&ctx.env.ffmpeg, &ctx.env.temp_dir, images, fps, format, audio) {
-                Ok(v) => v,
-                // Animated webp needs an ffmpeg built with libwebp; GIF is the closest native fallback.
-                Err(e) if format == "webp" => {
-                    tracing::warn!("webp encode failed ({e:#}), falling back to gif");
-                    (4, encode::gif_animated(images, fps)?)
-                }
-                Err(e) => return Err(NodeError::Other(e)),
+            let options = encode::AnimationOptions {
+                format: i.string("format")?,
+                fps: i.float("fps")?,
+                lossless: i.boolean("lossless")?,
+                quality: i.int("quality")? as u8,
+                method: i.string("method")?,
             };
+            let audio = i.opt_audio("audio")?;
+            options.validate(audio.is_some())?;
+            let (code, bytes) = encode::encode_video(&ctx.env.ffmpeg, &ctx.env.temp_dir, images, options, audio)?;
             ctx.send_output(SWARM_OUTPUT_VIDEO, code, &bytes);
             Ok(NodeOutput::empty())
         },
@@ -157,13 +173,7 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         |i, ctx| {
             let audio = i.audio("audio")?;
             let format = i.string("format")?;
-            let (code, bytes) = match encode::encode_audio(&ctx.env.ffmpeg, &ctx.env.temp_dir, audio, format) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!("{format} encode failed ({e:#}), sending wav instead");
-                    (9, encode::wav(audio))
-                }
-            };
+            let (code, bytes) = encode::encode_audio(&ctx.env.ffmpeg, &ctx.env.temp_dir, audio, format)?;
             ctx.send_output(SWARM_OUTPUT_IMAGE, code, &bytes);
             Ok(NodeOutput::empty())
         },
@@ -203,9 +213,9 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
             };
             let ext = if format == "opus" { "opus" } else { format };
             let bytes = encode::ffmpeg_audio(&ctx.env.ffmpeg, &ctx.env.temp_dir, audio, ext, &q)?;
-            let (target, subfolder, stem, counter) = output_slot(&ctx.env.output_dir, i.string("filename_prefix")?)?;
-            let filename = format!("{stem}_{counter:05}_.{ext}");
-            std::fs::write(target.join(&filename), bytes).map_err(anyhow::Error::from)?;
+            let mut series = OutputSeries::new(&ctx.env.output_dir, i.string("filename_prefix")?)?;
+            let filename = series.save(&format!("_.{ext}"), &bytes)?;
+            let subfolder = series.subfolder;
             let ui = json!({ "audio": [{ "filename": filename, "subfolder": subfolder, "type": "output" }] });
             Ok(NodeOutput { lists: Default::default(), values: vec![Value::Audio(audio.clone())], ui: Some(ui) })
         },
@@ -244,4 +254,29 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
             Ok(NodeOutput::empty())
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_saves_survive_counter_rollover_and_stale_scans() {
+        let root = std::env::temp_dir().join(format!("output-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("series_99998_.png"), b"first").unwrap();
+        let mut a = OutputSeries::new(&root, "series").unwrap();
+        let mut b = OutputSeries::new(&root, "series").unwrap();
+        assert_eq!(a.save("_.png", b"second").unwrap(), "series_99999_.png");
+        assert_eq!(a.save("_.png", b"third").unwrap(), "series_100000_.png");
+        assert_eq!(b.save("_.png", b"fourth").unwrap(), "series_100001_.png");
+        assert_eq!(std::fs::read(root.join("series_100000_.png")).unwrap(), b"third");
+        std::fs::write(root.join("only_100004.txt"), b"existing").unwrap();
+        let mut text = OutputSeries::new(&root, "only").unwrap();
+        assert_eq!(text.save(".txt", b"new").unwrap(), "only_100005.txt");
+        std::fs::write(root.join(format!("full_{}.txt", u64::MAX)), b"last").unwrap();
+        assert!(OutputSeries::new(&root, "full").unwrap().save(".txt", b"overflow").is_err());
+        assert!(OutputSeries::new(&root, "only_100004.txt/nested").is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

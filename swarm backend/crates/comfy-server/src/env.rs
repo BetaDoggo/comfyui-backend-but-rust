@@ -18,6 +18,14 @@ pub struct ServerEnv {
 }
 
 impl ServerEnv {
+    pub fn for_schema(&self) -> Self {
+        Self { models: self.models.for_schema(), ..self.clone() }
+    }
+
+    pub fn snapshot(&self) -> Self {
+        Self { models: self.models.snapshot(), ..self.clone() }
+    }
+
     pub fn from_config(cfg: &Config) -> std::io::Result<Self> {
         for d in [&cfg.output_dir, &cfg.input_dir, &cfg.temp_dir] {
             std::fs::create_dir_all(d)?;

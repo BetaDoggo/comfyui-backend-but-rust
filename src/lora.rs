@@ -13,11 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Lora {
-    pub path: PathBuf,
-    pub strength: f32,
-}
+mod state;
+pub use state::{Lora, State};
 
 /// A LoRA this engine can't apply as written. The message is for the user.
 #[derive(Debug)]
@@ -90,31 +87,6 @@ fn decode(dt: i32, b: &[u8]) -> Vec<f32> {
 /// A tensor of a LoRA file as device bytes in `dt`.
 fn bytes_of(f: &SafeTensors, name: &str, dt: i32) -> Result<Vec<u8>> {
     if dt == DT_F32 { Ok(f32_bytes(&f.f32_vec(name, false)?).to_vec()) } else { f.bf16_bytes(name) }
-}
-
-/// What is currently baked into a model.
-#[derive(Default)]
-pub struct State {
-    stack: Vec<Lora>,
-    /// model tensor -> what its patches were
-    baked: HashMap<String, String>,
-}
-
-impl State {
-    pub(crate) fn matches(&self, loras: &[Lora]) -> bool {
-        self.stack == loras
-    }
-
-    /// A failed change must not make a retry look like a cache hit, even for an empty stack.
-    pub(crate) fn invalidate_stack(&mut self) {
-        self.stack = vec![Lora { path: PathBuf::new(), strength: f32::NAN }];
-    }
-
-    /// A new weight set starts from the file. Other stores still carry their baked patches.
-    pub(crate) fn forget_store(&mut self, prefix: &str) {
-        self.baked.retain(|name, _| !name.starts_with(prefix));
-        self.invalidate_stack();
-    }
 }
 
 /// A model tensor, optionally only rows `.0 .. .0 + .1` of it.
@@ -934,35 +906,27 @@ pub fn apply_except(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<
             w.quiesce()?;
         }
     }
-    let restore: Vec<String> = state.baked.keys().filter(|k| !want.contains_key(*k)).cloned().collect();
+    let desired = want.iter().map(|(name, patches)| (name.clone(), signature(patches))).collect();
     let mut m = Model { arch, st, prefix, stores: std::mem::take(&mut stores), places, clean: HashMap::new() };
-    for tensor in &restore {
-        m.restore(tensor, s0)?;
-        state.baked.remove(tensor);
-    }
-    let mut baked = 0;
-    for (tensor, patches) in &want {
-        let sig = signature(patches);
-        if state.baked.get(tensor) == Some(&sig) {
-            continue;
+    let (baked, restored) = state.update(loras, desired, |restore, bake| {
+        for tensor in restore {
+            m.restore(tensor, s0)?;
         }
-        // a failure part way leaves the tensor unknown: forget the stack, keep what is baked for a retry
-        state.invalidate_stack();
-        m.bake(tensor, patches, &files, s0)?;
+        for tensor in bake {
+            m.bake(tensor, &want[tensor], &files, s0)?;
+            s0.sync()?;
+        }
         s0.sync()?;
-        state.baked.insert(tensor.clone(), sig);
-        baked += 1;
-    }
-    s0.sync()?;
-    for store in &mut m.stores {
-        if let Store::Set(w) = store {
-            w.restart_ring()?;
-            w.evict_rewritten();
+        for store in &mut m.stores {
+            if let Store::Set(w) = store {
+                w.restart_ring()?;
+                w.evict_rewritten();
+            }
         }
-    }
-    state.stack = loras.to_vec();
-    eprintln!("[lora] {} LoRAs: {baked} tensors baked, {} restored in {:.2}s", loras.len(), restore.len(), t0.elapsed().as_secs_f64());
-    Ok(baked + restore.len() > 0)
+        Ok(())
+    })?;
+    eprintln!("[lora] {} LoRAs: {baked} tensors baked, {} restored in {:.2}s", loras.len(), restored, t0.elapsed().as_secs_f64());
+    Ok(baked + restored > 0)
 }
 
 /// The modules of a text encoder LoRA that would patch nothing in the encoder `st` (prefix `prefix`) or its vision tower
@@ -995,17 +959,6 @@ fn file_label(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rebuilding_h3_blocks_keeps_refiner_patches() {
-        let mut state = State::default();
-        state.baked.insert("blocks.4.norm1.weight".into(), "a".into());
-        state.baked.insert("refiner.blocks.0.norm1.weight".into(), "b".into());
-        state.forget_store("blocks.");
-        assert!(!state.matches(&[]));
-        assert_eq!(state.baked.len(), 1);
-        assert_eq!(state.baked["refiner.blocks.0.norm1.weight"], "b");
-    }
 
     /// A safetensors file of one-element bf16 tensors with these names.
     fn tiny_safetensors(name: &str, tensors: &[&str]) -> PathBuf {

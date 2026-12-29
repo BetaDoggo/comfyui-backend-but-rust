@@ -338,13 +338,14 @@ fn target(key: &str, name: &str) -> Result<(usize, Module, usize)> {
 /// The node's `_adapter_block_map`: model block of each adapter block.
 fn block_map(indices: &[usize], model_blocks: usize) -> Result<Vec<usize>> {
     let max = *indices.iter().max().ok_or_else(|| anyhow!("the adapter has no diffusion block weights"))?;
-    if max + 1 == model_blocks {
+    let count = max.checked_add(1).context("adapter block index overflow")?;
+    if count == model_blocks {
         return Ok((0..model_blocks).collect());
     }
     if model_blocks == 40 && indices.len() == 28 && max == 27 {
         return Ok(base_blocks_in_29b());
     }
-    bail!("the adapter covers {} blocks but the model has {model_blocks}; only native layouts and the 28-to-40-block Anima-2.9B expansion are supported", max + 1)
+    bail!("the adapter covers {} blocks but the model has {model_blocks}; only native layouts and the 28-to-40-block Anima-2.9B expansion are supported", count)
 }
 
 impl Adapter {
@@ -559,6 +560,7 @@ impl Adapter {
 pub struct RefKv {
     pub kv: DevBuf,
     host: Option<PinnedBuf>,
+    blocks: usize,
     pub rows: usize,
     /// Tokens of each reference.
     pub sizes: Vec<usize>,
@@ -566,17 +568,34 @@ pub struct RefKv {
     pub row_bytes: usize,
 }
 
+/// Rows, bytes per block and total bytes for either SnapRef cache.
+pub(crate) fn kv_layout(blocks: usize, sizes: &[usize], row_bytes: usize) -> Result<(usize, usize, usize)> {
+    let rows = sizes.iter().copied().try_fold(0usize, usize::checked_add).context("SnapRef row count overflow")?;
+    let stride = rows.checked_mul(row_bytes).context("SnapRef block size overflow")?;
+    let total = blocks.checked_mul(stride).context("SnapRef cache size overflow")?;
+    Ok((rows, stride, total))
+}
+
+#[test]
+fn checked_kv_layout() {
+    assert_eq!(kv_layout(3, &[2, 0, 4], 8).unwrap(), (6, 48, 144));
+    assert_eq!(kv_layout(3, &[0], 8).unwrap(), (0, 0, 0));
+    assert!(kv_layout(1, &[usize::MAX, 1], 1).is_err());
+    assert!(kv_layout(1, &[usize::MAX], 2).is_err());
+    assert!(kv_layout(2, &[usize::MAX], 1).is_err());
+}
+
 impl RefKv {
     pub fn alloc(blocks: usize, sizes: Vec<usize>, row_bytes: usize) -> Result<Self> {
-        let rows = sizes.iter().sum();
-        Ok(RefKv { kv: DevBuf::alloc(blocks * rows * row_bytes)?, host: None, rows, sizes, row_bytes })
+        let (rows, _, total) = kv_layout(blocks, &sizes, row_bytes)?;
+        Ok(RefKv { kv: DevBuf::alloc(total)?, host: None, blocks, rows, sizes, row_bytes })
     }
 
     /// [`Self::alloc`] with the rows in RAM.
     pub fn alloc_host(blocks: usize, sizes: Vec<usize>, row_bytes: usize) -> Result<Self> {
-        let rows: usize = sizes.iter().sum();
-        let host = Some(PinnedBuf::alloc(blocks * rows * row_bytes)?);
-        Ok(RefKv { kv: DevBuf::alloc(rows * row_bytes)?, host, rows, sizes, row_bytes })
+        let (rows, stride, total) = kv_layout(blocks, &sizes, row_bytes)?;
+        let host = Some(PinnedBuf::alloc(total)?);
+        Ok(RefKv { kv: DevBuf::alloc(stride)?, host, blocks, rows, sizes, row_bytes })
     }
 
     /// Whether the rows are in RAM.
@@ -586,11 +605,13 @@ impl RefKv {
 
     /// Block `b`'s rows in VRAM. With the rows in RAM this is the one block's room every block shares.
     pub fn block(&self, b: usize) -> PM {
+        assert!(b < self.blocks);
         self.kv.at(if self.in_ram() { 0 } else { b * self.rows * self.row_bytes })
     }
 
     /// Block `b`'s rows, brought into VRAM if they are in RAM; they hold until the next block's are.
     pub fn load(&self, b: usize, st: &Stream) -> Result<PM> {
+        anyhow::ensure!(b < self.blocks, "invalid SnapRef block");
         if let Some(h) = &self.host {
             let bytes = self.rows * self.row_bytes;
             self.kv.upload_pinned(0, h, b * bytes, bytes, st)?;
@@ -600,6 +621,7 @@ impl RefKv {
 
     /// Keep `rows` rows from `row0` on that were just written to [`Self::block`] for block `b`.
     pub fn store(&self, b: usize, row0: usize, rows: usize, st: &Stream) -> Result<()> {
+        anyhow::ensure!(b < self.blocks && row0 <= self.rows && rows <= self.rows - row0, "invalid SnapRef block or rows");
         if let Some(h) = &self.host {
             let at = row0 * self.row_bytes;
             self.kv.download_pinned(at, h, b * self.rows * self.row_bytes + at, rows * self.row_bytes, st)?;
@@ -723,6 +745,10 @@ mod tests {
         assert_eq!(m.len(), 28);
         assert_eq!(&m[..4], &[0, 1, 3, 4]);
         assert!(block_map(&all, 30).is_err());
+        let expanded: Vec<_> = (0..40).collect();
+        assert_eq!(block_map(&expanded, 40).unwrap(), expanded);
+        assert!(block_map(&expanded, 28).is_err());
+        assert!(block_map(&[usize::MAX], 28).is_err());
     }
 
     #[test]

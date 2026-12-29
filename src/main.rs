@@ -1501,7 +1501,6 @@ fn run_nemotron(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         (args.init_image.is_some(), "--init-image"),
         (args.style_image.is_some() || args.snapref.is_some(), "--style-image / --snapref"),
         (args.te.is_some() || args.vae.is_some(), "--te / --vae (the file holds its tokenizer and decoder)"),
-        (args.sampler.is_some(), "--sampler"),
         (args.steps.is_some() || args.cfg.is_some() || args.shift.is_some(), "--steps / --cfg / --shift"),
         (args.ref_noise.is_some() || args.dump.is_some(), "--ref-noise / --dump"),
         (!args.steer.is_empty() || args.concept.is_some(), "--steer / --concept"),
@@ -1556,7 +1555,6 @@ fn run_beers(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         (!args.ref_image.is_empty() || args.init_image.is_some(), "--ref-image / --init-image"),
         (args.style_image.is_some() || args.snapref.is_some(), "--style-image / --snapref"),
         (args.te.is_some() || args.vae.is_some(), "--te / --vae (the model holds its own)"),
-        (args.sampler.is_some(), "--sampler (the model samples with its own Euler)"),
         (args.ref_noise.is_some() || args.dump.is_some(), "--ref-noise / --dump (see --beers-ref)"),
         (!args.steer.is_empty() || args.concept.is_some(), "--steer / --concept"),
     ];
@@ -1682,7 +1680,6 @@ fn run_wegen2(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         (!args.ref_image.is_empty() || args.init_image.is_some(), "--ref-image / --init-image (give pictures with --image)"),
         (args.style_image.is_some() || args.snapref.is_some(), "--style-image / --snapref"),
         (args.te.is_some() || args.vae.is_some(), "--te / --vae (the model holds its own)"),
-        (args.sampler.is_some(), "--sampler (the model samples with its own Euler)"),
         (args.shift.is_some() || args.kappa.is_some(), "--shift / --kappa (the model's schedule shifts by the picture's size)"),
         (args.ref_noise.is_some() || args.dump.is_some() || args.beers_ref.is_some(), "--ref-noise / --dump / --beers-ref (see WEGEN2_DUMP)"),
         (!args.steer.is_empty() || args.concept.is_some(), "--steer / --concept"),
@@ -1744,7 +1741,7 @@ fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         (!args.image.is_empty() || !args.ref_image.is_empty(), "--image / --ref-image"),
         (args.init_image.is_some() || args.style_image.is_some() || args.snapref.is_some(), "--init-image / --style-image / --snapref"),
         (args.dit.is_some() || args.vae.is_some(), "--dit / --vae"),
-        (args.sampler.is_some() || args.steps.is_some() || args.cfg.is_some() || args.shift.is_some(), "--sampler / --steps / --cfg / --shift"),
+        (args.steps.is_some() || args.cfg.is_some() || args.shift.is_some(), "--steps / --cfg / --shift"),
         (args.ref_noise.is_some(), "--ref-noise"),
         (args.batch > 1, "--batch"),
     ];
@@ -1806,7 +1803,7 @@ fn run_tipo(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         (!args.image.is_empty() || !args.ref_image.is_empty(), "--image / --ref-image"),
         (args.init_image.is_some() || args.style_image.is_some() || args.snapref.is_some(), "--init-image / --style-image / --snapref"),
         (args.dit.is_some() || args.vae.is_some(), "--dit / --vae"),
-        (args.sampler.is_some() || args.steps.is_some() || args.cfg.is_some() || args.shift.is_some(), "--sampler / --steps / --cfg / --shift"),
+        (args.steps.is_some() || args.cfg.is_some() || args.shift.is_some(), "--steps / --cfg / --shift"),
         (args.system.is_some() || args.thinking, "--system / --thinking"),
         (!args.lora.is_empty(), "--lora"),
         (args.batch > 1, "--batch"),
@@ -2357,7 +2354,22 @@ fn main() -> Result<()> {
     run(args)
 }
 
+impl Args {
+    fn check_sampler_flags(&self) -> Result<()> {
+        if self.generate_text || self.tipo || self.nemotron || self.beers || self.wegen2 {
+            if self.sampler.is_some() {
+                bail!("--sampler does not apply to this mode");
+            }
+            if self.scheduler.is_some() {
+                bail!("--scheduler does not apply to this mode");
+            }
+        }
+        Ok(())
+    }
+}
+
 fn run(args: Args) -> Result<()> {
+    args.check_sampler_flags()?;
     if let Some(image) = &args.triposplat {
         return args.standalone(|| run_triposplat(&args, image));
     }
@@ -2557,4 +2569,15 @@ fn fp16_shortcut_flags() {
     assert_eq!(parse(&["--fp16-shortcut"]).unwrap().fp16_shortcuts(), Some(true));
     assert_eq!(parse(&["--no-fp16-shortcuts"]).unwrap().fp16_shortcuts(), Some(false));
     assert_eq!(parse(&["--fp16-shortcuts", "--no-fp16-shortcuts"]).unwrap_err().kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+#[test]
+fn fixed_sampling_modes_reject_both_flags_before_loading() {
+    for mode in ["--generate-text", "--tipo", "--nemotron", "--beers", "--wegen2"] {
+        for (flag, value) in [("--scheduler", "simple"), ("--sampler", "euler")] {
+            let args = Args::try_parse_from(["test", mode, flag, value]).unwrap();
+            assert!(args.check_sampler_flags().unwrap_err().to_string().contains(flag));
+        }
+    }
+    Args::try_parse_from(["test", "--anima", "--scheduler", "simple"]).unwrap().check_sampler_flags().unwrap();
 }

@@ -34,7 +34,13 @@ static int run_f16(const void* x, const void* w, const void* bias, void* out, in
     if (op.can_implement(args) != cutlass::Status::kSuccess) return -300;
     const size_t ws = op.get_workspace_size(args);
     void* wsp = nullptr;
-    if (ws && cudaMallocAsync(&wsp, ws, stream) != cudaSuccess) return -301;
+    if (ws) {
+        cudaError_t err = cudaMallocAsync(&wsp, ws, stream);
+        if (err != cudaSuccess) {
+            cudaGetLastError();
+            return (int)err;
+        }
+    }
     cutlass::Status s = op.initialize(args, wsp, stream);
     if (s == cutlass::Status::kSuccess) s = op(stream);
     if (wsp) cudaFreeAsync(wsp, stream);
@@ -81,7 +87,13 @@ static int run_f16_residual(const void* x, const void* w, const void* bias, cons
     if (op.can_implement(args) != cutlass::Status::kSuccess) return -300;
     const size_t ws = op.get_workspace_size(args);
     void* wsp = nullptr;
-    if (ws && cudaMallocAsync(&wsp, ws, stream) != cudaSuccess) return -301;
+    if (ws) {
+        cudaError_t err = cudaMallocAsync(&wsp, ws, stream);
+        if (err != cudaSuccess) {
+            cudaGetLastError();
+            return (int)err;
+        }
+    }
     cutlass::Status s = op.initialize(args, wsp, stream);
     if (s == cutlass::Status::kSuccess) s = op(stream);
     if (wsp) cudaFreeAsync(wsp, stream);

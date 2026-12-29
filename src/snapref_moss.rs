@@ -333,16 +333,17 @@ impl RefKv {
     /// `streamed`, as the node does when ComfyUI streams the model: the keys and values stay on the host and each
     /// block's share is copied up when the block runs.
     pub fn alloc(blocks: usize, sizes: Vec<usize>, row_bytes: usize, streamed: bool) -> Result<Self> {
-        let rows: usize = sizes.iter().sum();
-        let all = (blocks * rows * row_bytes).max(2);
-        let host = if streamed { Some(pin(vec![0u8; all])?) } else { None };
-        let kv = if streamed { DevBuf::alloc((rows * row_bytes).max(2))? } else { DevBuf::alloc(all)? };
+        let (rows, stride, total) = crate::snapref::kv_layout(blocks, &sizes, row_bytes)?;
+        let host = if streamed { Some(PinnedBuf::alloc(total.max(2))?) } else { None };
+        let device_bytes = if streamed { stride } else { total };
+        let kv = DevBuf::alloc(device_bytes.max(2))?;
         Ok(RefKv { kv, host, blocks, rows, sizes, row_bytes })
     }
 
     /// Where block `b`'s keys and values are written and read on the device: the whole cache's block, or the one
     /// block's share once [`Self::stage`] has filled it.
     pub fn block(&self, b: usize) -> PM {
+        assert!(b < self.blocks);
         if self.host.is_some() { self.kv.ptr() } else { self.kv.at(b * self.rows * self.row_bytes) }
     }
 
@@ -353,6 +354,7 @@ impl RefKv {
     /// Streamed: rows `row0`.. of block `b`'s share have just been written on `st`; keep them on the host, the one
     /// place that holds every block. The share's other rows belong to other pictures, encoded before or after.
     pub fn keep(&self, b: usize, row0: usize, rows: usize, st: &Stream) -> Result<()> {
+        anyhow::ensure!(b < self.blocks && row0 <= self.rows && rows <= self.rows - row0, "invalid SnapRef block or rows");
         if let Some(h) = &self.host {
             let at = row0 * self.row_bytes;
             self.kv.download_pinned(at, h, b * self.stride() + at, rows * self.row_bytes, st)?;
@@ -362,6 +364,7 @@ impl RefKv {
 
     /// Streamed: copy block `b`'s keys and values up, in order on `st`.
     pub fn stage(&self, b: usize, st: &Stream) -> Result<()> {
+        anyhow::ensure!(b < self.blocks, "invalid SnapRef block");
         if let Some(h) = &self.host {
             self.kv.upload_pinned(0, h, b * self.stride(), self.stride(), st)?;
         }
@@ -370,11 +373,12 @@ impl RefKv {
 
     /// Block `b`'s keys and values as stored, for the dumps.
     pub fn read_block(&self, b: usize, dst: &mut [u8], st: &Stream) -> Result<()> {
+        anyhow::ensure!(b < self.blocks && dst.len() == self.stride(), "invalid SnapRef dump block or length");
+        let offset = b * self.stride();
         match &self.host {
-            Some(h) => dst.copy_from_slice(unsafe { std::slice::from_raw_parts(h.ptr().add(b * self.stride()), self.stride()) }),
-            None => self.kv.download(b * self.stride(), dst, st)?,
+            Some(h) => h.copy_to(offset, dst),
+            None => self.kv.download(offset, dst, st),
         }
-        Ok(())
     }
 
     pub fn start(&self, i: usize) -> usize {

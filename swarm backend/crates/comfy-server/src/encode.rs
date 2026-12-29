@@ -184,6 +184,7 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioData> {
         bail!("not a WAV file");
     }
     let mut pos = 12;
+    let mut alignment = 0;
     let (mut fmt, mut channels, mut rate, mut bits) = (0u16, 0u16, 0u32, 0u16);
     while pos + 8 <= bytes.len() {
         let id = &bytes[pos..pos + 4];
@@ -193,6 +194,7 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioData> {
             fmt = u16::from_le_bytes(body[0..2].try_into()?);
             channels = u16::from_le_bytes(body[2..4].try_into()?);
             rate = u32::from_le_bytes(body[4..8].try_into()?);
+            alignment = u16::from_le_bytes(body[12..14].try_into()?);
             bits = u16::from_le_bytes(body[14..16].try_into()?);
             if fmt == 0xFFFE && body.len() >= 26 {
                 fmt = u16::from_le_bytes(body[24..26].try_into()?);
@@ -201,8 +203,14 @@ pub fn decode_wav(bytes: &[u8]) -> Result<AudioData> {
             if channels == 0 {
                 bail!("WAV data before fmt chunk");
             }
+            if rate == 0 || !matches!((fmt, bits), (1, 8 | 16 | 24 | 32) | (3, 32)) {
+                bail!("invalid WAV format {fmt} / {bits} bits at {rate} Hz");
+            }
             let bps = (bits / 8) as usize;
             let frame = bps * channels as usize;
+            if frame != alignment as usize || body.len() % frame != 0 || (len != u32::MAX as usize && len != body.len()) {
+                bail!("truncated or misaligned WAV data");
+            }
             let n = body.len() / frame;
             let mut chans = vec![Vec::with_capacity(n); channels as usize];
             for i in 0..n {
@@ -281,25 +289,65 @@ fn run_ffmpeg(ffmpeg: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<(Vec<
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| format!("failed to start ffmpeg ('{ffmpeg}'); install it or pass --ffmpeg"))?;
-    let out = std::thread::scope(|s| {
-        if let Some(data) = stdin {
+    let (out, written) = std::thread::scope(|s| -> std::io::Result<_> {
+        let writer = stdin.map(|data| {
             let mut pipe = child.stdin.take().unwrap();
-            s.spawn(move || {
-                let _ = pipe.write_all(data);
-            });
-        }
-        child.wait_with_output()
+            s.spawn(move || pipe.write_all(data))
+        });
+        let out = child.wait_with_output()?;
+        Ok((out, writer.map(|w| w.join().expect("ffmpeg writer panicked")).transpose()))
     })?;
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if !out.status.success() {
         bail!("ffmpeg failed ({}): {}", out.status, stderr.trim());
     }
+    written.context("feeding frames to ffmpeg")?;
     Ok((out.stdout, stderr))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AnimationOptions<'a> {
+    pub format: &'a str,
+    pub fps: f64,
+    pub lossless: bool,
+    pub quality: u8,
+    pub method: &'a str,
+}
+
+impl AnimationOptions<'_> {
+    fn compression_level(&self) -> &'static str {
+        match self.method {
+            "fastest" => "0",
+            "slowest" => "6",
+            _ => "4",
+        }
+    }
+
+    pub fn validate(&self, has_audio: bool) -> Result<(), swarm_engine_api::EngineError> {
+        use swarm_engine_api::EngineError::{InvalidInput, Unsupported};
+        if !self.fps.is_finite() || self.fps <= 0.0 || self.quality > 100 {
+            return Err(InvalidInput("animation needs a positive frame rate and quality between 0 and 100".into()));
+        }
+        if !matches!(self.method, "default" | "fastest" | "slowest") {
+            return Err(Unsupported(format!("animation method '{}'", self.method)));
+        }
+        if has_audio && matches!(self.format, "webp" | "gif" | "gif-hd") {
+            return Err(Unsupported(format!("{} cannot carry audio", self.format)));
+        }
+        // These are the fixed WebP fields sent for other codecs by the node and SwarmUI respectively.
+        if self.format != "webp" && !matches!((self.lossless, self.quality, self.method), (true, 80, "default") | (false, 95, "default")) {
+            return Err(Unsupported("custom lossless, quality and method settings require WebP".into()));
+        }
+        Ok(())
+    }
 }
 
 /// Encodes frames (+ optional audio) like `SwarmSaveAnimationWS`. Returns `(format code, bytes)`.
 /// Formats: `webp`, `gif`, `gif-hd`, `h264-mp4`, `h265-mp4`, `webm`, `prores`.
-pub fn encode_video(ffmpeg: &str, temp_dir: &Path, frames: &ImageBatch, fps: f64, format: &str, audio: Option<&AudioData>) -> Result<(u32, Vec<u8>)> {
+pub fn encode_video(ffmpeg: &str, temp_dir: &Path, frames: &ImageBatch, options: AnimationOptions<'_>, audio: Option<&AudioData>) -> Result<(u32, Vec<u8>)> {
+    options.validate(audio.is_some())?;
+    let AnimationOptions { fps, format, lossless, quality, .. } = options;
+    let quality = quality.to_string();
     if format == "gif" {
         return Ok((4, gif_animated(frames, fps)?));
     }
@@ -309,7 +357,15 @@ pub fn encode_video(ffmpeg: &str, temp_dir: &Path, frames: &ImageBatch, fps: f64
         "webm" => ("webm", 6, vec!["-pix_fmt", "yuv420p", "-crf", "23"], vec!["-c:a", "libvorbis"]),
         "prores" => ("mov", 7, vec!["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"], vec!["-c:a", "pcm_s16le"]),
         "gif-hd" => ("gif", 4, vec!["-filter_complex", "split=2 [a][b]; [a] palettegen [pal]; [b] [pal] paletteuse"], vec![]),
-        "webp" => ("webp", 3, vec!["-c:v", "libwebp_anim", "-loop", "0", "-quality", "80"], vec![]),
+        "webp" => {
+            // Avoid a lossy chroma conversion on the way into the lossless encoder.
+            let mut args = vec!["-c:v", "libwebp_anim", "-loop", "0", "-quality", &quality,
+                "-lossless", if lossless { "1" } else { "0" }, "-compression_level", options.compression_level()];
+            if lossless {
+                args.extend(["-pix_fmt", "bgra"]);
+            }
+            ("webp", 3, args, vec![])
+        }
         other => bail!("unknown video format '{other}'"),
     };
     let tmp = TempFiles::new(temp_dir);
@@ -374,18 +430,23 @@ pub fn decode_video(ffmpeg: &str, temp_dir: &Path, bytes: &[u8]) -> Result<Video
     let tmp = TempFiles::new(temp_dir);
     let input = tmp.path("in.bin");
     std::fs::write(&input, bytes)?;
-    let (raw, stderr) = run_ffmpeg(ffmpeg, &["-i", path_str(&input)?, "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], None)?;
-    let (width, height, fps) = parse_video_stream_info(&stderr).ok_or_else(|| anyhow!("couldn't read video stream info from ffmpeg"))?;
-    let frame_len = (width * height * 3) as usize;
-    if frame_len == 0 || raw.len() < frame_len {
-        bail!("video has no frames");
+    let (raw, stderr) = run_ffmpeg(ffmpeg, &["-hide_banner", "-xerror", "-i", path_str(&input)?, "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"], None)?;
+    // Autorotation happens before rawvideo output, so the input dimensions can be reversed.
+    let (streams, output) = stderr.rsplit_once("Output #0").context("missing ffmpeg output stream")?;
+    let (width, height, fps) = parse_video_stream_info(output).context("couldn't read decoded video geometry")?;
+    let frame_len = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(3)).context("video frame size overflow")?;
+    if frame_len == 0 || raw.is_empty() || raw.len() % frame_len != 0 {
+        bail!("missing or incomplete video frame");
     }
-    let count = (raw.len() / frame_len) as u32;
-    let frames = ImageBatch::from_u8(count, height, width, 3, raw[..count as usize * frame_len].to_vec());
-    let wav_path = tmp.path("audio.wav");
-    let audio = run_ffmpeg(ffmpeg, &["-v", "error", "-y", "-i", path_str(&input)?, "-vn", "-acodec", "pcm_f32le", path_str(&wav_path)?], None)
-        .ok()
-        .and_then(|_| decode_wav(&std::fs::read(&wav_path).ok()?).ok());
+    let count = u32::try_from(raw.len() / frame_len)?;
+    let frames = ImageBatch::from_u8(count, height, width, 3, raw);
+    let audio = if streams.lines().any(|l| l.trim_start().starts_with("Stream #") && l.contains("Audio:")) {
+        let path = tmp.path("audio.wav");
+        run_ffmpeg(ffmpeg, &["-v", "error", "-xerror", "-y", "-i", path_str(&input)?, "-map", "0:a:0", "-acodec", "pcm_f32le", path_str(&path)?], None)?;
+        Some(decode_wav(&std::fs::read(&path)?)?)
+    } else {
+        None
+    };
     Ok(VideoClip { frames, fps, audio })
 }
 
@@ -401,7 +462,7 @@ fn parse_video_stream_info(stderr: &str) -> Option<(u32, u32, f64)> {
             }
         }
     }
-    let fps = line.split(',').map(str::trim).find_map(|p| p.strip_suffix(" fps")?.parse::<f64>().ok()).unwrap_or(24.0);
+    let fps = line.split(',').map(str::trim).find_map(|p| p.strip_suffix(" fps")?.parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0)?;
     let (w, h) = dims?;
     Some((w, h, fps))
 }
@@ -409,6 +470,33 @@ fn parse_video_stream_info(stderr: &str) -> Option<(u32, u32, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_animation_settings_and_failed_encoders_do_not_change_format() {
+        let options = AnimationOptions { format: "webp", fps: 24., lossless: true, quality: 80, method: "default" };
+        assert!(options.validate(true).is_err());
+        assert!((AnimationOptions { quality: 101, ..options }).validate(false).is_err());
+        assert!((AnimationOptions { method: "unknown", ..options }).validate(false).is_err());
+        assert!((AnimationOptions { fps: f64::NAN, ..options }).validate(false).is_err());
+        assert!((AnimationOptions { format: "gif", quality: 42, ..options }).validate(false).is_err());
+        let dir = std::env::temp_dir();
+        let missing = dir.join(uuid::Uuid::new_v4().to_string());
+        let frames = ImageBatch::from_u8(2, 2, 2, 3, vec![0; 24]);
+        assert!(encode_video(missing.to_str().unwrap(), &dir, &frames, options, None).is_err());
+        let a = AudioData { sample_rate: 16000, channels: vec![Arc::new(vec![0.0; 16])] };
+        assert!(encode_audio(missing.to_str().unwrap(), &dir, &a, "flac").is_err());
+    }
+
+    #[test]
+    fn invalid_wav_headers_and_truncated_samples() {
+        let data = wav(&AudioData { sample_rate: 16000, channels: vec![Arc::new(vec![0.5])] });
+        for field in [24..28, 32..34, 34..36] {
+            let mut bad = data.clone();
+            bad[field].fill(0);
+            assert!(decode_wav(&bad).is_err());
+        }
+        assert!(decode_wav(&data[..data.len() - 1]).is_err());
+    }
 
     #[test]
     fn wav_roundtrip() {
@@ -426,6 +514,46 @@ mod tests {
         assert_eq!((img.width, img.height, mask.data[0]), (3, 2, 0.0));
         let r = resize(&img, 8, 4, "lanczos", "center").unwrap();
         assert_eq!((r.width, r.height, r.count), (8, 4, 1));
+    }
+
+    #[test]
+    #[ignore = "requires ffmpeg with display_rotation, MPEG-4 and libwebp_anim"]
+    fn rotated_video_and_webp_roundtrip() {
+        let dir = std::env::temp_dir();
+        let tmp = TempFiles::new(&dir);
+        let base = tmp.path("pattern.mp4");
+        let rotated = tmp.path("rotated.mp4");
+        run_ffmpeg("ffmpeg", &["-v", "error", "-f", "lavfi", "-i", "testsrc=size=64x32:rate=30000/1001",
+            "-frames:v", "4", "-c:v", "mpeg4", path_str(&base).unwrap()], None).unwrap();
+        run_ffmpeg("ffmpeg", &["-v", "error", "-display_rotation", "90", "-i", path_str(&base).unwrap(),
+            "-c", "copy", path_str(&rotated).unwrap()], None).unwrap();
+        let clip = decode_video("ffmpeg", &dir, &std::fs::read(rotated).unwrap()).unwrap();
+        assert_eq!((clip.frames.width, clip.frames.height, clip.frames.count), (32, 64, 4));
+        assert!((clip.fps - 29.97).abs() < 0.001);
+        assert!(clip.audio.is_none());
+
+        // Make the second stream larger. Automatic selection would choose it over the first.
+        let multi = tmp.path("multi.mkv");
+        run_ffmpeg("ffmpeg", &["-v", "error", "-i", path_str(&base).unwrap(),
+            "-f", "lavfi", "-i", "color=size=128x64:duration=0.15", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono:d=0.15",
+            "-map", "0:v", "-map", "1:v", "-map", "2:a", "-c:v", "mpeg4", "-c:a", "pcm_s16le", path_str(&multi).unwrap()], None).unwrap();
+        let selected = decode_video("ffmpeg", &dir, &std::fs::read(multi).unwrap()).unwrap();
+        assert_eq!((selected.frames.width, selected.frames.height), (64, 32));
+        let audio = selected.audio.unwrap();
+        assert_eq!(audio.sample_rate, 16000);
+        assert!(audio.num_samples() > 0);
+
+        for (lossless, method) in [(true, "fastest"), (false, "slowest")] {
+            let options = AnimationOptions { format: "webp", fps: clip.fps, lossless, quality: 73, method };
+            let (code, bytes) = encode_video("ffmpeg", &dir, &clip.frames, options, None).unwrap();
+            assert_eq!(code, 3);
+            assert_eq!(&bytes[8..12], b"WEBP");
+            assert!(bytes.windows(4).any(|tag| tag == b"ANIM"));
+            if lossless {
+                let first = image::load_from_memory_with_format(&bytes, ImageFormat::WebP).unwrap().to_rgb8();
+                assert_eq!(first.as_raw().as_slice(), clip.frames.frame_u8(0).as_ref());
+            }
+        }
     }
 
     #[test]

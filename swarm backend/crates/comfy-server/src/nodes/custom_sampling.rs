@@ -65,7 +65,17 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 .input(float("rho", 7.0, 0.0, 100.0, 0.01).advanced())
                 .output("SIGMAS", "SIGMAS")
         },
-        |i, _| Ok(NodeOutput::one(sigmas(Sigmas::karras(i.uint("steps")?, i.float("sigma_min")?, i.float("sigma_max")?, i.float("rho")?)))),
+        |i, _| {
+            let (min, max, rho) = (i.float("sigma_min")?, i.float("sigma_max")?, i.float("rho")?);
+            if min <= 0.0 || min > max || rho <= 0.0 {
+                return Err(super::input_err("Karras needs 0 < sigma_min <= sigma_max and positive rho"));
+            }
+            let schedule = Sigmas::karras(i.uint("steps")?, min, max, rho);
+            if schedule.0.iter().any(|v| !v.is_finite() || *v < 0.) {
+                return Err(super::input_err("Karras settings produced invalid sigmas"));
+            }
+            Ok(NodeOutput::one(sigmas(schedule)))
+        },
     );
     r.add(
         env,

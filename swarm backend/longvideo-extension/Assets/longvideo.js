@@ -931,6 +931,9 @@ class LongVideoTab {
                 return;
             }
             over = true;
+            if (running.stopping) {
+                error = 'Interrupted.';
+            }
             clearInterval(ticking);
             this.running = null;
             if (error) {
@@ -967,9 +970,22 @@ class LongVideoTab {
             this.status('Stopped.');
             this.render();
         }
-        if (this.running?.socket?.readyState == WebSocket.OPEN) {
-            this.status('Stopping...');
-            this.running.socket.send(JSON.stringify({ interrupt: true }));
+        const run = this.running;
+        if (!run || run.stopping) {
+            return;
+        }
+        run.stopping = true;
+        this.status('Stopping...');
+        const interrupt = () => {
+            if (this.running === run && run.socket.readyState === WebSocket.OPEN) {
+                run.socket.send(JSON.stringify({ interrupt: true }));
+            }
+        };
+        if (run.socket?.readyState === WebSocket.CONNECTING) {
+            run.socket.addEventListener('open', interrupt, { once: true });
+        }
+        else if (run.socket) {
+            interrupt();
         }
     }
 

@@ -5,8 +5,7 @@ use serde_json::{json, Map, Value as Json};
 
 /// ComfyUI's `nodes.MAX_RESOLUTION`.
 pub const MAX_RESOLUTION: i64 = 16384;
-/// Max for seeds (`0xffffffffffffffff`). JSON can't hold u64::MAX exactly in every client,
-/// but ComfyUI sends it this way too.
+/// Largest seed representable by the graph INT type.
 pub const MAX_SEED: i64 = i64::MAX;
 
 #[derive(Clone, Debug)]
@@ -130,9 +129,8 @@ impl InputSpec {
             InputKind::Int { default, min, max, step } => {
                 opts.insert("default".into(), json!(default));
                 opts.insert("min".into(), json!(min));
-                // ComfyUI's seed max is 0xffffffffffffffff; values are i64 here (SwarmUI's seeds fit),
-                // but the advertised schema matches.
-                opts.insert("max".into(), if *max == MAX_SEED { json!(u64::MAX) } else { json!(max) });
+                // The advertised range must agree with the graph's signed INT representation.
+                opts.insert("max".into(), json!(max));
                 if let Some(s) = step {
                     opts.insert("step".into(), json!(s));
                 }

@@ -119,6 +119,11 @@ pub struct TensorInfo {
     pub len: usize,
 }
 
+fn storage_bytes(shape: &[usize], dtype: Dt) -> Result<usize> {
+    shape.iter().try_fold(dtype.size(), |size, &dim| size.checked_mul(dim))
+        .with_context(|| format!("tensor size overflow for {dtype:?} {shape:?}"))
+}
+
 impl TensorInfo {
     pub fn numel(&self) -> usize {
         self.shape.iter().product()
@@ -247,6 +252,10 @@ impl SafeTensors {
             if b > mmap.len() - base {
                 bail!("{k} ends {} bytes past the end of the file, which is cut short (an unfinished download?)", b - (mmap.len() - base));
             }
+            let expected = storage_bytes(&shape, dtype).with_context(|| format!("tensor {k}"))?;
+            if b - a != expected {
+                bail!("{k}: {dtype:?} {shape:?} needs {expected} bytes, found {}", b - a);
+            }
             self.tensors.insert(k.clone(), TensorInfo { dtype, shape, file: fi, start: base + a, len: b - a });
         }
         self.mmaps.push(Arc::new(mmap));
@@ -256,10 +265,11 @@ impl SafeTensors {
     /// Name rows `first..first + rows` of `name` (along its first axis) as the tensor `as_name`, without copying.
     pub fn alias_rows(&mut self, name: &str, as_name: &str, first: usize, rows: usize) -> Result<()> {
         let i = self.info(name)?.clone();
-        let row = i.len / i.shape[0];
-        if first + rows > i.shape[0] {
-            bail!("{name}: rows {first}..{} of {}", first + rows, i.shape[0]);
+        let count = i.shape.first().copied().filter(|&d| d != 0).with_context(|| format!("{name}: no rows"))?;
+        if first > count || rows > count - first {
+            bail!("{name}: {rows} rows from {first} of {count}");
         }
+        let row = i.len / count;
         let mut shape = i.shape.clone();
         shape[0] = rows;
         self.tensors.insert(as_name.to_string(), TensorInfo { shape, start: i.start + first * row, len: rows * row, ..i });
@@ -279,9 +289,9 @@ impl SafeTensors {
         let mut infos = Vec::with_capacity(tensors.len());
         let mut end = 0usize;
         for (name, dtype, shape) in tensors {
-            let start = end.next_multiple_of(256);
-            let len = shape.iter().product::<usize>() * dtype.size();
-            end = start + len;
+            let start = end.checked_next_multiple_of(256).context("tensor alignment overflow")?;
+            let len = storage_bytes(&shape, dtype)?;
+            end = start.checked_add(len).context("tensor storage overflow")?;
             infos.push((name, TensorInfo { dtype, shape, file: self.mmaps.len(), start, len }));
         }
         let mut m = memmap2::MmapMut::map_anon(end.max(1))?;
@@ -385,7 +395,7 @@ impl SafeTensors {
     pub fn bf16_into(&self, name: &str, dst: &mut [u8]) -> Result<()> {
         let i = self.info(name)?;
         let b = self.bytes(name)?;
-        if dst.len() != i.numel() * 2 {
+        if dst.len() != storage_bytes(&i.shape, Dt::BF16)? {
             bail!("{name}: {} bytes for {} bf16 values", dst.len(), i.numel());
         }
         match i.dtype {
@@ -407,7 +417,7 @@ impl SafeTensors {
 
     /// Byte length of a tensor once packed in `dt`.
     pub fn packed_len(&self, name: &str, dt: Dt) -> Result<usize> {
-        Ok(self.info(name)?.numel() * dt.size())
+        storage_bytes(&self.info(name)?.shape, dt)
     }
 }
 
@@ -472,6 +482,13 @@ mod tests {
         let mut huge = vec![0u8; 64];
         huge[..8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(refusal("huge", &huge).contains("damaged"));
+        for len in [4, 12] {
+            let entry = format!(r#"{{"dtype":"F32","shape":[2],"data_offsets":[0,{len}]}}"#);
+            assert!(refusal("bytes", &file(&entry, len)).contains("needs 8 bytes"));
+        }
+        assert_eq!(storage_bytes(&[], Dt::F32).unwrap(), 4);
+        assert_eq!(storage_bytes(&[3, 0], Dt::F32).unwrap(), 0);
+        assert!(storage_bytes(&[usize::MAX, 2], Dt::F32).is_err());
         let whole = file(r#"{"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}"#, 16);
         assert!(refusal("header", &whole[..20]).contains("damaged"));
         let m = refusal("cut", &whole[..whole.len() - 6]);
@@ -479,6 +496,20 @@ mod tests {
         assert!(refusal("no_shape", &file(r#"{"dtype": "F32", "data_offsets": [0, 0]}"#, 0)).contains("no shape"));
         assert!(refusal("no_offsets", &file(r#"{"dtype": "F32", "shape": [], "data_offsets": [0]}"#, 0)).contains("no data offsets"));
         assert!(refusal("backwards", &file(r#"{"dtype": "F32", "shape": [], "data_offsets": [8, 4]}"#, 16)).contains("8 to 4"));
+    }
+
+    #[test]
+    fn scalar_and_empty_tensors_open_but_cannot_supply_rows() {
+        for (label, shape, len) in [("scalar", "[]", 4), ("empty", "[0, 8]", 0)] {
+            let path = std::env::temp_dir().join(format!("st_{label}_{}.bin", std::process::id()));
+            let entry = format!(r#"{{"dtype":"F32","shape":{shape},"data_offsets":[0,{len}]}}"#);
+            std::fs::write(&path, file(&entry, len)).unwrap();
+            let mut st = SafeTensors::open(&path).unwrap();
+            assert_eq!(st.bytes("x").unwrap().len(), len);
+            assert!(st.alias_rows("x", "invalid", 0, 1).is_err());
+            drop(st);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

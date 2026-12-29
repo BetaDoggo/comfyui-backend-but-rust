@@ -513,6 +513,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "diffusion-host-tests"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "half",
+ "memmap2",
+ "serde_json",
+ "swarm-engine-api",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1739,7 +1751,6 @@ name = "swarm-engine-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "serde",
  "thiserror 1.0.69",
 ]
 

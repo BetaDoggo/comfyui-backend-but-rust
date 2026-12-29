@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value as Json};
 use swarm_engine_api::Engine;
 
 use crate::env::ServerEnv;
-use crate::graph::{self, classify, InputRef, PromptGraph};
+use crate::graph::{self, classify, InputRef};
 use crate::nodes::{EventSink, ExecContext, NodeError, NodeInputs, NodeRegistry};
 use crate::queue::{FreeRequest, HistoryEntry, PromptQueue, QueueItem, Work};
 use crate::schema::{InputKind, NodeSchema};
@@ -68,6 +68,7 @@ pub struct Executor {
     pub hub: Arc<Hub>,
     /// Loader outputs reused across prompts, keyed by class + literal inputs.
     cache: Mutex<HashMap<String, Vec<Value>>>,
+    catalog_generation: Mutex<Option<u64>>,
 }
 
 struct PromptEvents<'a> {
@@ -91,6 +92,10 @@ impl EventSink for PromptEvents<'_> {
         self.hub.send_binary(event, &payload, self.sid.as_deref());
     }
 
+    fn preview_frame(&mut self, event: u32, payload: Vec<u8>) {
+        self.hub.send_preview(event, &payload, self.sid.as_deref());
+    }
+
     fn interrupted(&self) -> bool {
         self.queue.is_interrupted()
     }
@@ -98,33 +103,48 @@ impl EventSink for PromptEvents<'_> {
 
 impl Executor {
     pub fn new(registry: Arc<NodeRegistry>, engine: Arc<dyn Engine>, env: Arc<ServerEnv>, queue: Arc<PromptQueue>, hub: Arc<Hub>) -> Self {
-        Self { registry, engine, env, queue, hub, cache: Mutex::new(HashMap::new()) }
+        Self { registry, engine, env, queue, hub, cache: Mutex::new(HashMap::new()), catalog_generation: Mutex::new(None) }
     }
 
-    /// The worker loop. Runs forever on a dedicated thread.
+    fn recover(&self, operation: impl FnOnce()) {
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)) {
+            self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            tracing::error!("engine worker recovered: {}", panic_message(&p));
+        }
+    }
+
+    /// Runs on the dedicated worker until the router shuts down.
     pub fn run_forever(&self) {
         let mut wait = None;
         loop {
             match self.queue.next_work(wait) {
                 None => {
-                    self.engine.idle();
+                    self.recover(|| self.engine.idle());
                     wait = None;
                 }
+                Some(Work::Shutdown) => break,
                 Some(Work::Free(FreeRequest { unload_models, free_memory })) => {
                     if unload_models {
-                        self.cache.lock().unwrap().clear();
+                        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     }
-                    self.engine.free_memory(unload_models, free_memory);
+                    self.recover(|| self.engine.free_memory(unload_models, free_memory));
                 }
                 Some(Work::Call(call)) => {
-                    let engine = self.engine.as_ref();
-                    if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(engine))) {
-                        tracing::error!("internal error: {}", panic_message(&p));
-                    }
+                    self.recover(|| call(self.engine.as_ref()));
                     wait = idle_after();
                 }
                 Some(Work::Prompt(item)) => {
-                    let entry = self.run_prompt(&item);
+                    let entry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_prompt(&item))).unwrap_or_else(|p| {
+                        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                        let reason = panic_message(&p);
+                        tracing::error!("prompt {} failed: {reason}", item.prompt_id);
+                        let data = json!({ "prompt_id": item.prompt_id, "node_id": "", "node_type": "", "executed": [],
+                            "exception_message": reason, "exception_type": "RuntimeError", "traceback": [],
+                            "current_inputs": {}, "current_outputs": {}, "timestamp": now_ms() });
+                        self.hub.send_json("execution_error", data.clone(), item.client_id.as_deref());
+                        HistoryEntry { item: item.clone(), status_str: "error".into(), completed: false,
+                            messages: vec![("execution_error".into(), data)], outputs: Map::new(), meta: Map::new() }
+                    });
                     // Like ComfyUI's `task_done` then `executing None`: history must exist before
                     // the client sees the end marker, since SwarmUI fetches `/history` right away.
                     let sid = item.client_id.clone();
@@ -146,7 +166,8 @@ impl Executor {
         if node.inputs.values().any(|v| matches!(classify(v), Some(InputRef::Link { .. }))) {
             return None;
         }
-        Some(format!("{}|{}", node.class_type, Json::Object(node.inputs.clone())))
+        let inputs = serde_json::to_string(&node.inputs).ok()?;
+        (inputs.len() <= 64 * 1024).then(|| format!("{}|{inputs}", node.class_type))
     }
 
     /// How many times a node runs: once for an `INPUT_IS_LIST` node, else once per item of its
@@ -197,9 +218,32 @@ impl Executor {
                     let list = results
                         .get(&src)
                         .and_then(|o| o.get(slot))
-                        .filter(|l| !l.is_empty())
                         .ok_or_else(|| NodeError::Input(format!("input '{name}' links to {src}[{slot}] which produced no value")))?;
-                    values.insert(name.clone(), list[run.min(list.len() - 1)].clone());
+                    if list.is_empty() {
+                        if !schema.is_input_list {
+                            return Err(NodeError::Input(format!("empty input list for '{name}'")));
+                        }
+                        lists.insert(name.clone(), Vec::new());
+                        continue;
+                    }
+                    let value = &list[run.min(list.len() - 1)];
+                    let check = |v: &Value| -> Result<(), NodeError> {
+                        if spec.mixed_types().is_some() {
+                            return Ok(());
+                        }
+                        let literal = match (&spec.kind, v) {
+                            (InputKind::Int { .. } | InputKind::Float { .. }, Value::Int(i)) => json!(i),
+                            (InputKind::Int { .. } | InputKind::Float { .. }, Value::Float(f)) => json!(f),
+                            _ => return Ok(()),
+                        };
+                        graph::convert_literal(&spec, &literal).map(|_| ()).map_err(|e| NodeError::Input(format!("{name}: {}", e["message"])))
+                    };
+                    if schema.is_input_list {
+                        list.iter().try_for_each(check)?;
+                    } else {
+                        check(value)?;
+                    }
+                    values.insert(name.clone(), value.clone());
                     if schema.is_input_list {
                         lists.insert(name.clone(), list.clone());
                     }
@@ -207,7 +251,7 @@ impl Executor {
             }
         }
         for spec in &schema.inputs {
-            if !values.contains_key(&spec.name) {
+            if !values.contains_key(&spec.name) && !lists.contains_key(&spec.name) {
                 if let Some(d) = spec.default_json() {
                     if let Ok(v) = graph::convert_literal(spec, &d) {
                         values.insert(spec.name.clone(), v);
@@ -250,7 +294,20 @@ impl Executor {
             HistoryEntry { item: item.clone(), outputs, status_str: status.to_string(), completed, messages, meta }
         };
 
-        let graph: PromptGraph = match graph::parse(&item.prompt) {
+        // Re-resolve against the current catalog in case a model changed while queued.
+        let env = self.env.snapshot();
+        let generation = env.models.generation();
+        let previous = *self.catalog_generation.lock().unwrap();
+        if previous.is_some() && previous != generation {
+            self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.engine.free_memory(true, true);
+        }
+        *self.catalog_generation.lock().unwrap() = generation;
+        let resolved = graph::parse(&item.prompt).and_then(|g| {
+            let schemas = self.registry.schemas_for(&env, &g);
+            graph::resolve(g, &schemas).map(|(graph, outputs)| (graph, outputs, schemas))
+        });
+        let (graph, outputs, schemas) = match resolved {
             Ok(g) => g,
             Err(e) => {
                 let data = json!({ "prompt_id": pid, "node_id": "", "node_type": "", "executed": [], "exception_message": e.error["message"], "exception_type": "ValueError", "traceback": [], "current_inputs": {}, "current_outputs": {}, "timestamp": now_ms() });
@@ -258,18 +315,17 @@ impl Executor {
                 return finish("error", false, messages, outputs_ui, meta);
             }
         };
-        let schemas = self.registry.schemas(&self.env);
-        let order = graph::execution_order(&graph, &item.outputs);
+        let order = graph::execution_order(&graph, &outputs);
 
         // Loader nodes with unchanged literal inputs are reused, and reported as cached.
         let mut results: HashMap<String, Vec<Vec<Value>>> = HashMap::new();
         let mut cached_ids = Vec::new();
         {
-            let cache = self.cache.lock().unwrap();
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             for id in &order {
                 let node = &graph.nodes[id];
                 let cacheable = self.registry.get(&node.class_type).is_some_and(|d| d.cacheable);
-                if let (true, Some(key)) = (cacheable, Self::cache_key(node)) {
+                if let Some(key) = cacheable.then(|| Self::cache_key(node)).flatten() {
                     if let Some(v) = cache.get(&key) {
                         results.insert(id.clone(), v.iter().map(|x| vec![x.clone()]).collect());
                         cached_ids.push(id.clone());
@@ -283,7 +339,7 @@ impl Executor {
         let mut events = PromptEvents { hub: &self.hub, queue: &self.queue, sid: sid.clone(), prompt_id: pid.clone() };
 
         // Depth first from the outputs, in the order of `execution_order`, but without what a switch doesn't choose.
-        let mut waiting: Vec<&String> = item.outputs.iter().rev().collect();
+        let mut waiting: Vec<&String> = outputs.iter().rev().collect();
         while let Some(id) = waiting.last().copied() {
             if results.contains_key(id) {
                 waiting.pop();
@@ -309,10 +365,10 @@ impl Executor {
             meta.insert(id.clone(), json!({ "node_id": id, "display_node": id, "parent_node": null, "real_node_id": id }));
 
             let runs = Self::runs(node, schema, &results);
-            let mut result: Result<(Vec<Vec<Value>>, Option<Json>), NodeError> = Ok((Vec::new(), None));
+            let mut result: Result<(Vec<Vec<Value>>, Option<Json>), NodeError> = Ok((vec![Vec::new(); schema.outputs.len()], None));
             for run in 0..runs {
                 let out = self.resolve_inputs(id, node, schema, &results, run).and_then(|inputs| {
-                    let mut ctx = ExecContext { engine: self.engine.as_ref(), env: &self.env, prompt_id: &pid, node_id: id.clone(), events: &mut events };
+                    let mut ctx = ExecContext { engine: self.engine.as_ref(), env: &env, prompt_id: &pid, node_id: id.clone(), events: &mut events };
                     tracing::debug!("executing {id} ({}){}", node.class_type, if runs > 1 { format!(", item {} of {runs}", run + 1) } else { String::new() });
                     // A panicking node (or engine) fails this prompt like any other error; letting it
                     // unwind would kill the worker thread and leave every later prompt queued forever.
@@ -327,19 +383,27 @@ impl Executor {
                     }
                     (Err(_), _) => break,
                 };
-                let mut out = ui;
+                let out = ui;
                 if runs == 1 && def.cacheable && out.lists.is_empty() {
                     if let Some(key) = Self::cache_key(node) {
-                        self.cache.lock().unwrap().insert(key, out.values.clone());
+                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if cache.len() >= 256 {
+                            cache.clear();
+                        }
+                        cache.insert(key, out.values.clone());
                     }
                 }
                 if slots.0.len() < out.values.len() {
                     slots.0.resize(out.values.len(), Vec::new());
                 }
                 for (i, v) in out.values.into_iter().enumerate() {
-                    match out.lists.remove(&i) {
-                        Some(items) => slots.0[i].extend(items),
-                        None => slots.0[i].push(v),
+                    if !out.lists.contains_key(&i) {
+                        slots.0[i].push(v);
+                    }
+                }
+                for (i, items) in out.lists {
+                    if let Some(slot) = slots.0.get_mut(i) {
+                        slot.extend(items);
                     }
                 }
                 if let Some(ui) = out.ui {
@@ -386,5 +450,110 @@ impl Executor {
         }
         send(&mut messages, "execution_success", json!({ "prompt_id": pid, "timestamp": now_ms() }), true);
         finish("success", true, messages, outputs_ui, meta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::mock_engine::MockEngine;
+    use crate::nodes::NodeOutput;
+    use crate::schema::link;
+
+    fn item(id: &str, prompt: Json) -> QueueItem {
+        QueueItem {
+            number: 0, prompt_id: id.into(), prompt, outputs: vec!["4".into()], extra_data: Json::Null, client_id: None,
+        }
+    }
+
+    #[test]
+    fn planning_panic_finishes_history_and_worker_continues() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = std::env::temp_dir().join(format!("worker-test-{}", uuid::Uuid::new_v4()));
+        let env = Arc::new(ServerEnv::from_config(&Config::for_tests(&root)).unwrap());
+        let mut registry = NodeRegistry::default();
+        let fail = Arc::new(AtomicBool::new(false));
+        let trigger = fail.clone();
+        registry.add(&env, move |_| {
+            if trigger.swap(false, Ordering::SeqCst) {
+                panic!("simulated schema failure");
+            }
+            NodeSchema::new("Out", "Out", "").output_node()
+        }, |_, _| Ok(NodeOutput::empty()));
+        fail.store(true, Ordering::SeqCst);
+        let queue = Arc::new(PromptQueue::new(2));
+        let ex = Executor::new(Arc::new(registry), Arc::new(MockEngine::new(0)), env, queue.clone(), Arc::new(Hub::default()));
+        for id in ["first", "second"] {
+            assert!(queue.push(item(id, json!({"4":{"class_type":"Out","inputs":{}}}))));
+        }
+        let worker = std::thread::spawn(move || ex.run_forever());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while queue.remaining() != 0 && !worker.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        queue.shutdown();
+        worker.join().unwrap();
+        let history = queue.history_json(None, None, None);
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(queue.remaining(), 0);
+        assert_eq!(history["first"]["status"]["status_str"], "error");
+        assert_eq!(history["first"]["status"]["messages"][0][0], "execution_error");
+        assert_eq!(history["second"]["status"]["completed"], true);
+    }
+
+    #[test]
+    fn linked_values_obey_destination_bounds() {
+        let root = std::env::temp_dir().join(format!("linked-test-{}", uuid::Uuid::new_v4()));
+        let env = Arc::new(ServerEnv::from_config(&Config::for_tests(&root)).unwrap());
+        let ex = Executor::new(Arc::new(NodeRegistry::default()), Arc::new(MockEngine::new(0)), env, Arc::new(PromptQueue::new(1)), Arc::new(Hub::default()));
+        let graph = graph::parse(&json!({"4":{"class_type":"Out","inputs":{"x":["1",0]}}})).unwrap();
+        let schema = NodeSchema::new("Out", "Out", "").input(crate::schema::int("x", 0, 0, i64::MAX));
+        let resolve = |schema: &NodeSchema, values: Vec<Value>| {
+            let results = HashMap::from([("1".into(), vec![values])]);
+            ex.resolve_inputs("4", &graph.nodes["4"], schema, &results, 0)
+        };
+        for x in [0, 9007199254740993, i64::MAX] {
+            let inputs = resolve(&schema, vec![Value::Int(x)]).unwrap();
+            assert_eq!(inputs.int("x").unwrap(), x);
+        }
+        assert!(resolve(&schema, vec![Value::Int(-1)]).is_err());
+        let list = schema.input_list();
+        assert!(resolve(&list, vec![Value::Int(0), Value::Int(-1)]).is_err());
+        let float = NodeSchema::new("Out", "Out", "").input(crate::schema::float("x", 0., 0., 1., 0.1));
+        for x in [f64::NAN, f64::INFINITY, 1.01] {
+            assert!(resolve(&float, vec![Value::Float(x)]).is_err());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_list_propagates_through_skipped_nodes() {
+        let root = std::env::temp_dir().join(format!("list-test-{}", uuid::Uuid::new_v4()));
+        let env = Arc::new(ServerEnv::from_config(&Config::for_tests(&root)).unwrap());
+        let mut registry = NodeRegistry::default();
+        registry.add(&env, |_| NodeSchema::new("Empty", "Empty", "").output_list("INT", "x"),
+            |_, _| Ok(NodeOutput::one(Value::Int(0)).with_list(0, vec![])));
+        registry.add(&env, |_| NodeSchema::new("Map", "Map", "").input(link("x", "INT")).output("INT", "x"),
+            |_, _| panic!("empty lists must skip mapped nodes"));
+        registry.add(&env, |_| NodeSchema::new("Collect", "Collect", "").input(link("x", "INT")).input_list().output_node(),
+            |i, _| {
+                assert!(i.list("x")?.is_empty());
+                let mut out = NodeOutput::empty();
+                out.ui = Some(json!({"count":0}));
+                Ok(out)
+            });
+        let prompt = json!({
+            "1":{"class_type":"Empty","inputs":{}},
+            "2":{"class_type":"Map","inputs":{"x":["1",0]}},
+            "3":{"class_type":"Map","inputs":{"x":["2",0]}},
+            "4":{"class_type":"Collect","inputs":{"x":["3",0]}}
+        });
+        let ex = Executor::new(Arc::new(registry), Arc::new(MockEngine::new(0)), env, Arc::new(PromptQueue::new(1)), Arc::new(Hub::default()));
+        let entry = ex.run_prompt(&item("test", prompt));
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(entry.completed, "{:?}", entry.messages);
+        assert_eq!(entry.outputs["4"]["count"], 0);
     }
 }

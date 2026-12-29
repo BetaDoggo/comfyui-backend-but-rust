@@ -189,14 +189,18 @@ public class LongVideoExtension : Extension
     {
         public readonly string Dir = Path.Combine(Path.GetFullPath(Program.TempDir ?? Path.GetTempPath()), $"longvideo-{Guid.NewGuid():N}");
 
-        public WorkFolder()
+        public readonly CancellationToken Cancel;
+
+        public WorkFolder(CancellationToken cancel)
         {
+            Cancel = cancel;
+            cancel.ThrowIfCancellationRequested();
             Directory.CreateDirectory(Dir);
         }
 
-        public async Task Write(string name, byte[] data) => await File.WriteAllBytesAsync(Path.Combine(Dir, name), data);
+        public async Task Write(string name, byte[] data) => await File.WriteAllBytesAsync(Path.Combine(Dir, name), data, Cancel);
 
-        public async Task<byte[]> Read(string name) => await File.ReadAllBytesAsync(Path.Combine(Dir, name));
+        public async Task<byte[]> Read(string name) => await File.ReadAllBytesAsync(Path.Combine(Dir, name), Cancel);
 
         public void Dispose()
         {
@@ -225,10 +229,38 @@ public class LongVideoExtension : Extension
         }
         int code = -1;
         string report;
-        await UserImageHistoryHelper.FfmpegLock.WaitAsync();
+        await UserImageHistoryHelper.FfmpegLock.WaitAsync(work.Cancel);
         try
         {
-            report = await Utilities.QuickRunProcess(exe, ["-hide_banner", "-nostdin", "-y", .. args], work.Dir, c => code = c);
+            work.Cancel.ThrowIfCancellationRequested();
+            System.Diagnostics.ProcessStartInfo start = new(exe)
+            {
+                WorkingDirectory = work.Dir, UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardError = true, RedirectStandardOutput = true
+            };
+            foreach (string arg in new[] { "-hide_banner", "-nostdin", "-y" }.Concat(args))
+            {
+                start.ArgumentList.Add(arg);
+            }
+            using System.Diagnostics.Process process = System.Diagnostics.Process.Start(start)
+                ?? throw new SwarmUserErrorException("Couldn't start ffmpeg.");
+            Task<string> stderr = process.StandardError.ReadToEndAsync();
+            Task<string> stdout = process.StandardOutput.ReadToEndAsync();
+            try
+            {
+                await process.WaitForExitAsync(work.Cancel);
+            }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { } // exited while Stop was arriving
+                await process.WaitForExitAsync();
+                await Task.WhenAll(stderr, stdout);
+                throw;
+            }
+            report = (await stdout) + (await stderr);
+            code = process.ExitCode;
+            work.Cancel.ThrowIfCancellationRequested();
         }
         finally
         {
@@ -413,10 +445,19 @@ public class LongVideoExtension : Extension
                 while (socket.State == WebSocketState.Open)
                 {
                     byte[] msg = await socket.ReceiveData(1024 * 1024, Program.GlobalProgramCancel);
-                    if (msg is null || socket.State != WebSocketState.Open || Encoding.UTF8.GetString(msg).Contains("interrupt"))
+                    if (msg is null || socket.State != WebSocketState.Open)
                     {
                         break;
                     }
+                    try
+                    {
+                        JToken interrupt = JObject.Parse(Encoding.UTF8.GetString(msg))["interrupt"];
+                        if (interrupt?.Type == JTokenType.Boolean && interrupt.Value<bool>())
+                        {
+                            break;
+                        }
+                    }
+                    catch (Newtonsoft.Json.JsonException) { } // ignore malformed control frames
                 }
             }
             catch (Exception ex)
@@ -462,7 +503,7 @@ public class LongVideoExtension : Extension
         """)]
     public static async Task<JObject> LongVideoUploadWS(WebSocket socket, Session session, JObject raw)
     {
-        return await RunWS(socket, session, async (output, _) =>
+        return await RunWS(socket, session, async (output, cancel) =>
         {
             string data = $"{raw["data"]}";
             string mime = data.StartsWith("data:") && data.Contains(";base64,") ? data.Before(";base64,").After("data:").Before(';') : "";
@@ -487,19 +528,23 @@ public class LongVideoExtension : Extension
                     throw new SwarmUserErrorException("That file isn't a picture SwarmUI can read.");
                 }
                 (int width, int height) = image.GetResolution();
+                cancel.ThrowIfCancellationRequested();
                 take = new() { ["path"] = Save(session, image, input), ["kind"] = "image", ["width"] = width, ["height"] = height, ["frames"] = 0 };
             }
             else
             {
-                using WorkFolder work = new();
+                using WorkFolder work = new(cancel);
                 await work.Write("in.bin", bytes);
                 await RunFfmpeg(work, "Couldn't convert the video", "-v", "error", "-i", "in.bin", "-map", "0:v:0", "-map", "0:a:0?", "-vf", "fps=24,scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1",
                     "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "out.mp4");
                 ClipInfo info = await Probe(work, "out.mp4");
-                string url = Save(session, new VideoFile(await work.Read("out.mp4"), MediaType.VideoMp4), input);
+                VideoFile video = new(await work.Read("out.mp4"), MediaType.VideoMp4);
+                cancel.ThrowIfCancellationRequested();
+                string url = Save(session, video, input);
                 take = new() { ["path"] = url, ["kind"] = "video", ["width"] = info.Width, ["height"] = info.Height, ["frames"] = info.Frames, ["has_sound"] = info.HasAudio };
             }
             take["uploaded"] = true;
+            cancel.ThrowIfCancellationRequested();
             output(new JObject() { ["take"] = take });
         });
     }
@@ -516,7 +561,7 @@ public class LongVideoExtension : Extension
             {
                 throw new SwarmUserErrorException("There are no clips to join.");
             }
-            using WorkFolder work = new();
+            using WorkFolder work = new(cancel);
             List<ClipInfo> infos = [];
             for (int i = 0; i < clips.Length; i++)
             {
@@ -535,7 +580,10 @@ public class LongVideoExtension : Extension
             T2IParamInput input = new(session);
             input.Set(T2IParamTypes.OverrideOutpathFormat, OutPath($"{raw["project"]}", "final"));
             input.ExtraMeta["long_video_clips"] = clips.JoinString(", ");
-            string url = Save(session, new VideoFile(await work.Read("out.mp4"), MediaType.VideoMp4), input);
+            VideoFile video = new(await work.Read("out.mp4"), MediaType.VideoMp4);
+            cancel.ThrowIfCancellationRequested();
+            string url = Save(session, video, input);
+            cancel.ThrowIfCancellationRequested();
             output(new JObject() { ["output"] = new JObject() { ["path"] = url, ["width"] = joined.Width, ["height"] = joined.Height, ["frames"] = joined.Frames } });
         });
     }
@@ -656,7 +704,7 @@ public class LongVideoExtension : Extension
         if (isVideo)
         {
             progress.Report("save", "Checking the clip");
-            using WorkFolder work = new();
+            using WorkFolder work = new(cancel);
             await work.Write("clip.mp4", made.File.RawData);
             ClipInfo info = await Probe(work, "clip.mp4");
             result["width"] = info.Width;
@@ -670,6 +718,7 @@ public class LongVideoExtension : Extension
             }
         }
         progress.Report("save", "Saving");
+        cancel.ThrowIfCancellationRequested();
         if (matched is not null)
         {
             input.ExtraMeta["long_video_brightness"] = $"{result["brightness"]}";
@@ -680,6 +729,7 @@ public class LongVideoExtension : Extension
             result["path"] = Save(session, made, input, madeMetadata);
         }
         result["total_ms"] = Environment.TickCount64 - started;
+        cancel.ThrowIfCancellationRequested();
         output(new JObject() { ["take"] = result });
     }
 
@@ -757,7 +807,7 @@ public class LongVideoExtension : Extension
             Image still = StillPicture(source, sourceType, previous);
             (source, sourceType) = (still.RawData, still.Type);
         }
-        using WorkFolder work = new();
+        using WorkFolder work = new(cancel);
         string file = $"source.{sourceType.Extension}";
         await work.Write(file, source);
         ClipInfo info = isClip ? await Probe(work, file) : null;

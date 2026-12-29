@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json as AxJson;
 use serde_json::{json, Value as Json};
 use swarm_engine_api::{
-    ChatRole, ChatTurn, Engine, EngineError, ModelFile, ModelFolder, PreviewImage, ProgressSink, TextGenerateRequest, TextSampling, TipoLength, TipoRequest,
+    ChatRole, ChatTurn, EngineError, ModelFile, ModelFolder, PreviewImage, ProgressSink, TextGenerateRequest, TextSampling, TipoLength, TipoRequest,
 };
 
 use crate::env::ServerEnv;
@@ -169,6 +169,7 @@ impl Drop for Gone {
 }
 
 pub async fn chat_completions(State(s): State<AppState>, body: Bytes) -> Response {
+    let size = body.len();
     let body: Json = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => return error(StatusCode::BAD_REQUEST, format!("the body isn't JSON: {e}")),
@@ -196,11 +197,13 @@ pub async fn chat_completions(State(s): State<AppState>, body: Bytes) -> Respons
     let gone = Gone(Arc::new(AtomicBool::new(false)));
     let flag = gone.0.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    s.queue.call(Box::new(move |engine| {
+    if !s.queue.call(size, Box::new(move |engine| {
         // the client may have left while other work ran
         let r = if flag.load(Ordering::SeqCst) { Err(EngineError::Interrupted) } else { engine.generate_text(&req, &mut CallSink(flag)) };
         let _ = tx.send(r);
-    }));
+    })) {
+        return error(StatusCode::TOO_MANY_REQUESTS, "engine queue full");
+    }
     let reply = match rx.await {
         Ok(Ok(r)) => r,
         Ok(Err(EngineError::Interrupted)) => return error(StatusCode::SERVICE_UNAVAILABLE, "interrupted"),
@@ -290,6 +293,7 @@ fn parse_tipo(body: &Json, seed: u64) -> Result<(String, TipoRequest), String> {
 /// `POST /tipo`: TIPO's expansion of an image prompt (see [`TipoRequest`]). Takes `model` and `prompt`, and `caption`,
 /// `length`, `aspect_ratio`, `max_tokens`, `seed`, `temperature`, `top_k`, `top_p`, `min_p` and `repetition_penalty`.
 pub async fn tipo(State(s): State<AppState>, body: Bytes) -> Response {
+    let size = body.len();
     let body: Json = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => return error(StatusCode::BAD_REQUEST, format!("the body isn't JSON: {e}")),
@@ -308,10 +312,12 @@ pub async fn tipo(State(s): State<AppState>, body: Bytes) -> Response {
     let gone = Gone(Arc::new(AtomicBool::new(false)));
     let flag = gone.0.clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    s.queue.call(Box::new(move |engine| {
+    if !s.queue.call(size, Box::new(move |engine| {
         let r = if flag.load(Ordering::SeqCst) { Err(EngineError::Interrupted) } else { engine.tipo(&req, &mut CallSink(flag)) };
         let _ = tx.send(r);
-    }));
+    })) {
+        return error(StatusCode::TOO_MANY_REQUESTS, "engine queue full");
+    }
     let reply = match rx.await {
         Ok(Ok(r)) => r,
         Ok(Err(EngineError::Interrupted)) => return error(StatusCode::SERVICE_UNAVAILABLE, "interrupted"),

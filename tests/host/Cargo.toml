@@ -1,0 +1,22 @@
+[package]
+name = "diffusion-host-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "lib.rs"
+doctest = false
+
+[dev-dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
+swarm-engine-api.workspace = true
+half = "2"
+memmap2 = "0.9"
+cc = "1"
+
+[[test]]
+name = "build_cache"
+path = "../../build.rs"

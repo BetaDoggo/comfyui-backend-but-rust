@@ -6,7 +6,7 @@ use serde_json::json;
 use swarm_engine_api::{ImageTo3DRequest, ImageToSplatRequest, ModelFolder};
 
 use super::loaders::resolve;
-use super::output::output_slot;
+use super::output::OutputSeries;
 use super::{input_err, NodeOutput, NodeRegistry};
 use crate::env::ServerEnv;
 use crate::schema::*;
@@ -63,9 +63,9 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
             }
             let engine = ctx.engine;
             let glb = engine.image_to_3d(&req, ctx)?;
-            let (target, subfolder, stem, counter) = output_slot(&ctx.env.output_dir, i.string("filename_prefix")?)?;
-            let filename = format!("{stem}_{counter:05}_.glb");
-            std::fs::write(target.join(&filename), glb).map_err(anyhow::Error::from)?;
+            let mut series = OutputSeries::new(&ctx.env.output_dir, i.string("filename_prefix")?)?;
+            let filename = series.save("_.glb", &glb)?;
+            let subfolder = series.subfolder;
             Ok(NodeOutput { lists: Default::default(), values: Vec::new(), ui: Some(json!({ "3d": [{ "filename": filename, "subfolder": subfolder, "type": "output" }] })) })
         },
     );
@@ -107,9 +107,9 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 return Err(input_err("TripoSplatImageToSplat needs an image"));
             }
             let ply = ctx.engine.image_to_splat(&req, ctx)?;
-            let (target, subfolder, stem, counter) = output_slot(&ctx.env.output_dir, i.string("filename_prefix")?)?;
-            let filename = format!("{stem}_{counter:05}_.ply");
-            std::fs::write(target.join(&filename), ply).map_err(anyhow::Error::from)?;
+            let mut series = OutputSeries::new(&ctx.env.output_dir, i.string("filename_prefix")?)?;
+            let filename = series.save("_.ply", &ply)?;
+            let subfolder = series.subfolder;
             Ok(NodeOutput { lists: Default::default(), values: Vec::new(), ui: Some(json!({ "3d": [{ "filename": filename, "subfolder": subfolder, "type": "output" }] })) })
         },
     );

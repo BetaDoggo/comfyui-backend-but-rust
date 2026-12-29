@@ -74,6 +74,13 @@ CUDA runtime, cuBLASLt, GPU
 The real engine sits behind a Cargo feature (`--features native`). A default build of the server needs no CUDA toolkit and
 serves only the mock engine.
 
+### Command line
+
+The CLI parses flags and selects family defaults in [`src/cli`](../src/cli/mod.rs). Its [validation checks](../src/cli/validation.rs)
+run before generation opens model files. Checks that need checkpoint contents stay with the model handlers in
+[`src/main.rs`](../src/main.rs). File handling lives in [`src/cli_io.rs`](../src/cli_io.rs) and
+[`src/cli/video.rs`](../src/cli/video.rs). The CPU tests compile the same parser, family defaults and validation code.
+
 ### Request lifetime
 
 The server keeps the submitted JSON for history. It resolves recognized inputs against the current schemas for
@@ -192,6 +199,17 @@ zero padding after the queries in the same buffer before cross-attention, except
 the softmax denominator. MOSS Image uses one buffer in turn for QKV, the separate output projection when needed,
 and the MLP's up and gate projections. Attention borrows the projection input buffer as scratch between projections.
 All those operations run in order on the same compute stream.
+
+The loaded Anima model owns its SnapRef adapter, prompt contexts and [reference cache](../src/pipeline/anima/cache.rs).
+Switching the model drops all three. A text encoder change clears conditioning and concept prompts. Diffusion LoRA
+updates report baked and restored tensors. Changes to the LLM adapter or cross-attention keys and values clear
+prompts. Time embedding and modulation changes clear the sigma cache. Block edits invalidate pictures, while
+a change confined to the output head leaves all three caches intact. Unrecognized tensor layouts clear all three.
+Idle releases the picture keys while retaining prompts.
+SnapRef and Refrain reuse pictures only for the same target size, attention settings, roles and latent contents.
+SnapRef also checks the adapter and caption. Refrain checks its route and pass count. Strength, placement and
+fidelity affect the later read. The old allocation is released before replanning VRAM, and a new entry becomes
+visible only after the encoder has synchronized its stream.
 
 On sm_75, MOSS's int8 ConvRot quantizer specializes contiguous 3072-column bf16 projection inputs
 and 8192-column SiTU activations. SiTU reads up and gate from the two halves of a 16384-column row.

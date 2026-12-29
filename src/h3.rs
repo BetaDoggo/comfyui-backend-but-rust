@@ -26,7 +26,7 @@ const EPS: f32 = 1e-5;
 const ROPE_PAIRS: usize = 48;
 const REFINER: usize = 2;
 const MODS: usize = 18 * F; // 3 modalities x 6 vectors
-pub const SHIFT_VIDEO: f64 = 12.0;
+pub use crate::families::H3_SHIFT_VIDEO as SHIFT_VIDEO;
 pub const SHIFT_AUDIO: f64 = 3.0;
 const FRAME_RESCALE: f64 = 5.0 / 3.0;
 /// `VISUAL_COND_TIMESTEP`: keyframe and reference rows run at this time or later, and are mixed with this much of

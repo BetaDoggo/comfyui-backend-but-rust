@@ -1,5 +1,6 @@
 //! MOSS Image: its diffusion model, its Qwen3.5 text encoder, the Flux 2 VAE and the prompts encoded through them.
 
+use super::tokens::moss_tokens;
 use super::{regions, Side, crop, distinct, nothing_for, remember, run_batches, scale_rows, touch, upload, PLAIN};
 use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, SkipLayers, Stats, Step, TokenKey, CONTEXTS};
 use crate::cuda::{self, DevBuf, Stream};
@@ -172,21 +173,6 @@ fn step_need(width: usize, height: usize) -> usize {
 /// Peak activation memory of `images` sampled together (denoising step or VAE decode, whichever is larger).
 fn moss_need(width: usize, height: usize, images: usize) -> usize {
     (images * step_need(width, height)).max(flux2vae::Vae::activation_bytes(height / 16, width / 16))
-}
-
-/// Token ids and per-token factors of a MOSS Image chunk: SwarmTextEncodeAdvanced tokenizes each
-/// segment apart and puts them inside the template.
-pub fn moss_tokens(t: &tokenizer::Tokenizer, segments: &[(String, f32)]) -> Result<(Vec<u32>, Vec<f32>)> {
-    let (head, tail) = qwen35::TEMPLATE.split_once("{}").context("template")?;
-    let mut ids = t.encode(head)?;
-    let mut factors = vec![1.0; ids.len()];
-    for (text, weight) in segments {
-        ids.extend(t.encode(text)?);
-        factors.resize(ids.len(), *weight);
-    }
-    ids.extend(t.encode(tail)?);
-    factors.resize(ids.len(), 1.0);
-    Ok((ids, factors))
 }
 
 impl Moss {

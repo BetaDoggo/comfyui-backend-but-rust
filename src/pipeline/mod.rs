@@ -11,6 +11,7 @@
 mod anima;
 mod h3;
 mod ideogram;
+mod input;
 mod krea;
 mod ming;
 mod moss;
@@ -24,13 +25,15 @@ mod sd;
 mod seedvr;
 mod sensenova;
 mod text;
+mod tokens;
 
 pub use anima::{AnimaRequest, RefrainPictures, RefrainRequest, SnapRefRequest, StyleRequest};
-pub use h3::{adapt_canvas, h3_clip_frames, h3_presentation, h3_tokens, image_pictures, ref2va_pictures, ref2va_size, ref2va_video, resize as h3_resize, size_short_edge, H3Audio, H3Conds, H3Picture, H3Request, H3Stage, H3Video, VideoFrames};
+pub use h3::{adapt_canvas, h3_clip_frames, h3_presentation, image_pictures, ref2va_pictures, ref2va_size, ref2va_video, resize as h3_resize, size_short_edge, H3Audio, H3Conds, H3Picture, H3Request, H3Stage, H3Video, VideoFrames};
 pub use ideogram::IdeogramRequest;
+pub use input::{Prompt, Reference};
 pub use krea::{KreaEntry, KreaRequest};
 pub use ming::MingRequest;
-pub use moss::{moss_tokens, MossRequest, RefRead, SnapRefMossRequest};
+pub use moss::{MossRequest, RefRead, SnapRefMossRequest};
 pub use nemotron::NemotronRequest;
 pub use beers::{BeersRequest, Probe as BeersProbe};
 pub use wegen2::WegenRequest;
@@ -41,6 +44,7 @@ pub use sd::{is_sd, SdRequest, SizeCond};
 pub use seedvr::SeedVrRequest;
 pub use sensenova::SenseNovaRequest;
 pub use text::{TextReply, TextRequest};
+pub use tokens::{h3_tokens, moss_tokens};
 pub use crate::samplers::Inpaint;
 
 use crate::cuda::{self, DevBuf, Event, Stream};
@@ -137,33 +141,6 @@ pub struct Sampling {
     /// With `sigmas` starting below the model's highest this is img2img.
     pub latent: Option<Vec<f32>>,
     pub inpaint: Option<Inpaint>,
-}
-
-/// A prompt as ComfyUI's conditioning is built from it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Prompt {
-    /// `<break>` chunks, encoded apart and joined. Each is (text, weight) segments.
-    pub chunks: Vec<Vec<(String, f32)>>,
-    /// `ConditioningMultiply` and `ConditioningZeroOut`, on the text encoder's output.
-    pub scale: f32,
-}
-
-impl Prompt {
-    pub fn new(segments: Vec<(String, f32)>) -> Self {
-        Prompt { chunks: vec![segments], scale: 1.0 }
-    }
-
-    pub fn text(text: &str) -> Self {
-        Self::new(vec![(text.to_string(), 1.0)])
-    }
-
-    /// For the models whose prompts can't take `<break>`.
-    fn segments(&self) -> Result<&[(String, f32)]> {
-        match self.chunks.as_slice() {
-            [segments] => Ok(segments),
-            _ => bail!("this model takes one prompt chunk"),
-        }
-    }
 }
 
 /// When and where a conditioning entry applies: ComfyUI's `start_percent` / `end_percent` (SwarmUI's `<alternate>` and
@@ -272,14 +249,6 @@ impl Sampling {
     pub fn uses_negative(&self) -> bool {
         (self.cfg - 1.0).abs() > 1e-6 || samplers::forces_uncond(&self.sampler)
     }
-}
-
-/// A reference latent, [channels, height, width] f32 at model scale: 16 channels for Krea 2, 64 for Qwen Image 2.1.
-#[derive(Clone)]
-pub struct Reference {
-    pub latent: Vec<f32>,
-    pub height: usize,
-    pub width: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -999,8 +968,8 @@ impl Generator {
         Ok(())
     }
 
-    /// Bake `loras` into the loaded diffusion model, in place of any others. Prompts encoded through
-    /// the old weights are dropped: their contexts come out of the diffusion model.
+    /// Bake `loras` into the loaded diffusion model, in place of any others.
+    /// Each family drops cached values that depend on the changed weights.
     pub fn set_loras(&mut self, loras: &[lora::Lora]) -> Result<()> {
         let result = match self.family.state() {
             Some(f) => f.set_loras(loras, &self.env.st),

@@ -4,10 +4,13 @@ use super::{regions, Cond, PLAIN, Side, nothing_for, remember, run_batches, scal
 use super::{Dump, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, Stats, Step, CONTEXTS};
 use crate::cuda::{self, DevBuf, Stream};
 use crate::{anima, dit, lora, offload, qwen3, refrain, snapref, st, tokenizer, vae};
-use std::hash::{Hash, Hasher};
+use super::tokens::chunk_tokens;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+mod cache;
+use cache::{Conditioning, Encoder, PictureKey};
 
 pub struct AnimaRequest {
     /// The positive side's conditioning entries, mixed as ComfyUI's `calc_cond_batch` does. A prompt's chunks are
@@ -103,18 +106,6 @@ impl RefrainPictures {
             biases: self.biases.iter().map(|b| b + extra).collect(),
             firsts: self.roles.iter().map(|r| refrain::first_slot(&self.mode, r)).collect(),
         }
-    }
-
-    /// What the cached keys depend on besides the model and its LoRAs. Strength, fidelity and placement only change how
-    /// they are read.
-    fn key(&self, passes: usize, target: (usize, usize), int8_attn: bool) -> u64 {
-        let mut h = std::hash::DefaultHasher::new();
-        (&self.roles, self.route(), passes, target, int8_attn).hash(&mut h);
-        for x in &self.references {
-            (x.height, x.width).hash(&mut h);
-            x.latent.iter().for_each(|v| v.to_bits().hash(&mut h));
-        }
-        h.finish()
     }
 }
 
@@ -234,25 +225,14 @@ pub fn shuffle_tiles(latent: &[f32], ch: usize, h: usize, w: usize, tile: usize,
     out
 }
 
-/// What the cached reference keys depend on, hashed.
-fn ref_key(r: &SnapRefRequest, target: (usize, usize), attn: (bool, bool)) -> u64 {
-    let mut h = std::hash::DefaultHasher::new();
-    r.adapter.hash(&mut h);
-    r.modes.hash(&mut h);
-    format!("{:?}", r.caption).hash(&mut h);
-    (target, attn).hash(&mut h);
-    for x in &r.references {
-        (x.height, x.width).hash(&mut h);
-        x.latent.iter().for_each(|v| v.to_bits().hash(&mut h));
-    }
-    h.finish()
-}
-
 struct Model {
     path: PathBuf,
     dit: anima::Dit,
     st: st::SafeTensors,
     lora: lora::State,
+    cache: Conditioning<anima::Context, snapref::RefKv>,
+    // Adapter matrices use this model's physical block indices.
+    snapref: Option<snapref::Adapter>,
     /// A Refrain file, and what of its routes is in VRAM.
     refrain: Option<Refrain>,
 }
@@ -265,8 +245,6 @@ struct Refrain {
     first: Option<refrain::First>,
     /// The negative's, where they differ: with two characters it leaves the pair's branch out unless it reads them.
     negative: Option<refrain::First>,
-    /// The latest pictures' keys and values, by [`RefrainPictures::key`].
-    kv: Option<(u64, snapref::RefKv)>,
 }
 
 #[derive(Default)]
@@ -274,12 +252,6 @@ pub(super) struct Anima {
     model: Option<Model>,
     te: Option<(PathBuf, qwen3::TextEncoder)>,
     tokenizers: Option<(tokenizer::Tokenizer, tokenizer::T5Tokenizer)>,
-    /// Latest encoded prompts, most recent last.
-    contexts: Vec<(Prompt, anima::Context)>,
-    /// SnapRef's weights, loaded by the first request that uses them.
-    snapref: Option<snapref::Adapter>,
-    /// The latest references' keys and values, by [`ref_key`]. They come out of the diffusion model and the caption.
-    ref_kv: Option<(u64, snapref::RefKv)>,
     /// A training-free style reference for every request until cleared.
     style: Option<StyleRequest>,
 }
@@ -291,9 +263,15 @@ impl FamilyState for Anima {
         }
         let Some(m) = &mut self.model else { return nothing_for(loras, "diffusion model") };
         let prefix = m.dit.prefix();
-        if lora::apply(lora::Arch::Anima, &m.st, &prefix, m.dit.stores(), &mut m.lora, loras, st)? {
+        let changed = lora::apply_changes(lora::Arch::Anima, &m.st, &prefix, m.dit.stores(), &mut m.lora, loras, &|_| false, st)?;
+        let invalidate = cache::Invalidation::for_weights(changed.names());
+        if invalidate.modulations {
             m.dit.clear_mods();
+        }
+        if invalidate.prompts {
             self.clear_prompts();
+        } else if invalidate.pictures {
+            m.cache.clear_pictures();
         }
         Ok(())
     }
@@ -307,14 +285,10 @@ impl FamilyState for Anima {
     }
 
     fn clear_prompts(&mut self) {
-        self.contexts.clear();
         if let Some(m) = &mut self.model {
+            m.cache.clear();
             m.dit.concept = None;
-            if let Some(r) = &mut m.refrain {
-                r.kv = None;
-            }
         }
-        self.ref_kv = None;
     }
 
     fn set_int8_attention(&mut self, on: bool) {
@@ -329,11 +303,8 @@ impl FamilyState for Anima {
 
     fn idle(&mut self) -> Result<()> {
         // about 0.9 GB per megapixel of reference, and cheap to make again
-        self.ref_kv = None;
         if let Some(m) = &mut self.model {
-            if let Some(r) = &mut m.refrain {
-                r.kv = None;
-            }
+            m.cache.clear_pictures();
             m.dit.blocks.set_resident(0, 1, &m.st)?;
         }
         Ok(())
@@ -355,28 +326,13 @@ fn anima_need(width: usize, height: usize, images: usize, int8: bool) -> usize {
     (images * step_need(width, height, int8)).max(vae::Vae::activation_bytes(height / 8, width / 8))
 }
 
-/// The tokens of a prompt's `<break>` chunks, as SwarmTextEncodeAdvanced joins their conditioning: each chunk's Qwen3
-/// ids, encoded apart and their hidden states concatenated along tokens, and the first chunk's T5 ids and weights,
-/// the only extras the joined conditioning keeps. The LLM adapter then reads every chunk's states (at positions that
-/// run on across chunks) with the first chunk's T5 tokens; the later chunks' T5 ids and weights are dropped.
-fn chunk_tokens(tq: &tokenizer::Tokenizer, tt: &tokenizer::T5Tokenizer, chunks: &[Vec<(String, f32)>])
-    -> Result<(Vec<Vec<u32>>, Vec<u32>, Vec<f32>)> {
-    let (first, rest) = chunks.split_first().context("a prompt without chunks")?;
-    let (q, tids, weights) = tokenizer::anima_tokens(tq, tt, first)?;
-    let mut qids = vec![q];
-    for chunk in rest {
-        qids.push(tokenizer::anima_tokens(tq, tt, chunk)?.0);
-    }
-    Ok((qids, tids, weights))
-}
-
 impl Anima {
     /// Move `prompt`'s context to the end of the cache, encoding it if needed.
     fn context(&mut self, prompt: &Prompt, st: &Stream, dump: Option<&mut Dump>) -> Result<()> {
-        if touch(&mut self.contexts, |(p, _)| p == prompt) {
+        let m = self.model.as_mut().context("no diffusion model loaded")?;
+        if dump.is_none() && touch(&mut m.cache.prompts, |(p, _)| p == prompt) {
             return Ok(());
         }
-        let m = self.model.as_mut().context("no diffusion model loaded")?;
         let te = &mut self.te.as_mut().context("no text encoder loaded")?.1;
         let (tq, tt) = self.tokenizers.as_ref().context("no text encoder loaded")?;
         let t0 = Instant::now();
@@ -399,6 +355,7 @@ impl Anima {
         let ctx = m.dit.encode_context(&m.st, &hidden, qids.len(), &tids, &weights, st)?;
         st.sync()?;
         eprintln!("text: {} Qwen3 / {} T5 tokens in {:.0} ms", qids.len(), tids.len(), t0.elapsed().as_secs_f64() * 1e3);
+        let dump_requested = dump.is_some();
         if let Some(d) = dump {
             let ids = |v: &[u32]| v.iter().flat_map(|&t| (t as i64).to_le_bytes()).collect::<Vec<u8>>();
             d.insert("qwen_ids".into(), ("I64".into(), vec![qids.len()], ids(&qids)));
@@ -410,28 +367,38 @@ impl Anima {
             ctx.ctx.download(0, &mut b, st)?;
             d.insert("dit_in_ctx".into(), ("BF16".into(), vec![ctx.len, anima::CTX], b));
         }
-        remember(&mut self.contexts, (prompt.clone(), ctx), CONTEXTS);
+        // A dump needs intermediate tensors even on a warm prompt.
+        if dump_requested {
+            m.cache.prompts.retain(|(p, _)| p != prompt);
+        }
+        remember(&mut m.cache.prompts, (prompt.clone(), ctx), CONTEXTS);
         Ok(())
     }
 
-    /// The contexts of a run's prompts, each prompt once, taken out of the cache so that none is dropped while the run
-    /// needs it; [`Self::restore`] puts them back. `dump` goes with the first prompt, if it is encoded.
+    fn take_context(&mut self, prompt: &Prompt, st: &Stream, dump: Option<&mut Dump>) -> Result<(Prompt, anima::Context)> {
+        self.context(prompt, st, dump)?;
+        self.model.as_mut().and_then(|m| m.cache.prompts.pop()).context("prompt not encoded")
+    }
+
+    /// Take each prompt once so the cache cannot evict it mid-run. [`Model::restore`] puts the contexts back.
+    /// `dump` records the first prompt, even on a cache hit.
     fn take_contexts(&mut self, prompts: &[&Prompt], st: &Stream, mut dump: Option<&mut Dump>) -> Result<Vec<(Prompt, anima::Context)>> {
         let mut out: Vec<(Prompt, anima::Context)> = Vec::new();
         for (i, p) in prompts.iter().enumerate() {
             if out.iter().any(|(k, _)| k == *p) {
                 continue;
             }
-            self.context(p, st, if i == 0 { dump.take() } else { None })?;
-            out.push(self.contexts.pop().context("prompt not encoded")?);
+            out.push(self.take_context(p, st, if i == 0 { dump.take() } else { None })?);
         }
         Ok(out)
     }
+}
 
+impl Model {
     /// Back into the cache after a run, the first most recent.
     fn restore(&mut self, contexts: Vec<(Prompt, anima::Context)>) {
         for c in contexts.into_iter().rev() {
-            remember(&mut self.contexts, c, CONTEXTS);
+            remember(&mut self.cache.prompts, c, CONTEXTS);
         }
     }
 }
@@ -445,48 +412,52 @@ impl Anima {
     /// SnapRef's references' keys and values, through the cache: loads the adapter and encodes the caption first.
     fn prepare_snapref(&mut self, r: &SnapRefRequest, target: (usize, usize), env: &super::Env) -> Result<()> {
         let st = &env.st;
-        self.context(&r.caption, st, None)?;
         let m = self.model.as_mut().context("no diffusion model loaded")?;
-        if self.snapref.as_ref().is_none_or(|a| a.path != r.adapter) {
-            self.snapref = None;
-            self.ref_kv = None;
-            let t0 = Instant::now();
-            self.snapref = Some(snapref::Adapter::load(&r.adapter, m.dit.blocks.len(), anima::WIDTH, st)?);
-            eprintln!("SnapRef adapter ready in {:.1}s", t0.elapsed().as_secs_f64());
-        }
-        let key = ref_key(r, target, (m.dit.int8_attn, m.dit.fp4_attn));
-        if self.ref_kv.as_ref().is_some_and(|(k, _)| *k == key) {
+        let encoder = Encoder::SnapRef { adapter: r.adapter.clone(), caption: r.caption.clone() };
+        let key = PictureKey::new(encoder, target, (m.dit.int8_attn, m.dit.fp4_attn), &r.modes, &r.references);
+        if m.cache.matches(&key) {
             return Ok(());
         }
-        self.ref_kv = None;
-        let t0 = Instant::now();
-        let sizes: Vec<usize> = r.references.iter().map(|x| (x.height / 2) * (x.width / 2)).collect();
-        let most = sizes.iter().copied().max().unwrap_or(0);
-        let nb = m.dit.blocks.len();
-        let adapter = self.snapref.as_ref().unwrap();
-        if r.modes.len() != r.references.len() {
-            bail!("SnapRef needs one mode per reference");
+        m.cache.clear_pictures();
+        if m.snapref.as_ref().is_some_and(|a| a.path != r.adapter) {
+            m.snapref = None;
         }
-        for mode in &r.modes {
-            adapter.check_mode(mode)?;
+        self.context(&r.caption, st, None)?;
+        let m = self.model.as_mut().context("no diffusion model loaded")?;
+        if m.snapref.is_none() {
+            let t0 = Instant::now();
+            m.snapref = Some(snapref::Adapter::load(&r.adapter, m.dit.blocks.len(), anima::WIDTH, st)?);
+            eprintln!("SnapRef adapter ready in {:.1}s", t0.elapsed().as_secs_f64());
         }
-        let int8 = m.dit.is_int8();
-        env.plan(&mut m.dit.blocks, &m.st, anima::reference_bytes(most, adapter.max_rank.max(256), int8) + anima::ref_kv_bytes(nb, sizes.iter().sum()))?;
-        let kv = snapref::RefKv::alloc(nb, sizes.clone(), anima::REF_ROW_BYTES)?;
-        let caption = &self.contexts.iter().find(|(p, _)| *p == r.caption).context("caption not encoded")?.1;
-        let mut row0 = 0;
-        for ((x, rows), mode) in r.references.iter().zip(&sizes).zip(&r.modes) {
-            if x.latent.len() != dit::CH * x.height * x.width {
-                bail!("reference latent has {} values for {}x{}", x.latent.len(), x.height, x.width);
+        let adapter = m.snapref.as_ref().context("SnapRef adapter not loaded")?;
+        m.cache.encode(key, |prompts| {
+            let t0 = Instant::now();
+            let sizes: Vec<usize> = r.references.iter().map(|x| (x.height / 2) * (x.width / 2)).collect();
+            let most = sizes.iter().copied().max().unwrap_or(0);
+            let nb = m.dit.blocks.len();
+            if r.modes.len() != r.references.len() {
+                bail!("SnapRef needs one mode per reference");
             }
-            let d = super::upload(&x.latent, st)?;
-            m.dit.encode_reference(&d, x.height, x.width, target, caption, adapter, mode, &kv, row0, st)?;
-            row0 += rows;
-        }
-        st.sync()?;
-        eprintln!("SnapRef: {} reference(s), {} tokens in {:.0} ms", sizes.len(), kv.rows, t0.elapsed().as_secs_f64() * 1e3);
-        self.ref_kv = Some((key, kv));
-        Ok(())
+            for mode in &r.modes {
+                adapter.check_mode(mode)?;
+            }
+            let int8 = m.dit.is_int8();
+            env.plan(&mut m.dit.blocks, &m.st, anima::reference_bytes(most, adapter.max_rank.max(256), int8) + anima::ref_kv_bytes(nb, sizes.iter().sum()))?;
+            let kv = snapref::RefKv::alloc(nb, sizes.clone(), anima::REF_ROW_BYTES)?;
+            let caption = &prompts.iter().find(|(p, _)| *p == r.caption).context("caption not encoded")?.1;
+            let mut row0 = 0;
+            for ((x, rows), mode) in r.references.iter().zip(&sizes).zip(&r.modes) {
+                if x.latent.len() != dit::CH * x.height * x.width {
+                    bail!("reference latent has {} values for {}x{}", x.latent.len(), x.height, x.width);
+                }
+                let d = super::upload(&x.latent, st)?;
+                m.dit.encode_reference(&d, x.height, x.width, target, caption, adapter, mode, &kv, row0, st)?;
+                row0 += rows;
+            }
+            st.sync()?;
+            eprintln!("SnapRef: {} reference(s), {} tokens in {:.0} ms", sizes.len(), kv.rows, t0.elapsed().as_secs_f64() * 1e3);
+            Ok(kv)
+        })
     }
 
     /// A Refrain model's visits, LoRAs and pictures for a request, through the caches.
@@ -504,10 +475,11 @@ impl Anima {
         let t0 = Instant::now();
         let mut loaded = false;
         if f.loops.as_ref().is_none_or(|l| (l.route, l.passes) != (route, r.passes)) {
-            if f.loops.as_ref().is_some_and(|l| l.route != route) {
+            if f.loops.as_ref().is_none_or(|l| l.route != route) {
                 (f.first, f.negative) = (None, None);
             }
-            (f.loops, f.kv) = (None, None);
+            f.loops = None;
+            m.cache.clear_pictures();
             // the cached modulations are the old visits'
             m.dit.clear_mods();
             f.loops = Some(refrain::Loops::load(&m.st, route, r.passes, st)?);
@@ -515,9 +487,9 @@ impl Anima {
         }
         let loops = f.loops.as_ref().unwrap();
         if let Some(p) = pictures {
-            let key = p.key(r.passes, target, m.dit.int8_attn);
-            if f.kv.as_ref().is_none_or(|(k, _)| *k != key) {
-                f.kv = None;
+            let encoder = Encoder::Refrain { duo: route == refrain::Route::Duo, passes: r.passes };
+            let key = PictureKey::new(encoder, target, (m.dit.int8_attn, m.dit.fp4_attn), &p.roles, &p.references);
+            m.cache.encode(key, |prompts| {
                 let t0 = Instant::now();
                 let sizes: Vec<usize> = p.references.iter().map(|x| (x.height / 2) * (x.width / 2)).collect();
                 let (most, rows) = (sizes.iter().copied().max().unwrap_or(0), sizes.iter().sum::<usize>());
@@ -539,7 +511,7 @@ impl Anima {
                 } else {
                     snapref::RefKv::alloc(loops.visits.len(), sizes.clone(), anima::REF_ROW_BYTES)?
                 };
-                let caption = &self.contexts.iter().find(|(p, _)| *p == blank).context("caption not encoded")?.1;
+                let caption = &prompts.iter().find(|(p, _)| *p == blank).context("caption not encoded")?.1;
                 let mut first: Option<refrain::First> = None;
                 let mut row0 = 0;
                 for ((x, n), role) in p.references.iter().zip(&sizes).zip(&p.roles) {
@@ -560,8 +532,8 @@ impl Anima {
                 st.sync()?;
                 eprintln!("Refrain: {} picture(s), {rows} tokens in {:.0} ms, {:.2} GB of keys in {}", sizes.len(),
                     t0.elapsed().as_secs_f64() * 1e3, bytes as f64 / 1e9, if in_ram { "RAM" } else { "VRAM" });
-                f.kv = Some((key, kv));
-            }
+                Ok(kv)
+            })?;
         }
         let branches = match (pictures, route) {
             (None, _) => refrain::Branches::Base,
@@ -606,9 +578,6 @@ impl Generator {
             return Ok(());
         }
         env.st.sync()?;
-        a.clear_prompts();
-        // Adapter matrices use the loaded model's physical block indices (28 vs 40).
-        a.snapref = None;
         a.model = None;
         let t0 = Instant::now();
         let mut dst = st::SafeTensors::open(path)?;
@@ -650,7 +619,10 @@ impl Generator {
         dit.int8_attn = env.int8_attn;
         dit.lossy = env.lossy;
         eprintln!("Anima ready in {:.1}s", t0.elapsed().as_secs_f64());
-        a.model = Some(Model { path: path.to_path_buf(), dit, st: dst, lora: lora::State::default(), refrain: refrain.then(Refrain::default) });
+        a.model = Some(Model {
+            path: path.to_path_buf(), dit, st: dst, lora: lora::State::default(),
+            cache: Conditioning::new(), snapref: None, refrain: refrain.then(Refrain::default),
+        });
         Ok(())
     }
 
@@ -725,12 +697,8 @@ impl Generator {
         -> Result<()> {
         let st = &self.env.st;
         let a = self.family.anima().context("Anima not entered")?;
-        let mut take = |p: &Prompt| -> Result<anima::Context> {
-            a.context(p, st, None)?;
-            let i = a.contexts.iter().position(|(k, _)| k == p).context("prompt not encoded")?;
-            Ok(a.contexts.remove(i).1)
-        };
-        let (concept, null) = (take(concept)?, take(null)?);
+        let concept = a.take_context(concept, st, None)?.1;
+        let null = a.take_context(null, st, None)?.1;
         let dit = &mut a.model.as_mut().context("no diffusion model loaded")?.dit;
         let blocks = blocks.unwrap_or((0, dit.blocks.len()));
         dit.concept = Some(anima::Concept { concept, null, alpha, steps, blocks });
@@ -784,25 +752,6 @@ impl Generator {
         if r.positive.len() > 1 && a.model.as_ref().is_some_and(|m| m.dit.recorder.is_some() || m.dit.sampler.is_some()) {
             bail!("recording block outputs takes one positive conditioning entry");
         }
-        if let Some(sr) = &r.snapref {
-            if sr.references.is_empty() || sr.references.len() != sr.biases.len() {
-                bail!("SnapRef needs one bias per reference, and at least one reference");
-            }
-            a.prepare_snapref(sr, (lh, lw), env)?;
-            if let (Some(d), Some((_, kv))) = (dump.as_deref_mut(), &a.ref_kv) {
-                // the first reference's latent as ref_latent, the others' as ref_latent_<i>
-                for (i, x) in sr.references.iter().enumerate() {
-                    let name = if i == 0 { "ref_latent".to_string() } else { format!("ref_latent_{i}") };
-                    d.insert(name, ("F32".into(), vec![dit::CH, x.height, x.width], st::f32_bytes(&x.latent)));
-                }
-                let last = a.model.as_ref().map_or(0, |m| m.dit.blocks.len() - 1);
-                for (name, b) in [("ref_kv_block0", 0), ("ref_kv_last", last)] {
-                    let mut bytes = vec![0u8; kv.rows * kv.row_bytes];
-                    kv.kv.download(b * kv.rows * kv.row_bytes, &mut bytes, st)?;
-                    d.insert(name.into(), ("BF16".into(), vec![kv.rows, 2, anima::WIDTH], bytes));
-                }
-            }
-        }
         let is_refrain = a.model.as_ref().is_some_and(|m| m.refrain.is_some());
         if r.refrain.is_some() && !is_refrain {
             return Err(lora::Unsupported("Refrain's settings need a Refrain model".into()).into());
@@ -819,17 +768,37 @@ impl Generator {
             }
             a.prepare_refrain(rf, (lh, lw), env)?;
         }
+        if let Some(sr) = &r.snapref {
+            if sr.references.is_empty() || sr.references.len() != sr.biases.len() {
+                bail!("SnapRef needs one bias per reference, and at least one reference");
+            }
+            a.prepare_snapref(sr, (lh, lw), env)?;
+            if let (Some(d), Some(kv)) = (dump.as_deref_mut(), a.model.as_ref().unwrap().cache.pictures()) {
+                // the first reference's latent as ref_latent, the others' as ref_latent_<i>
+                for (i, x) in sr.references.iter().enumerate() {
+                    let name = if i == 0 { "ref_latent".to_string() } else { format!("ref_latent_{i}") };
+                    d.insert(name, ("F32".into(), vec![dit::CH, x.height, x.width], st::f32_bytes(&x.latent)));
+                }
+                let last = a.model.as_ref().map_or(0, |m| m.dit.blocks.len() - 1);
+                for (name, b) in [("ref_kv_block0", 0), ("ref_kv_last", last)] {
+                    let mut bytes = vec![0u8; kv.rows * kv.row_bytes];
+                    kv.kv.download(b * kv.rows * kv.row_bytes, &mut bytes, st)?;
+                    d.insert(name.into(), ("BF16".into(), vec![kv.rows, 2, anima::WIDTH], bytes));
+                }
+            }
+        }
         // Refrain's extra activations: per image, and one visit's keys when they wait in RAM
-        let refrain_state = a.model.as_ref().and_then(|m| m.refrain.as_ref());
+        let model = a.model.as_ref().context("no diffusion model loaded")?;
+        let refrain_state = model.refrain.as_ref();
         let refrain_need = refrain_state.map_or(0, |f| {
             let rank = f.loops.as_ref().map_or(0, |l| l.max_rank).max(f.first.as_ref().map_or(0, |f| f.max_rank));
-            let (rows, groups) = f.kv.as_ref().filter(|_| rf.as_ref().is_some_and(|r| r.pictures.is_some())).map_or((0, 0), |(_, kv)| (kv.rows, kv.sizes.len()));
+            let (rows, groups) = model.cache.pictures().filter(|_| rf.as_ref().is_some_and(|r| r.pictures.is_some())).map_or((0, 0), |kv| (kv.rows, kv.sizes.len()));
             anima::snapref_step_bytes((lh / 2) * (lw / 2), rows, groups, rank)
         });
         // SnapRef's extra activations per image: its LoRA scratch and the reference keys beside the image's
-        let blocks = a.model.as_ref().map_or(0, |m| m.dit.blocks.len());
-        let snap_need = match (&r.snapref, &a.ref_kv, &a.snapref) {
-            (Some(sr), Some((_, kv)), Some(adapter)) => {
+        let blocks = model.dit.blocks.len();
+        let snap_need = match (&r.snapref, model.cache.pictures(), &model.snapref) {
+            (Some(sr), Some(kv), Some(adapter)) => {
                 let groups = sr.read(sr.biases.clone(), blocks).most_groups(&kv.sizes, blocks);
                 anima::snapref_step_bytes((lh / 2) * (lw / 2), kv.rows, groups, adapter.max_rank.max(128))
             }
@@ -884,9 +853,9 @@ impl Generator {
         let pictures = rf.as_ref().and_then(|r| r.pictures.as_ref());
         let refrain_reads = pictures.map(|p| (p.read(0.0), p.uncond_bias.map(|u| p.read(u))));
         let refrain_passes = match &m.refrain {
-            Some(Refrain { loops: Some(loops), first: Some(first), negative, kv }) => {
+            Some(Refrain { loops: Some(loops), first: Some(first), negative }) => {
                 let read = |read| -> Result<anima::RefrainRead> {
-                    let (p, (_, kv)) = pictures.zip(kv.as_ref()).context("Refrain's pictures weren't encoded")?;
+                    let (p, kv) = pictures.zip(m.cache.pictures()).context("Refrain's pictures weren't encoded")?;
                     Ok(anima::RefrainRead { kv, read, reader_slot: refrain::reader_slot(&p.mode)?, placement: p.placement.map(|x| (lw / 2, x)) })
                 };
                 let pass = |first, read| anima::Pass::Refrain(anima::RefrainPass { loops, first, read, out: None });
@@ -899,9 +868,9 @@ impl Generator {
             Some(_) => bail!("Refrain's weights weren't loaded"),
             None => None,
         };
-        let (pos_pass, neg_pass) = match (&reads, a.snapref.as_ref(), a.ref_kv.as_ref()) {
+        let (pos_pass, neg_pass) = match (&reads, m.snapref.as_ref(), m.cache.pictures()) {
             _ if refrain_passes.is_some() => refrain_passes.unwrap(),
-            (Some((pr, nr)), Some(adapter), Some((_, kv))) => {
+            (Some((pr, nr)), Some(adapter), Some(kv)) => {
                 let mode = match &r.snapref {
                     Some(sr) => adapter.target_mode(&sr.modes)?,
                     None => "cs",
@@ -960,7 +929,7 @@ impl Generator {
                 put("ctx_negative", &contexts[i].1)?;
             }
             let blank = Prompt::new(tokenizer::token_weights("", 1.0));
-            if let Some((_, c)) = a.contexts.iter().chain(&contexts).find(|(p, _)| *p == blank) {
+            if let Some((_, c)) = m.cache.prompts.iter().chain(&contexts).find(|(p, _)| *p == blank) {
                 put("ctx_blank", c)?;
             }
             for (i, x) in pictures.iter().flat_map(|p| &p.references).enumerate() {
@@ -1055,9 +1024,8 @@ impl Generator {
         m.dit.step = None;
         m.dit.ref_blocks = (0, usize::MAX);
         m.dit.adain = None;
-        a.restore(contexts);
+        m.restore(contexts);
         let latent = latent?;
-        let m = a.model.as_mut().unwrap();
         stats.streamed_gb = (m.dit.blocks.copied_bytes - copied0) as f64 / 1e9;
         eprintln!("{:.2} GB streamed over PCIe", stats.streamed_gb);
         if let Some(dm) = dump {
@@ -1070,38 +1038,6 @@ impl Generator {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn tokens(chunks: &[Vec<(String, f32)>]) -> (Vec<Vec<u32>>, Vec<u32>, Vec<f32>) {
-        chunk_tokens(&tokenizer::Tokenizer::new().unwrap(), &tokenizer::T5Tokenizer::new().unwrap(), chunks).unwrap()
-    }
-
-    fn seg(text: &str, weight: f32) -> (String, f32) {
-        (text.to_string(), weight)
-    }
-
-    // ids from SwarmTextEncodeAdvanced's combine_leaves on ComfyUI's AnimaTokenizer, chunk by chunk
-    #[test]
-    fn breaks_join_qwen_chunks_and_keep_the_first_t5() {
-        // "lake<break>pine forest"
-        let (q, t, w) = tokens(&[vec![seg("lake", 1.0)], vec![seg("pine forest", 1.0)]]);
-        assert_eq!(q, [vec![62110], vec![38038, 13638]]);
-        assert_eq!((t, w), (vec![6957, 1], vec![1.0, 1.0]));
-        // "<break>b" and "a<break>": an empty chunk is one Qwen3 pad token, and only T5's end token
-        let (q, t, _) = tokens(&[vec![], vec![seg("b", 1.0)]]);
-        assert_eq!((q, t), (vec![vec![151643], vec![65]], vec![1]));
-        let (q, t, _) = tokens(&[vec![seg("a", 1.0)], vec![]]);
-        assert_eq!((q, t), (vec![vec![64], vec![151643]], vec![3, 9, 1]));
-    }
-
-    #[test]
-    fn weights_stay_on_the_first_chunks_t5_tokens() {
-        // "a <weight[1.5]:red> boat<break>sky"
-        let (q, t, w) = tokens(&[vec![seg("a ", 1.0), seg("red", 1.5), seg(" boat", 1.0)], vec![seg("sky", 1.0)]]);
-        assert_eq!(q[0], [64, 220, 1151, 15328]);
-        assert_eq!(t, [3, 9, 1131, 3432, 1]);
-        assert_eq!(w, [1.0, 1.0, 1.5, 1.0, 1.0]);
-        assert!(chunk_tokens(&tokenizer::Tokenizer::new().unwrap(), &tokenizer::T5Tokenizer::new().unwrap(), &[]).is_err());
-    }
 
     #[test]
     fn entries_find_their_deduplicated_contexts() {

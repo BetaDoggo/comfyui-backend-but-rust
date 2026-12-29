@@ -4,622 +4,16 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use diffusion::samplers::ModelSampling;
 use diffusion::pipeline::Prompt;
-use diffusion::families::{self, Defaults};
+use diffusion::families;
 use diffusion::{pipeline, st};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-
-#[derive(Parser, Debug, Clone)]
-#[command(version, about = "ComfyUI-compatible generation from quantized checkpoints; Krea 2 unless a model flag picks another \
-    family (docs/USAGE.md)")]
-// The flags in the `mode` group pick the model or tool that runs, so clap refuses any two of them together.
-struct Args {
-    /// Text prompt
-    #[arg(short, long, default_value = "a red fox sitting in a snowy forest, golden hour, photograph")]
-    prompt: String,
-    /// Seed (same noise as ComfyUI's KSampler for the same seed)
-    #[arg(short, long, default_value_t = 42)]
-    seed: u64,
-    #[arg(long, default_value_t = 1024)]
-    width: usize,
-    #[arg(long, default_value_t = 1024)]
-    height: usize,
-    /// Steps (default 8; 12 on Ming-Image and Ideogram 4.6; 20 on SD 1.x and SDXL; the distilled grid's own on MiniMax-H3-Image)
-    #[arg(long)]
-    steps: Option<usize>,
-    /// Sampling shift (default the family's: 1.15 on Krea 2, 3 on Anima, 5 on MOSS Image, 0.69 on Qwen Image 2.1, 3.16 on
-    /// Ming-Image).
-    /// Refused where the model fixes its own, as on MiniMax H3
-    #[arg(long)]
-    shift: Option<f64>,
-    /// File with one prompt per line (models are loaded once for all of them)
-    #[arg(long)]
-    prompt_file: Option<PathBuf>,
-    /// Images per prompt (seed, seed+1, ...)
-    #[arg(short = 'n', long, default_value_t = 1)]
-    count: usize,
-    /// Images of a prompt sampled together, through the model at once. Each keeps its seed's noise; the sampler's own
-    /// noise is one tensor for the batch, as in ComfyUI
-    #[arg(long, default_value_t = 1)]
-    batch: usize,
-    /// Output path; with several images, "_<i>" is inserted before the extension
-    #[arg(short, long, default_value = "output.png")]
-    out: PathBuf,
-    /// Folder holding Stable-diffusion/, clip/ and VAE/ (default: $MODELS_ROOT, else ./models)
-    #[arg(long)]
-    models: Option<PathBuf>,
-    /// Diffusion model, instead of the default file in the models folder
-    #[arg(long)]
-    dit: Option<PathBuf>,
-    /// Text encoder, instead of the default file in the models folder
-    #[arg(long)]
-    te: Option<PathBuf>,
-    /// VAE, instead of the default file in the models folder
-    #[arg(long)]
-    vae: Option<PathBuf>,
-    /// VRAM (MB) to leave untouched for the desktop / other apps (default 256, as ComfyUI's --reserve-vram; 512 with
-    /// --legacy-offload)
-    #[arg(long)]
-    reserve_vram: Option<usize>,
-    /// Limit CUDA page-locked host RAM across all models and transfers. 0 disables pinning.
-    /// Omit for the usual automatic policy. This does not cap total system RAM.
-    #[arg(long, value_name = "MiB")]
-    max_pinned_ram: Option<usize>,
-    /// Force the number of DiT blocks kept resident in VRAM (needs --legacy-offload)
-    #[arg(long)]
-    resident_blocks: Option<usize>,
-    /// Cast buffers for streamed blocks (the streaming ring's slots with --legacy-offload)
-    #[arg(long, default_value_t = 2)]
-    slots: usize,
-    /// Plan block residency from activation estimates, our older offloading, instead of the default ComfyUI
-    /// DynamicVRAM policy (weights fault into VRAM as they run while there is room, activations push them back out)
-    #[arg(long)]
-    legacy_offload: bool,
-    /// The default now; kept so existing command lines still work
-    #[arg(long, hide = true, conflicts_with = "legacy_offload")]
-    comfy_memory_mode: bool,
-    /// Loader threads
-    #[arg(long, default_value_t = 6)]
-    threads: usize,
-    /// FlashAttention tile variant (0: 128x64, 1: 128x32)
-    #[arg(long, default_value_t = 0)]
-    attn_variant: i32,
-    /// Attention for the DiT blocks: "int8" (SageAttention-style INT8 attention from comfy-kitchen,
-    /// fastest) or "flash" (bf16 FlashAttention-2, matches ComfyUI's default numerics most closely). Anima also takes
-    /// "fp4", a test of NVFP4 attention on RTX 50-series FP4 tensor cores.
-    /// Default int8 for every model but WeGen2, which takes flash; on Ming-Image, for the blocks its checkpoint marks for
-    /// it
-    #[arg(long)]
-    attention: Option<String>,
-    /// Int8 attention on every block of a checkpoint that marks which blocks take it (Ming-Image): the blocks it leaves
-    /// out use flash otherwise
-    #[arg(long, conflicts_with = "attention")]
-    override_attention: bool,
-    /// Use the noise stored in a ComfyUI reference dump (tools/ref_dump.py) instead of the seed
-    #[arg(long)]
-    ref_noise: Option<PathBuf>,
-    /// Write intermediate tensors (safetensors) for parity checks
-    #[arg(long)]
-    dump: Option<PathBuf>,
-    /// Run Anima instead of Krea 2 (--dit and --te then default to the Anima files, --shift to 3)
-    #[arg(long, group = "mode")]
-    anima: bool,
-    /// Anima: record each block's mean image token and mean token norm, per step, averaged over every image of the
-    /// run, to this safetensors file (activation steering, see docs/STEERING.md)
-    #[arg(long)]
-    steer_record: Option<PathBuf>,
-    /// Anima: steer the image tokens with this vector (tools/steer_build.py) or map (tools/steer_fit.py) file.
-    /// Repeatable as FILE[:ALPHA[:STEPS[:BLOCKS]]], each part defaulting to --steer-alpha, --steer-steps, --steer-blocks
-    #[arg(long)]
-    steer: Vec<String>,
-    /// Steering strength, in multiples of the vector file's `norm` (tools/steer_build.py: the recorded difference)
-    #[arg(long, default_value_t = 1.0, allow_hyphen_values = true)]
-    steer_alpha: f32,
-    /// Blocks steered, "a-b" with b exclusive (default every block)
-    #[arg(long)]
-    steer_blocks: Option<String>,
-    /// Steps steered, "a-b" with b exclusive, counted from 0
-    #[arg(long, default_value = "0-3")]
-    steer_steps: String,
-    /// Don't rescale steered tokens back to their norm
-    #[arg(long)]
-    steer_no_preserve: bool,
-    /// Anima: start from this picture (PNG, resized to --width x --height) instead of empty noise: img2img
-    #[arg(long)]
-    init_image: Option<PathBuf>,
-    /// With --init-image: how much of the schedule runs, as ComfyUI's KSampler denoise
-    #[arg(long, default_value_t = 1.0)]
-    denoise: f64,
-    /// A training-free style reference picture (PNG), see docs/STEERING.md. Anima: read through shared self-attention
-    /// and/or --style-adain. Krea 2: residual AdaIN only, at --style-adain (the node's 0.6; --style-steps 2-8 is its restyle)
-    #[arg(long)]
-    style_image: Option<PathBuf>,
-    /// Weight on the reference's attention logits (1 = as the image's own tokens)
-    #[arg(long, default_value_t = 1.0)]
-    style_strength: f32,
-    /// The reference pass's prompt (default: the node's for the model family)
-    #[arg(long)]
-    style_caption: Option<String>,
-    /// Steps that read the reference, "a-b" with b exclusive
-    #[arg(long, default_value = "0-8")]
-    style_steps: String,
-    /// Blocks that read the reference, "a-b" with b exclusive (default every block)
-    #[arg(long)]
-    style_blocks: Option<String>,
-    /// The reference's RoPE frame: 0 overlays it on the target's positions, higher sets it apart in time
-    #[arg(long, default_value_t = 0.0)]
-    style_frame: f32,
-    /// Don't read the reference's keys and values in self-attention (with --style-adain: statistics only)
-    #[arg(long)]
-    style_no_attention: bool,
-    /// Residual AdaIN towards the reference's per-channel statistics, 0 to 1 (0 = off)
-    #[arg(long, default_value_t = 0.0)]
-    style_adain: f32,
-    /// Blocks AdaIN runs after, "a-b" with b exclusive (default every block)
-    #[arg(long)]
-    style_adain_blocks: Option<String>,
-    /// Shuffle the reference in square tiles of this many pixels (a multiple of 16; 0 = off): texture stays, objects don't
-    #[arg(long, default_value_t = 0)]
-    style_shuffle: usize,
-    /// The reference is shrunk (never enlarged) to this many megapixels before encoding
-    #[arg(long, default_value_t = 1.0)]
-    style_megapixels: f64,
-    /// Anima: concept steering in cross-attention, towards this prompt and away from --concept-null
-    #[arg(long)]
-    concept: Option<String>,
-    #[arg(long, default_value = "")]
-    concept_null: String,
-    /// Concept steering's strength
-    #[arg(long, default_value_t = 1.0, allow_hyphen_values = true)]
-    concept_alpha: f32,
-    /// Concept steering's steps, "a-b" with b exclusive
-    #[arg(long, default_value = "0-8")]
-    concept_steps: String,
-    /// Concept steering's blocks, "a-b" with b exclusive (default every block)
-    #[arg(long)]
-    concept_blocks: Option<String>,
-    /// Anima: keep every --steer-token-stride-th image token of --steer-token-blocks at --steer-token-steps whole, to
-    /// this safetensors file (for tools/steer_fit.py)
-    #[arg(long)]
-    steer_tokens: Option<PathBuf>,
-    /// Blocks whose tokens are kept, comma separated
-    #[arg(long, default_value = "8,13,18")]
-    steer_token_blocks: String,
-    /// Steps whose tokens are kept, "a-b" with b exclusive
-    #[arg(long, default_value = "0-4")]
-    steer_token_steps: String,
-    #[arg(long, default_value_t = 33)]
-    steer_token_stride: usize,
-    /// Run MOSS Image instead of Krea 2 (--dit, --te and --vae then default to the MOSS files, --shift to 5)
-    #[arg(long, group = "mode")]
-    moss: bool,
-    /// Run Ming-Image 0.2 Design instead of Krea 2 (--dit, --te and --vae then default to its files, --steps to 12 and
-    /// --shift to 3.16). Saves RGBA
-    #[arg(long, group = "mode")]
-    ming: bool,
-    /// Run Ideogram 4.6 instead of Krea 2 (--dit, --te and --vae then default to its files, --steps to 12 and --scheduler
-    /// to ideogram46). --image: pictures to edit, the first the one being edited
-    #[arg(long, group = "mode")]
-    ideogram: bool,
-    /// Run an SD 1.x checkpoint (--dit defaults to SD 1.5; its text encoder and VAE come from the same file unless
-    /// --vae is given). --steps defaults to 20 and --cfg to 7
-    #[arg(long, group = "mode")]
-    sd: bool,
-    /// Run an SDXL checkpoint, as --sd does (--dit defaults to SDXL base 1.0)
-    #[arg(long, group = "mode")]
-    sdxl: bool,
-    /// SD 1.x and SDXL: CLIPSetLastLayer's stop_at_clip_layer, -1 for the last layer, -2 for "clip skip 2"
-    #[arg(long, allow_hyphen_values = true)]
-    clip_layer: Option<i32>,
-    /// Run a bf16 Anima or MOSS Image checkpoint in bf16. By default its blocks are quantized to int8 ConvRot as it loads, for
-    /// speed (in RAM; the file is only read)
-    #[arg(long)]
-    no_quant: bool,
-    /// Anima only, a test: quantize a bf16 checkpoint's projections over the image's tokens to NVFP4 as it loads (w4a4 on
-    /// RTX 50-series FP4 tensor cores, with ConvRot's rotation), the rest to int8 ConvRot. LoRAs and SnapRef are refused
-    #[arg(long)]
-    fp4_weights: bool,
-    /// Faster paths whose images aren't byte-identical to the default: Anima's int8 cross-attention skips the prompt's
-    /// zero padding (exact in the math), MOSS Image's int8 blocks use a fast SiTU activation, WeGen2's attention and
-    /// shared experts are quantized to int8, and the vision tower that reads prompt pictures (Krea 2, Qwen Image 2.1,
-    /// MiniMax H3) runs its attention in bf16 flash attention instead of f32
-    #[arg(long)]
-    lossy: bool,
-    /// Use scaled fp16 for large bf16 products and fuse pi-H3 corrections.
-    /// On by default on Turing (sm_75). Rounding can change generated images.
-    #[arg(long, visible_alias = "fp16-shortcut", conflicts_with = "no_fp16_shortcuts")]
-    fp16_shortcuts: bool,
-    /// Disable fp16 shortcuts, including on Turing.
-    #[arg(long)]
-    no_fp16_shortcuts: bool,
-    /// MiniMax H3: drop a reference video's tokens that change by less than this many standard deviations of its latent
-    /// from their last kept copy, so still parts are read once (the first latent frame stays whole). Not byte-identical
-    /// to the default; 0, the default, keeps every token
-    #[arg(long, value_name = "TAU")]
-    prune_refs: Option<f32>,
-    /// MiniMax H3: RIFLEx, for clips longer than the model's own. RoPE time frequency K (8 is the one H3's 345 frames
-    /// span) is slowed so that one period covers the clip; below about 339 frames nothing changes
-    #[arg(long, value_name = "K", num_args = 0..=1, default_missing_value = "8")]
-    riflex: Option<usize>,
-    /// MiniMax H3: compute the keyframes' and references' keys and values every N evaluations of each prompt side and
-    /// reuse them in between, leaving those rows out of the blocks; the cache sits in page-locked RAM. Not
-    /// byte-identical to the default; 0 or 1, the default, computes them every time. Not with sparse attention
-    #[arg(long, value_name = "N")]
-    ref_kv_refresh: Option<usize>,
-    /// Run MiniMax H3 (text to video with audio); --dit and --te then default to its files
-    #[arg(long, group = "mode")]
-    h3: bool,
-    /// Run MiniMax-H3-Image (text to image); --dit, --te and --vae then default to its files, --steps to its 6
-    #[arg(long, group = "mode")]
-    h3_image: bool,
-    /// Run Nemotron-Labs-Image (autoregressive text to image); --dit then defaults to its converted file. Takes --prompt,
-    /// --prompt-file, --seed, --width, --height (multiples of 16), --count, --batch (up to 8) and --temperature
-    #[arg(long, group = "mode")]
-    nemotron: bool,
-    /// Run Beers-CPT (text to image in pixels; with --image, an edit of the pictures); --dit then defaults to its folder.
-    /// Takes --prompt, --prompt-file, --negative, --seed, --width, --height (multiples of 32), --steps (75), --cfg (4, or 6
-    /// for an edit), --shift (3, or 6 for an edit), --image-cfg, --kappa, --count, --batch and --image
-    #[arg(long, group = "mode")]
-    beers: bool,
-    /// Run WeGen2 (text to image in pixels; with --image, an edit or a composition of the pictures, in order); --dit then
-    /// defaults to its converted file. Takes --prompt, --prompt-file, --seed, --width, --height (multiples of 32), --steps
-    /// (50 schedule points), --cfg (text guidance, 4), --image-cfg (an edit's image guidance, 1), --count and --image
-    #[arg(long, group = "mode")]
-    wegen2: bool,
-    /// Beers: an edit's guidance by its pictures (default 1.25; 1 skips the unconditional branch). WeGen2: its image
-    /// guidance (default 1, off)
-    #[arg(long)]
-    image_cfg: Option<f32>,
-    /// Beers: the two-end-dense schedule's kappa (default 0.35)
-    #[arg(long)]
-    kappa: Option<f64>,
-    /// Beers: compare every stage of the first step, and the image, with a dump of tools/beers_ref.py, whose settings and
-    /// noise it takes (--image gives an edit's picture)
-    #[arg(long)]
-    beers_ref: Option<PathBuf>,
-    /// Softmax temperature of Nemotron-Labs-Image's image tokens (default 0.9, the model card's) or of --generate-text's
-    /// (default 0.7); 0 takes the likeliest token
-    #[arg(long)]
-    temperature: Option<f32>,
-    /// Write text instead of an image: --prompt (or each line of --prompt-file) rewritten as a detailed prompt, or answered
-    /// under --system. --te picks the model, a Qwen3-VL 4B (the default) or 8B text encoder, or a Qwen3.5
-    /// 9B one. --seed and --count apply
-    #[arg(long, group = "mode")]
-    generate_text: bool,
-    /// Expand --prompt (or each line of --prompt-file) with TIPO v2.1: --te is its model.safetensors, with tokenizer.json
-    /// beside it. --width and --height give the aspect ratio; --seed, --count, --max-tokens [512] and the sampling flags
-    /// apply, with KGen's defaults (temperature 0.5, top-k 80, top-p 0.95, min-p 0.05, repetition penalty 1.17). With
-    /// --dump, writes the prompt's ids and the scores after each instead
-    #[arg(long, group = "mode")]
-    tipo: bool,
-    /// --tipo: write a caption after the tags
-    #[arg(long)]
-    tipo_caption: bool,
-    /// --tipo: very_short, short, long or very_long
-    #[arg(long, default_value = "long")]
-    tipo_length: String,
-    /// --generate-text: the system turn, in place of the one that asks for a detailed image prompt; empty for none
-    #[arg(long)]
-    system: Option<String>,
-    /// --generate-text: the most tokens written, thinking included [default: 512, or 6144 with --thinking]
-    #[arg(long)]
-    max_tokens: Option<usize>,
-    /// --generate-text on Qwen3-VL: tokens drafted after each one, 0 to 3; 0 writes one token a pass
-    #[arg(long, default_value_t = diffusion::textgen::DRAFTS)]
-    drafts: usize,
-    /// --generate-text with Qwen3.5: think before replying. The thinking isn't printed
-    #[arg(long)]
-    thinking: bool,
-    /// --generate-text: draw from this many of the likeliest tokens, 0 for all [default: 64]
-    #[arg(long)]
-    top_k: Option<usize>,
-    /// --generate-text: draw from the likeliest tokens that reach this probability together [default: 0.95]
-    #[arg(long)]
-    top_p: Option<f32>,
-    /// --generate-text: draw from tokens at least this many times as likely as the likeliest [default: 0.05]
-    #[arg(long)]
-    min_p: Option<f32>,
-    /// --generate-text: divides the scores of tokens already written, 1 for none [default: 1.05]
-    #[arg(long)]
-    repetition_penalty: Option<f32>,
-    /// --generate-text: taken off the scores of tokens already written [default: 0]
-    #[arg(long)]
-    presence_penalty: Option<f32>,
-    /// MiniMax H3: block-sparse attention, "sol" (Sol-Attn's adaptive threshold) or "sla" (top-k), as ComfyUI's
-    /// BlockSparseAttention node, "sol3" (Sol³, as MagoNodes' Sol³ Sparse Attention node) or "spark" (Spark-H3, as its
-    /// MiniMax H3 Spark Attention node on the fidelity preset)
-    #[arg(long)]
-    sparse: Option<String>,
-    /// Sol-Attn's threshold: higher is sparser [default: 1.3]
-    #[arg(long)]
-    sparse_tau: Option<f32>,
-    /// Top-k and Spark: percent of key blocks each query block keeps [default: 10, or 20 with spark]
-    #[arg(long)]
-    sparse_keep: Option<f64>,
-    /// Sol-Attn and top-k start this far into the schedule [default: 0.2]
-    #[arg(long)]
-    sparse_start: Option<f64>,
-    /// Sequences shorter than this stay dense [default: 12288, or 4096 with sol3]
-    #[arg(long)]
-    sparse_min_tokens: Option<usize>,
-    /// Sol-Attn and top-k: extra top-scoring tokens each query block attends, 0 to 256 in steps of 64 [default: 256]
-    #[arg(long)]
-    sparse_extra_tokens: Option<usize>,
-    /// Sol³: the first steps of the schedule that stay dense [default: 1]
-    #[arg(long)]
-    sol3_dense_steps: Option<usize>,
-    /// Sol³: the leading blocks that stay dense on every step [default: 1]
-    #[arg(long)]
-    sol3_dense_blocks: Option<usize>,
-    /// Spark: percent of the schedule's steps, rounded up, that stay dense first [default: 20]
-    #[arg(long)]
-    spark_warmup: Option<f64>,
-    /// Spark: keep the video's own row order instead of reordering each head's rows by its landmark tree
-    #[arg(long)]
-    spark_no_reblock: bool,
-    /// Spark: summarise the blocks a query doesn't route by their plain means instead of around the mean video query
-    #[arg(long)]
-    spark_no_reweight: bool,
-    /// MiniMax H3: sample in context windows of LENGTH,OVERLAP frames (pyramid blend, FreeNoise),
-    /// as SwarmUI's Video Context Window, e.g. 124,39
-    #[arg(long)]
-    context_windows: Option<String>,
-    /// MiniMax H3: frames at 24 fps, snapped up to the model's 17k + 5 grid
-    #[arg(long, default_value_t = 5)]
-    frames: usize,
-    /// Negative prompt (used when --cfg isn't 1, and by the cfg_pp samplers)
-    #[arg(long, default_value = "")]
-    negative: String,
-    /// CFG scale (default 1; 7 on SD 1.x and SDXL)
-    #[arg(long)]
-    cfg: Option<f64>,
-    /// Any ComfyUI sampler, default er_sde for Anima, euler otherwise
-    #[arg(long)]
-    sampler: Option<String>,
-    /// Any ComfyUI scheduler (default simple; ideogram46 on Ideogram 4.6)
-    #[arg(long)]
-    scheduler: Option<String>,
-    /// LoRA file, `path`, `path:strength` or `path:strength:clip_strength`, in order (repeatable)
-    #[arg(long)]
-    lora: Vec<String>,
-    /// Krea 2: PNG for the text encoder, at its own size; SwarmUI scales these to about 384x384. Anima with
-    /// --snapref: a picture of the character. MiniMax-H3-Image: a picture to edit or refer to, <Picture n> in the
-    /// prompt. MiniMax H3: a reference picture, <Picture n>, scaled to the clip's area (repeatable)
-    #[arg(long)]
-    image: Vec<PathBuf>,
-    /// Anima: a SnapRef weight file, the reference adapter that takes --image as pictures of the character. MOSS Image:
-    /// a SnapRef Moss weight file, which takes one to four --image pictures: of a character, and with v4 of a
-    /// character, an art style or both
-    #[arg(long)]
-    snapref: Option<PathBuf>,
-    /// SnapRef Moss: each --image's weight, in order, such as "1,0.25" (1 for pictures past its end): against the other
-    /// pictures, and the largest one scales the read, as node 4.1 does
-    #[arg(long)]
-    snapref_weights: Option<String>,
-    /// SnapRef Moss: which part of a picture is read: "auto" (its transparency when it has some, else isnetis),
-    /// "remove" (the same, but refused when no mask can be made) or "keep" (the whole picture)
-    #[arg(long, default_value = "auto")]
-    snapref_background: String,
-    /// MOSS Image: read artist engrams from this standalone MOSS-TARD safetensors file
-    #[arg(long, requires = "moss")]
-    moss_tard_table: Option<PathBuf>,
-    /// MOSS-TARD: strength of artist engrams, from 0 (off) to 2.5
-    #[arg(long, requires = "moss")]
-    moss_tard_strength: Option<f32>,
-    /// MOSS-TARD: blend multiple artists into four tokens
-    #[arg(long, requires = "moss")]
-    moss_tard_blend: bool,
-    /// MOSS Image: skip-layer guidance, ComfyUI's SkipLayerGuidanceDiTSimple: blocks the negative prompt's evaluations
-    /// leave out, such as "22", the setting SnapRef Moss was evaluated with
-    #[arg(long)]
-    skip_layers: Option<String>,
-    /// The steps skip-layer guidance acts on, as the node's start_percent and end_percent
-    #[arg(long, num_args = 2, value_names = ["START", "END"], default_values_t = [0.0, 1.0])]
-    skip_layers_percent: Vec<f64>,
-    /// SnapRef: "cs" (character and style), "char" (character only), "style" (art style only; needs an adapter with a
-    /// style branch, such as v2s) or "mix" (each picture in its own mode, --snapref-roles; style pictures need such an
-    /// adapter too)
-    #[arg(long, default_value = "cs")]
-    snapref_mode: String,
-    /// SnapRef Mix: each --image's mode, in order, such as "char,style" (cs, char or style). Without it, or for pictures
-    /// past its end, the first picture is the character and the others the style, as the node's mix_roles
-    #[arg(long)]
-    snapref_roles: Option<String>,
-    /// SnapRef: every character picture is a different character, two at most, read with the adapter's 2-character
-    /// branches (v3 on). In cs, char and mix; style pictures are read as before
-    #[arg(long)]
-    snapref_two_characters: bool,
-    /// SnapRef: how much the pictures count, 1 as trained. In Mix, the pictures other than style ones
-    #[arg(long, default_value_t = 1.0)]
-    snapref_strength: f32,
-    /// SnapRef Mix: how much the style pictures count, 1 as trained. SnapRef Moss v4 in cs and mix: how much the style
-    /// read counts, on top of --snapref-strength
-    #[arg(long, default_value_t = 1.0)]
-    snapref_style_strength: f32,
-    /// SnapRef Moss v4 in cs and mix: how much the character read counts, on top of --snapref-strength (0 to 2)
-    #[arg(long, default_value_t = 1.0, requires = "moss")]
-    snapref_character_strength: f32,
-    /// SnapRef: below 1 the negative prompt reads the pictures too, weaker, so the prompt is followed more freely
-    #[arg(long, default_value_t = 1.0)]
-    snapref_fidelity: f32,
-    /// SnapRef: the pictures are shrunk (never enlarged) to this many megapixels
-    #[arg(long, default_value_t = 1.0)]
-    snapref_megapixels: f64,
-    /// Refrain (an Anima file whose name --dit gives): how often its repeating blocks run, 1 to 3 (default 2). More is
-    /// slower. It takes --image as pictures of characters or art styles, up to eight
-    #[arg(long, requires = "anima")]
-    refrain_passes: Option<usize>,
-    /// Refrain: what the pictures give: "cs" (character and style), "char" (character only), "style" (art style only) or
-    /// "mix" (each picture its own, --refrain-roles)
-    #[arg(long, requires = "anima", default_value = "cs")]
-    refrain_mode: String,
-    /// Refrain Mix: each --image's cs, char or style, in order, such as "char,style". Without it, or for pictures past
-    /// its end, the first is the character and the others the style
-    #[arg(long, requires = "anima")]
-    refrain_roles: Option<String>,
-    /// Refrain: how much each --image counts, in order, such as "1,0.6": above 0, up to 2 (default 1)
-    #[arg(long, requires = "anima")]
-    refrain_strengths: Option<String>,
-    /// Refrain: below 1 the negative prompt reads the pictures too, weaker, so the prompt is followed more freely
-    #[arg(long, requires = "anima", default_value_t = 1.0)]
-    refrain_fidelity: f32,
-    /// Refrain: the two character pictures are two different people
-    #[arg(long, requires = "anima")]
-    refrain_two_characters: bool,
-    /// Refrain, two characters: which side the first picture's is on, "left" or "right", or "free"
-    #[arg(long, requires = "anima")]
-    refrain_layout: Option<String>,
-    /// Refrain, --refrain-layout: where the sides meet, from the left edge: 0.25 to 0.75
-    #[arg(long, requires = "anima", default_value_t = 0.5)]
-    refrain_divider: f64,
-    /// Refrain, --refrain-layout: keep the sides apart in every block, not only the middle ones
-    #[arg(long, requires = "anima")]
-    refrain_all_blocks: bool,
-    /// Krea 2: PNG for a reference latent, for edit LoRAs (repeatable)
-    #[arg(long)]
-    ref_image: Vec<PathBuf>,
-    /// Ideogram 4.6: PNG for the text encoder's vision tower, in front of the prompt, as SwarmUI's prompt images reach
-    /// ComfyUI (repeatable; --image gives the pictures to edit)
-    #[arg(long)]
-    prompt_image: Vec<PathBuf>,
-    /// MiniMax H3: PNG anchored as the clip's first frame, stretched to its size
-    #[arg(long)]
-    first_frame: Option<PathBuf>,
-    /// MiniMax H3: PNG anchored as the clip's last frame, stretched to its size
-    #[arg(long)]
-    last_frame: Option<PathBuf>,
-    /// MiniMax H3: a reference video (anything ffmpeg reads, taken at 24 fps), `<Video k>` in the prompt (repeatable)
-    #[arg(long)]
-    ref_video: Vec<PathBuf>,
-    /// MiniMax H3: pass each --ref-video's soundtrack with it, `<Audio j>` in the prompt
-    #[arg(long, requires = "ref_video")]
-    ref_video_sound: bool,
-    /// MiniMax H3: reference audio (anything ffmpeg reads), `<Audio j>` in the prompt, numbered after any soundtracks
-    /// (repeatable)
-    #[arg(long)]
-    ref_audio: Vec<PathBuf>,
-    /// Krea 2: how reference latents are used, "index" or "index_timestep_zero"
-    #[arg(long, default_value = "index")]
-    ref_method: String,
-    /// Pixal3D: an RGBA PNG whose alpha masks the object, turned into a vertex-coloured mesh written to --output (GLB)
-    #[arg(long, group = "mode")]
-    pixal3d: Option<PathBuf>,
-    /// Pixal3D: horizontal field of view of the photo, in degrees
-    #[arg(long, default_value_t = 49.13)]
-    fov: f64,
-    /// Pixal3D: voxel resolution of the refined shape, 1024 to 2048 in steps of 128
-    #[arg(long, default_value_t = 1536)]
-    resolution: usize,
-    /// Pixal3D: skip the texture stage (grey mesh)
-    #[arg(long)]
-    no_texture: bool,
-    /// Pixal3D: simplify the mesh to at most this many triangles, 0 to keep the full one
-    #[arg(long, default_value_t = 700_000)]
-    max_faces: usize,
-    /// Pixal3D: the DINOv3 + NAF file (--vae is the shape VAE)
-    #[arg(long)]
-    clip_vision: Option<PathBuf>,
-    /// Pixal3D: the texture VAE
-    #[arg(long)]
-    texture_vae: Option<PathBuf>,
-    /// Pixal3D: compare every stage with a dump of tools/pixal3d_ref.py instead of generating
-    #[arg(long)]
-    pixal3d_check: Option<PathBuf>,
-    /// Pixal3D: seeds of the structure, shape, refine and texture samplers, comma separated (default: --seed for
-    /// the first three, --seed + 1 for the texture)
-    #[arg(long)]
-    pixal3d_seeds: Option<String>,
-    /// TripoSplat / Idol: an RGBA PNG whose alpha masks the object, turned into a gaussian splat written to --output
-    /// (PLY). --dit, --clip-vision and --vae pick the flow model, DINOv3 ViT-H and Flux 2 VAE
-    #[arg(long, group = "mode")]
-    triposplat: Option<PathBuf>,
-    /// TripoSplat: the octree gaussian decoder
-    #[arg(long)]
-    splat_decoder: Option<PathBuf>,
-    /// TripoSplat: sampler steps
-    #[arg(long, default_value_t = 20)]
-    splat_steps: usize,
-    /// TripoSplat: CFG
-    #[arg(long, default_value_t = 3.0)]
-    splat_cfg: f64,
-    /// TripoSplat: gaussians to decode, a multiple of 32 from 32768 to 1048576
-    #[arg(long, default_value_t = 262_144)]
-    gaussians: usize,
-    /// TripoSplat: seed of the octree's point sampler (default: --seed)
-    #[arg(long)]
-    decode_seed: Option<u64>,
-    /// TripoSplat: compare every stage with a dump of tools/triposplat_ref.py instead of generating
-    #[arg(long)]
-    triposplat_check: Option<PathBuf>,
-    /// Background removal: write the PNG with its background made transparent to --output (needs the BiRefNet file)
-    #[arg(long, group = "mode")]
-    remove_background: Option<PathBuf>,
-    /// BiRefNet checkpoint for --remove-background, and for --pixal3d on an image without transparency
-    #[arg(long)]
-    birefnet: Option<PathBuf>,
-    /// BiRefNet: compare every stage with a dump of tools/birefnet_ref.py instead of running
-    #[arg(long, group = "mode")]
-    birefnet_check: Option<PathBuf>,
-    /// isnetis, SnapRef Moss's background matte: compare with a dump of tools/isnetis_ref.py instead of running
-    #[arg(long, group = "mode")]
-    isnetis_check: Option<PathBuf>,
-    /// RTX Video Super Resolution: write the image upscaled by --vsr-scale to --output (needs --vsr)
-    #[arg(long, group = "mode")]
-    super_res: Option<PathBuf>,
-    /// NVIDIA's nvngx_vsr.dll, with the VFX runtime beside it (see docs/USAGE.md)
-    #[arg(long)]
-    vsr: Option<PathBuf>,
-    /// RTX Video Super Resolution: scale factor, 1 to 4, rounded to a multiple of 8 pixels as ComfyUI's node does
-    #[arg(long, default_value_t = 2.0)]
-    vsr_scale: f64,
-    /// RTX Video Super Resolution: low | medium | high | ultra, or any nvvfx QualityLevel (deblur-high, denoise-low,
-    /// highbitrate-ultra, ...). Denoise and deblur keep the size and ignore --vsr-scale
-    #[arg(long, default_value = "ultra")]
-    vsr_mode: String,
-    /// Run Qwen Image 2.1 (--dit, --te and --vae then default to its files, --shift to its 0.69 at 1024x1024)
-    #[arg(long, group = "mode")]
-    qwen21: bool,
-    /// Qwen Image 2.1: compare the VAE with a dump of tools/qwen21_ref.py --vae-only instead of generating
-    #[arg(long, group = "mode")]
-    qwen21_vae_check: Option<PathBuf>,
-    /// Ming-Image: compare the VAE with a dump of tools/ming_ref.py --vae-only instead of generating
-    #[arg(long, group = "mode")]
-    ming_vae_check: Option<PathBuf>,
-    /// MOSS Image: compare the Flux 2 VAE's encoder with a dump of tools/flux2_vae_ref.py instead of generating
-    #[arg(long, group = "mode")]
-    flux2_vae_check: Option<PathBuf>,
-    /// SeedVR2: compare each stage with a dump of tools/seedvr_ref.py (with --dit and --vae) instead of generating
-    #[arg(long, group = "mode")]
-    seedvr_check: Option<PathBuf>,
-    /// RelayVSR: compare the keyframe model and the Flash decoder with a dump of tools/relayvsr_ref.py (with --dit and
-    /// --vae) instead of generating
-    #[arg(long, group = "mode")]
-    relayvsr_check: Option<PathBuf>,
-    /// Compare with a dump of tools/steppe_ref.py (Steppe's model in --dit, or AyVAE alone without it, and ayvae_2d in
-    /// --vae) instead of generating
-    #[arg(long, group = "mode")]
-    steppe_check: Option<PathBuf>,
-}
-
-/// RGB f32 [height, width, 3], 0 to 1.
-fn read_png(path: &Path) -> Result<diffusion::vision::PromptImage> {
-    let mut decoder = png::Decoder::new(std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?);
-    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf)?;
-    let channels = info.color_type.samples();
-    let rgb = buf[..info.buffer_size()].chunks_exact(channels).flat_map(|px| {
-        let (c, a) = (if channels >= 3 { [px[0], px[1], px[2]] } else { [px[0]; 3] }, px[channels - 1] as f32 / 255.0);
-        // composite on white only where a pixel isn't opaque: `* 1.0 + 1.0 - 1.0` rounds values a hair below their 8-bit
-        // level, and the lanczos resize (as ComfyUI's) truncates them back to the level below
-        if channels % 2 == 0 && a < 1.0 { c.map(|v| v as f32 / 255.0 * a + 1.0 - a) } else { c.map(|v| v as f32 / 255.0) }
-    }).collect();
-    Ok(diffusion::vision::PromptImage { width: info.width as usize, height: info.height as usize, rgb })
-}
+mod cli;
+mod cli_io;
+use cli::{video::write_video, Args};
+use cli_io::{out_path, read_audio, read_png, read_png_alpha, read_rgba, read_video, write_rgba_png, write_safetensors};
 
 /// `path`, `path:strength` or `path:strength:clip_strength`, as in `--lora`: the LoRAs for the
 /// diffusion model and for the text encoder.
@@ -652,107 +46,11 @@ fn apply_loras(gen: &mut pipeline::Generator, args: &Args) -> Result<()> {
     gen.set_text_encoder_loras(&clip)
 }
 
-
 impl Args {
-    fn fp16_shortcuts(&self) -> Option<bool> {
-        (self.fp16_shortcuts || self.no_fp16_shortcuts).then_some(self.fp16_shortcuts)
-    }
-
     // Standalone CUDA tools start without Generator::new.
     fn standalone(&self, run: impl FnOnce() -> Result<()>) -> Result<()> {
         diffusion::cuda::configure_fp16_shortcuts(self.fp16_shortcuts())?;
         run()
-    }
-
-    /// `--attention`: INT8 unless flash is asked for. FP4 is Anima's alone, and set apart (`fp4_attention`).
-    fn int8_attention(&self) -> Result<bool> {
-        match self.attention.as_deref().unwrap_or("int8") {
-            "flash" => Ok(false),
-            "int8" | "sage" => Ok(true),
-            "fp4" if self.anima => Ok(true),
-            "fp4" => bail!("--attention fp4 is only for Anima (--anima)"),
-            a => bail!("unknown --attention {a} (flash | int8 | fp4)"),
-        }
-    }
-
-    /// `--fp4-weights`, Anima's test of NVFP4 block weights.
-    fn fp4_weights(&self) -> Result<bool> {
-        if self.fp4_weights && !self.anima {
-            bail!("--fp4-weights is only for Anima (--anima)");
-        }
-        if self.fp4_weights && self.no_quant {
-            bail!("--fp4-weights and --no-quant contradict each other");
-        }
-        Ok(self.fp4_weights)
-    }
-
-    /// `--attention fp4`, Anima's test of FP4 attention.
-    fn fp4_attention(&self) -> bool {
-        self.attention.as_deref() == Some("fp4")
-    }
-
-    /// The family the model flags pick, Krea 2 when none does.
-    fn family(&self) -> &'static Defaults {
-        if self.anima {
-            &families::ANIMA
-        } else if self.moss {
-            &families::MOSS
-        } else if self.qwen21 {
-            &families::QWEN21
-        } else if self.ming {
-            &families::MING
-        } else if self.ideogram {
-            &families::IDEOGRAM
-        } else if self.sd {
-            &families::SD1
-        } else if self.sdxl {
-            &families::SDXL
-        } else if self.h3_image {
-            &families::H3_IMAGE
-        } else if self.h3 {
-            &families::H3
-        } else {
-            &families::KREA2
-        }
-    }
-
-    /// `--scheduler`, else the family's default.
-    fn scheduler(&self) -> &str {
-        self.scheduler.as_deref().unwrap_or(if self.ideogram { "ideogram46" } else { "simple" })
-    }
-
-    /// `--steps`, else the family's default. MiniMax-H3-Image takes its own from the checkpoint's grid instead.
-    fn steps(&self) -> usize {
-        self.steps.or(self.family().steps).expect("a family whose steps come from its checkpoint")
-    }
-
-    /// `--cfg`, else the family's default.
-    fn cfg(&self) -> f64 {
-        self.cfg.unwrap_or(self.family().cfg)
-    }
-
-    /// Refuse `--shift` where `fam` fixes its sigmas.
-    fn check_shift(&self, fam: &Defaults) -> Result<()> {
-        if self.shift.is_some() && !fam.takes_shift {
-            bail!("--shift doesn't apply to {}, which fixes its own sigmas", fam.name);
-        }
-        Ok(())
-    }
-
-    /// `fam`'s model sampling, with `--shift` in place of its own.
-    fn model_sampling(&self, fam: &Defaults) -> Result<ModelSampling> {
-        self.check_shift(fam)?;
-        fam.sampling_with(self.shift).with_context(|| format!("{} samples on its checkpoint's sigma grid", fam.name))
-    }
-
-    /// `--te`, else `fam`'s text encoder in the models folder.
-    fn te_of(&self, fam: &Defaults) -> PathBuf {
-        self.model(&self.te, fam.te.expect("a family with its own text encoder file"))
-    }
-
-    /// `--vae`, else `fam`'s VAE in the models folder.
-    fn vae_of(&self, fam: &Defaults) -> PathBuf {
-        self.model(&self.vae, fam.vae.expect("a family with its own VAE file"))
     }
 
     fn sampling(&self, default: &str, ms: ModelSampling, seed: u64, latent: (usize, usize)) -> Result<pipeline::Sampling> {
@@ -766,12 +64,6 @@ impl Args {
         Ok(s)
     }
 
-    /// A prompt's images in the groups `--batch` samples together: (first, count).
-    fn batches(&self) -> Vec<(usize, usize)> {
-        let b = self.batch.max(1);
-        (0..self.count).step_by(b).map(|i| (i, b.min(self.count - i))).collect()
-    }
-
     /// The noise of images `first..first + k`, `n` values each: each its seed's, or the reference dump's.
     fn noise(&self, (first, k): (usize, usize), n: usize) -> Result<Vec<f32>> {
         match &self.ref_noise {
@@ -780,27 +72,11 @@ impl Args {
             None => Ok((first..first + k).flat_map(|i| diffusion::sampling::torch_randn(self.seed + i as u64, n)).collect()),
         }
     }
-
-    /// `path`, or `default` inside the models folder.
-    fn model(&self, path: &Option<PathBuf>, default: &str) -> PathBuf {
-        path.clone().unwrap_or_else(|| {
-            let root = self.models.clone().or_else(|| std::env::var_os("MODELS_ROOT").map(PathBuf::from));
-            root.unwrap_or_else(|| PathBuf::from("models")).join(default)
-        })
-    }
 }
 
 /// Refrain's settings from its flags, None without one: the `RefrainImages` and `RefrainPlacement` nodes' inputs.
 fn refrain_request(args: &Args, gen: &mut pipeline::Generator) -> Result<Option<pipeline::RefrainRequest>> {
     let pictures = !args.image.is_empty() && args.snapref.is_none();
-    if !pictures && (args.refrain_two_characters || args.refrain_layout.is_some() || args.refrain_roles.is_some() || args.refrain_strengths.is_some()
-        || args.refrain_mode != "cs" || args.refrain_fidelity != 1.0)
-    {
-        bail!("Refrain's picture flags need at least one --image, and don't go with --snapref");
-    }
-    if args.refrain_layout.is_none() && (args.refrain_divider != 0.5 || args.refrain_all_blocks) {
-        bail!("--refrain-divider and --refrain-all-blocks need --refrain-layout");
-    }
     if args.refrain_passes.is_none() && !pictures {
         return Ok(None);
     }
@@ -855,22 +131,13 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     apply_loras(&mut gen, args)?;
     let snapref = match &args.snapref {
         Some(adapter) => {
-            if args.image.is_empty() {
-                bail!("--snapref needs at least one --image");
-            }
             let mut references = Vec::new();
             for p in &args.image {
                 let img = read_png(p)?;
                 let (rgb, w, h) = diffusion::snapref::shrink(&img.rgb, img.width, img.height, args.snapref_megapixels);
                 references.push(gen.encode_image(&rgb, w, h, None)?);
             }
-            if args.snapref_character_strength != 1.0 {
-                bail!("--snapref-character-strength is SnapRef Moss v4's (its two reads); Anima's Mix takes --snapref-strength for the character pictures");
-            }
             let (strength, style_strength) = (args.snapref_strength, args.snapref_style_strength);
-            if strength <= 0.0 || style_strength <= 0.0 {
-                bail!("--snapref-strength and --snapref-style-strength must be above 0");
-            }
             let mix = args.snapref_mode == "mix";
             let modes: Vec<String> = if mix {
                 let given: Vec<&str> = args.snapref_roles.as_deref().map_or(Vec::new(), |r| r.split(',').map(str::trim).collect());
@@ -1030,26 +297,6 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         eprintln!("tokens written to {}", p.display());
     }
     Ok(())
-}
-
-/// A PNG as 8-bit RGB on white, and its alpha channel when it has transparency (`open_picture` of the SnapRef Moss node).
-fn read_png_alpha(path: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>, usize, usize)> {
-    let mut decoder = png::Decoder::new(std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?);
-    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf)?;
-    let channels = info.color_type.samples();
-    let (mut rgb, mut alpha) = (Vec::new(), Vec::new());
-    for px in buf[..info.buffer_size()].chunks_exact(channels) {
-        let c = if channels >= 3 { [px[0], px[1], px[2]] } else { [px[0]; 3] };
-        let a = if channels % 2 == 0 { px[channels - 1] } else { 255 };
-        alpha.push(a);
-        // over white; Pillow's alpha_composite rounds partly transparent pixels slightly differently
-        rgb.extend(c.map(|v| if a == 255 { v } else { ((v as f32 * a as f32 + 255.0 * (255 - a) as f32) / 255.0).round() as u8 }));
-    }
-    let transparent = alpha.iter().any(|a| *a < diffusion::snapref_moss::OPAQUE_FROM);
-    Ok((rgb, transparent.then_some(alpha), info.width as usize, info.height as usize))
 }
 
 /// SnapRef Moss's request from --snapref and its --image pictures, as the node's `_apply` settles them.
@@ -1494,23 +741,6 @@ fn run_h3_image(args: &Args, load: pipeline::LoadOptions, dit: PathBuf, te: Path
 }
 
 fn run_nemotron(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
-    // what this model has no use for is refused rather than dropped
-    let unused = [
-        (!args.lora.is_empty(), "--lora"),
-        (!args.image.is_empty() || !args.ref_image.is_empty(), "--image / --ref-image"),
-        (args.init_image.is_some(), "--init-image"),
-        (args.style_image.is_some() || args.snapref.is_some(), "--style-image / --snapref"),
-        (args.te.is_some() || args.vae.is_some(), "--te / --vae (the file holds its tokenizer and decoder)"),
-        (args.steps.is_some() || args.cfg.is_some() || args.shift.is_some(), "--steps / --cfg / --shift"),
-        (args.ref_noise.is_some() || args.dump.is_some(), "--ref-noise / --dump"),
-        (!args.steer.is_empty() || args.concept.is_some(), "--steer / --concept"),
-    ];
-    if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
-        bail!("Nemotron-Labs-Image doesn't take {flag}");
-    }
-    if args.batch > diffusion::nemotron::MAX_BATCH {
-        bail!("Nemotron-Labs-Image samples up to {} images together (--batch)", diffusion::nemotron::MAX_BATCH);
-    }
     let t_start = Instant::now();
     let mut gen = pipeline::Generator::new(&load)?;
     gen.ensure_nemotron(&args.model(&args.dit, families::NEMOTRON))?;
@@ -1549,18 +779,6 @@ fn run_nemotron(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
 
 fn run_beers(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::beers;
-    // what this model has no use for is refused rather than dropped
-    let unused = [
-        (!args.lora.is_empty(), "--lora"),
-        (!args.ref_image.is_empty() || args.init_image.is_some(), "--ref-image / --init-image"),
-        (args.style_image.is_some() || args.snapref.is_some(), "--style-image / --snapref"),
-        (args.te.is_some() || args.vae.is_some(), "--te / --vae (the model holds its own)"),
-        (args.ref_noise.is_some() || args.dump.is_some(), "--ref-noise / --dump (see --beers-ref)"),
-        (!args.steer.is_empty() || args.concept.is_some(), "--steer / --concept"),
-    ];
-    if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
-        bail!("Beers doesn't take {flag}");
-    }
     let pictures = args.image.iter().map(|p| {
         let img = read_png(p)?;
         beers::Picture::new(&img.rgb, img.width, img.height)
@@ -1673,20 +891,6 @@ fn run_beers(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
 
 fn run_wegen2(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::wegen2;
-    // what this model has no use for is refused rather than dropped
-    let unused = [
-        (!args.lora.is_empty(), "--lora"),
-        (!args.negative.is_empty(), "--negative (the unconditional branch is the prompt's pictures without its text)"),
-        (!args.ref_image.is_empty() || args.init_image.is_some(), "--ref-image / --init-image (give pictures with --image)"),
-        (args.style_image.is_some() || args.snapref.is_some(), "--style-image / --snapref"),
-        (args.te.is_some() || args.vae.is_some(), "--te / --vae (the model holds its own)"),
-        (args.shift.is_some() || args.kappa.is_some(), "--shift / --kappa (the model's schedule shifts by the picture's size)"),
-        (args.ref_noise.is_some() || args.dump.is_some() || args.beers_ref.is_some(), "--ref-noise / --dump / --beers-ref (see WEGEN2_DUMP)"),
-        (!args.steer.is_empty() || args.concept.is_some(), "--steer / --concept"),
-    ];
-    if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
-        bail!("WeGen2 doesn't take {flag}");
-    }
     let pictures = args.image.iter().map(|p| {
         let img = read_png(p)?;
         let rgb: Vec<u8> = img.rgb.iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect();
@@ -1736,18 +940,6 @@ fn run_wegen2(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
 
 fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::textgen::{Role, Sampling, EXPAND};
-    // what writing text has no use for is refused rather than dropped
-    let unused = [
-        (!args.image.is_empty() || !args.ref_image.is_empty(), "--image / --ref-image"),
-        (args.init_image.is_some() || args.style_image.is_some() || args.snapref.is_some(), "--init-image / --style-image / --snapref"),
-        (args.dit.is_some() || args.vae.is_some(), "--dit / --vae"),
-        (args.steps.is_some() || args.cfg.is_some() || args.shift.is_some(), "--steps / --cfg / --shift"),
-        (args.ref_noise.is_some(), "--ref-noise"),
-        (args.batch > 1, "--batch"),
-    ];
-    if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
-        bail!("--generate-text doesn't take {flag}");
-    }
     let d = Sampling::default();
     let sampling = Sampling {
         temperature: args.temperature.unwrap_or(d.temperature),
@@ -1758,9 +950,6 @@ fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         presence_penalty: args.presence_penalty.unwrap_or(d.presence_penalty),
         seed: args.seed,
     };
-    if args.drafts > diffusion::textgen::DRAFTS {
-        bail!("--drafts is 0 to {}", diffusion::textgen::DRAFTS);
-    }
     let system = args.system.as_deref().unwrap_or(EXPAND);
     // a LoRA's clip strength, on the encoder that writes
     let loras = parse_loras(args)?.1;
@@ -1799,18 +988,6 @@ fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
 
 fn run_tipo(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::tipo;
-    let unused = [
-        (!args.image.is_empty() || !args.ref_image.is_empty(), "--image / --ref-image"),
-        (args.init_image.is_some() || args.style_image.is_some() || args.snapref.is_some(), "--init-image / --style-image / --snapref"),
-        (args.dit.is_some() || args.vae.is_some(), "--dit / --vae"),
-        (args.steps.is_some() || args.cfg.is_some() || args.shift.is_some(), "--steps / --cfg / --shift"),
-        (args.system.is_some() || args.thinking, "--system / --thinking"),
-        (!args.lora.is_empty(), "--lora"),
-        (args.batch > 1, "--batch"),
-    ];
-    if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
-        bail!("--tipo doesn't take {flag}");
-    }
     let length = tipo::Length::parse(&args.tipo_length).with_context(|| format!("--tipo-length is one of {}", tipo::Length::NAMES.join(", ")))?;
     let d = tipo::sampling(args.seed);
     let sampling = diffusion::textgen::Sampling {
@@ -2050,171 +1227,11 @@ fn run_h3(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     Ok(())
 }
 
-/// The frames of a video at 24 fps through ffmpeg, RGB 0 to 1.
-fn read_video(path: &Path) -> Result<Vec<diffusion::vision::PromptImage>> {
-    let probe = std::process::Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0"])
-        .arg(path)
-        .output()
-        .context("running ffprobe")?;
-    let dims = String::from_utf8_lossy(&probe.stdout);
-    let (w, h) = dims.trim().split_once(',').with_context(|| format!("{}: no video stream", path.display()))?;
-    let (w, h): (usize, usize) = (w.trim().parse()?, h.trim().parse()?);
-    let out = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-r", "24", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
-        .output()
-        .context("running ffmpeg")?;
-    if !out.status.success() {
-        bail!("ffmpeg failed on {}", path.display());
-    }
-    let frames: Vec<_> = out.stdout.chunks_exact(w * h * 3).map(|f| diffusion::vision::PromptImage { width: w, height: h, rgb: f.iter().map(|&v| v as f32 / 255.0).collect() }).collect();
-    eprintln!("{}: {} frames of {w}x{h}", path.display(), frames.len());
-    Ok(frames)
-}
-
-/// The sound of a file through ffmpeg, as it decodes it, for `--ref-audio`.
-fn read_audio(path: &Path) -> Result<pipeline::H3Audio> {
-    let probe = std::process::Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate,channels", "-of", "csv=p=0"])
-        .arg(path)
-        .output()
-        .context("running ffprobe")?;
-    let found = String::from_utf8_lossy(&probe.stdout);
-    let (rate, channels) = found.trim().split_once(',').with_context(|| format!("{}: no sound", path.display()))?;
-    let (rate, channels): (u32, usize) = (rate.trim().parse()?, channels.trim().parse()?);
-    let out = std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-map", "0:a:0", "-f", "f32le", "-"])
-        .output()
-        .context("running ffmpeg")?;
-    if !out.status.success() {
-        bail!("ffmpeg failed on {}", path.display());
-    }
-    let all: Vec<f32> = out.stdout.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    let split: Vec<Vec<f32>> = (0..channels).map(|c| all.iter().skip(c).step_by(channels).copied().collect()).collect();
-    eprintln!("{}: {} samples at {rate} Hz, {channels} channels", path.display(), all.len() / channels.max(1));
-    pipeline::H3Audio::new(&split.iter().map(Vec::as_slice).collect::<Vec<_>>(), rate).with_context(|| path.display().to_string())
-}
-
-/// Encode with ffmpeg, which reads the frames from a pipe and the audio from a WAV next to the output.
-fn write_video(out: &Path, rgb: &[u8], w: usize, h: usize, stereo: &[f32]) -> Result<()> {
-    use std::io::Write;
-    let wav = out.with_extension("wav");
-    let data = (stereo.len() * 2) as u32;
-    let mut b = Vec::with_capacity(44 + data as usize);
-    b.extend_from_slice(b"RIFF");
-    b.extend_from_slice(&(36 + data).to_le_bytes());
-    b.extend_from_slice(b"WAVEfmt ");
-    b.extend_from_slice(&16u32.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&2u16.to_le_bytes());
-    b.extend_from_slice(&32000u32.to_le_bytes());
-    b.extend_from_slice(&(32000u32 * 4).to_le_bytes());
-    b.extend_from_slice(&4u16.to_le_bytes());
-    b.extend_from_slice(&16u16.to_le_bytes());
-    b.extend_from_slice(b"data");
-    b.extend_from_slice(&data.to_le_bytes());
-    for v in stereo {
-        b.extend_from_slice(&((v * 32767.0).round() as i16).to_le_bytes());
-    }
-    std::fs::write(&wav, b)?;
-    let mut child = std::process::Command::new("ffmpeg")
-        .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-r", "24", "-i", "-", "-i"])
-        .arg(&wav)
-        .args(["-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest"])
-        .arg(out)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .context("running ffmpeg")?;
-    child.stdin.take().unwrap().write_all(rgb)?;
-    if !child.wait()?.success() {
-        bail!("ffmpeg failed");
-    }
-    std::fs::remove_file(wav)?;
-    Ok(())
-}
-
-/// Minimal safetensors writer for debug dumps.
-fn write_safetensors(path: &Path, tensors: &BTreeMap<String, (String, Vec<usize>, Vec<u8>)>) -> Result<()> {
-    let mut header = serde_json::Map::new();
-    let mut offset = 0usize;
-    for (k, (dt, shape, data)) in tensors {
-        header.insert(k.clone(), serde_json::json!({"dtype": dt, "shape": shape, "data_offsets": [offset, offset + data.len()]}));
-        offset += data.len();
-    }
-    let mut h = serde_json::to_vec(&serde_json::Value::Object(header))?;
-    while h.len() % 8 != 0 {
-        h.push(b' ');
-    }
-    let mut out = Vec::with_capacity(8 + h.len() + offset);
-    out.extend_from_slice(&(h.len() as u64).to_le_bytes());
-    out.extend_from_slice(&h);
-    for (_, _, d) in tensors.values() {
-        out.extend_from_slice(d);
-    }
-    std::fs::write(path, out)?;
-    Ok(())
-}
-
-impl Args {
-    /// The prompts to run: `--prompt-file`'s lines, else `--prompt`.
-    fn prompts(&self) -> Result<Vec<String>> {
-        Ok(match &self.prompt_file {
-            Some(p) => std::fs::read_to_string(p)
-                .with_context(|| format!("reading {}", p.display()))?
-                .lines()
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty())
-                .collect(),
-            None => vec![self.prompt.clone()],
-        })
-    }
-}
-
-fn out_path(base: &Path, i: usize, count: usize) -> PathBuf {
-    if count == 1 {
-        return base.to_path_buf();
-    }
-    let stem = base.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let ext = base.extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "png".into());
-    base.with_file_name(format!("{stem}_{i}.{ext}"))
-}
-
-fn read_rgba(path: &Path) -> Result<(Vec<u8>, usize, usize)> {
-    let mut decoder = png::Decoder::new(std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?);
-    decoder.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let info = reader.next_frame(&mut buf)?;
-    let channels = info.color_type.samples();
-    let rgba = buf[..info.buffer_size()]
-        .chunks_exact(channels)
-        .flat_map(|px| match channels {
-            4 => [px[0], px[1], px[2], px[3]],
-            3 => [px[0], px[1], px[2], 255],
-            2 => [px[0], px[0], px[0], px[1]],
-            _ => [px[0], px[0], px[0], 255],
-        })
-        .collect();
-    Ok((rgba, info.width as usize, info.height as usize))
-}
-
 /// An RGBA image whose alpha is BiRefNet's foreground mask.
 fn cut_out(model: &Path, rgba: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
     let (rgb, _) = diffusion::pixal3d::split_rgba(rgba);
     let mask = diffusion::birefnet::remove_background(model, &rgb, w, h)?;
     Ok(rgba.chunks_exact(4).zip(&mask).flat_map(|(px, m)| [px[0], px[1], px[2], (m * 255.0).round() as u8]).collect())
-}
-
-fn write_rgba_png(path: &Path, rgba: &[u8], w: usize, h: usize) -> Result<()> {
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(path)?), w as u32, h as u32);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header()?.write_image_data(rgba)?;
-    Ok(())
 }
 
 fn run_remove_background(args: &Args, image: &Path) -> Result<()> {
@@ -2354,22 +1371,7 @@ fn main() -> Result<()> {
     run(args)
 }
 
-impl Args {
-    fn check_sampler_flags(&self) -> Result<()> {
-        if self.generate_text || self.tipo || self.nemotron || self.beers || self.wegen2 {
-            if self.sampler.is_some() {
-                bail!("--sampler does not apply to this mode");
-            }
-            if self.scheduler.is_some() {
-                bail!("--scheduler does not apply to this mode");
-            }
-        }
-        Ok(())
-    }
-}
-
 fn run(args: Args) -> Result<()> {
-    args.check_sampler_flags()?;
     if let Some(image) = &args.triposplat {
         return args.standalone(|| run_triposplat(&args, image));
     }
@@ -2408,43 +1410,21 @@ fn run(args: Args) -> Result<()> {
         diffusion::cuda::init(0)?;
         return args.standalone(|| diffusion::birefnet::check(&args.model(&args.birefnet, families::BIREFNET), args.birefnet_check.as_ref().unwrap()));
     }
-    if args.skip_layers.is_some() && !args.moss {
-        bail!("--skip-layers is for MOSS Image (--moss)");
-    }
-    let int8_attn = args.int8_attention()?;
-    match args.prune_refs {
-        Some(_) if !args.h3 => bail!("--prune-refs is for MiniMax H3's reference videos (--h3)"),
-        Some(t) if !(t >= 0.0 && t.is_finite()) => bail!("--prune-refs takes a threshold of 0 or more, not {t}"),
-        _ => {}
-    }
-    if args.riflex.is_some() && !args.h3 {
-        bail!("--riflex is for MiniMax H3 clips (--h3)");
-    }
-    if args.riflex.is_some_and(|k| k >= 16) {
-        bail!("--riflex takes a frequency of H3's RoPE, 0 to 15");
-    }
-    if args.ref_kv_refresh.is_some() && !args.h3 {
-        bail!("--ref-kv-refresh is for MiniMax H3's keyframes and references (--h3)");
-    }
-    if !args.prompt_image.is_empty() && !args.ideogram {
-        bail!("--prompt-image is for Ideogram 4.6 (--ideogram); other models take prompt pictures with --image");
-    }
-    // refused here for every family but Anima
-    args.fp4_weights()?;
+    args.validate_generation()?;
     let load = pipeline::LoadOptions {
         dit: args.model(&args.dit, families::KREA2.dit),
         te: args.te_of(&families::KREA2),
         vae: args.vae_of(&families::KREA2),
         max_width: args.width,
         max_height: args.height,
-        max_pixels: args.width * args.height,
+        max_pixels: args.width.checked_mul(args.height).context("image area is too large")?,
         reserve_vram_mb: args.reserve_vram.unwrap_or(512),
         // comfy_memory_mode is the default, so only --legacy-offload changes anything
         resident_blocks: args.resident_blocks,
         slots: args.slots,
         threads: args.threads,
         attn_variant: args.attn_variant,
-        int8_attn,
+        int8_attn: args.int8_attention()?,
         int8_weights: !args.no_quant,
         override_attention: args.override_attention,
         lossy: args.lossy,
@@ -2559,25 +1539,4 @@ fn run_krea(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     }
     eprintln!("total {:.1}s", t_start.elapsed().as_secs_f64());
     Ok(())
-}
-
-#[test]
-fn fp16_shortcut_flags() {
-    let parse = |flags: &[&str]| Args::try_parse_from(std::iter::once("test").chain(flags.iter().copied()));
-    assert_eq!(parse(&[]).unwrap().fp16_shortcuts(), None);
-    assert_eq!(parse(&["--fp16-shortcuts"]).unwrap().fp16_shortcuts(), Some(true));
-    assert_eq!(parse(&["--fp16-shortcut"]).unwrap().fp16_shortcuts(), Some(true));
-    assert_eq!(parse(&["--no-fp16-shortcuts"]).unwrap().fp16_shortcuts(), Some(false));
-    assert_eq!(parse(&["--fp16-shortcuts", "--no-fp16-shortcuts"]).unwrap_err().kind(), clap::error::ErrorKind::ArgumentConflict);
-}
-
-#[test]
-fn fixed_sampling_modes_reject_both_flags_before_loading() {
-    for mode in ["--generate-text", "--tipo", "--nemotron", "--beers", "--wegen2"] {
-        for (flag, value) in [("--scheduler", "simple"), ("--sampler", "euler")] {
-            let args = Args::try_parse_from(["test", mode, flag, value]).unwrap();
-            assert!(args.check_sampler_flags().unwrap_err().to_string().contains(flag));
-        }
-    }
-    Args::try_parse_from(["test", "--anima", "--scheduler", "simple"]).unwrap().check_sampler_flags().unwrap();
 }

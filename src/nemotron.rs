@@ -58,7 +58,7 @@ pub const NVIS: usize = 196560;
 pub const SYSTEM: &str = "Generate an image matching the requested resolution by detailing the color, quantity, text, shape, size, texture, spatial \
                           relationships of the objects and background.";
 /// Images of a prompt decoded together, at most.
-pub const MAX_BATCH: usize = 8;
+pub use crate::families::NEMOTRON_MAX_BATCH as MAX_BATCH;
 /// Tokens the model may write before `<|img_start|>`, and in the header after it.
 const MAX_PRE: usize = 16;
 const MAX_HEADER: usize = 48;

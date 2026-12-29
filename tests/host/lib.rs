@@ -36,4 +36,24 @@ mod cuda {
 mod st;
 
 #[path = "../../src/lora/state.rs"]
-mod lora_state;
+mod lora;
+
+#[path = "../../src/tokenizer.rs"]
+pub mod tokenizer;
+#[path = "../../src/pipeline/tokens.rs"]
+mod pipeline;
+#[path = "../swarm_prompts_match.rs"]
+mod swarm_prompts_match;
+
+#[allow(dead_code)]
+#[path = "../../src/pipeline/input.rs"]
+mod input;
+use input::{Prompt, Reference};
+#[path = "../../src/pipeline/anima/cache.rs"]
+mod anima_cache;
+
+#[path = "../../src/families.rs"]
+pub mod families;
+#[allow(dead_code)]
+#[path = "../../src/cli/mod.rs"]
+mod cli;

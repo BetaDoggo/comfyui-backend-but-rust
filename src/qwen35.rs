@@ -28,7 +28,7 @@ pub(crate) const ROPE_PAIRS: usize = 32;
 const THETA: f32 = 10_000_000.0;
 pub(crate) const PRE: &str = "model.language_model.";
 
-pub const TEMPLATE: &str = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n";
+pub use crate::tokenizer::MOSS_TEMPLATE as TEMPLATE;
 
 pub struct TextEncoder {
     pub(crate) st: SafeTensors,

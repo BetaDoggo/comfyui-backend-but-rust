@@ -14,19 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 mod state;
-pub use state::{Lora, State};
-
-/// A LoRA this engine can't apply as written. The message is for the user.
-#[derive(Debug)]
-pub struct Unsupported(pub String);
-
-impl std::fmt::Display for Unsupported {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Unsupported {}
+pub use state::{Lora, State, Unsupported};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arch {
@@ -858,10 +846,17 @@ pub fn apply(arch: Arch, st: &SafeTensors, prefix: &str, stores: Vec<Store>, sta
 
 /// [`apply`], leaving the tensors `skip` picks as the file holds them: their patches run some other way.
 #[allow(clippy::too_many_arguments)]
-pub fn apply_except(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<Store>, state: &mut State, loras: &[Lora], skip: &dyn Fn(&str) -> bool,
+pub fn apply_except(arch: Arch, st: &SafeTensors, prefix: &str, stores: Vec<Store>, state: &mut State, loras: &[Lora], skip: &dyn Fn(&str) -> bool,
     s0: &Stream) -> Result<bool> {
+    let changes = apply_changes(arch, st, prefix, stores, state, loras, skip, s0)?;
+    Ok(changes.counts() != (0, 0))
+}
+
+/// The full change set lets a model invalidate only the caches that read these tensors.
+pub(crate) fn apply_changes(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<Store>, state: &mut State, loras: &[Lora],
+    skip: &dyn Fn(&str) -> bool, s0: &Stream) -> Result<state::Changes> {
     if state.matches(loras) {
-        return Ok(false);
+        return Ok(state::Changes::default());
     }
     let t0 = Instant::now();
     let (tensors, map) = model_keys(arch, st, prefix);
@@ -908,7 +903,7 @@ pub fn apply_except(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<
     }
     let desired = want.iter().map(|(name, patches)| (name.clone(), signature(patches))).collect();
     let mut m = Model { arch, st, prefix, stores: std::mem::take(&mut stores), places, clean: HashMap::new() };
-    let (baked, restored) = state.update(loras, desired, |restore, bake| {
+    let changes = state.update(loras, desired, |restore, bake| {
         for tensor in restore {
             m.restore(tensor, s0)?;
         }
@@ -925,8 +920,9 @@ pub fn apply_except(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<
         }
         Ok(())
     })?;
+    let (baked, restored) = changes.counts();
     eprintln!("[lora] {} LoRAs: {baked} tensors baked, {} restored in {:.2}s", loras.len(), restored, t0.elapsed().as_secs_f64());
-    Ok(baked + restored > 0)
+    Ok(changes)
 }
 
 /// The modules of a text encoder LoRA that would patch nothing in the encoder `st` (prefix `prefix`) or its vision tower

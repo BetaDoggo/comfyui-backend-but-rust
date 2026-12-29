@@ -3,10 +3,39 @@ use anyhow::Result;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// A LoRA this engine can't apply as written. The message is for the user.
+#[derive(Debug)]
+pub struct Unsupported(pub String);
+
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unsupported {}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lora {
     pub path: PathBuf,
     pub strength: f32,
+}
+
+/// Tensor names relative to the model prefix, reported only after a successful update.
+#[derive(Default, Debug)]
+pub(crate) struct Changes {
+    baked: Vec<String>,
+    restored: Vec<String>,
+}
+
+impl Changes {
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.baked.iter().chain(&self.restored).map(String::as_str)
+    }
+
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.baked.len(), self.restored.len())
+    }
 }
 
 /// What is currently baked into a model.
@@ -41,7 +70,7 @@ impl State {
         loras: &[Lora],
         desired: BTreeMap<String, String>,
         apply: impl FnOnce(&[String], &[String]) -> Result<()>,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<Changes> {
         let restore: Vec<_> = self.baked.keys().filter(|k| !desired.contains_key(*k)).cloned().collect();
         let bake: Vec<_> = desired.iter()
             .filter(|(k, sig)| self.baked.get(*k).and_then(Option::as_ref) != Some(*sig))
@@ -55,7 +84,7 @@ impl State {
         self.baked = desired.into_iter().map(|(k, sig)| (k, Some(sig))).collect();
         self.stack = loras.to_vec();
         self.dirty = false;
-        Ok((bake.len(), restore.len()))
+        Ok(Changes { baked: bake, restored: restore })
     }
 }
 
@@ -73,7 +102,7 @@ mod tests {
 
     fn loaded() -> State {
         let mut state = State::default();
-        assert_eq!(state.update(&stack(), signatures(), |_, _| Ok(())).unwrap(), (2, 0));
+        assert_eq!(state.update(&stack(), signatures(), |_, _| Ok(())).unwrap().counts(), (2, 0));
         assert!(state.matches(&stack()));
         state
     }
@@ -83,12 +112,13 @@ mod tests {
         let mut state = loaded();
         state.forget_store("blocks.");
         assert!(!state.matches(&stack()));
-        let counts = state.update(&stack(), signatures(), |restore, bake| {
+        let changes = state.update(&stack(), signatures(), |restore, bake| {
             assert!(restore.is_empty());
             assert_eq!(bake, ["blocks.4"]);
             Ok(())
         }).unwrap();
-        assert_eq!(counts, (1, 0));
+        assert_eq!(changes.counts(), (1, 0));
+        assert_eq!(changes.names().collect::<Vec<_>>(), ["blocks.4"]);
     }
 
     #[test]
@@ -138,14 +168,15 @@ mod tests {
             assert!(error.is_err());
             assert_eq!(weights != scales, fail_before_sync);
             assert!(!state.matches(&stack()) && !state.matches(&[]));
-            let counts = state.update(&[], BTreeMap::new(), |restore, _| {
+            let changes = state.update(&[], BTreeMap::new(), |restore, _| {
                 for key in restore {
                     weights.remove(key);
                     scales.remove(key);
                 }
                 Ok(())
             }).unwrap();
-            assert_eq!(counts, (0, 3));
+            assert_eq!(changes.counts(), (0, 3));
+            assert!(changes.names().any(|t| t == "new"));
             assert!(weights.is_empty() && scales.is_empty());
             assert!(state.matches(&[]));
         }

@@ -398,10 +398,10 @@ pub(crate) fn write_reply(ids: &[u32], max_tokens: usize, sampling: &Sampling, s
 }
 
 /// Rows a pass of [`write_drafted`] runs at most: the new token and the drafts after it.
-pub(crate) const MAX_ROWS: usize = 4;
+pub(crate) const MAX_ROWS: usize = DRAFTS + 1;
 
 /// Tokens drafted after each one by default: as many as a pass takes.
-pub const DRAFTS: usize = MAX_ROWS - 1;
+pub use crate::families::TEXT_DRAFTS as DRAFTS;
 
 /// [`write_reply`] with speculative decoding: after each token, up to `drafts` (at most `MAX_ROWS - 1`) tokens [`draft`]ed
 /// from the prompt and the reply so far go through the model with it in one pass, and are kept while [`check_draft`] keeps

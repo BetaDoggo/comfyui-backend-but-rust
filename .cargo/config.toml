@@ -1,0 +1,2 @@
+[alias]
+test-cpu = "test --locked -p diffusion-host-tests -p comfy-server -p swarm-engine-api"

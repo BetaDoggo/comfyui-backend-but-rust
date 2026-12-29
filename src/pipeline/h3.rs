@@ -1,6 +1,7 @@
 //! MiniMax H3: its diffusion model, text encoder with its vision tower, video and audio decoders, the VAE encoder for
 //! reference pictures and keyframes, and encoded prompts.
 
+use super::tokens::h3_tokens;
 use super::{PLAIN, Side, nothing_for, regions, remember, run_sampler, scale_rows, touch};
 use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Sampling, SharedTe, Stats, Step, TokenKey, CONTEXTS, VISION_CACHE};
 use crate::cuda::{self, DevBuf, Stream};
@@ -380,20 +381,6 @@ fn units<K: PartialEq, C: PartialEq>(positive: impl IntoIterator<Item = (K, C)>,
         }
     }
     (units, map)
-}
-
-/// Token ids and per-token factors of a MiniMax H3 prompt, which has no template.
-pub fn h3_tokens(t: &tokenizer::Tokenizer, segments: &[(String, f32)]) -> Result<(Vec<u32>, Vec<f32>)> {
-    let (mut ids, mut factors) = (Vec::new(), Vec::new());
-    for (text, weight) in segments {
-        ids.extend(t.encode(text)?);
-        factors.resize(ids.len(), *weight);
-    }
-    if ids.is_empty() {
-        ids.push(151643);
-        factors.push(1.0);
-    }
-    Ok((ids, factors))
 }
 
 /// The ids and per-token factors of `pictures` pictures, each `label` with its number then its vision block, then of

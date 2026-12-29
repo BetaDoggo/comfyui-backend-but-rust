@@ -7,12 +7,16 @@ The checks, cheapest first:
 
 | Check | Needs | Command |
 |---|---|---|
-| Samplers, schedules, CFG tweaks, latent operations, variation noise, LoRA state, file parsing and build-cache checks on the CPU | Rust | `cargo test --locked -p diffusion-host-tests` |
+| All CPU checks, including the mock server | Rust | `cargo test-cpu` |
+| CLI parsing and validation, prompt tokens, samplers, latent operations, variation noise, Anima cache and LoRA state, file parsing and build-cache checks | Rust | `cargo test --locked -p diffusion-host-tests` |
 | Server on the mock engine | Rust | `cargo test -p comfy-server -p swarm-engine-api` |
-| Synthetic portrait video and animated WebP | Rust and FFmpeg with `-display_rotation`, MPEG-4 and `libwebp_anim` | `cargo test -p comfy-server --lib rotated_video_and_webp_roundtrip -- --ignored` |
+| CPU checks including synthetic video and animated WebP round trips | Rust and FFmpeg with `-display_rotation`, MPEG-4, libx264, AAC and `libwebp_anim` | `cargo test-cpu -- --include-ignored` |
 | Full engine tests including prompts and sparse attention against ComfyUI's recorded output, and the native engine's request mapping | The CUDA build and a GPU | `cargo test --release` |
 | One model against ComfyUI, tensor by tensor | Checkpoints and a ComfyUI to run | A `tools/*_ref.py` script, then `diffusion --dump`, then a `*_cmp.py` script |
 | SwarmUI end to end | A SwarmUI install | A separate SwarmUI instance pointed at `comfy-server` |
+
+Run `cargo test-cpu` inside the repository so Cargo finds the alias in [the workspace config](../.cargo/config.toml).
+The FFmpeg round trips are opt-in.
 
 The host target includes the engine source modules and the original golden tests directly. It skips the CUDA build
 script. The parser tests use synthetic files. Calls into the driver fail immediately on this target. The server tests bind temporary loopback ports.

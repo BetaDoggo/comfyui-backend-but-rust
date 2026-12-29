@@ -7,6 +7,9 @@ RTX 5070 12 GB with PCIe 5.0 and 64 GB of RAM, unless said otherwise. To set up,
 ## Command line flags
 
 `target/release/diffusion.exe` runs Krea 2 unless you pick another family.
+Generation requires positive `--width`, `--height`, `--count` and `--batch` values. TIPO refuses `--ref-noise`.
+Anima SnapRef strengths must be finite and positive, and fidelity must be in the range 0 to 1.
+With `--dump`, Anima re-encodes the first prompt so the dump includes intermediate tensors even after a cache hit.
 
 | flag | meaning |
 | --- | --- |
@@ -51,7 +54,7 @@ cores of sm_75, and exact fp32 attention on older GPUs. On an RTX 2060 it takes 
 | `--snapref file` with `--moss`, `--image a.png`, `--snapref-strength`, `--snapref-fidelity`, `--snapref-weights 1,0.5`, `--snapref-background auto\|remove\|keep` | MOSS Image: SnapRef Moss with one to four pictures of a character, each read where it is opaque or where isnetis finds the character; see [SnapRef Moss](MODELS.md#snapref-moss) |
 | with a v4 adapter: `--snapref-mode cs\|char\|style\|mix`, `--snapref-character-strength`, `--snapref-style-strength`, `--snapref-roles char,style`, `--snapref-two-characters` | MOSS Image: SnapRef Moss v4's modes, as the node's: Character & Style reads the pictures as a character and as a style at once, Mix gives each picture a role, and two characters reads each as a different person; see [SnapRef Moss v4](MODELS.md#snapref-moss-v4). PRE1 has one mode (`--snapref-mode char`) |
 | `--image a.png` | Qwen Image 2.1 edits: each image goes to the text encoder and into the sequence as a reference latent (repeatable); the prompt then says what to change, as in `put the boat from picture 2 on the sea in picture 1`. Output is RGBA |
-| `--image a.png`, `--ref-video a.mp4`, `--ref-video-sound`, `--ref-audio a.wav`, `--first-frame a.png`, `--last-frame b.png` | MiniMax H3: reference pictures, `<Picture n>` in the prompt, reference videos read by `ffmpeg` at 24 fps, `<Video n>`, and reference audio, `<Audio n>` (all repeatable); `--ref-video-sound` passes the videos' soundtracks, which are numbered before the audio; and keyframes stretched to the clip. MiniMax-H3-Image: pictures to edit or refer to. See [reference pictures](MODELS.md#reference-pictures-and-keyframes) |
+| `--image a.png`, `--ref-video a.mp4`, `--ref-video-sound`, `--ref-audio a.wav`, `--first-frame a.png`, `--last-frame b.png` | MiniMax H3: reference pictures, `<Picture n>` in the prompt, reference videos read by `ffmpeg` at 24 fps from the first video stream with rotation applied, `<Video n>`, and reference audio, `<Audio n>` (all repeatable); `--ref-video-sound` passes the videos' soundtracks, which are numbered before the audio; and keyframes stretched to the clip. MiniMax-H3-Image: pictures to edit or refer to. See [reference pictures](MODELS.md#reference-pictures-and-keyframes) |
 | `--qwen21-vae-check ref.safetensors` | Qwen Image 2.1: compare the VAE with `tools/qwen21_ref.py --vae-only` |
 | `--ming-vae-check ref.safetensors` | Ming-Image: compare the VAE with `tools/ming_ref.py --vae-only` |
 | `--fp4-weights` | Anima only, a test: quantize a bf16 checkpoint's block projections over the image's tokens to NVFP4 as it loads and run them on RTX 50-series FP4 tensor cores, about 19% faster per step than int8 and further from bf16. LoRAs and SnapRef are refused, as is an int8 file. See [FP4 weights](MODELS.md#fp4-weights-test) |

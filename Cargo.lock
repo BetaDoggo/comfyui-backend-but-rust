@@ -518,10 +518,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cc",
+ "clap",
+ "fancy-regex",
  "half",
  "memmap2",
  "serde_json",
  "swarm-engine-api",
+ "tokenizers",
+ "unicode-normalization",
 ]
 
 [[package]]

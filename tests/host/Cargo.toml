@@ -16,6 +16,10 @@ swarm-engine-api.workspace = true
 half = "2"
 memmap2 = "0.9"
 cc = "1"
+clap = { version = "4", features = ["derive"] }
+fancy-regex = "0.14"
+unicode-normalization = "0.1"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 
 [[test]]
 name = "build_cache"

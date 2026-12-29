@@ -1,0 +1,84 @@
+//! Per-model prompt tokenization before the text encoders run.
+use crate::tokenizer;
+use anyhow::{Context, Result};
+
+/// The tokens of a prompt's `<break>` chunks, as SwarmTextEncodeAdvanced joins their conditioning: each chunk's Qwen3
+/// ids, encoded apart and their hidden states concatenated along tokens, and the first chunk's T5 ids and weights,
+/// the only extras the joined conditioning keeps. The LLM adapter then reads every chunk's states (at positions that
+/// run on across chunks) with the first chunk's T5 tokens; the later chunks' T5 ids and weights are dropped.
+pub(crate) fn chunk_tokens(tq: &tokenizer::Tokenizer, tt: &tokenizer::T5Tokenizer, chunks: &[Vec<(String, f32)>])
+    -> Result<(Vec<Vec<u32>>, Vec<u32>, Vec<f32>)> {
+    let (first, rest) = chunks.split_first().context("a prompt without chunks")?;
+    let (q, tids, weights) = tokenizer::anima_tokens(tq, tt, first)?;
+    let mut qids = vec![q];
+    for chunk in rest {
+        qids.push(tokenizer::anima_tokens(tq, tt, chunk)?.0);
+    }
+    Ok((qids, tids, weights))
+}
+
+/// Token ids and per-token factors of a MiniMax H3 prompt, which has no template.
+pub fn h3_tokens(t: &tokenizer::Tokenizer, segments: &[(String, f32)]) -> Result<(Vec<u32>, Vec<f32>)> {
+    let (mut ids, mut factors) = (Vec::new(), Vec::new());
+    for (text, weight) in segments {
+        ids.extend(t.encode(text)?);
+        factors.resize(ids.len(), *weight);
+    }
+    if ids.is_empty() {
+        ids.push(151643);
+        factors.push(1.0);
+    }
+    Ok((ids, factors))
+}
+
+/// Token ids and per-token factors of a MOSS Image chunk: SwarmTextEncodeAdvanced tokenizes each
+/// segment apart and puts them inside the template.
+pub fn moss_tokens(t: &tokenizer::Tokenizer, segments: &[(String, f32)]) -> Result<(Vec<u32>, Vec<f32>)> {
+    let (head, tail) = tokenizer::MOSS_TEMPLATE.split_once("{}").context("template")?;
+    let mut ids = t.encode(head)?;
+    let mut factors = vec![1.0; ids.len()];
+    for (text, weight) in segments {
+        ids.extend(t.encode(text)?);
+        factors.resize(ids.len(), *weight);
+    }
+    ids.extend(t.encode(tail)?);
+    factors.resize(ids.len(), 1.0);
+    Ok((ids, factors))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens(chunks: &[Vec<(String, f32)>]) -> (Vec<Vec<u32>>, Vec<u32>, Vec<f32>) {
+        chunk_tokens(&tokenizer::Tokenizer::new().unwrap(), &tokenizer::T5Tokenizer::new().unwrap(), chunks).unwrap()
+    }
+
+    fn seg(text: &str, weight: f32) -> (String, f32) {
+        (text.to_string(), weight)
+    }
+
+    // ids from SwarmTextEncodeAdvanced's combine_leaves on ComfyUI's AnimaTokenizer, chunk by chunk
+    #[test]
+    fn breaks_join_qwen_chunks_and_keep_the_first_t5() {
+        // "lake<break>pine forest"
+        let (q, t, w) = tokens(&[vec![seg("lake", 1.0)], vec![seg("pine forest", 1.0)]]);
+        assert_eq!(q, [vec![62110], vec![38038, 13638]]);
+        assert_eq!((t, w), (vec![6957, 1], vec![1.0, 1.0]));
+        // "<break>b" and "a<break>": an empty chunk is one Qwen3 pad token, and only T5's end token
+        let (q, t, _) = tokens(&[vec![], vec![seg("b", 1.0)]]);
+        assert_eq!((q, t), (vec![vec![151643], vec![65]], vec![1]));
+        let (q, t, _) = tokens(&[vec![seg("a", 1.0)], vec![]]);
+        assert_eq!((q, t), (vec![vec![64], vec![151643]], vec![3, 9, 1]));
+    }
+
+    #[test]
+    fn weights_stay_on_the_first_chunks_t5_tokens() {
+        // "a <weight[1.5]:red> boat<break>sky"
+        let (q, t, w) = tokens(&[vec![seg("a ", 1.0), seg("red", 1.5), seg(" boat", 1.0)], vec![seg("sky", 1.0)]]);
+        assert_eq!(q[0], [64, 220, 1151, 15328]);
+        assert_eq!(t, [3, 9, 1131, 3432, 1]);
+        assert_eq!(w, [1.0, 1.0, 1.5, 1.0, 1.0]);
+        assert!(chunk_tokens(&tokenizer::Tokenizer::new().unwrap(), &tokenizer::T5Tokenizer::new().unwrap(), &[]).is_err());
+    }
+}

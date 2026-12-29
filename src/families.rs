@@ -131,6 +131,13 @@ pub const SD1: Defaults = Defaults {
 
 pub const SDXL: Defaults = Defaults { name: "SDXL", dit: "Stable-diffusion/sd_xl_base_1.0.safetensors", ..SD1 };
 
+/// Fixed video shift for MiniMax H3.
+pub const H3_SHIFT_VIDEO: f64 = 12.0;
+/// Images Nemotron can decode together.
+pub const NEMOTRON_MAX_BATCH: usize = 8;
+/// Maximum number of speculative tokens after the current token in text generation.
+pub const TEXT_DRAFTS: usize = 3;
+
 /// MiniMax H3, text to video with audio. Its video shift is fixed; the audio's is [`crate::h3::SHIFT_AUDIO`]. HyperFlow
 /// H3 Flash checkpoints sample with `euler` instead (see [`crate::h3::hyperflow_config`]).
 pub const H3: Defaults = Defaults {
@@ -138,7 +145,7 @@ pub const H3: Defaults = Defaults {
     dit: "Stable-diffusion/minimax_h3_fl2va_pruned_w6a8.safetensors",
     te: Some("clip/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
     vae: Some("VAE/MiniMaxH3/minimax_h3_video_vae_int8_convrot.safetensors"),
-    sampling: Some(ModelSampling::Flow { shift: crate::h3::SHIFT_VIDEO }),
+    sampling: Some(ModelSampling::Flow { shift: H3_SHIFT_VIDEO }),
     takes_shift: false,
     sampler: "res_multistep",
     steps: Some(8),

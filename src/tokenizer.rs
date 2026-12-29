@@ -6,6 +6,8 @@ use fancy_regex::Regex;
 use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 
+pub const MOSS_TEMPLATE: &str = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n";
+
 const VOCAB: &str = include_str!("../assets/qwen25_tokenizer/vocab.json");
 const MERGES: &str = include_str!("../assets/qwen25_tokenizer/merges.txt");
 const CONFIG: &str = include_str!("../assets/qwen25_tokenizer/tokenizer_config.json");

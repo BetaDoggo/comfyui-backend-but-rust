@@ -1902,7 +1902,8 @@ GPU_API int gpu_lora_add(int dtype, void* w, const void* d, float scale, int64_t
 // ---------------------------------------------------------------------------------------------
 // Attention over several key groups merged by their log-sum-exp (SnapRef's biased reference keys)
 // ---------------------------------------------------------------------------------------------
-#define MERGE_GROUPS 8
+// the image's own keys and eight pictures' (Refrain)
+#define MERGE_GROUPS 9
 struct MergeGroups {
     const bf16* o[MERGE_GROUPS];
     const float* lse[MERGE_GROUPS];

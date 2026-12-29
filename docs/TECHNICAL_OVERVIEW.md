@@ -156,6 +156,7 @@ the baked weights match ComfyUI's bit for bit. Sampling then runs the normal int
 |---|---|---|---|
 | Krea 2 Turbo | `src/dit.rs`, int8 W8A8 | Qwen3-VL-4B, `src/te.rs` | Qwen-Image (Wan 2.1), `src/vae.rs` |
 | Anima | `src/anima.rs`, int8 ConvRot or bf16 (`src/quantize.rs`) | Qwen3 0.6B, `src/qwen3.rs` | Qwen-Image (Wan 2.1), `src/vae.rs` |
+| Refrain | `src/refrain.rs` over `src/anima.rs`: Anima's blocks, some run again with their own modulation, gates and LoRAs | as Anima | as Anima |
 | MOSS Image | `src/moss.rs`, int8 ConvRot | Qwen3.5 9B, `src/qwen35.rs` | Flux 2, `src/flux2vae.rs` |
 | Qwen Image 2.1 | `src/qwen21.rs`, int8 ConvRot | Qwen3-VL 8B, `src/te.rs` and `src/vision.rs` | RGBA Wan 2.2 layout, `src/vae21.rs` |
 | Ming-Image | `src/ming.rs`, int8 ConvRot | Ling-mini 2.0, a mixture of experts, and a Qwen2 connector, `src/mingte.rs` | RGBA Wan 2.1 layout, `src/vae.rs` |
@@ -659,6 +660,7 @@ csrc/kernels.cu     fused prologue+ConvRot+int8-quantize, QK-norm+RoPE, small at
 csrc/gemm.cu        cuBLASLt bf16/fp32 GEMM, CUTLASS conv2d, int8 GEMM wrappers
 csrc/attn.cu        FlashAttention-2 forward wrapper (only the needed variants instantiated), for --attention flash
 csrc/attn_int8.cu   INT8 attention wrapper, the default
+csrc/refrain.cu     Refrain's reader: how far each token and head reads its pictures
 csrc/attn_fp4.cu    NVFP4 attention on sm_120a's FP4 tensor cores, Anima's --attention fp4 test
 csrc/gemm_fp4.cu    NVFP4 w4a4 GEMM on sm_120a's FP4 tensor cores, Anima's --fp4-weights test
 csrc/h3.cu          MiniMax H3 kernels

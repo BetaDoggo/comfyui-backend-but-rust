@@ -102,7 +102,7 @@ fn guess_arch(name: &str) -> Option<String> {
     let n = name.to_ascii_lowercase();
     if n.contains("krea") {
         Some("krea-2".into())
-    } else if n.contains("anima") {
+    } else if n.contains("anima") || n.contains("refrain") {
         Some("anima".into())
     } else if n.contains("minimax") || n.contains("h3") {
         Some("minimax-h3".into())
@@ -406,6 +406,14 @@ impl Engine for MockEngine {
                     p.ref_in_uncond,
                     p.stitch,
                     p.ref_guidance,
+                ),
+                ModelPatch::RefrainImages(p) => format!(
+                    "RefrainImages(mode={} roles={:?} references={:?} two_characters={} fidelity={})",
+                    p.mode,
+                    p.roles,
+                    p.references.iter().map(|(img, w)| format!("{}x{} w{w}", img.width, img.height)).collect::<Vec<_>>(),
+                    p.two_characters,
+                    p.fidelity,
                 ),
                 ModelPatch::MossTard(p) => format!("MossTard(strength={}, blend={}, external={})", p.strength, p.blend, p.table.is_some()),
                 ModelPatch::SnapRefMoss(p) => format!(

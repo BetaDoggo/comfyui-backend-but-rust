@@ -115,6 +115,10 @@ pub(crate) fn has_bf16_blocks(file: &ModelFile, family: Family) -> EngineResult<
         return Ok(false);
     }
     let h = read_header(&file.path).map_err(internal)?;
+    if diffusion::refrain::is_refrain(|k| h.get(k).is_some()) {
+        // its FP8 file is read as bf16
+        return Ok(true);
+    }
     let scale = match diffusion::anima::key_prefix(|k| h.get(k).is_some()) {
         Some(p) => format!("{p}blocks.0.mlp.layer1.weight_scale"),
         None => format!("layers.0.proj.{}.weight_scale", diffusion::moss::first_qkv(|k| h.get(k).is_some())),
@@ -161,6 +165,13 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
             return Err(unsupported(format!("{}: this backend only runs the int8 ConvRot SenseNova U1.6 release, as published", file.name)));
         }
         return Ok(Family::SenseNova);
+    }
+    if diffusion::refrain::is_refrain(|k| h.get(k).is_some()) {
+        let dt = &h["shared.net.blocks.0.mlp.layer1.weight"]["dtype"];
+        if dt != "BF16" && dt != "F8_E4M3" {
+            return Err(unsupported(format!("{}: this backend only runs Refrain's BF16 and FP8 files", file.name)));
+        }
+        return Ok(Family::Anima);
     }
     if let Some(p) = diffusion::anima::key_prefix(|k| h.get(k).is_some()) {
         let bf16 = h[format!("{p}blocks.0.mlp.layer1.weight")]["dtype"] == "BF16";

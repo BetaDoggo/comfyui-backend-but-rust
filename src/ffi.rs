@@ -323,6 +323,12 @@ extern "C" {
         cs: P, s: PM) -> i32;
     /// `x = rnd(x * factor[head])`, then `x = rnd(x * extra)` unless `extra` is 1 (`factor` f32 on the device).
     pub fn gpu_scale_heads_bf16(x: PM, stride: i64, rows: i64, heads: i32, hd: i32, factor: P, extra: f32, s: PM) -> i32;
+    // Refrain (csrc/refrain.cu)
+    /// `out[h] = time[h] . mods + role[h][slot]`: `time` f32 [heads][n], `mods` bf16 [n], `role` f32 [heads][roles].
+    pub fn gpu_refrain_reader_bias(time: P, mods: P, role: P, roles: i32, slot: i32, heads: i32, n: i32, out: PM, s: PM) -> i32;
+    /// `joint += tanh((logits[row][head] + bias[head]) / 2) * (joint - alone)`: bf16 [rows][heads * hd], `logits` bf16
+    /// [rows][heads], `bias` f32 [heads].
+    pub fn gpu_refrain_read(joint: PM, alone: P, logits: P, bias: P, rows: i64, heads: i32, hd: i32, s: PM) -> i32;
     pub fn gpu_im2col_nhwc(x: P, h: i32, w: i32, c: i32, k: i32, stride: i32, pad: i32, dil: i32, ow: i32, y0: i32, rows: i32,
         out: PM, s: PM) -> i32;
     pub fn gpu_maxpool2_nhwc(x: P, h: i32, w: i32, c: i32, out: PM, s: PM) -> i32;
@@ -471,7 +477,7 @@ impl WinArgs {
 }
 
 /// Most key groups [`gpu_attn_merge`] takes.
-pub const MERGE_GROUPS: usize = 8;
+pub const MERGE_GROUPS: usize = 9;
 
 /// `gpu_attn_merge`'s groups: each one's attention output (bf16 [b, sq, h, d]), its log-sum-exp (f32 [b, h, sq]) and
 /// the bias on its keys' logits.

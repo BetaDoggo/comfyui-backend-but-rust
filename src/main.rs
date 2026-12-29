@@ -448,6 +448,36 @@ struct Args {
     /// SnapRef: the pictures are shrunk (never enlarged) to this many megapixels
     #[arg(long, default_value_t = 1.0)]
     snapref_megapixels: f64,
+    /// Refrain (an Anima file whose name --dit gives): how often its repeating blocks run, 1 to 3 (default 2). More is
+    /// slower. It takes --image as pictures of characters or art styles, up to eight
+    #[arg(long, requires = "anima")]
+    refrain_passes: Option<usize>,
+    /// Refrain: what the pictures give: "cs" (character and style), "char" (character only), "style" (art style only) or
+    /// "mix" (each picture its own, --refrain-roles)
+    #[arg(long, requires = "anima", default_value = "cs")]
+    refrain_mode: String,
+    /// Refrain Mix: each --image's cs, char or style, in order, such as "char,style". Without it, or for pictures past
+    /// its end, the first is the character and the others the style
+    #[arg(long, requires = "anima")]
+    refrain_roles: Option<String>,
+    /// Refrain: how much each --image counts, in order, such as "1,0.6": above 0, up to 2 (default 1)
+    #[arg(long, requires = "anima")]
+    refrain_strengths: Option<String>,
+    /// Refrain: below 1 the negative prompt reads the pictures too, weaker, so the prompt is followed more freely
+    #[arg(long, requires = "anima", default_value_t = 1.0)]
+    refrain_fidelity: f32,
+    /// Refrain: the two character pictures are two different people
+    #[arg(long, requires = "anima")]
+    refrain_two_characters: bool,
+    /// Refrain, two characters: which side the first picture's is on, "left" or "right", or "free"
+    #[arg(long, requires = "anima")]
+    refrain_layout: Option<String>,
+    /// Refrain, --refrain-layout: where the sides meet, from the left edge: 0.25 to 0.75
+    #[arg(long, requires = "anima", default_value_t = 0.5)]
+    refrain_divider: f64,
+    /// Refrain, --refrain-layout: keep the sides apart in every block, not only the middle ones
+    #[arg(long, requires = "anima")]
+    refrain_all_blocks: bool,
     /// Krea 2: PNG for a reference latent, for edit LoRAs (repeatable)
     #[arg(long)]
     ref_image: Vec<PathBuf>,
@@ -760,6 +790,58 @@ impl Args {
     }
 }
 
+/// Refrain's settings from its flags, None without one: the `RefrainImages` and `RefrainPlacement` nodes' inputs.
+fn refrain_request(args: &Args, gen: &mut pipeline::Generator) -> Result<Option<pipeline::RefrainRequest>> {
+    let pictures = !args.image.is_empty() && args.snapref.is_none();
+    if !pictures && (args.refrain_two_characters || args.refrain_layout.is_some() || args.refrain_roles.is_some() || args.refrain_strengths.is_some()
+        || args.refrain_mode != "cs" || args.refrain_fidelity != 1.0)
+    {
+        bail!("Refrain's picture flags need at least one --image, and don't go with --snapref");
+    }
+    if args.refrain_layout.is_none() && (args.refrain_divider != 0.5 || args.refrain_all_blocks) {
+        bail!("--refrain-divider and --refrain-all-blocks need --refrain-layout");
+    }
+    if args.refrain_passes.is_none() && !pictures {
+        return Ok(None);
+    }
+    let pictures = if pictures {
+        let mut references = Vec::new();
+        for p in &args.image {
+            let img = read_png(p)?;
+            let (rgb, w, h) = diffusion::snapref::shrink(&img.rgb, img.width, img.height, diffusion::refrain::MEGAPIXELS);
+            references.push(gen.encode_image(&rgb, w, h, None)?);
+        }
+        let list = |s: &Option<String>| -> Vec<String> { s.as_deref().map_or(Vec::new(), |s| s.split(',').map(|x| x.trim().to_string()).collect()) };
+        let (given, strengths) = (list(&args.refrain_roles), list(&args.refrain_strengths));
+        if given.len() > references.len() || strengths.len() > references.len() {
+            bail!("--refrain-roles and --refrain-strengths take one entry per --image");
+        }
+        let mode = args.refrain_mode.as_str();
+        if mode != "mix" && !given.is_empty() {
+            bail!("--refrain-roles needs --refrain-mode mix");
+        }
+        let roles: Vec<&str> = (0..references.len()).map(|i| match (mode, given.get(i)) {
+            ("mix", Some(r)) => r.as_str(),
+            ("mix", None) => if i == 0 { "char" } else { "style" },
+            _ => mode,
+        }).collect();
+        let strengths = (0..references.len()).map(|i| strengths.get(i).map_or(Ok(1.0), |s| s.parse::<f32>())).collect::<Result<Vec<_>, _>>()?;
+        let p = pipeline::RefrainPictures::new(references, &roles, &strengths, mode, args.refrain_two_characters, args.refrain_fidelity)?;
+        Some(match args.refrain_layout.as_deref() {
+            None | Some("free") => p,
+            Some(side @ ("left" | "right")) => p.with_placement(diffusion::refrain::Placement {
+                first_right: side == "right",
+                divider: args.refrain_divider,
+                all_blocks: args.refrain_all_blocks,
+            })?,
+            Some(x) => bail!("--refrain-layout {x} (left, right or free)"),
+        })
+    } else {
+        None
+    };
+    Ok(Some(pipeline::RefrainRequest { passes: args.refrain_passes.unwrap_or(diffusion::refrain::DEFAULT_PASSES), pictures }))
+}
+
 fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     let fam = &families::ANIMA;
     let (dit, te) = (args.model(&args.dit, fam.dit), args.te_of(fam));
@@ -831,6 +913,7 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         }
         None => None,
     };
+    let refrain = refrain_request(args, &mut gen)?;
     if args.steer_record.is_some() {
         gen.record_anima(args.steps())?;
     }
@@ -919,6 +1002,7 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
             noise: args.noise(group, n)?,
             snapref: snapref.clone(),
             style: None,
+            refrain: refrain.clone(),
         };
         let mut dump = pipeline::Dump::new();
         let t0 = Instant::now();

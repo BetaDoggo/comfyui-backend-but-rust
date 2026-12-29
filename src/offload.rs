@@ -378,14 +378,14 @@ extern "system" {
 
 /// Physical memory the system can hand out now, file cache included.
 #[cfg(windows)]
-fn available_ram() -> Option<u64> {
+pub(crate) fn available_ram() -> Option<u64> {
     let mut m = MemoryStatusEx { length: std::mem::size_of::<MemoryStatusEx>() as u32, load: 0, total_phys: 0, avail_phys: 0, rest: [0; 5] };
     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.avail_phys)
 }
 
 /// Physical memory the system can hand out now, file cache included: the kernel's own estimate.
 #[cfg(not(windows))]
-fn available_ram() -> Option<u64> {
+pub(crate) fn available_ram() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let kb = info.lines().find(|l| l.starts_with("MemAvailable:"))?.split_whitespace().nth(1)?.parse::<u64>().ok()?;
     Some(kb * 1024)
@@ -1175,6 +1175,24 @@ impl WeightSet {
         }
         self.rr = 0;
         self.next_rank = 0;
+        self.prefetch_initial()
+    }
+
+    /// The next unit wanted is `unit`, not the one after the last: a model that runs some of its blocks again as a group
+    /// (Refrain) goes back to the first of them. Only the legacy ring reads ahead in a fixed order.
+    pub fn seek(&mut self, unit: usize) -> Result<()> {
+        if self.comfy.is_some() || self.streamed.len() <= self.slots.len() {
+            return Ok(());
+        }
+        // What compute has used was released with an event the next copy into that slot waits for. The rest was only
+        // read ahead, on the copy stream itself.
+        self.slot_of.clear();
+        for s in &mut self.slots {
+            s.unit = None;
+            s.released = true;
+        }
+        // `unit` itself may be resident: read on from the first streamed one after it
+        self.next_rank = self.streamed.iter().position(|&u| u >= unit).unwrap_or(0);
         self.prefetch_initial()
     }
 

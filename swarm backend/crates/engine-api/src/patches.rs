@@ -81,6 +81,15 @@ pub enum ModelPatch {
     /// extension emits): a reference adapter for MOSS Image that takes one to four pictures of a character, of an
     /// art style, or both. See [`SnapRefMossPatch`].
     SnapRefMoss(Box<SnapRefMossPatch>),
+    /// `RefrainPasses` (this server's own node): how often a Refrain model runs its repeating blocks, 1 to 3. Without it
+    /// the model runs its default, 2.
+    RefrainPasses { passes: u32 },
+    /// `RefrainImages` (Refrain's node pack): the pictures a Refrain model refers to. See [`RefrainImagesPatch`].
+    RefrainImages(Box<RefrainImagesPatch>),
+    /// `RefrainPlacement` (Refrain's node pack), with two characters: each side of the image reads its own character.
+    /// `first_right` puts the first one on the right, `divider` is where the sides meet (0.25 to 0.75 of the width), and
+    /// `all_blocks` keeps them apart in every block instead of the middle ones.
+    RefrainPlacement { first_right: bool, divider: f64, all_blocks: bool },
     /// Artist retrieval settings from the MOSS-TARD loader.
     MossTard(MossTardPatch),
     /// `BrokeAnimaStyleReference` (Broke Anima Style Reference, the SwarmUI-BrokeAnimaStyleReference extension's node): a training-free art style from a picture,
@@ -164,6 +173,26 @@ pub struct SnapRefPatch {
     pub stitch: bool,
     /// `ref_guidance_on`: `ref_guidance`, `correction` (`apg`, `rescale`, `none`) and `ref_end`. SwarmUI never sends it.
     pub ref_guidance: Option<(f64, String, f64)>,
+}
+
+/// The `RefrainImages` node's inputs, resolved: every frame of its inputs is a picture, with its input's strength and
+/// role, and those of strength 0 are dropped. The engine shrinks each to at most 1 megapixel and VAE-encodes it.
+#[derive(Clone, Debug)]
+pub struct RefrainImagesPatch {
+    /// The VAE that encodes the pictures.
+    pub vae: VaeHandle,
+    /// The empty prompt, encoded by the node's CLIP: the pictures' own.
+    pub caption: Conditioning,
+    /// Each picture (one frame) and its strength (above 0, up to 2).
+    pub references: Vec<(ImageBatch, f64)>,
+    /// Each picture's `cs` (character and style), `char` (character only) or `style` (art style only).
+    pub roles: Vec<String>,
+    /// `cs`, `char`, `style` or `mix`: in Mix each picture has its own role.
+    pub mode: String,
+    /// The two character pictures are two different people.
+    pub two_characters: bool,
+    /// Below 1 the negative prompt's evaluations read the pictures too, at `ln(1 - fidelity)`.
+    pub fidelity: f64,
 }
 
 /// The `SnapRefMossAdvanced` node's inputs, resolved (the node from 4.1.0 of the SnapRef Moss node pack, which reads

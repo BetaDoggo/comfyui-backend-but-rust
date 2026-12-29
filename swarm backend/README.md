@@ -16,6 +16,7 @@ relayvsr-extension/ the RelayVSR stage: SwarmUI extension that upscales video wi
 steppe-extension/   the Steppe stage: SwarmUI extension that upscales pictures with ComfyUI-Steppe's nodes, which this server has built in
 nemotron-extension/ Nemotron-Labs-Image: SwarmUI extension that sends comfy-rust's own node for that model
 beers-extension/    Beers-CPT: SwarmUI extension that sends comfy-rust's own node for that model
+refrain-extension/  Refrain: SwarmUI extension that recognises the model and sends its passes, pictures and placement
 wegen2-extension/   WeGen2: SwarmUI extension that sends comfy-rust's own node for that model
 longvideo-extension/ the Long Video tab: SwarmUI extension that makes a video in sections with MiniMax H3
 promptexpand-extension/ Expand Prompt and the Text Chat tab: SwarmUI extension that uses this server's text generation

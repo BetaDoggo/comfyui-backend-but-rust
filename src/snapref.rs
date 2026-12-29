@@ -23,7 +23,7 @@
 //! mode. `cs` becomes `duo`, the adapter's own mode with its embedding row and its reference and target branches;
 //! `char` becomes `char_duo`, the `char` row with `duo`'s branches. Nothing else keeps the two apart.
 
-use crate::cuda::{DevBuf, Stream};
+use crate::cuda::{DevBuf, PinnedBuf, Stream};
 use crate::ffi::PM;
 use crate::st::{Dt, SafeTensors};
 use anyhow::{anyhow, bail, Context, Result};
@@ -208,7 +208,7 @@ pub(crate) fn metadata(path: &Path) -> Result<serde_json::Map<String, serde_json
 }
 
 /// `float8_e4m3fn` to f32.
-fn e4m3(b: u8) -> f32 {
+pub(crate) fn e4m3(b: u8) -> f32 {
     let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
     let (e, m) = ((b >> 3) & 0xf, b & 0x7);
     if e == 0xf && m == 0x7 {
@@ -531,8 +531,9 @@ impl Adapter {
         }
     }
 
-    pub fn at(&self, off: usize) -> PM {
-        self.buf.at(off)
+    /// The buffer every [`Mat`] is in.
+    pub fn buf(&self) -> &DevBuf {
+        &self.buf
     }
 
     /// The mode embedding to add for `mode` (`char_duo`: the `char` row), or none when the file has no embedding. A
@@ -548,8 +549,11 @@ impl Adapter {
 
 /// Every block's self-attention keys and values of the references: bf16 [blocks][rows][k | v], rows being the
 /// references' tokens one after another.
+///
+/// Kept in VRAM, or in RAM ([`RefKv::alloc_host`]) with room in VRAM for one block's, which [`RefKv::load`] brings in.
 pub struct RefKv {
     pub kv: DevBuf,
+    host: Option<PinnedBuf>,
     pub rows: usize,
     /// Tokens of each reference.
     pub sizes: Vec<usize>,
@@ -560,12 +564,42 @@ pub struct RefKv {
 impl RefKv {
     pub fn alloc(blocks: usize, sizes: Vec<usize>, row_bytes: usize) -> Result<Self> {
         let rows = sizes.iter().sum();
-        Ok(RefKv { kv: DevBuf::alloc(blocks * rows * row_bytes)?, rows, sizes, row_bytes })
+        Ok(RefKv { kv: DevBuf::alloc(blocks * rows * row_bytes)?, host: None, rows, sizes, row_bytes })
     }
 
-    /// Block `b`'s rows.
+    /// [`Self::alloc`] with the rows in RAM.
+    pub fn alloc_host(blocks: usize, sizes: Vec<usize>, row_bytes: usize) -> Result<Self> {
+        let rows: usize = sizes.iter().sum();
+        let host = Some(PinnedBuf::alloc(blocks * rows * row_bytes)?);
+        Ok(RefKv { kv: DevBuf::alloc(rows * row_bytes)?, host, rows, sizes, row_bytes })
+    }
+
+    /// Whether the rows are in RAM.
+    pub fn in_ram(&self) -> bool {
+        self.host.is_some()
+    }
+
+    /// Block `b`'s rows in VRAM. With the rows in RAM this is the one block's room every block shares.
     pub fn block(&self, b: usize) -> PM {
-        self.kv.at(b * self.rows * self.row_bytes)
+        self.kv.at(if self.in_ram() { 0 } else { b * self.rows * self.row_bytes })
+    }
+
+    /// Block `b`'s rows, brought into VRAM if they are in RAM; they hold until the next block's are.
+    pub fn load(&self, b: usize, st: &Stream) -> Result<PM> {
+        if let Some(h) = &self.host {
+            let bytes = self.rows * self.row_bytes;
+            self.kv.upload_pinned(0, h, b * bytes, bytes, st)?;
+        }
+        Ok(self.block(b))
+    }
+
+    /// Keep `rows` rows from `row0` on that were just written to [`Self::block`] for block `b`.
+    pub fn store(&self, b: usize, row0: usize, rows: usize, st: &Stream) -> Result<()> {
+        if let Some(h) = &self.host {
+            let at = row0 * self.row_bytes;
+            self.kv.download_pinned(at, h, b * self.rows * self.row_bytes + at, rows * self.row_bytes, st)?;
+        }
+        Ok(())
     }
 
     /// First row of reference `i`.
@@ -593,10 +627,15 @@ impl RefRead {
     /// The references block `block` reads, neighbours of equal bias merged into one group of keys: (first row, rows,
     /// bias). Empty when it reads none.
     pub fn groups(&self, sizes: &[usize], block: usize) -> Vec<(usize, usize, f32)> {
+        self.groups_where(sizes, block, |_| true)
+    }
+
+    /// [`Self::groups`] of the references `keep` picks by their index.
+    pub fn groups_where(&self, sizes: &[usize], block: usize, keep: impl Fn(usize) -> bool) -> Vec<(usize, usize, f32)> {
         let mut out: Vec<(usize, usize, f32)> = Vec::new();
         let (mut start, mut joined) = (0, false);
-        for ((&size, &bias), &first) in sizes.iter().zip(&self.biases).zip(&self.firsts) {
-            let read = block >= first;
+        for (i, ((&size, &bias), &first)) in sizes.iter().zip(&self.biases).zip(&self.firsts).enumerate() {
+            let read = block >= first && keep(i);
             match out.last_mut() {
                 Some(g) if read && joined && g.2 == bias => g.1 += size,
                 _ if read => out.push((start, size, bias)),

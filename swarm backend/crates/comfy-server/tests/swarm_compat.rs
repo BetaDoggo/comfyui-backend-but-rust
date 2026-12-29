@@ -57,6 +57,7 @@ const MODEL_FILES: &[&str] = &[
     "controlnet/controlnet_test.safetensors",
     "Stable-Diffusion/svd_test.safetensors",
     "Stable-Diffusion/sd_xl_base_1.0.safetensors",
+    "Stable-Diffusion/Refrain-BF16.safetensors",
     "Stable-Diffusion/v1-5-pruned-emaonly-fp16.safetensors",
     "controlnet/fake_union_controlnet.safetensors",
     "controlnet/fake_alimama_inpaint.safetensors",
@@ -1337,6 +1338,51 @@ async fn diffsynth_and_lllite_controlnets_patch_the_model() {
     let seen = engine.seen.lock().unwrap();
     let p = seen.model_patches.iter().find(|p| p.starts_with("AnimaLLLite")).expect("LLLite patch");
     assert!(p.contains("fake_anima_lllite.safetensors") && p.contains("strength: 0.6") && p.contains("mask: Some") && p.contains("start_percent: 0.2"), "{p}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refrain_patches_the_model_like_the_swarm_extension() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    // the extension waits for the loader, and puts it in place of SwarmUI's
+    let info: Value = s.get("object_info").await;
+    assert_eq!(info["RefrainSwarmLoader"]["input"]["required"]["passes"][1]["max"], json!(3));
+    assert_eq!(info["RefrainPasses"]["input"]["required"]["passes"][1]["max"], json!(3));
+    let r = run_like_swarm(&s, fixture("anima_refrain.json"), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    let seen = engine.seen.lock().unwrap();
+    assert!(seen.model_patches[0].starts_with("RefrainPasses") && seen.model_patches[1].starts_with("Lora"), "{:?}", seen.model_patches);
+    let all = seen.model_patches.join("\n");
+    for want in ["RefrainPasses { passes: 3 }", "roles: [\"char\", \"cs\", \"style\"]", "mode: \"mix\"", "two_characters: true", "0.9)", "1.25)", "fidelity: 0.8",
+        "RefrainPlacement { first_right: true, divider: 0.4, all_blocks: true }"] {
+        assert!(all.contains(want), "{want} missing from {all}");
+    }
+    assert_eq!(all.matches("ImageBatch(").count(), 3, "{all}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refrain_leaves_out_and_refuses_what_the_node_does() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    // every picture at strength 0: the model alone, which has nothing to place
+    let mut w = fixture("anima_refrain.json");
+    for n in ["strength", "strength_2", "strength_3"] {
+        w["105"]["inputs"][n] = json!(0.0);
+    }
+    w["106"]["inputs"]["layout"] = json!("Free");
+    let r = run_like_swarm(&s, w, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    assert!(!engine.seen.lock().unwrap().model_patches.iter().any(|p| p.starts_with("RefrainImages") || p.starts_with("RefrainPlacement")));
+    // two characters with three character pictures, and a placement with one character
+    let mut three = fixture("anima_refrain.json");
+    three["105"]["inputs"]["mix_roles"] = json!("char,cs,cs");
+    let mut one = fixture("anima_refrain.json");
+    one["105"]["inputs"]["two_characters"] = json!(false);
+    for (w, why) in [(three, "exactly two character pictures"), (one, "two characters on")] {
+        let r = run_like_swarm(&s, w, |_| {}).await;
+        assert_eq!(r.status(), "error", "{:#}", r.history);
+        assert!(r.history.to_string().contains(why), "{:#}", r.history);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

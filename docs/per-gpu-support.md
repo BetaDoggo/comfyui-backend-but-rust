@@ -34,6 +34,7 @@ is recorded. See [What to do next](#what-to-do-next).
 |---|---|---|---|---|
 | Anima | Images | **SwarmUI** | **SwarmUI** | LoRAs run. All blocks fit in VRAM |
 | Anima-Gem-2.9B | Images | **Server** | **SwarmUI** | The int8 file, with and without its Turbo LoRA. That file and LoRA are untried on the 5070 |
+| Refrain | Images, also from pictures of characters and styles | **CLI**, **Server** | Untried | The BF16 file, quantized to int8 at load. All blocks fit in VRAM; the pictures' keys go to RAM past a quarter of the VRAM. The FP8 file and LoRAs are untried on any card |
 | Krea 2 Turbo | Images, also from reference images | **SwarmUI** | **SwarmUI** | In SwarmUI with Moody-Krea-Mix v8; the Turbo file through the server. Mostly streamed from RAM. LoRAs and reference images aren't recorded |
 | MOSS Image | Images | **Server** | **SwarmUI** | The int8 base checkpoint. LoRAs, bf16 files and MOSS-TARD aren't recorded |
 | Qwen Image 2.1 | Images with alpha, and edits | **SwarmUI** | **SwarmUI** | Text to image and an edit; 2048x2048 fits with the VAE in tiles. LoRAs aren't recorded |
@@ -88,6 +89,7 @@ benchmark of the two cards.
 | Anima turbo, int8 | 0.46 s/step | 0.115 s/step |
 | Anima turbo, `--attention flash` | 0.76 s/step | 0.16 s/step |
 | Anima-Gem-2.9B, per evaluation | 0.64 to 0.65 s | 0.33 s |
+| Refrain at 1, 2 and 3 passes, CFG 4.5 | 1.03, 1.49 and 1.95 s/step | not measured |
 | Krea 2 Turbo | 2.3 s/step | 0.58 to 0.61 s/step |
 | MOSS Image | 2.3 s/step (CFG not recorded) | 0.55 to 0.57 s/step at CFG 4 |
 | Qwen Image 2.1 | 1.44 s/step | 0.36 s/step |

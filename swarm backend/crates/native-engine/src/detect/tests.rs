@@ -77,6 +77,17 @@ fn families() -> Vec<(Family, &'static str, Tensors)> {
             ("llm_adapter.blocks.0.cross_attn.q_proj.weight", "BF16", &[1]),
             ("blocks.0.mlp.layer1.weight", "BF16", &[1]),
         ]),
+        (Family::Anima, "refrain-bf16", vec![
+            ("shared.net.blocks.0.mlp.layer1.weight", "BF16", &[1]),
+            ("main.depth.visit", "F32", &[28, 3, 2048]),
+            ("duo.depth.visit", "F32", &[28, 3, 2048]),
+        ]),
+        // read as bf16
+        (Family::Anima, "refrain-fp8-as-bf16", vec![
+            ("shared.net.blocks.0.mlp.layer1.weight", "F8_E4M3", &[1]),
+            ("main.depth.visit", "F32", &[28, 3, 2048]),
+            ("duo.depth.visit", "F32", &[28, 3, 2048]),
+        ]),
         (Family::Moss, "moss-int8", vec![
             ("shared_block_modulation.weight", "BF16", &[1]),
             ("layers.0.proj.ffn_up_gate.weight", "I8", &[1]),
@@ -244,6 +255,7 @@ fn weights_in_another_format_are_refused() {
     for (family, name, tensors) in families() {
         let wanted = match family {
             Family::Krea2 => "W8A8 (ConvRot int8) Krea 2",
+            Family::Anima if name.starts_with("refrain") => "Refrain's BF16 and FP8 files",
             Family::Anima => "int8 ConvRot or bf16 Anima",
             Family::Moss => "int8 ConvRot or bf16 MOSS Image",
             Family::H3 => "w6a8 MiniMax H3",
@@ -259,7 +271,7 @@ fn weights_in_another_format_are_refused() {
         // without its scales; SD's fp16 and the bf16 files have none
         let other: Tensors = match (family, name) {
             (Family::Sd, _) => tensors.iter().map(|(k, _, s)| (*k, "I8", *s)).collect(),
-            (_, "moss-bf16" | "moss-apart-bf16" | "anima-bf16") => tensors.iter().map(|(k, _, s)| (*k, "F32", *s)).collect(),
+            (_, "moss-bf16" | "moss-apart-bf16" | "anima-bf16" | "refrain-bf16" | "refrain-fp8-as-bf16") => tensors.iter().map(|(k, _, s)| (*k, "F32", *s)).collect(),
             _ => tensors.iter().filter(|(k, ..)| !k.ends_with("weight_scale") && !k.ends_with("weight_s_rel")).copied().collect(),
         };
         let m = refusal(&files.file(name, &other));

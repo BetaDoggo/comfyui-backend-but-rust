@@ -5,6 +5,7 @@
 use crate::cuda::{self, DevBuf, Stream};
 use crate::ffi::{k, null, off, s, MergeGroups, DT_BF16, MERGE_GROUPS, P, PM, PRO_GELU, PRO_LAYERNORM, PRO_PLAIN, PRO_RMS, PRO_SILU};
 use crate::offload::{plan, Layout, Store, WeightSet};
+use crate::refrain;
 use crate::snapref::{self, Adapter, LoraStream, Mat, Module, RefKv, RefRead};
 use crate::st::{Dt, SafeTensors};
 use anyhow::{bail, Result};
@@ -132,13 +133,38 @@ pub enum Pass<'a> {
     /// A reference: its "ref" LoRA and the mode's reference branches, recording each block's self-attention k and v at
     /// row `row0` of `out` (if any).
     Reference { adapter: Option<(&'a Adapter, &'a str)>, out: Option<&'a RefKv>, row0: usize },
+    /// Refrain: its visits in place of one run of each block, for the image or a picture.
+    Refrain(RefrainPass<'a>),
+}
+
+/// An evaluation of a Refrain model (see [`crate::refrain`]).
+#[derive(Clone, Copy)]
+pub struct RefrainPass<'a> {
+    pub loops: &'a refrain::Loops,
+    pub first: &'a refrain::First,
+    /// The image reads the pictures.
+    pub read: Option<RefrainRead<'a>>,
+    /// A picture: keep each visit's self-attention keys and values from this row on.
+    pub out: Option<(&'a RefKv, usize)>,
+}
+
+/// How a Refrain evaluation reads the pictures, whose keys and values are by visit.
+#[derive(Clone, Copy)]
+pub struct RefrainRead<'a> {
+    pub kv: &'a RefKv,
+    /// Its `firsts` are slots of the 40-call schedule.
+    pub read: &'a RefRead,
+    /// The reader's column for the pictures' mode ([`refrain::reader_slot`]).
+    pub reader_slot: usize,
+    /// Two characters side by side, the first two pictures: the image's width in tokens, and which side reads which.
+    pub placement: Option<(usize, refrain::Placement)>,
 }
 
 impl Pass<'_> {
     /// The adapter, the stream, and the mode whose branches run.
     fn lora(&self) -> Option<(&Adapter, LoraStream, Option<&str>)> {
         match *self {
-            Pass::Plain => None,
+            Pass::Plain | Pass::Refrain(_) => None,
             Pass::Target { adapter, read } => adapter.map(|(a, mode)| (a, LoraStream::Tgt, read.map(|_| mode))),
             Pass::Reference { adapter, .. } => adapter.map(|(a, mode)| (a, LoraStream::Ref, Some(mode))),
         }
@@ -231,6 +257,15 @@ pub fn format(st: &SafeTensors) -> Result<Option<Format>> {
 pub fn quantize_blocks(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
     let p = prefix(st)?;
     let names: Vec<String> = (0..n_blocks(st)?).flat_map(|i| PROJ.map(|m| format!("{p}blocks.{i}.{m}"))).collect();
+    crate::quantize::to_int8(st, "anima", &names, s0)
+}
+
+/// [`quantize_blocks`], but for the modulations, which stay bf16: Refrain's repeated visits have their own in bf16.
+pub fn quantize_blocks_bf16_mod(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
+    let p = prefix(st)?;
+    let names: Vec<String> = (0..n_blocks(st)?).flat_map(|i| {
+        PROJ.iter().filter(|m| !m.starts_with("adaln_modulation_")).map(move |m| format!("{p}blocks.{i}.{m}")).collect::<Vec<_>>()
+    }).collect();
     crate::quantize::to_int8(st, "anima", &names, s0)
 }
 
@@ -710,7 +745,7 @@ impl Dit {
         if h % PATCH != 0 || w % PATCH != 0 {
             bail!("latent size must be even");
         }
-        if matches!(pass, Pass::Reference { .. }) {
+        if matches!(pass, Pass::Reference { .. } | Pass::Refrain(RefrainPass { out: Some(_), .. })) {
             bail!("a reference pass goes through encode_reference");
         }
         let l = (h / PATCH) * (w / PATCH);
@@ -781,6 +816,27 @@ impl Dit {
             &mut None)
     }
 
+    /// [`Self::encode_reference`] on a Refrain model, for a picture of `role`: every visit's keys and values go to
+    /// `pass.out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_refrain_reference(&mut self, latent: &DevBuf, h: usize, w: usize, target: (usize, usize), c: &Context, role: &str,
+        pass: RefrainPass, st: &Stream) -> Result<()> {
+        if h % PATCH != 0 || w % PATCH != 0 {
+            bail!("reference latent size must be even");
+        }
+        let (ht, wt) = (h / PATCH, w / PATCH);
+        if pass.out.is_none_or(|(out, row0)| row0 + ht * wt > out.rows || out.row_bytes != KV * 2) {
+            bail!("reference keys don't fit their cache");
+        }
+        let (h0, w0) = snapref::offset(target, (ht, wt));
+        let table = rope_positions(ht, wt, refrain::REF_T, h0, w0);
+        let rope = DevBuf::alloc_async(table.len() * 4, st)?;
+        rope.upload(0, &crate::st::f32_bytes(&table), st)?;
+        let t = self.time(0.0, Some(pass.loops.mode_embed(role)?), st)?;
+        let (x, _) = self.embed(latent, 1, h, w, st)?;
+        self.blocks(&x, 1, ht * wt, c, rope.ptr(), &t, None, &Pass::Refrain(pass), st, &mut None)
+    }
+
     /// A training-free style reference: `latent` (f32 [16, h, w], already noised to `sigma`) through the plain model at
     /// `sigma`, prompted by `c`, as RoPE frame `frame` centred on a target of `target` latent pixels. Every block's
     /// self-attention k and v go to `out` from row 0, if given (for shared attention).
@@ -811,15 +867,37 @@ impl Dit {
         let rows = batch * l;
         let (fi, m) = (F as i64, rows as i32);
         let lora = pass.lora();
-        let read = match pass {
-            Pass::Target { read: Some((kv, r)), .. } => Some((*kv, *r)),
+        let refr = match pass {
+            Pass::Refrain(r) => Some(*r),
             _ => None,
         };
+        let read = match pass {
+            Pass::Target { read: Some((kv, r)), .. } => Some((*kv, *r)),
+            Pass::Refrain(RefrainPass { read: Some(r), .. }) => Some((r.kv, r.read)),
+            _ => None,
+        };
+        // a pass over a reference, and where its keys and values go
+        let is_ref = matches!(pass, Pass::Reference { .. } | Pass::Refrain(RefrainPass { out: Some(_), .. }));
+        let record = match pass {
+            Pass::Reference { out, row0, .. } => out.map(|out| (out, *row0)),
+            Pass::Refrain(r) => r.out,
+            _ => None,
+        };
+        // The blocks in the order they run, each with its place in the depth, from which a late reference is read.
+        // Refrain runs some of them again.
+        let visits: Vec<(usize, usize)> = match refr {
+            Some(r) => r.loops.visits.iter().map(|v| (v.block, v.slot)).collect(),
+            None => (0..self.blocks.len()).map(|b| (b, b)).collect(),
+        };
+        let nv = visits.len();
+        if refr.is_some() && self.mod_int8 {
+            bail!("Refrain's modulations run in bf16");
+        }
 
         // int8 blocks quantize each projection's input to a8; bf16 ones write it to a8 in bf16 and project into y; FP4 ones
         // write its e2m1 values to a8 and their block scales to sf, by tiles of 128 rows
         let (int8, fp4) = (self.int8, self.fp4);
-        if fp4 && lora.is_some() {
+        if fp4 && (lora.is_some() || refr.is_some()) {
             return Err(crate::lora::Unsupported("SnapRef's LoRAs on Anima's FP4 weights".into()).into());
         }
         let rpad = rows.div_ceil(128) * 128;
@@ -843,29 +921,39 @@ impl Dit {
         }
         let modv = match cached {
             Some(m) => m,
-            None if sigma.is_some() => DevBuf::alloc(self.blocks.len() * 3 * MOD * 2)?,
-            None => DevBuf::alloc_async(self.blocks.len() * 3 * MOD * 2, st)?,
+            None if sigma.is_some() => DevBuf::alloc(nv * 3 * MOD * 2)?,
+            None => DevBuf::alloc_async(nv * 3 * MOD * 2, st)?,
         };
 
         // SnapRef's LoRAs: their bf16 inputs, rank-wide intermediates and deltas
-        let lora_bufs = match lora {
-            Some((a, stream, _)) => {
-                let wide = if stream == LoraStream::Ref { MLP } else { QKV };
-                Some((DevBuf::alloc_async(rows * wide * 2, st)?, DevBuf::alloc_async(rows * 3 * a.max_rank.max(1) * 2, st)?,
+        let lora_rank = match (lora, refr) {
+            (Some((a, ..)), _) => Some(a.max_rank),
+            (_, Some(r)) => Some(r.first.max_rank.max(r.loops.max_rank)),
+            _ => None,
+        };
+        let lora_bufs = match lora_rank {
+            Some(rank) => {
+                let wide = if is_ref { MLP } else { QKV };
+                Some((DevBuf::alloc_async(rows * wide * 2, st)?, DevBuf::alloc_async(rows * 3 * rank.max(1) * 2, st)?,
                     DevBuf::alloc_async(rows * wide * 2, st)?, DevBuf::alloc_async(rows * F * 2, st)?))
             }
             None => None,
         };
         // the references' keys: prepended in a copy of each image's (plain), or a group of their own each (biased); a
         // block reads only the references it reaches (Mix's style pictures start late)
-        let nb = self.blocks.len();
+        let placement = refr.and_then(|r| r.read).and_then(|r| r.placement);
+        if placement.is_some() && read.is_some_and(|(kv, _)| kv.sizes.len() < 2) {
+            bail!("Refrain's placement needs two character pictures");
+        }
         let cat = match read {
             Some((kv, r)) if r.plain() => Some(DevBuf::alloc_async(batch * (kv.rows + l) * KV * 2, st)?),
             _ => None,
         };
         let merge = match read {
             Some((kv, r)) if !r.plain() => {
-                let n = r.most_groups(&kv.sizes, nb) + 1;
+                let depth = visits.iter().map(|v| v.1 + 1).max().unwrap_or(0);
+                // a side of a split image reads around the other side's picture, which can part a group in two
+                let n = if placement.is_some() { kv.sizes.len() } else { r.most_groups(&kv.sizes, depth) } + 1;
                 if n > MERGE_GROUPS {
                     bail!("SnapRef: {} references of different strengths (at most {})", n - 1, MERGE_GROUPS - 1);
                 }
@@ -878,7 +966,7 @@ impl Dit {
         // every key count a block's self-attention can see: its own, and its own after each block's references
         let mut lk_self = vec![l];
         if let (Some((kv, r)), Some(_)) = (read, &cat) {
-            lk_self.extend((0..nb).map(|b| l + r.groups(&kv.sizes, b).iter().map(|g| g.1).sum::<usize>()));
+            lk_self.extend(visits.iter().map(|&(_, at)| l + r.groups(&kv.sizes, at).iter().map(|g| g.1).sum::<usize>()));
         }
         let ws_bytes = if self.fp4_attn {
             let need = |lk: usize| unsafe { crate::ffi::gpu_fp4_attn_workspace(batch as i32, H as i32, H as i32, l as i32, lk as i32) } as usize;
@@ -905,6 +993,12 @@ impl Dit {
         let (cpt, nul) = (DevBuf::alloc_async(concept_rows * F * 2, st)?, DevBuf::alloc_async(concept_rows * F * 2, st)?);
         let xp = x.ptr();
         let q = hid.ptr();
+        // Refrain: a visit's own modulation input, and its reader's shared logits; a split image's q, one side at a time,
+        // and that side's output
+        let vis = DevBuf::alloc_async(if refr.is_some() { F * 2 } else { 1 }, st)?;
+        let shared = DevBuf::alloc_async(H * 4, st)?;
+        let side_rows = if placement.is_some() { l } else { 0 };
+        let (qs, os) = (DevBuf::alloc_async((side_rows * QKV * 2).max(1), st)?, DevBuf::alloc_async((side_rows * F * 2).max(1), st)?);
 
         // a bf16 projection of every image's rows: cuBLAS picks its algorithm by the rows, so each keeps its own GEMM
         let float_proj = |a: PM, w: PM, out: PM, n: usize, kk: usize| -> Result<()> {
@@ -914,12 +1008,29 @@ impl Dit {
             Ok(())
         };
 
-        for b in 0..nb {
-            let base = self.blocks.acquire(b, st)?;
+        let mut base: PM = std::ptr::null_mut();
+        for (i, &(b, at)) in visits.iter().enumerate() {
+            if i > 0 && b < visits[i - 1].0 {
+                self.blocks.seek(b)?;
+            }
+            // a block that runs again right away is held until its last run
+            if i == 0 || b != visits[i - 1].0 {
+                base = self.blocks.acquire(b, st)?;
+            }
+            let held = visits.get(i + 1).is_some_and(|v| v.0 == b);
             self.prof.mark("stream", st)?;
             let lay = self.blocks.layouts[b].clone();
             let wp = |key: &str| off(base, lay.off(key));
-            let bm = off(modv.ptr(), b * 3 * MOD * 2);
+            let bm = off(modv.ptr(), i * 3 * MOD * 2);
+            // silu(t_emb), with a visit's depth code added after the silu, as Refrain adds it
+            let reader = refr.filter(|r| r.read.is_some()).and_then(|r| r.loops.reader(i));
+            let ta = match refr.and_then(|r| r.loops.code(i)) {
+                Some(code) if !hit || reader.is_some() => {
+                    k!(gpu_add_vec_bf16(vis.ptr(), t.a8t.ptr(), code, 1, F as i32, s(st)))?;
+                    vis.ptr()
+                }
+                _ => t.a8t.ptr(),
+            };
             if !hit {
                 // The three modulations at once: their first layers as one GEMM, its output quantized as three rows, the
                 // second layers as one GEMM of those rows, of which row j keeps its own third, then the LoRA term. Each
@@ -932,15 +1043,24 @@ impl Dit {
                     k!(gpu_int8_gemm(a8y.ptr(), wp("w_mod_2"), asy.ptr(), wp("s_mod_2"), null(), y3.ptr(), 3, (3 * MOD) as i64, ADALN as i64,
                         DT_BF16, s(st)))?;
                 } else {
-                    gemm(t.a8t.ptr(), wp("w_mod_1"), y256.ptr(), 1, 3 * ADALN, F, st)?;
-                    gemm(y256.ptr(), wp("w_mod_2"), y3.ptr(), 3, 3 * MOD, ADALN, st)?;
+                    gemm(ta, wp("w_mod_1"), y256.ptr(), 1, 3 * ADALN, F, st)?;
+                    let second = refr.and_then(|r| r.loops.modulation(i)).unwrap_or_else(|| wp("w_mod_2"));
+                    gemm(y256.ptr(), second, y3.ptr(), 3, 3 * MOD, ADALN, st)?;
                 }
                 k!(gpu_add_vec_rows_bf16(bm, MOD as i64, y3.ptr(), (4 * MOD) as i64, t.lora.ptr(), 3, MOD as i32, s(st)))?;
+                if let Some((gates, rows)) = refr.and_then(|r| r.loops.gates(i)) {
+                    k!(gpu_scale_rows_bf16(off(bm, 2 * F * 2), MOD as i64, rows as P as *const _, gates as P as *const _, 3, F as i32, s(st)))?;
+                }
             }
             let shift = |j: usize| off(bm, j * MOD * 2);
             let scale = |j: usize| off(bm, (j * MOD + F) * 2);
             let gate = |j: usize| off(bm, (j * MOD + 2 * F) * 2);
-            let mat = |module: Module| lora.and_then(|(a, stream, mode)| a.mat(stream, b, module, mode).map(|mm| (a, mm)));
+            let mat = |module: Module| -> Option<(&DevBuf, &Mat)> {
+                match refr {
+                    Some(r) => r.loops.mat(r.first, i, module),
+                    None => lora.and_then(|(a, stream, mode)| a.mat(stream, b, module, mode).map(|mm| (a.buf(), mm))),
+                }
+            };
             let lb = lora_bufs.as_ref().map(|(xn, lt, dl, yb)| (xn.ptr(), lt.ptr(), dl.ptr(), yb.ptr()));
             // layer norm j's modulated output, as the projections' bf16 input
             let normed = |j: usize, out: PM| -> Result<()> {
@@ -1026,41 +1146,107 @@ impl Dit {
             }
             self.prof.mark("gemm qkv", st)?;
             let read_here = read.filter(|_| (self.ref_blocks.0..self.ref_blocks.1).contains(&b))
-                .map(|(kv, r)| (kv, r.groups(&kv.sizes, b))).filter(|(_, g)| !g.is_empty());
+                .map(|(kv, r)| (kv, r, r.groups(&kv.sizes, at))).filter(|(.., g)| !g.is_empty());
             // plain int8 and FP4 attention normalize q and k in their quantizers; recording and reading references need them
             // in memory
-            let fused = (self.int8() || self.fp4_attn) && read_here.is_none() && !matches!(pass, Pass::Reference { out: Some(_), .. });
+            let fused = (self.int8() || self.fp4_attn) && read_here.is_none() && record.is_none();
             // the RoPE table is one image's
             for i in 0..if fused { 0 } else { batch } {
                 k!(gpu_qk_norm_rope(DT_BF16, HD as i32, off(q, i * l * QKV * 2), QKV as i64, 0, F as i32, H as i32, H as i32, wp("qn_self"),
                     wp("kn_self"), EPS, rope, 2, l as i32, s(st)))?;
             }
             self.prof.mark("rope", st)?;
-            if let Pass::Reference { out: Some(out), row0, .. } = pass {
-                cuda::memcpy_2d_d2d(off(out.block(b), row0 * KV * 2), KV * 2, off(q, F * 2), QKV * 2, KV * 2, rows, st)?;
+            if let Some((out, row0)) = record {
+                cuda::memcpy_2d_d2d(off(out.block(i), row0 * KV * 2), KV * 2, off(q, F * 2), QKV * 2, KV * 2, rows, st)?;
+                out.store(i, row0, rows, st)?;
                 // AdaIN's capture needs the last block's output too
-                if b + 1 == nb && !self.adain.as_ref().is_some_and(|ad| ad.capture) {
+                if i + 1 == nv && !self.adain.as_ref().is_some_and(|ad| ad.capture) {
                     // nothing after the last block's keys reaches them
                     self.blocks.release(b, st)?;
                     break;
                 }
             }
+            // the references' rows for this visit
+            let keys = match &read_here {
+                Some((kv, ..)) => kv.load(i, st)?,
+                None => std::ptr::null_mut(),
+            };
+            // Refrain's reader: how much of this visit's attention comes from the pictures, per token and head, from the
+            // attention's own input. Its logits stay in the LoRAs' rank-wide buffer, which no LoRA uses before the
+            // output projection.
+            let reads = match (&reader, &read_here, lb) {
+                (Some(rd), Some(_), Some((xn, lt, dl, yb))) => {
+                    normed(0, xn)?;
+                    k!(gpu_prologue_rows(DT_BF16, PRO_LAYERNORM, xn, fi, null(), 0, 0, null(), 1e-5, null(), null(), dl, fi, m, F as i32, s(st)))?;
+                    gemm(dl, rd.location, lt, rows, H, F, st)?;
+                    let slot = refr.and_then(|r| r.read).map_or(0, |r| r.reader_slot) as i32;
+                    k!(gpu_refrain_reader_bias(rd.time, ta, rd.role, refrain::READER_ROLES as i32, slot, H as i32, F as i32, shared.ptr(), s(st)))?;
+                    Some((lt, yb))
+                }
+                _ => None,
+            };
+            let split = placement.zip(read_here.as_ref()).and_then(|((width, p), (kv, r, _))| p.cut(at, width).map(|cut| (width, cut, p, *kv, *r)));
             match (&read_here, &cat, &merge) {
-                (Some((kv, groups)), Some(cat), _) => {
+                _ if split.is_some() => {
+                    // Two characters side by side: each side's queries read its own character and every style picture, and
+                    // the whole image. A side is copied out, attended on its own, and its output copied back.
+                    let (width, cut, p, kv, r) = split.unwrap();
+                    let height = l / width;
+                    let (hi, hs, sc) = (H as i32, HD as i64, 1.0 / (HD as f32).sqrt());
+                    let (qr, kr, or) = (QKV as i64, KV as i64, F as i64);
+                    for im in 0..batch {
+                        let own = off(q, im * l * QKV * 2);
+                        let out = off(attn.ptr(), im * l * F * 2);
+                        for (side, (start, stop)) in [(0, cut), (cut, width)].into_iter().enumerate() {
+                            let (cols, other) = (stop - start, 1 - p.character(side));
+                            let lq = height * cols;
+                            let groups = r.groups_where(&kv.sizes, at, |j| j != other);
+                            cuda::memcpy_2d_d2d(qs.ptr(), cols * QKV * 2, off(own, start * QKV * 2), width * QKV * 2, cols * QKV * 2, height, st)?;
+                            if let Some(cat) = &cat {
+                                let read_rows: usize = groups.iter().map(|g| g.1).sum();
+                                let mut to = 0;
+                                for &(first, size, _) in &groups {
+                                    cuda::memcpy_d2d(off(cat.ptr(), to * KV * 2), off(keys, first * KV * 2), size * KV * 2, st)?;
+                                    to += size;
+                                }
+                                cuda::memcpy_2d_d2d(off(cat.ptr(), read_rows * KV * 2), KV * 2, off(own, F * 2), QKV * 2, KV * 2, l, st)?;
+                                self.attention(qs.ptr(), cat.ptr(), off(cat.ptr(), F * 2), os.ptr(), ws.ptr(), 1, lq, read_rows + l, QKV, KV,
+                                    false, st)?;
+                            } else if let Some((outs, lses)) = &merge {
+                                let mut mg = MergeGroups { o: [null(); MERGE_GROUPS], lse: [null(); MERGE_GROUPS], bias: [0.0; MERGE_GROUPS] };
+                                // the image's own keys, then the pictures'
+                                let parts = std::iter::once((off(own, F * 2), off(own, KV * 2), l, qr, 0.0))
+                                    .chain(groups.iter().map(|&(first, size, bias)| {
+                                        let kp = off(keys, first * KV * 2);
+                                        (kp, off(kp, F * 2), size, kr, bias)
+                                    }));
+                                for (g, (kp, vp, lk, row, bias)) in parts.enumerate() {
+                                    let (o, lse) = (off(outs.ptr(), g * lq * F * 2), off(lses.ptr(), g * H * lq * 4));
+                                    k!(gpu_flash_attn(qs.ptr(), kp, vp, o, lse, 1, lq as i32, lk as i32, hi, hi, 0, qr, hs, 0, row, hs, 0, row, hs,
+                                        0, or, hs, sc, self.attn_variant, s(st)))?;
+                                    (mg.o[g], mg.lse[g], mg.bias[g]) = (o as P, lse as P, bias);
+                                }
+                                k!(gpu_attn_merge(&mg, (groups.len() + 1) as i32, os.ptr(), 1, lq as i32, hi, HD as i32, s(st)))?;
+                            }
+                            cuda::memcpy_2d_d2d(off(out, start * F * 2), width * F * 2, os.ptr(), cols * F * 2, cols * F * 2, height, st)?;
+                        }
+                    }
+                }
+                (Some((_, _, groups)), Some(cat), _) => {
                     let read_rows: usize = groups.iter().map(|g| g.1).sum();
                     let lk = read_rows + l;
                     for i in 0..batch {
                         let dst = off(cat.ptr(), i * lk * KV * 2);
                         let mut at = 0;
                         for &(start, size, _) in groups {
-                            cuda::memcpy_d2d(off(dst, at * KV * 2), off(kv.block(b), start * KV * 2), size * KV * 2, st)?;
+                            cuda::memcpy_d2d(off(dst, at * KV * 2), off(keys, start * KV * 2), size * KV * 2, st)?;
                             at += size;
                         }
                         cuda::memcpy_2d_d2d(off(dst, read_rows * KV * 2), KV * 2, off(q, (i * l * QKV + F) * 2), QKV * 2, KV * 2, l, st)?;
                     }
                     self.attention(q, cat.ptr(), off(cat.ptr(), F * 2), attn.ptr(), ws.ptr(), batch, l, lk, QKV, KV, false, st)?;
                 }
-                (Some((kv, groups)), None, Some((outs, lses))) => {
+                (Some((_, _, groups)), None, Some((outs, lses))) => {
                     let (hi, hs, sc, bi) = (H as i32, HD as i64, 1.0 / (HD as f32).sqrt(), batch as i32);
                     let (qb, qr) = ((l * QKV) as i64, QKV as i64);
                     let (ob, or) = ((l * F) as i64, F as i64);
@@ -1072,7 +1258,7 @@ impl Dit {
                         hs, qb, qr, hs, qb, qr, hs, ob, or, hs, sc, self.attn_variant, s(st)))?;
                     (mg.o[0], mg.lse[0]) = (o(0) as P, lse(0) as P);
                     for (g, &(start, size, bias)) in groups.iter().enumerate() {
-                        let kr = off(kv.block(b), start * KV * 2);
+                        let kr = off(keys, start * KV * 2);
                         let kvr = KV as i64;
                         k!(gpu_flash_attn(q, kr, off(kr, F * 2), o(g + 1), lse(g + 1), bi, l as i32, size as i32, hi, hi, qb, qr, hs, 0,
                             kvr, hs, 0, kvr, hs, ob, or, hs, sc, self.attn_variant, s(st)))?;
@@ -1092,6 +1278,10 @@ impl Dit {
                     }
                 }
                 _ => self.attention(q, off(q, F * 2), off(q, KV * 2), attn.ptr(), ws.ptr(), batch, l, l, QKV, QKV, false, st)?,
+            }
+            if let Some((logits, alone)) = reads {
+                self.attention(q, off(q, F * 2), off(q, KV * 2), alone, ws.ptr(), batch, l, l, QKV, QKV, false, st)?;
+                k!(gpu_refrain_read(attn.ptr(), alone, logits, shared.ptr(), rows as i64, H as i32, HD as i32, s(st)))?;
             }
             self.prof.mark("self attn", st)?;
             if b == 0 {
@@ -1113,7 +1303,7 @@ impl Dit {
                 k!(gpu_add_gated_bf16(q, fi, dl, fi, null(), m, F as i32, s(st)))?;
             }
             // concept steering reads the normalized q again; otherwise int8 and FP4 attention normalize it in their quantizers
-            let steer = match (&self.concept, self.step, sigma, matches!(pass, Pass::Reference { .. })) {
+            let steer = match (&self.concept, self.step, sigma, is_ref) {
                 (Some(cc), Some(step), Some(_), false) => (cc.steps.0..cc.steps.1).contains(&step) && (cc.blocks.0..cc.blocks.1).contains(&b),
                 _ => false,
             };
@@ -1125,7 +1315,7 @@ impl Dit {
                 self.prof.mark("rope", st)?;
                 self.cross_attention(&hid, c, b, attn.ptr(), ws.ptr(), batch, l, null(), st)?;
             }
-            if let (Some(cc), Some(step), Some(_), false) = (&self.concept, self.step, sigma, matches!(pass, Pass::Reference { .. })) {
+            if let (Some(cc), Some(step), Some(_), false) = (&self.concept, self.step, sigma, is_ref) {
                 if (cc.steps.0..cc.steps.1).contains(&step) && (cc.blocks.0..cc.blocks.1).contains(&b) {
                     // the concept's keys and values against the null prompt's, read by the same queries
                     let read = |ctx: &Context, out: PM| -> Result<()> { self.cross_attention(&hid, ctx, b, out, ws.ptr(), batch, l, null(), st) };
@@ -1150,8 +1340,10 @@ impl Dit {
             }
             out_proj(Module::Mlp2, "w_l2", "s_l2", 2, PRO_GELU, hid.ptr(), MLP)?;
             self.prof.mark("mlp2", st)?;
-            self.blocks.release(b, st)?;
-            if let (Some(step), Some(_), false) = (self.step, sigma, matches!(pass, Pass::Reference { .. })) {
+            if !held {
+                self.blocks.release(b, st)?;
+            }
+            if let (Some(step), Some(_), false) = (self.step, sigma, is_ref) {
                 if !self.negative {
                     if let Some(r) = self.recorder.as_mut() {
                         r.record(step, b, xp, rows, st)?;
@@ -1187,7 +1379,7 @@ impl Dit {
                 }
             }
             if let Some(p) = probe.as_mut() {
-                p(&format!("block{b}"), x, rows * F * 2);
+                p(&format!("block{i}"), x, rows * F * 2);
             }
         }
         if let Some(sg) = sigma {
@@ -1205,7 +1397,7 @@ fn gemm(a: PM, w: PM, out: PM, rows: usize, n: usize, kk: usize, st: &Stream) ->
 /// A projection's LoRA delta: `up(down(x)) * scale` into `out` (bf16, row stride `ldo`), each part into its own
 /// columns. `x` is bf16 [rows, k] with row stride `ldx`; `tmp` takes [rows, parts * rank].
 #[allow(clippy::too_many_arguments)]
-fn lora_delta(a: &Adapter, mm: &Mat, x: PM, ldx: usize, rows: usize, tmp: PM, out: PM, ldo: usize, st: &Stream) -> Result<()> {
+fn lora_delta(a: &DevBuf, mm: &Mat, x: PM, ldx: usize, rows: usize, tmp: PM, out: PM, ldo: usize, st: &Stream) -> Result<()> {
     let (r, pr) = (mm.rank, mm.parts * mm.rank);
     k!(gpu_gemm(x, ldx as i64, a.at(mm.down), mm.k as i64, tmp, pr as i64, null(), rows as i64, pr as i64, mm.k as i64, 1, DT_BF16,
         DT_BF16, 1.0, 0.0, s(st)))?;

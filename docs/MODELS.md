@@ -612,6 +612,53 @@ pictures (`image_4`, `image_5`, which the extension's copy of the node adds) are
 the mock server, not on real output. Style mode with `v2s-pre1` works in SwarmUI itself, through the extension; the
 other modes were tested through `comfy-server` over HTTP and through the CLI, not in SwarmUI.
 
+### Refrain
+
+[Refrain](https://huggingface.co/0ppxnhximxr/Refrain) is a model made from Anima-2.9B: 28 of its 40 blocks, twelve of
+which run again in place of the ones left out, with SnapRef's reference pictures built in. It uses Anima's text encoder
+and VAE. Its author suggests Euler, `simple`, 28 steps and CFG 4.5. The weights have their own non-commercial license.
+
+* **Passes**: 1, 2 or 3, for 28, 40 or 52 block runs per evaluation. 2 is the default.
+* **Pictures**: up to eight, as character and style (`cs`), `char`, `style`, or `mix` with a role each. Each has a
+  strength, and Fidelity works as SnapRef's.
+* **Two characters**: two character pictures of two different people, and in Mix style pictures beside them. This takes
+  the file's second set of corrections (Duo), which repeats the middle twelve blocks as a group. A placement can keep the
+  two apart: each side of the image then reads its own character.
+
+[`src/refrain.rs`](../src/refrain.rs) holds the order of the block runs and the corrections, and
+[`src/anima.rs`](../src/anima.rs) runs them. The BF16 file (5.8 GB) loads as an Anima file whose projections are quantized
+to int8 ConvRot in RAM, about 2 GB. The modulations, which each repeated run has its own weights for, stay bf16. Nothing
+is written to disk. `--no-quant` runs it all in bf16.
+
+A picture's keys and values are kept for every block run: 0.75 GB for a 768x768 picture at 2 passes. Over a quarter of
+the card's VRAM they stay in page-locked RAM and come over run by run, and the request is refused when the free RAM
+can't hold them. They are reused until the pictures, their roles, the passes, the size, the LoRAs or the model change;
+strength, fidelity and placement don't touch them.
+
+Against the node's own block code (`tools/refrain_ref.py`, bf16, one evaluation at 512x512, both prompts), the last block
+run's output is 0.4% to 0.5% off with `--no-quant`, at 1, 2 and 3 passes, without pictures and in every mode, with
+strengths, Fidelity and both placements. In between, the error peaks at 1.3% to 5.7% in the middle blocks, with and
+without pictures. With int8 weights and attention the last run is 0.7% to 0.8% off in Character & Style. Whole images
+weren't compared with ComfyUI.
+
+On an RTX 2060 (6 GB) with every block in VRAM, one evaluation of both prompts at 1024x1024 takes 1.03 s, 1.49 s and
+1.95 s at 1, 2 and 3 passes, and 1.77 s at 2 passes with one 768x768 picture, which takes 0.8 s to encode once.
+
+```bash
+target/release/diffusion --anima --dit Stable-Diffusion/Refrain-BF16.safetensors --image robot.png --cfg 4.5 --steps 28 --sampler euler -p "no humans, robot, sitting on a park bench, autumn leaves" --negative "worst quality"
+```
+
+In SwarmUI, the [Refrain extension](../swarm%20backend/refrain-extension/README.md) recognises the file and sends
+`RefrainSwarmLoader` (the model with its passes), and the node pack's `RefrainImages` and `RefrainPlacement`. The same
+graph runs on ComfyUI with the author's nodes, and works in SwarmUI there. On this server it ran over HTTP on real
+output.
+
+Refused: SnapRef, the style reference, activation steering and FP4 on a Refrain file; Refrain's settings on any other
+model; and LoRAs with blocks past the 28th, such as Anima-2.9B's, which would land on the wrong blocks. LoRAs for the
+28-block Anima go through Anima's LoRA path, but none was tried. The FP8 file is read as bf16 and quantized the same way;
+only its decoding of small arrays was tested, not the file. The node pack's loader (`RefrainStudio`) and card nodes
+(`RefrainCards`, `RefrainSetup`) aren't ported.
+
 ## MOSS Image
 
 Runs int8 ConvRot MOSS Image checkpoints, the Qwen3.5 9B text encoder and the Flux 2 VAE. Both

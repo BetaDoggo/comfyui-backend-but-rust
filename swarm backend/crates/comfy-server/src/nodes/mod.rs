@@ -26,6 +26,7 @@ mod steppe;
 mod stock;
 mod seedvr;
 mod segment;
+mod refrain;
 mod snapref;
 mod broke_style_ref;
 mod text;
@@ -200,6 +201,7 @@ impl NodeRegistry {
         ideogram::register(&mut r, env);
         beers::register(&mut r, env);
         wegen2::register(&mut r, env);
+        refrain::register(&mut r, env);
         snapref::register(&mut r, env);
         snapref::register_moss(&mut r, env);
         broke_style_ref::register(&mut r, env);

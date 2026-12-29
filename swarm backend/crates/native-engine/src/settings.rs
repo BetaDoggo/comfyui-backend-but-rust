@@ -43,6 +43,8 @@ pub(crate) struct ModelSettings {
     pub(crate) riflex: Option<usize>,
     /// `SnapRef`, on Anima.
     pub(crate) snapref: Option<Box<SnapRefPatch>>,
+    /// `RefrainPasses`, `RefrainImages` and `RefrainPlacement`, on a Refrain model.
+    pub(crate) refrain: RefrainSettings,
     /// `SnapRefMossAdvanced`, on MOSS Image.
     pub(crate) snapref_moss: Option<Box<SnapRefMossPatch>>,
     pub(crate) moss_tard: Option<MossTardPatch>,
@@ -55,6 +57,14 @@ pub(crate) struct ModelSettings {
     /// `SwarmAttnTokenWeights`: the conditioning whose first entry's per-token weights apply inside attention, on the
     /// models whose ComfyUI attention takes `attn1_patch`.
     pub(crate) attn_token_weights: Option<Conditioning>,
+}
+
+/// A Refrain model's nodes.
+#[derive(Default)]
+pub(crate) struct RefrainSettings {
+    pub(crate) passes: Option<u32>,
+    pub(crate) images: Option<Box<RefrainImagesPatch>>,
+    pub(crate) placement: Option<diffusion::refrain::Placement>,
 }
 
 pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResult<ModelSettings> {
@@ -74,7 +84,7 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
         Family::Sd => default_sampling(&diffusion::families::SD1),
         Family::SenseNova => ModelSampling::SenseNova { shift: diffusion::sensenova::SHIFT as f64 },
     };
-    let mut s = ModelSettings { model_sampling, int8_attention: true, fp4_attention: false, attention_chosen: false, loras: Vec::new(), audio_shift: h3::SHIFT_AUDIO, tweaks: CfgTweaks::default(), differential: None, sparse: None, windows: None, riflex: None, snapref: None, snapref_moss: None, moss_tard: None, skip_layers: None, style: None, v_pred: None, attn_token_weights: None };
+    let mut s = ModelSettings { model_sampling, int8_attention: true, fp4_attention: false, attention_chosen: false, loras: Vec::new(), audio_shift: h3::SHIFT_AUDIO, tweaks: CfgTweaks::default(), differential: None, sparse: None, windows: None, riflex: None, refrain: RefrainSettings::default(), snapref: None, snapref_moss: None, moss_tard: None, skip_layers: None, style: None, v_pred: None, attn_token_weights: None };
     let mut sparse = None;
     for p in &model.patches {
         match p {
@@ -164,6 +174,15 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
                     return Err(unsupported("SnapRef's ref_guidance_on (its extra model call per step)"));
                 }
                 s.snapref = Some(p.clone());
+            }
+            ModelPatch::RefrainPasses { .. } | ModelPatch::RefrainImages(_) | ModelPatch::RefrainPlacement { .. } if family != Family::Anima => {
+                return Err(unsupported("Refrain's nodes on a model other than Refrain"));
+            }
+            // a later node of a kind replaces an earlier one, as the node pack's do
+            ModelPatch::RefrainPasses { passes } => s.refrain.passes = Some(*passes),
+            ModelPatch::RefrainImages(p) => s.refrain.images = Some(p.clone()),
+            ModelPatch::RefrainPlacement { first_right, divider, all_blocks } => {
+                s.refrain.placement = Some(diffusion::refrain::Placement { first_right: *first_right, divider: *divider, all_blocks: *all_blocks })
             }
             ModelPatch::SkipLayerGuidance { double_layers, single_layers, start_percent, end_percent } => {
                 if family != Family::Moss {

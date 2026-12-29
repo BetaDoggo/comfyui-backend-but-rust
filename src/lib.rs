@@ -40,6 +40,7 @@ pub mod qwen21;
 pub mod qwen3;
 pub mod qwen35;
 pub mod qwen35gen;
+pub mod refrain;
 pub mod relayvsr;
 pub mod samplers;
 pub mod sampling;

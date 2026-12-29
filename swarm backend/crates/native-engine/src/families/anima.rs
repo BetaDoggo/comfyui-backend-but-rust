@@ -1,6 +1,6 @@
-//! Anima, and its SnapRef adapters.
+//! Anima, its SnapRef adapters, and Refrain.
 
-use diffusion::pipeline::{AnimaRequest, Cond, Prompt, SnapRefRequest};
+use diffusion::pipeline::{AnimaRequest, Cond, Prompt, RefrainPictures, RefrainRequest, SnapRefRequest};
 use diffusion::preview;
 use swarm_engine_api::*;
 
@@ -8,7 +8,7 @@ use crate::conds::{check_text_encoder_loras, conds, single_prompt, DeferredCond}
 use crate::detect::{is_flux2_vae, is_h3_vae, is_ming_vae, is_qwen21_vae, Family};
 use crate::pixels::rgb_f32;
 use crate::sampling::{report, sampling, Plan};
-use crate::settings::ModelSettings;
+use crate::settings::{ModelSettings, RefrainSettings};
 use crate::{internal, unsupported, NativeEngine};
 
 impl NativeEngine {
@@ -41,6 +41,7 @@ impl NativeEngine {
         if snapref.is_some() && settings.style.is_some() {
             return Err(unsupported("SnapRef and Broke Anima Style Reference on the same model"));
         }
+        let refrain = self.refrain_request(&settings.refrain, cond)?;
         let steps = sampling.sigmas.len().saturating_sub(1);
         let style = settings.style.as_deref().map(|p| self.style_request(p, cond, steps, Family::Anima)).transpose()?;
         let mut gen = self.gen();
@@ -51,12 +52,48 @@ impl NativeEngine {
         gen.set_anima_fp4_attention(settings.fp4_attention || (self.fp4_yolo && !settings.attention_chosen)).map_err(internal)?;
         gen.set_loras(&settings.loras).map_err(internal)?;
         gen.set_text_encoder_loras(&cond.loras).map_err(internal)?;
-        let r = AnimaRequest { positive, negative, width: lw * 8, height: lh * 8, sampling, noise: plan.noise(req, batch, (16, lh, lw)), snapref, style };
+        let r = AnimaRequest { positive, negative, width: lw * 8, height: lh * 8, sampling, noise: plan.noise(req, batch, (16, lh, lw)), snapref, style, refrain };
         let (latent, stats) = gen
             .sample_anima(&r, |step| report(mode, progress, batch, step, |x0| (preview::wan21(x0, lh, lw), lh, lw)), None)
             .map_err(internal)?;
         tracing::info!("anima: {batch} image(s): text {:.0} ms, sampling {:.0} ms", stats.text_ms, stats.sample_ms);
         Ok(latent)
+    }
+
+    /// The Refrain nodes' settings, None without any. `prompt` is the positive's conditioning, whose text encoder the
+    /// pictures' empty prompt must share.
+    fn refrain_request(&self, r: &RefrainSettings, prompt: &DeferredCond) -> EngineResult<Option<RefrainRequest>> {
+        let Some(p) = &r.images else {
+            if r.placement.is_some() {
+                return Err(EngineError::InvalidInput("Refrain Placement needs Refrain Images with two characters before it".into()));
+            }
+            return Ok(r.passes.map(|n| RefrainRequest { passes: n as usize, pictures: None }));
+        };
+        let (cc, _) = single_prompt(&p.caption, Family::Anima)?;
+        if cc.text_encoder != prompt.text_encoder {
+            return Err(unsupported("a Refrain CLIP other than the prompt's text encoder"));
+        }
+        check_text_encoder_loras(prompt, cc)?;
+        let vae = p.vae.source.as_ref().ok_or_else(|| unsupported("Refrain with the pixel-space VAE"))?;
+        if is_qwen21_vae(vae) || is_ming_vae(vae) || is_flux2_vae(vae) || is_h3_vae(vae) {
+            return Err(unsupported("Refrain with a VAE other than Anima's"));
+        }
+        let roles: Vec<&str> = p.roles.iter().map(String::as_str).collect();
+        let strengths: Vec<f32> = p.references.iter().map(|(_, w)| *w as f32).collect();
+        // the rules, before any picture is encoded
+        diffusion::refrain::route(&roles, &p.mode, p.two_characters).map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+        let mut gen = self.gen();
+        gen.ensure_vae(&vae.path).map_err(internal)?;
+        let mut references = Vec::with_capacity(p.references.len());
+        for (img, _) in &p.references {
+            let (rgb, w, h) = diffusion::snapref::shrink(&rgb_f32(img), img.width as usize, img.height as usize, diffusion::refrain::MEGAPIXELS);
+            references.push(gen.encode_image(&rgb, w, h, None).map_err(internal)?);
+        }
+        let mut pictures = RefrainPictures::new(references, &roles, &strengths, &p.mode, p.two_characters, p.fidelity as f32).map_err(internal)?;
+        if let Some(placement) = r.placement {
+            pictures = pictures.with_placement(placement).map_err(internal)?;
+        }
+        Ok(Some(RefrainRequest { passes: r.passes.map_or(diffusion::refrain::DEFAULT_PASSES, |n| n as usize), pictures: Some(pictures) }))
     }
 
     /// The SnapRef node's pictures, encoded as it does (`_encode_image`, after `_stitch` with `multi_layout` stitch), and

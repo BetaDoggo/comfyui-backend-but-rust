@@ -3,7 +3,7 @@
 use super::{regions, Cond, PLAIN, Side, nothing_for, remember, run_batches, scale_rows, touch};
 use super::{Dump, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, Stats, Step, CONTEXTS};
 use crate::cuda::{self, DevBuf, Stream};
-use crate::{anima, dit, lora, offload, qwen3, snapref, st, tokenizer, vae};
+use crate::{anima, dit, lora, offload, qwen3, refrain, snapref, st, tokenizer, vae};
 use std::hash::{Hash, Hasher};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,96 @@ pub struct AnimaRequest {
     /// A training-free style reference for this request (the `BrokeAnimaStyleReference` node); without one, the one set
     /// with [`super::Generator::style_anima`], if any.
     pub style: Option<StyleRequest>,
+    /// Refrain's settings, on a Refrain model only; without them it runs [`refrain::DEFAULT_PASSES`] and no pictures.
+    pub refrain: Option<RefrainRequest>,
+}
+
+/// The settings of a Refrain model (see [`crate::refrain`]).
+#[derive(Clone)]
+pub struct RefrainRequest {
+    /// How often its repeating blocks run: 1 to 3.
+    pub passes: usize,
+    pub pictures: Option<RefrainPictures>,
+}
+
+impl Default for RefrainRequest {
+    fn default() -> Self {
+        RefrainRequest { passes: refrain::DEFAULT_PASSES, pictures: None }
+    }
+}
+
+/// The pictures a Refrain model refers to, in the order it reads them: characters, then styles.
+#[derive(Clone)]
+pub struct RefrainPictures {
+    references: Vec<Reference>,
+    /// Each picture's `cs`, `char` or `style`, or `duo` or `char_duo` for one of two characters.
+    roles: Vec<String>,
+    /// `cs`, `char`, `style`, `mix` or `duo`.
+    mode: String,
+    /// The log bias on each picture's keys.
+    biases: Vec<f32>,
+    /// Fidelity below 1: the negative reads the pictures too, at this extra bias.
+    uncond_bias: Option<f32>,
+    placement: Option<refrain::Placement>,
+}
+
+impl RefrainPictures {
+    /// The RefrainImages node's inputs: a role (`cs`, `char` or `style`) and a strength (above 0, up to 2) per picture.
+    pub fn new(references: Vec<Reference>, roles: &[&str], strengths: &[f32], mode: &str, two_characters: bool, fidelity: f32) -> Result<Self> {
+        let refuse = |e: String| anyhow::Error::from(lora::Unsupported(e));
+        if roles.len() != references.len() || strengths.len() != references.len() {
+            bail!("Refrain needs a role and a strength per picture");
+        }
+        let (mode, order) = refrain::route(roles, mode, two_characters).map_err(|e| refuse(e.to_string()))?;
+        if let Some(s) = strengths.iter().find(|s| !(**s > 0.0 && **s <= 2.0)) {
+            return Err(refuse(format!("Refrain: a picture's strength is {s} (above 0, up to 2)")));
+        }
+        if !(0.0..=1.0).contains(&fidelity) {
+            return Err(refuse(format!("Refrain: fidelity is {fidelity} (0 to 1)")));
+        }
+        let mut references: Vec<Option<Reference>> = references.into_iter().map(Some).collect();
+        Ok(RefrainPictures {
+            references: order.iter().filter_map(|(i, _)| references[*i].take()).collect(),
+            biases: order.iter().map(|(i, _)| strengths[*i].ln()).collect(),
+            roles: order.into_iter().map(|(_, r)| r).collect(),
+            mode,
+            uncond_bias: (fidelity < 1.0).then(|| (1.0 - fidelity).max(1e-6).ln()),
+            placement: None,
+        })
+    }
+
+    /// The RefrainPlacement node: the two characters side by side.
+    pub fn with_placement(mut self, placement: refrain::Placement) -> Result<Self> {
+        placement.check().map_err(|e| lora::Unsupported(e.to_string()))?;
+        if self.mode != "duo" {
+            return Err(lora::Unsupported("Refrain's placement needs two characters".into()).into());
+        }
+        self.placement = Some(placement);
+        Ok(self)
+    }
+
+    fn route(&self) -> refrain::Route {
+        refrain::Route::of(&self.mode)
+    }
+
+    fn read(&self, extra: f32) -> snapref::RefRead {
+        snapref::RefRead {
+            biases: self.biases.iter().map(|b| b + extra).collect(),
+            firsts: self.roles.iter().map(|r| refrain::first_slot(&self.mode, r)).collect(),
+        }
+    }
+
+    /// What the cached keys depend on besides the model and its LoRAs. Strength, fidelity and placement only change how
+    /// they are read.
+    fn key(&self, passes: usize, target: (usize, usize), int8_attn: bool) -> u64 {
+        let mut h = std::hash::DefaultHasher::new();
+        (&self.roles, self.route(), passes, target, int8_attn).hash(&mut h);
+        for x in &self.references {
+            (x.height, x.width).hash(&mut h);
+            x.latent.iter().for_each(|v| v.to_bits().hash(&mut h));
+        }
+        h.finish()
+    }
 }
 
 /// The SnapRef node's settings (see [`crate::snapref`]).
@@ -163,6 +253,20 @@ struct Model {
     dit: anima::Dit,
     st: st::SafeTensors,
     lora: lora::State,
+    /// A Refrain file, and what of its routes is in VRAM.
+    refrain: Option<Refrain>,
+}
+
+/// Parts of a Refrain file in VRAM, for the last request's route and passes.
+#[derive(Default)]
+struct Refrain {
+    loops: Option<refrain::Loops>,
+    /// The image's first-visit LoRAs. A picture's are only in VRAM while it is encoded.
+    first: Option<refrain::First>,
+    /// The negative's, where they differ: with two characters it leaves the pair's branch out unless it reads them.
+    negative: Option<refrain::First>,
+    /// The latest pictures' keys and values, by [`RefrainPictures::key`].
+    kv: Option<(u64, snapref::RefKv)>,
 }
 
 #[derive(Default)]
@@ -186,6 +290,9 @@ impl FamilyState for Anima {
             return Err(lora::Unsupported("LoRAs on Anima's FP4 weights".into()).into());
         }
         let Some(m) = &mut self.model else { return nothing_for(loras, "diffusion model") };
+        if m.refrain.is_some() {
+            check_refrain_loras(loras)?;
+        }
         let prefix = m.dit.prefix();
         if lora::apply(lora::Arch::Anima, &m.st, &prefix, m.dit.stores(), &mut m.lora, loras, st)? {
             m.dit.clear_mods();
@@ -206,6 +313,9 @@ impl FamilyState for Anima {
         self.contexts.clear();
         if let Some(m) = &mut self.model {
             m.dit.concept = None;
+            if let Some(r) = &mut m.refrain {
+                r.kv = None;
+            }
         }
         self.ref_kv = None;
     }
@@ -224,10 +334,37 @@ impl FamilyState for Anima {
         // about 0.9 GB per megapixel of reference, and cheap to make again
         self.ref_kv = None;
         if let Some(m) = &mut self.model {
+            if let Some(r) = &mut m.refrain {
+                r.kv = None;
+            }
             m.dit.blocks.set_resident(0, 1, &m.st)?;
         }
         Ok(())
     }
+}
+
+/// Refrain's blocks are numbered as a 28-block Anima's. A LoRA of the 40-block Anima-2.9B would land on other blocks than
+/// it was trained on, so it is refused.
+fn check_refrain_loras(loras: &[lora::Lora]) -> Result<()> {
+    for l in loras {
+        let file = st::SafeTensors::open(&l.path)?;
+        let block = |k: &str| -> Option<usize> {
+            let rest = &k[k.find("blocks")? + "blocks".len()..];
+            let digits = rest.strip_prefix(['.', '_'])?;
+            digits[..digits.find(|c: char| !c.is_ascii_digit())?].parse().ok()
+        };
+        if let Some(b) = file.tensors.keys().filter(|k| !k.contains("llm_adapter")).filter_map(|k| block(k)).find(|b| *b >= refrain::BLOCKS) {
+            let name = l.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            return Err(lora::Unsupported(format!("{name}: a LoRA for block {b} on Refrain, which has {}. LoRAs for the 28-block Anima fit it; \
+                Anima-2.9B's don't", refrain::BLOCKS)).into());
+        }
+    }
+    Ok(())
+}
+
+/// A probe of a block's output, `block<i>`.
+fn is_block(name: &str) -> bool {
+    name.strip_prefix("block").is_some_and(|n| n.parse::<usize>().is_ok())
 }
 
 /// One image's activations in a denoising step.
@@ -373,6 +510,103 @@ impl Anima {
         self.ref_kv = Some((key, kv));
         Ok(())
     }
+
+    /// A Refrain model's visits, LoRAs and pictures for a request, through the caches.
+    fn prepare_refrain(&mut self, r: &RefrainRequest, target: (usize, usize), env: &super::Env) -> Result<()> {
+        let st = &env.st;
+        let blank = Prompt::new(tokenizer::token_weights("", 1.0));
+        if r.pictures.is_some() {
+            // the pictures' own prompt, before any VRAM is planned
+            self.context(&blank, st, None)?;
+        }
+        let m = self.model.as_mut().context("no diffusion model loaded")?;
+        let f = m.refrain.as_mut().context("not a Refrain model")?;
+        let pictures = r.pictures.as_ref();
+        let route = pictures.map_or(refrain::Route::Main, RefrainPictures::route);
+        let t0 = Instant::now();
+        let mut loaded = false;
+        if f.loops.as_ref().is_none_or(|l| (l.route, l.passes) != (route, r.passes)) {
+            if f.loops.as_ref().is_some_and(|l| l.route != route) {
+                (f.first, f.negative) = (None, None);
+            }
+            (f.loops, f.kv) = (None, None);
+            // the cached modulations are the old visits'
+            m.dit.clear_mods();
+            f.loops = Some(refrain::Loops::load(&m.st, route, r.passes, st)?);
+            loaded = true;
+        }
+        let loops = f.loops.as_ref().unwrap();
+        if let Some(p) = pictures {
+            let key = p.key(r.passes, target, m.dit.int8_attn);
+            if f.kv.as_ref().is_none_or(|(k, _)| *k != key) {
+                f.kv = None;
+                let t0 = Instant::now();
+                let sizes: Vec<usize> = p.references.iter().map(|x| (x.height / 2) * (x.width / 2)).collect();
+                let (most, rows) = (sizes.iter().copied().max().unwrap_or(0), sizes.iter().sum::<usize>());
+                let bytes = anima::ref_kv_bytes(loops.visits.len(), rows);
+                // Past a quarter of the VRAM they would push out the model's blocks, so they wait in RAM and come over
+                // visit by visit. A machine that swaps for them stands still: refuse before that.
+                let in_ram = bytes > cuda::mem_info()?.1 / 4;
+                if in_ram && offload::available_ram().is_some_and(|free| free < bytes as u64 + (2 << 30)) {
+                    return Err(lora::Unsupported(format!("Refrain: the pictures' keys take {:.1} GB, more than fits in the free RAM. Use fewer or \
+                        smaller pictures, or fewer passes", bytes as f64 / 1e9)).into());
+                }
+                let int8 = m.dit.is_int8();
+                let held = if in_ram { rows * anima::REF_ROW_BYTES } else { bytes };
+                // f.first makes room for a picture's LoRAs, three times its rank
+                (f.first, f.negative) = (None, None);
+                env.plan(&mut m.dit.blocks, &m.st, anima::reference_bytes(most, 256, int8) + held)?;
+                let kv = if in_ram {
+                    snapref::RefKv::alloc_host(loops.visits.len(), sizes.clone(), anima::REF_ROW_BYTES)?
+                } else {
+                    snapref::RefKv::alloc(loops.visits.len(), sizes.clone(), anima::REF_ROW_BYTES)?
+                };
+                let caption = &self.contexts.iter().find(|(p, _)| *p == blank).context("caption not encoded")?.1;
+                let mut first: Option<refrain::First> = None;
+                let mut row0 = 0;
+                for ((x, n), role) in p.references.iter().zip(&sizes).zip(&p.roles) {
+                    if x.latent.len() != dit::CH * x.height * x.width {
+                        bail!("reference latent has {} values for {}x{}", x.latent.len(), x.height, x.width);
+                    }
+                    let branches = refrain::Branches::of_role(role);
+                    if first.as_ref().is_none_or(|f| f.branches != branches) {
+                        st.sync()?;
+                        drop(first.take());
+                        first = Some(refrain::First::load(&m.st, route, branches, st)?);
+                    }
+                    let pass = anima::RefrainPass { loops, first: first.as_ref().unwrap(), read: None, out: Some((&kv, row0)) };
+                    let d = super::upload(&x.latent, st)?;
+                    m.dit.encode_refrain_reference(&d, x.height, x.width, target, caption, role, pass, st)?;
+                    row0 += n;
+                }
+                st.sync()?;
+                eprintln!("Refrain: {} picture(s), {rows} tokens in {:.0} ms, {:.2} GB of keys in {}", sizes.len(),
+                    t0.elapsed().as_secs_f64() * 1e3, bytes as f64 / 1e9, if in_ram { "RAM" } else { "VRAM" });
+                f.kv = Some((key, kv));
+            }
+        }
+        let branches = match (pictures, route) {
+            (None, _) => refrain::Branches::Base,
+            (Some(_), refrain::Route::Main) => refrain::Branches::Target,
+            (Some(_), refrain::Route::Duo) => refrain::Branches::TargetDuo,
+        };
+        if f.first.as_ref().is_none_or(|x| x.branches != branches) {
+            f.first = None;
+            f.first = Some(refrain::First::load(&m.st, route, branches, st)?);
+            loaded = true;
+        }
+        if route == refrain::Route::Duo && pictures.is_some_and(|p| p.uncond_bias.is_none()) {
+            if f.negative.is_none() {
+                f.negative = Some(refrain::First::load(&m.st, route, refrain::Branches::Target, st)?);
+            }
+        } else {
+            f.negative = None;
+        }
+        if loaded {
+            eprintln!("Refrain: {route:?} at {} pass(es), {} block runs, ready in {:.0} ms", r.passes, loops.visits.len(), t0.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(())
+    }
 }
 
 impl super::Family {
@@ -398,6 +632,13 @@ impl Generator {
         a.model = None;
         let t0 = Instant::now();
         let mut dst = st::SafeTensors::open(path)?;
+        let refrain = refrain::is_refrain(|k| dst.has(k));
+        if refrain {
+            if env.fp4_weights {
+                return Err(lora::Unsupported("FP4 weights on Refrain: turn FP4 off".into()).into());
+            }
+            refrain::prepare(&mut dst)?;
+        }
         let int8 = match anima::format(&dst)? {
             Some(anima::Format::Int8 | anima::Format::Int8Bf16Mod | anima::Format::Fp4) if env.fp4_weights => {
                 return Err(lora::Unsupported(format!("{}: FP4 weights (--fp4-weights, or the server's --fp4-yolo) are quantized from a bf16 Anima file: load a bf16 one, or turn FP4 off", path.display())).into());
@@ -412,7 +653,9 @@ impl Generator {
                 true
             }
             Some(anima::Format::Bf16) => {
-                if env.int8_weights {
+                if env.int8_weights && refrain {
+                    anima::quantize_blocks_bf16_mod(&mut dst, &env.st)?;
+                } else if env.int8_weights {
                     anima::quantize_blocks(&mut dst, &env.st)?;
                 }
                 env.int8_weights
@@ -427,7 +670,7 @@ impl Generator {
         dit.int8_attn = env.int8_attn;
         dit.lossy = env.lossy;
         eprintln!("Anima ready in {:.1}s", t0.elapsed().as_secs_f64());
-        a.model = Some(Model { path: path.to_path_buf(), dit, st: dst, lora: lora::State::default() });
+        a.model = Some(Model { path: path.to_path_buf(), dit, st: dst, lora: lora::State::default(), refrain: refrain.then(Refrain::default) });
         Ok(())
     }
 
@@ -580,6 +823,29 @@ impl Generator {
                 }
             }
         }
+        let is_refrain = a.model.as_ref().is_some_and(|m| m.refrain.is_some());
+        if r.refrain.is_some() && !is_refrain {
+            return Err(lora::Unsupported("Refrain's settings need a Refrain model".into()).into());
+        }
+        let rf = is_refrain.then(|| r.refrain.clone().unwrap_or_default());
+        if let Some(rf) = &rf {
+            let d = &a.model.as_ref().unwrap().dit;
+            let refused = [(r.snapref.is_some(), "SnapRef, which is built into it: use Refrain's own pictures"),
+                (r.style.is_some() || a.style.is_some(), "a training-free style reference"),
+                (!d.steer.is_empty() || d.concept.is_some() || d.recorder.is_some() || d.sampler.is_some(), "activation steering"),
+                (d.fp4_attn, "FP4 attention")];
+            if let Some((_, what)) = refused.iter().find(|(on, _)| *on) {
+                return Err(lora::Unsupported(format!("Refrain doesn't take {what}")).into());
+            }
+            a.prepare_refrain(rf, (lh, lw), env)?;
+        }
+        // Refrain's extra activations: per image, and one visit's keys when they wait in RAM
+        let refrain_state = a.model.as_ref().and_then(|m| m.refrain.as_ref());
+        let refrain_need = refrain_state.map_or(0, |f| {
+            let rank = f.loops.as_ref().map_or(0, |l| l.max_rank).max(f.first.as_ref().map_or(0, |f| f.max_rank));
+            let (rows, groups) = f.kv.as_ref().filter(|_| rf.as_ref().is_some_and(|r| r.pictures.is_some())).map_or((0, 0), |(_, kv)| (kv.rows, kv.sizes.len()));
+            anima::snapref_step_bytes((lh / 2) * (lw / 2), rows, groups, rank)
+        });
         // SnapRef's extra activations per image: its LoRA scratch and the reference keys beside the image's
         let blocks = a.model.as_ref().map_or(0, |m| m.dit.blocks.len());
         let snap_need = match (&r.snapref, &a.ref_kv, &a.snapref) {
@@ -587,7 +853,7 @@ impl Generator {
                 let groups = sr.read(sr.biases.clone(), blocks).most_groups(&kv.sizes, blocks);
                 anima::snapref_step_bytes((lh / 2) * (lw / 2), kv.rows, groups, adapter.max_rank.max(128))
             }
-            _ => 0,
+            _ => refrain_need,
         };
         // a style reference: its own pass and keys, and the keys beside each image's
         let mut style = r.style.clone().or_else(|| a.style.clone());
@@ -635,7 +901,26 @@ impl Generator {
             };
             (sr.read(sr.biases.clone(), blocks), neg.map(|biases| sr.read(biases, blocks)))
         });
+        let pictures = rf.as_ref().and_then(|r| r.pictures.as_ref());
+        let refrain_reads = pictures.map(|p| (p.read(0.0), p.uncond_bias.map(|u| p.read(u))));
+        let refrain_passes = match &m.refrain {
+            Some(Refrain { loops: Some(loops), first: Some(first), negative, kv }) => {
+                let read = |read| -> Result<anima::RefrainRead> {
+                    let (p, (_, kv)) = pictures.zip(kv.as_ref()).context("Refrain's pictures weren't encoded")?;
+                    Ok(anima::RefrainRead { kv, read, reader_slot: refrain::reader_slot(&p.mode)?, placement: p.placement.map(|x| (lw / 2, x)) })
+                };
+                let pass = |first, read| anima::Pass::Refrain(anima::RefrainPass { loops, first, read, out: None });
+                let neg_first = negative.as_ref().unwrap_or(first);
+                Some(match &refrain_reads {
+                    Some((pos, neg)) => (pass(first, Some(read(pos)?)), pass(neg_first, neg.as_ref().map(read).transpose()?)),
+                    None => (pass(first, None), pass(first, None)),
+                })
+            }
+            Some(_) => bail!("Refrain's weights weren't loaded"),
+            None => None,
+        };
         let (pos_pass, neg_pass) = match (&reads, a.snapref.as_ref(), a.ref_kv.as_ref()) {
+            _ if refrain_passes.is_some() => refrain_passes.unwrap(),
             (Some((pr, nr)), Some(adapter), Some((_, kv))) => {
                 let mode = match &r.snapref {
                     Some(sr) => adapter.target_mode(&sr.modes)?,
@@ -682,6 +967,27 @@ impl Generator {
             }),
             _ => None,
         };
+        // what tools/refrain_ref.py runs the node's code on: the prompts' contexts, the pictures and the first latent
+        if let Some(d) = dump.as_deref_mut().filter(|_| is_refrain) {
+            let mut put = |name: &str, c: &anima::Context| -> Result<()> {
+                let mut b = vec![0u8; c.ctx.size()];
+                c.ctx.download(0, &mut b, st)?;
+                d.insert(name.into(), ("BF16".into(), vec![c.len, anima::CTX], b));
+                Ok(())
+            };
+            put("ctx_positive", &contexts[pos_at[0]].1)?;
+            if let Some(&i) = neg_at.first() {
+                put("ctx_negative", &contexts[i].1)?;
+            }
+            let blank = Prompt::new(tokenizer::token_weights("", 1.0));
+            if let Some((_, c)) = a.contexts.iter().chain(&contexts).find(|(p, _)| *p == blank) {
+                put("ctx_blank", c)?;
+            }
+            for (i, x) in pictures.iter().flat_map(|p| &p.references).enumerate() {
+                d.insert(format!("ref_latent_{i}"), ("F32".into(), vec![dit::CH, x.height, x.width], st::f32_bytes(&x.latent)));
+            }
+            d.insert("first_sigma".into(), ("F32".into(), vec![1], r.sampling.sigmas[0].to_le_bytes().to_vec()));
+        }
         let rope = m.dit.rope(lh / 2, lw / 2, st)?;
         let copied0 = m.dit.blocks.copied_bytes;
         let sigmas = r.sampling.sigmas.clone();
@@ -693,19 +999,21 @@ impl Generator {
             m.dit.step = sigmas.windows(2).position(|w| sigma <= w[0] && sigma > w[1]);
             m.dit.negative = negative;
             if negative {
-                // the negative's first block, for SnapRef's Fidelity
-                let mut first: Option<Vec<u8>> = None;
+                // the negative's first block, for SnapRef's Fidelity, or each of Refrain's visits
+                let mut blocks: Vec<(String, Vec<u8>)> = Vec::new();
                 let mut probe = |name: &str, b: &DevBuf, bytes: usize| {
-                    if eval == 0 && name == "block0" {
+                    if eval == 0 && (name == "block0" || is_refrain && is_block(name)) {
                         let mut v = vec![0u8; bytes];
                         b.download(0, &mut v, st).unwrap();
-                        first = Some(v);
+                        blocks.push((format!("neg_{name}"), v));
                     }
                 };
                 let probe_ref: Option<&mut dyn FnMut(&str, &DevBuf, usize)> = if dump.is_some() { Some(&mut probe) } else { None };
                 m.dit.predict(x, k, lh, lw, ctx(&neg_at, side.entry)?, &rope, sigma, out, st, &neg_pass, probe_ref)?;
-                if let (Some(dm), Some(v)) = (dump.as_deref_mut(), first) {
-                    dm.insert("neg_block0".into(), ("BF16".into(), vec![v.len() / 2], v));
+                if let Some(dm) = dump.as_deref_mut() {
+                    for (name, v) in blocks {
+                        dm.insert(name, ("BF16".into(), vec![v.len() / 2], v));
+                    }
                 }
                 return Ok(());
             }
@@ -736,10 +1044,17 @@ impl Generator {
                 }
                 _ => pos_pass,
             };
+            if let Some(d) = dump.as_deref_mut().filter(|_| eval == 0 && is_refrain) {
+                let mut b = vec![0u8; dit::CH * lh * lw * 4];
+                x.download(0, &mut b, st)?;
+                d.insert("first_x".into(), ("F32".into(), vec![dit::CH, lh, lw], b));
+            }
             let mut probes: Vec<(String, Vec<u8>)> = Vec::new();
             {
                 let mut probe = |name: &str, b: &DevBuf, bytes: usize| {
-                    if eval == 0 && matches!(name, "x_embedder_out" | "block0" | "block27" | "final_tokens" | "block0_self_attn_raw") {
+                    if eval == 0 && matches!(name, "x_embedder_out" | "block0" | "block27" | "final_tokens" | "block0_self_attn_raw")
+                        || eval == 0 && is_refrain && is_block(name)
+                    {
                         let mut v = vec![0u8; bytes];
                         b.download(0, &mut v, st).unwrap();
                         probes.push((name.to_string(), v));

@@ -33,8 +33,8 @@ is recorded. See [What to do next](#what-to-do-next).
 | Family | Makes | RTX 2060 (6 GB) | RTX 5070 (12 GB) | Notes on the 20-series |
 |---|---|---|---|---|
 | Anima | Images | **SwarmUI** | **SwarmUI** | LoRAs run. All blocks fit in VRAM |
-| Anima-Gem-2.9B | Images | **Server** | **SwarmUI** | The int8 file, with and without its Turbo LoRA. That file and LoRA are untried on the 5070 |
-| Refrain | Images, also from pictures of characters and styles | **CLI**, **Server** | Untried | The BF16 file, quantized to int8 at load. All blocks fit in VRAM; the pictures' keys go to RAM past a quarter of the VRAM. The FP8 file and LoRAs are untried on any card |
+| Anima-Gem-2.9B | Images | **Server** | **SwarmUI** | The int8 file, with and without its Turbo LoRA. That file and LoRA are untried on the 5070. 28-block Anima LoRAs are moved to the matching blocks, checked on the 2060 through the CLI with a renumbered LoRA, and works in SwarmUI |
+| Refrain | Images, also from pictures of characters and styles | **CLI**, **Server** | Untried | The BF16 file, quantized to int8 at load. All blocks fit in VRAM; the pictures' keys go to RAM past a quarter of the VRAM. The FP8 file is untried on any card; of LoRAs, only a renumbered copy of Anima-Gem-2.9B's Turbo LoRA ran, on the 2060 through the CLI |
 | Krea 2 Turbo | Images, also from reference images | **SwarmUI** | **SwarmUI** | In SwarmUI with Moody-Krea-Mix v8; the Turbo file through the server. Mostly streamed from RAM. LoRAs and reference images aren't recorded |
 | MOSS Image | Images | **Server** | **SwarmUI** | The int8 base checkpoint. LoRAs, bf16 files and MOSS-TARD aren't recorded |
 | Qwen Image 2.1 | Images with alpha, and edits | **SwarmUI** | **SwarmUI** | Text to image and an edit; 2048x2048 fits with the VAE in tiles. LoRAs aren't recorded |

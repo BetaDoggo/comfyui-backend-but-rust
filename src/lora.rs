@@ -124,6 +124,14 @@ struct Target {
     rows: Option<(usize, usize)>,
 }
 
+impl Target {
+    /// The same weight in the block `to` gives for its own, or `None` outside the blocks.
+    fn in_block(&self, to: &[usize]) -> Option<Target> {
+        let (block, rest) = self.tensor.strip_prefix("blocks.")?.split_once('.')?;
+        Some(Target { tensor: format!("blocks.{}.{rest}", to.get(block.parse::<usize>().ok()?)?), rows: self.rows })
+    }
+}
+
 /// ComfyUI's `string_to_seed` (a CRC-32).
 pub fn string_to_seed(data: &str) -> u64 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -280,6 +288,32 @@ fn module_names(st: &SafeTensors) -> Vec<&str> {
     names
 }
 
+/// The block a LoRA module of Anima's names, in either of [`key_map`]'s spellings. The text adapter's blocks aren't it.
+fn anima_block(module: &str) -> Option<usize> {
+    let rest = ["diffusion_model.blocks.", "lora_unet_blocks_"].iter().find_map(|p| module.strip_prefix(p))?;
+    rest[..rest.find(|c: char| !c.is_ascii_digit())?].parse().ok()
+}
+
+/// Where the blocks of an Anima LoRA with these `modules` go in the model, or `None` when it numbers them as the model
+/// does. Anima-2.9B has 12 blocks inserted between the base model's 28, so a LoRA of the base model moves to where those
+/// are now, and the inserted blocks get nothing. The file doesn't say which model it is for: one that stops before block
+/// 28 is taken for the base model's. A LoRA with more blocks than the model would land on other blocks than it was
+/// trained on, so it is refused.
+fn anima_blocks(name: &str, modules: &[&str], tensors: &HashMap<String, usize>) -> Result<Option<Vec<usize>>> {
+    let Some(last) = modules.iter().filter_map(|m| anima_block(m)).max() else { return Ok(None) };
+    let count = tensors.keys().filter_map(|t| t.strip_prefix("blocks.")?.split('.').next()?.parse::<usize>().ok()).max().map_or(0, |b| b + 1);
+    if last >= count {
+        return Err(Unsupported(format!("{name}: a LoRA for block {last} on a model that has {count}. LoRAs made for Anima-2.9B only fit \
+            Anima-2.9B; the 28-block Anima's fit it, Anima-2.9B and Refrain")).into());
+    }
+    let base = crate::snapref::base_blocks_in_29b();
+    if count != 40 || last >= base.len() {
+        return Ok(None);
+    }
+    eprintln!("[lora] {name}: made for the 28-block Anima, so its blocks are moved to where Anima-2.9B has them");
+    Ok(Some(base))
+}
+
 /// One patch, with tensors named as the LoRA file names them. Everything but `Diff` and `Set` is a
 /// `comfy.weight_adapter`; `dora` is its `dora_scale`.
 #[derive(Clone, Debug)]
@@ -383,6 +417,7 @@ fn load_patches(st: &SafeTensors, file: usize, name: &str, strength: f32, arch: 
             }
         }
     }
+    let blocks = if arch == Arch::Anima { anima_blocks(name, &module_names(st), tensors)? } else { None };
     let mut ignored = 0;
     for x in module_names(st) {
         if matches!(arch, Arch::TextEncoder { .. }) && x.contains(".transformer.visual.") {
@@ -395,6 +430,8 @@ fn load_patches(st: &SafeTensors, file: usize, name: &str, strength: f32, arch: 
             ignored += ["lora_te", "text_encoder"].iter().all(|p| !x.starts_with(p)) as usize;
             continue;
         };
+        let moved = blocks.as_ref().and_then(|b| to.in_block(b));
+        let to = moved.as_ref().unwrap_or(to);
         let scalar = |k: String| st.has(&k).then(|| st.f32_vec(&k, false).map(|v| v[0])).transpose();
         let alpha = scalar(format!("{x}.alpha"))?;
         let dora = format!("{x}.dora_scale");
@@ -1049,6 +1086,31 @@ mod tests {
         assert_eq!(m["lora_unet_blocks_0_cross_attn_k_proj"].tensor, "blocks.0.cross_attn.k_proj.weight");
         assert_eq!(m["diffusion_model.blocks.0.cross_attn.k_proj"].tensor, "blocks.0.cross_attn.k_proj.weight");
         assert!(!m.contains_key("blocks.0.cross_attn.k_proj"));
+    }
+
+    #[test]
+    fn anima_loras_of_the_base_model_move_to_their_blocks_in_29b() {
+        let model = |blocks: usize| -> HashMap<String, usize> {
+            (0..blocks).map(|b| (format!("blocks.{b}.mlp.layer1.weight"), 8192)).chain([("llm_adapter.blocks.5.mlp.0.weight".to_string(), 4096)]).collect()
+        };
+        let patched = |modules: &[&str], blocks: usize| {
+            let file = tiny_safetensors(&format!("anima-{blocks}-{}", modules.len()), &modules.iter().map(|m| format!("{m}.diff")).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>());
+            let tensors = model(blocks);
+            let map = key_map(Arch::Anima, &tensors.iter().map(|(k, r)| (k.clone(), *r)).collect::<Vec<_>>());
+            let st = SafeTensors::open(&file).unwrap();
+            let found = load_patches(&st, 0, "test", 1.0, Arch::Anima, &map, &tensors).map(|(p, _)| p.into_iter().map(|(t, _)| t).collect::<Vec<_>>());
+            drop(st);
+            let _ = std::fs::remove_file(file);
+            found
+        };
+        // both spellings; the text adapter's blocks stay
+        let base = ["diffusion_model.blocks.0.mlp.layer1", "diffusion_model.blocks.2.mlp.layer1", "lora_unet_blocks_27_mlp_layer1", "diffusion_model.llm_adapter.blocks.5.mlp.0"];
+        assert_eq!(patched(&base, 40).unwrap(), ["blocks.0.mlp.layer1.weight", "blocks.3.mlp.layer1.weight", "blocks.39.mlp.layer1.weight", "llm_adapter.blocks.5.mlp.0.weight"]);
+        assert_eq!(patched(&base, 28).unwrap(), ["blocks.0.mlp.layer1.weight", "blocks.2.mlp.layer1.weight", "blocks.27.mlp.layer1.weight", "llm_adapter.blocks.5.mlp.0.weight"]);
+        // the bigger model's own LoRA stays as it is there, and doesn't fit the smaller one
+        let own = ["diffusion_model.blocks.2.mlp.layer1", "lora_unet_blocks_39_mlp_layer1"];
+        assert_eq!(patched(&own, 40).unwrap(), ["blocks.2.mlp.layer1.weight", "blocks.39.mlp.layer1.weight"]);
+        assert!(patched(&own, 28).unwrap_err().is::<Unsupported>());
     }
 
     #[test]

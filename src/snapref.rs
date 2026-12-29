@@ -37,6 +37,11 @@ const PREFIX: &str = "anima_ref_kv.";
 /// Anima-2.9B's 12 blocks inserted into the 28-block base, shifting the original ones.
 const INSERTED_29B: [usize; 12] = [2, 5, 8, 11, 14, 17, 21, 24, 27, 30, 33, 36];
 
+/// Where Anima-2.9B's 40 blocks hold each of the base model's 28.
+pub(crate) fn base_blocks_in_29b() -> Vec<usize> {
+    (0..40).filter(|i| !INSERTED_29B.contains(i)).collect()
+}
+
 /// Which stream a LoRA belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LoraStream {
@@ -337,7 +342,7 @@ fn block_map(indices: &[usize], model_blocks: usize) -> Result<Vec<usize>> {
         return Ok((0..model_blocks).collect());
     }
     if model_blocks == 40 && indices.len() == 28 && max == 27 {
-        return Ok((0..40).filter(|i| !INSERTED_29B.contains(i)).collect());
+        return Ok(base_blocks_in_29b());
     }
     bail!("the adapter covers {} blocks but the model has {model_blocks}; only native layouts and the 28-to-40-block Anima-2.9B expansion are supported", max + 1)
 }

@@ -121,6 +121,8 @@ without a LoRA. MOSS Image's error in one model step is the same either way (3.2
 path magnifies it, as Turbo trajectories do on Krea 2. Check this with `tools/lora_ref.py` and `tools/lora_cmp.py`.
 
 Like ComfyUI, keys that match nothing in the model are logged and ignored, so a LoRA for another model changes nothing.
+On Anima, a LoRA for the 28-block model is moved to the matching blocks of Anima-2.9B, which ComfyUI needs a custom node
+for, and one with more blocks than the model has is refused; see [Anima-Gem-2.9B](MODELS.md#anima-gem-29b).
 
 ### LoRA formats
 

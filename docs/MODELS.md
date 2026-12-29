@@ -242,8 +242,13 @@ sizes include 1024x1024, 896x1152 and 1152x896. Use lowercase Danbooru tags with
 description of the scene and lighting. The author's alternative samplers are `er_sde` with `simple` at CFG around 4,
 and `res_multistep` with `linear_quadratic` for composition.
 
-Use LoRAs trained for the 40-block architecture. Standard 28-block Anima LoRAs require a layer-index remap before
-use with this model. The native loader does not perform that remap automatically.
+LoRAs trained for the 40-block architecture apply as they are. The 28-block Anima's are moved as they load to where the
+expansion put the base model's blocks, by Anima-2.9B's published layout; the 12 inserted blocks get nothing, and the log
+says so. The file doesn't name its model, so one whose highest block is below 28 is taken for the base model's: a 40-block
+LoRA that trains only early blocks would be moved wrongly. A LoRA with more blocks than the model is refused. Checked with
+this repository's Turbo LoRA cut to the base blocks and renumbered as a 28-block one: at 768x768, 8 steps, the picture is
+byte-identical to the cut LoRA's under its own numbers. The maintainer confirmed the remap works in SwarmUI. A base turbo
+LoRA leaves the inserted blocks undistilled, so this model's own may do better.
 
 The v3 checkpoint generated a 1024x1024 scenery image through the native server's HTTP API on an RTX 5070 (12 GB)
 with the recommended Euler settings and CFG 4.5. Sampling took 9.79 s (326 ms/evaluation) with all 40 blocks
@@ -655,7 +660,9 @@ output.
 
 Refused: SnapRef, the style reference, activation steering and FP4 on a Refrain file; Refrain's settings on any other
 model; and LoRAs with blocks past the 28th, such as Anima-2.9B's, which would land on the wrong blocks. LoRAs for the
-28-block Anima go through Anima's LoRA path, but none was tried. The FP8 file is read as bf16 and quantized the same way;
+28-block Anima need no remap, as the blocks keep its numbers, and act on every pass of a repeated block. Only a LoRA
+renumbered from Anima-2.9B's Turbo LoRA was run, which bakes and makes a picture; one trained on the base model wasn't
+tried. The FP8 file is read as bf16 and quantized the same way;
 only its decoding of small arrays was tested, not the file. The node pack's loader (`RefrainStudio`) and card nodes
 (`RefrainCards`, `RefrainSetup`) aren't ported.
 

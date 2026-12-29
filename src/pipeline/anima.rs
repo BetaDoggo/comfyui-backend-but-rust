@@ -290,9 +290,6 @@ impl FamilyState for Anima {
             return Err(lora::Unsupported("LoRAs on Anima's FP4 weights".into()).into());
         }
         let Some(m) = &mut self.model else { return nothing_for(loras, "diffusion model") };
-        if m.refrain.is_some() {
-            check_refrain_loras(loras)?;
-        }
         let prefix = m.dit.prefix();
         if lora::apply(lora::Arch::Anima, &m.st, &prefix, m.dit.stores(), &mut m.lora, loras, st)? {
             m.dit.clear_mods();
@@ -341,25 +338,6 @@ impl FamilyState for Anima {
         }
         Ok(())
     }
-}
-
-/// Refrain's blocks are numbered as a 28-block Anima's. A LoRA of the 40-block Anima-2.9B would land on other blocks than
-/// it was trained on, so it is refused.
-fn check_refrain_loras(loras: &[lora::Lora]) -> Result<()> {
-    for l in loras {
-        let file = st::SafeTensors::open(&l.path)?;
-        let block = |k: &str| -> Option<usize> {
-            let rest = &k[k.find("blocks")? + "blocks".len()..];
-            let digits = rest.strip_prefix(['.', '_'])?;
-            digits[..digits.find(|c: char| !c.is_ascii_digit())?].parse().ok()
-        };
-        if let Some(b) = file.tensors.keys().filter(|k| !k.contains("llm_adapter")).filter_map(|k| block(k)).find(|b| *b >= refrain::BLOCKS) {
-            let name = l.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            return Err(lora::Unsupported(format!("{name}: a LoRA for block {b} on Refrain, which has {}. LoRAs for the 28-block Anima fit it; \
-                Anima-2.9B's don't", refrain::BLOCKS)).into());
-        }
-    }
-    Ok(())
 }
 
 /// A probe of a block's output, `block<i>`.

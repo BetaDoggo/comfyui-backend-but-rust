@@ -110,21 +110,11 @@ public class RefrainExtension : Extension
         {
             if (g.UserInput.Get(T2IParamTypes.Model)?.ModelClass?.ID != ClassID)
             {
-                if (UsedParam(g) is string used)
-                {
-                    throw new SwarmUserErrorException($"{used} is set, but the model isn't a Refrain model. Reset the Refrain parameters, or pick one.");
-                }
+                // Refrain's parameters can stay set while another model is used
                 return;
             }
             AddRefrain(g);
         }, -9.6);
-    }
-
-    /// <summary>The name of a Refrain parameter that is set, or null.</summary>
-    static string UsedParam(WorkflowGenerator g)
-    {
-        T2IParamType[] all = [Passes.Type, Mode.Type, MixRoles.Type, TwoCharacters.Type, Layout.Type, Divider.Type, Scope.Type, Strength.Type, StyleStrength.Type, Fidelity.Type];
-        return all.FirstOrDefault(p => g.UserInput.TryGetRaw(p, out _))?.Name;
     }
 
     static void AddRefrain(WorkflowGenerator g)
@@ -133,13 +123,10 @@ public class RefrainExtension : Extension
         List<Image> pictures = input.TryGet(T2IParamTypes.PromptImages, out List<Image> images) ? images : [];
         if (pictures.Count == 0)
         {
-            // Text only: the picture parameters have nothing to act on, and neither has SnapRef's group
+            // Text only: the picture parameters have nothing to act on
             return;
         }
-        if (T2IParamTypes.TryGetType("snaprefmodel", out T2IParamType snapref, input) && input.TryGetRaw(snapref, out _))
-        {
-            throw new SwarmUserErrorException("Refrain has its own reference pictures, so SnapRef doesn't work with it. Turn the SnapRef group off, and use the Refrain group.");
-        }
+        // Refrain has its own reference pictures, and hides them from the steps after it: SnapRef's group can stay on, and does nothing
         string mode = input.Get(Mode, "cs"), layout = input.Get(Layout, "free");
         bool twoCharacters = input.Get(TwoCharacters, false);
         if (layout != "free" && !twoCharacters)

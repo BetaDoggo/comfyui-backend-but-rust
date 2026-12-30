@@ -45,9 +45,11 @@ image there, it generates from the prompt alone, whatever the picture settings b
 | Refrain Strength, Refrain Style Strength | How much the pictures count. In Mix, the character pictures and the style pictures apart |
 | Refrain Fidelity | Below 1 the prompt is followed more freely, and each step is slower |
 
-What can't work is refused with an error, not dropped: Refrain parameters on another model and, with images in the prompt
-box, SnapRef on Refrain, a layout without two characters, and two characters with more or fewer than two character
-pictures. LoRAs for Anima-2.9B (40 blocks) are refused by the backend, since Refrain has 28.
+On any other model the group is ignored, so it can stay set while you switch models. On a Refrain model SnapRef's group is
+ignored, as Refrain reads the pictures itself.
+
+On a Refrain model with images in the prompt box, what can't work is refused with an error: a layout without two
+characters, and two characters with more or fewer than two character pictures. LoRAs for Anima-2.9B (40 blocks) are refused by the backend, since Refrain has 28.
 
 The parameters apply to the base model. A Refrain model picked as the refiner runs with 2 passes and no pictures.
 

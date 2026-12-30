@@ -1,5 +1,5 @@
 //! File formats used by the command-line tools and generation commands.
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use diffusion::pipeline;
 use std::path::Path;
 
@@ -53,27 +53,8 @@ pub(super) fn read_video(path: &Path, limit: usize) -> Result<pipeline::H3Video>
 
 /// The sound of a file through ffmpeg, as it decodes it, for `--ref-audio`.
 pub(super) fn read_audio(path: &Path) -> Result<pipeline::H3Audio> {
-    let probe = crate::cli::media_process::capture(std::process::Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate,channels", "-of", "csv=p=0"])
-        .arg(path))
-        .context("running ffprobe")?;
-    let found = String::from_utf8_lossy(&probe.stdout);
-    let (rate, channels) = found.trim().split_once(',').with_context(|| format!("{}: no sound", path.display()))?;
-    let (rate, channels): (u32, usize) = (rate.trim().parse()?, channels.trim().parse()?);
-    let out = crate::cli::media_process::capture(std::process::Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
-        .args(["-map", "0:a:0", "-f", "f32le", "-"]))
-        .context("running ffmpeg")?;
-    if !out.status.success() {
-        bail!("ffmpeg failed on {}", path.display());
-    }
-    if rate == 0 || channels == 0 || out.stdout.is_empty() || out.stdout.len() % 4 != 0 || out.stdout.len() / 4 % channels != 0 {
-        bail!("invalid or incomplete audio from {}", path.display());
-    }
-    let all: Vec<f32> = out.stdout.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    let split: Vec<Vec<f32>> = (0..channels).map(|c| all.iter().skip(c).step_by(channels).copied().collect()).collect();
-    eprintln!("{}: {} samples at {rate} Hz, {channels} channels", path.display(), all.len() / channels.max(1));
+    let (rate, split) = crate::cli::audio::read_channels(path)?;
+    eprintln!("{}: {} samples at {rate} Hz, {} reference channels", path.display(), split[0].len(), split.len());
     pipeline::H3Audio::new(&split.iter().map(Vec::as_slice).collect::<Vec<_>>(), rate).with_context(|| path.display().to_string())
 }
 

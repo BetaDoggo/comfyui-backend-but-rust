@@ -2,7 +2,7 @@
 //! DiffSynth / Anima LLLite model patches, and the control-image resize SwarmUI adds after a
 //! preprocessor.
 
-use swarm_engine_api::{AddonKind, Conditioning, ControlHint, ImageBatch, Mask, ModelPatch};
+use swarm_engine_api::{AddonKind, Conditioning, ControlHint, ImageBatch, Mask, ModelPatch, PixelData};
 
 use super::{input_err, NodeError, NodeInputs, NodeOutput, NodeRegistry, NodeResult};
 use crate::encode;
@@ -44,7 +44,9 @@ fn control_inputs(s: NodeSchema, advanced_range: bool) -> NodeSchema {
 fn as_frames(v: &Value) -> Result<ImageBatch, NodeError> {
     match v {
         Value::Image(b) => Ok(b.clone()),
-        Value::Mask(m) => Ok(ImageBatch::from_f32(m.count, m.height, m.width, 1, m.data.to_vec())),
+        Value::Mask(m) => Ok(ImageBatch {
+            count: m.count, height: m.height, width: m.width, channels: 1, data: PixelData::F32(m.data.clone()),
+        }),
         other => Err(input_err(format!("expected IMAGE or MASK, got {}", other.type_name()))),
     }
 }
@@ -52,8 +54,11 @@ fn as_frames(v: &Value) -> Result<ImageBatch, NodeError> {
 fn like(input: &Value, b: ImageBatch) -> Value {
     match input {
         Value::Mask(_) => {
-            let data: Vec<f32> = (0..b.count).flat_map(|i| b.frame_f32(i).into_owned()).collect();
-            Value::Mask(Mask { count: b.count, height: b.height, width: b.width, data: std::sync::Arc::new(data) })
+            let data = match b.data {
+                PixelData::F32(data) => data,
+                PixelData::U8(data) => std::sync::Arc::new(crate::resample::from_u8(&data)),
+            };
+            Value::Mask(Mask { count: b.count, height: b.height, width: b.width, data })
         }
         _ => Value::Image(b),
     }
@@ -62,11 +67,11 @@ fn like(input: &Value, b: ImageBatch) -> Value {
 /// `x0..x0+w`, `y0..y0+h` of every frame.
 fn crop(b: &ImageBatch, x0: u32, y0: u32, w: u32, h: u32) -> ImageBatch {
     let c = b.channels as usize;
-    let mut out = Vec::with_capacity((b.count * w * h) as usize * c);
+    let mut out = Vec::with_capacity(b.count as usize * w as usize * h as usize * c);
     for i in 0..b.count {
         let f = b.frame_f32(i);
         for y in y0..y0 + h {
-            let row = (y * b.width + x0) as usize * c;
+            let row = (y as usize * b.width as usize + x0 as usize) * c;
             out.extend_from_slice(&f[row..row + w as usize * c]);
         }
     }
@@ -74,13 +79,17 @@ fn crop(b: &ImageBatch, x0: u32, y0: u32, w: u32, h: u32) -> ImageBatch {
 }
 
 /// ComfyUI's `ResizeImageMaskNode` (`comfy_extras/nodes_post_processing.py`).
-fn resize_image_mask(i: &NodeInputs) -> Result<Value, NodeError> {
+fn resize_image_mask(i: &NodeInputs, limit: crate::env::FrameLimit) -> Result<Value, NodeError> {
     let input = i.get("input").ok_or_else(|| input_err("required input 'input' is missing"))?;
     let b = as_frames(input)?;
     let method = i.string("scale_method")?;
     let (w, h) = (b.width as f64, b.height as f64);
     let scaled = |tw: f64, th: f64, crop_mode: &str| -> Result<ImageBatch, NodeError> {
-        Ok(encode::resize(&b, (tw.round() as u32).max(1), (th.round() as u32).max(1), method, crop_mode)?)
+        let (tw, th) = ((tw.round() as u32).max(1), (th.round() as u32).max(1));
+        if (tw, th) != (b.width, b.height) {
+            limit.elements::<f32>([b.count as usize, th as usize, tw as usize, b.channels as usize]).map_err(input_err)?;
+        }
+        Ok(encode::resize(&b, tw, th, method, crop_mode)?)
     };
     let sub = |k: &str| format!("resize_type.{k}");
     let out = match i.string("resize_type")? {
@@ -129,7 +138,8 @@ fn resize_image_mask(i: &NodeInputs) -> Result<Value, NodeError> {
             } else {
                 let (sw, sh) = (tw as f64 / w, th as f64 / h);
                 let (cw, ch) = if sw >= sh { (tw, ((h * sw).ceil() as u32).max(th)) } else { (((w * sh).ceil() as u32).max(tw), th) };
-                let big = encode::resize(&b, cw, ch, method, "disabled")?;
+                limit.elements::<f32>([b.count as usize, th as usize, tw as usize, b.channels as usize]).map_err(input_err)?;
+                let big = scaled(cw as f64, ch as f64, "disabled")?;
                 crop(&big, (cw - tw) / 2, (ch - th) / 2, tw, th)
             }
         }
@@ -273,13 +283,22 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 )
                 .output(MATCH_TYPE, "resized")
         },
-        |i, _| Ok(NodeOutput::one(resize_image_mask(i)?)),
+        |i, ctx| Ok(NodeOutput::one(resize_image_mask(i, ctx.env.frame_limit)?)),
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_resize_adapters_keep_shared_storage() {
+        let data = std::sync::Arc::new(vec![0.5; 6]);
+        let input = Value::Mask(Mask { count: 1, height: 2, width: 3, data: data.clone() });
+        let frames = as_frames(&input).unwrap();
+        let Value::Mask(mask) = like(&input, frames) else { panic!() };
+        assert!(std::sync::Arc::ptr_eq(&data, &mask.data));
+    }
 
     #[test]
     fn crop_takes_the_window() {

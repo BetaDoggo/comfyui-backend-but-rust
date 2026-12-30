@@ -2,7 +2,32 @@
 //! polls for interruption on the worker thread, even during a blocked write.
 use std::io::{self, Read};
 use std::process::{ChildStdin, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+// A failed reader can leave an encoder waiting for input or ignoring a
+// closed pipe. Signal the supervisor before it waits for the process to exit.
+fn pipe_worker<T>(failed: &AtomicBool, work: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(io::Error::other("media pipe worker panicked")));
+    if result.is_err() {
+        failed.store(true, Ordering::Relaxed);
+    }
+    result
+}
+
+// Keep this guard inside the thread scope so early returns close the pipes
+// before the scope tries to join any blocked workers.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
 
 fn collect(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
@@ -39,38 +64,46 @@ pub fn run_with_reader(
     let start = Instant::now();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let failed = AtomicBool::new(false);
     std::thread::scope(|scope| {
-        let out = scope.spawn(move || read(stdout));
-        let err = scope.spawn(move || collect(stderr, 16 << 20));
-        let input = writer.map(|write| {
-            let pipe = child.stdin.take().unwrap();
-            scope.spawn(move || write(pipe))
-        });
-        let status = loop {
-            let failure = match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Err(e) => e,
-                Ok(None) if cancelled() => io::Error::new(io::ErrorKind::Interrupted, "media operation interrupted"),
-                Ok(None) if start.elapsed() >= Duration::from_secs(seconds) =>
-                    io::Error::new(io::ErrorKind::TimedOut, format!("media operation exceeded {seconds}s")),
-                Ok(None) => {
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-            };
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(failure);
+        let mut child = Running(child);
+        let failed = &failed;
+        let out = std::thread::Builder::new().spawn_scoped(scope, move || pipe_worker(failed, || read(stdout)))?;
+        let err = std::thread::Builder::new().spawn_scoped(scope, move || pipe_worker(failed, || collect(stderr, 16 << 20)))?;
+        let input = if let Some(write) = writer {
+            let pipe = child.0.stdin.take().unwrap();
+            Some(std::thread::Builder::new().spawn_scoped(scope, move || pipe_worker(failed, || write(pipe)))?)
+        } else {
+            None
         };
+        let status = loop {
+            if let Some(status) = child.0.try_wait()? {
+                break Some(status);
+            }
+            if cancelled() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "media operation interrupted"));
+            }
+            if failed.load(Ordering::Relaxed) {
+                break None;
+            }
+            if start.elapsed() >= Duration::from_secs(seconds) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, format!("media operation exceeded {seconds}s")));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        drop(child);
         let panic = |_| io::Error::other("media pipe worker panicked");
         let stdout = out.join().map_err(panic)??;
         let stderr = err.join().map_err(panic)??;
         if let Some(handle) = input {
             let written = handle.join().map_err(panic)?;
-            if status.success() {
+            // An encoder that already exited unsuccessfully can close stdin
+            // early. Preserve its own exit status and stderr in this case.
+            if status.is_none_or(|s| s.success()) {
                 written?;
             }
         }
+        let status = status.ok_or_else(|| io::Error::other("media pipe failed"))?;
         Ok(Output { status, stdout, stderr })
     })
 }
@@ -83,6 +116,18 @@ mod tests {
     fn rejects_excess_output() {
         assert_eq!(collect(&b"abc"[..], 3).unwrap(), b"abc");
         assert!(collect(&b"abcd"[..], 3).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_pipes_stop_a_child_that_keeps_running() {
+        let start = Instant::now();
+        let timeout = || start.elapsed() > Duration::from_secs(3);
+        let err = run_with_reader(Command::new("sleep").arg("30"), None::<fn(ChildStdin) -> io::Result<()>>, timeout,
+            |_| Err(io::Error::other("decoder failed"))).unwrap_err();
+        assert_eq!(err.to_string(), "decoder failed");
+        let err = run(Command::new("sleep").arg("30"), Some(|_| Err(io::Error::other("encoder failed"))), timeout).unwrap_err();
+        assert_eq!(err.to_string(), "encoder failed");
     }
 
     #[cfg(unix)]

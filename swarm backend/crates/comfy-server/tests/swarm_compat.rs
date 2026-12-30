@@ -117,6 +117,13 @@ impl TestServer {
     }
 
     async fn start_engine(engine: Arc<dyn Engine>, step_ms: u64, advertise_todo_nodes: bool) -> Self {
+        Self::configured(engine, |cfg| {
+            cfg.mock_step_ms = step_ms;
+            cfg.advertise_todo_nodes = advertise_todo_nodes;
+        }).await
+    }
+
+    async fn configured(engine: Arc<dyn Engine>, configure: impl FnOnce(&mut Config)) -> Self {
         let root: PathBuf = std::env::temp_dir().join(format!("comfy-server-test-{}", uuid::Uuid::new_v4().simple()));
         for f in MODEL_FILES {
             let p = root.join("models").join(f);
@@ -124,8 +131,7 @@ impl TestServer {
             std::fs::write(p, b"not really weights").unwrap();
         }
         let mut cfg = Config::for_tests(&root);
-        cfg.mock_step_ms = step_ms;
-        cfg.advertise_todo_nodes = advertise_todo_nodes;
+        configure(&mut cfg);
         let (addr, handle) = comfy_server::spawn(&cfg, engine).await.unwrap();
         Self { addr, http: reqwest::Client::new(), handle, root }
     }
@@ -1906,6 +1912,47 @@ async fn backlog_does_not_shadow_implemented_nodes() {
     for (k, n) in &todo.nodes {
         assert!(todo.areas.contains_key(&n.area), "{k} has unknown area {}", n.area);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incomplete_tile_lists_report_the_missing_windows() {
+    let s = TestServer::start(0).await;
+    let wf = json!({
+        "1": {"class_type": "EmptyImage", "inputs": {"width": 64, "height": 64, "batch_size": 1, "color": 255}},
+        "2": {"class_type": "ImageMergeTileList", "inputs": {"image_list": ["1", 0], "final_width": 128, "final_height": 64, "overlap": 0}},
+        "9": {"class_type": "SwarmSaveImageWS", "inputs": {"images": ["2", 0]}}
+    });
+    let r = run_like_swarm(&s, wf, |_| {}).await;
+    assert_eq!(r.status(), "error");
+    let msgs = r.history_entry()["status"]["messages"].as_array().unwrap();
+    let err = msgs.iter().find(|m| m[0] == "execution_error").unwrap();
+    assert_eq!(err[1]["node_id"], "2");
+    assert!(err[1]["exception_message"].as_str().unwrap().contains("expected 2 tiles, received 1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn frame_budget_errors_reach_history_and_leave_the_worker_usable() {
+    let s = TestServer::configured(Arc::new(MockEngine::new(0)), |cfg| cfg.max_frame_batch_mib = 1).await;
+    let graph = |node: Value| json!({
+        "1": {"class_type": "EmptyImage", "inputs": {"width": 128, "height": 128, "batch_size": 1, "color": 255}},
+        "2": node,
+        "9": {"class_type": "SwarmSaveImageWS", "inputs": {"images": ["2", 0]}}
+    });
+    for node in [
+        json!({"class_type": "SwarmVideoResampleFPS", "inputs": {"images": ["1", 0], "fps_in": 1., "fps_out": 6., "method": "linear"}}),
+        json!({"class_type": "RepeatImageBatch", "inputs": {"image": ["1", 0], "amount": 6}}),
+        json!({"class_type": "ImageScaleBy", "inputs": {"image": ["1", 0], "upscale_method": "area", "scale_by": 3.}}),
+        json!({"class_type": "ImageScale", "inputs": {"image": ["1", 0], "upscale_method": "area", "width": 512, "height": 512, "crop": "disabled"}}),
+    ] {
+        let response = run_like_swarm(&s, graph(node), |_| {}).await;
+        assert_eq!(response.status(), "error");
+        let messages = response.history_entry()["status"]["messages"].as_array().unwrap();
+        let error = messages.iter().find(|m| m[0] == "execution_error").unwrap();
+        assert_eq!(error[1]["node_id"], "2");
+        assert!(error[1]["exception_message"].as_str().unwrap().contains("--max-frame-batch-mib 1"), "{error}");
+    }
+    let ok = graph(json!({"class_type": "SwarmVideoBoomerang", "inputs": {"images": ["1", 0]}}));
+    assert_eq!(run_like_swarm(&s, ok, |_| {}).await.status(), "success");
 }
 
 #[tokio::test(flavor = "multi_thread")]

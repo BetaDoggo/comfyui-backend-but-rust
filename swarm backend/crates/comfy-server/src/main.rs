@@ -107,6 +107,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn frame_limit_is_validated_before_engine_startup() {
+        let parse = |mib: &str| Config::try_parse_from(["comfy-server", "--max-frame-batch-mib", mib]);
+        assert_eq!(parse("1").unwrap().max_frame_batch_mib, 1);
+        assert!(parse("0").is_err());
+        assert!(parse(&usize::MAX.to_string()).is_err());
+        assert!(parse("1.5").is_err());
+    }
+
+    #[test]
     fn pin_limit_is_optional_and_native_only() {
         let parse = |args: &[&str]| Config::try_parse_from(std::iter::once("comfy-server").chain(args.iter().copied()));
         assert_eq!(parse(&[]).unwrap().max_pinned_ram, None);

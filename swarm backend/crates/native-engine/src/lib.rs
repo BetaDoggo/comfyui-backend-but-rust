@@ -17,7 +17,9 @@ mod conds;
 mod detect;
 mod families;
 mod latent;
+mod lifecycle;
 mod noise;
+mod options;
 mod pixels;
 mod prompts;
 mod refused;
@@ -26,14 +28,14 @@ mod settings;
 mod tools;
 
 use diffusion::tiled::Tiles;
-use std::path::PathBuf;
 use std::sync::Mutex;
 
 use diffusion::h3;
 use diffusion::lora::{self, Lora};
 use diffusion::nvvfx;
 pub use diffusion::cuda::set_max_pinned_ram;
-use diffusion::pipeline::{Cancelled, Generator, LoadOptions};
+pub use options::{NativeOptions, Sol3Options, SparkOptions, COMFY_HEADROOM_MB};
+use diffusion::pipeline::{Cancelled, Generator};
 use swarm_engine_api::*;
 
 use conds::DeferredCond;
@@ -46,101 +48,6 @@ use settings::model_settings;
 
 /// Attention backends, default first. SwarmUI's "pytorch attention" maps to the first entry. `fp4` is Anima's alone.
 const ATTENTION: [&str; 3] = ["int8", "flash", "fp4"];
-
-/// The VRAM ComfyUI keeps free without `--reserve-vram`.
-pub const COMFY_HEADROOM_MB: usize = diffusion::comfy_memory::DEFAULT_HEADROOM_MB;
-
-pub struct NativeOptions {
-    /// VRAM (MB) to leave untouched for the desktop and other applications.
-    pub reserve_vram_mb: usize,
-    /// `Some(headroom MB)`: ComfyUI's DynamicVRAM memory management, the default; `None` is the legacy planner
-    /// (`--legacy-offload`).
-    pub comfy_memory: Option<usize>,
-    /// Largest side (pixels, at 1:1) of a generation.
-    pub max_side: usize,
-    pub threads: usize,
-    /// Send latent previews while sampling.
-    pub live_previews: bool,
-    /// Quantize bf16 Anima and MOSS Image blocks to int8 ConvRot as they load (the default); false runs them in bf16.
-    pub int8_weights: bool,
-    /// Int8 attention on every block of a checkpoint that marks which blocks take it (`--override-attention`).
-    pub override_attention: bool,
-    /// Faster paths whose images aren't byte-identical to the default ones (`--lossy`, see `LoadOptions::lossy`).
-    pub lossy: bool,
-    /// None selects the GPU default (on for Turing). See `LoadOptions::fp16_shortcuts`.
-    pub fp16_shortcuts: Option<bool>,
-    /// `--prune-refs`: MiniMax H3 drops a reference video's tokens that barely change (`LoadOptions::prune_refs`; 0 off).
-    pub prune_refs: f32,
-    /// `--ref-kv-refresh`: MiniMax H3 reuses the keyframes' and references' keys and values between refreshes every this
-    /// many evaluations (`LoadOptions::ref_kv_refresh`; 0 or 1 off).
-    pub ref_kv_refresh: usize,
-    /// `--h3-compact` and `--no-h3-compact`: MiniMax H3's shared buffers (`LoadOptions::h3_compact`; None by length).
-    pub h3_compact: Option<bool>,
-    /// Sol³ sparse attention on every MiniMax H3 generation (`--sol3`).
-    pub sol3: Option<Sol3Options>,
-    /// Spark-H3 sparse attention on every MiniMax H3 generation (`--spark`), when `sol3` isn't set.
-    pub spark: Option<SparkOptions>,
-    /// `--fp4-yolo`: Anima's bf16 blocks load with NVFP4 projections, and its attention is FP4 unless a generation picks
-    /// a backend.
-    pub fp4_yolo: bool,
-}
-
-/// MagoNodes' `MagoSol3Attention` inputs, applied to every MiniMax H3 model.
-#[derive(Clone, Copy, Debug)]
-pub struct Sol3Options {
-    pub dense_steps: usize,
-    pub dense_first_blocks: usize,
-    pub min_tokens: usize,
-}
-
-impl Sol3Options {
-    fn sparse(&self) -> h3::SparseAttn {
-        h3::SparseAttn {
-            method: h3::SparseMethod::Sol3 { dense_steps: self.dense_steps, dense_first_blocks: self.dense_first_blocks },
-            // set from the schedule by `SparseAttn::for_schedule`
-            sigma_start: f32::INFINITY,
-            sigma_end: f32::NEG_INFINITY,
-            min_tokens: self.min_tokens,
-            dense_blocks: Vec::new(),
-            sinks: h3::SparseSinks::ExactKvAndRows,
-            extra_tokens: 0,
-            verbose: true,
-        }
-    }
-}
-
-/// Spark-H3's `MiniMax H3 Spark Attention` node inputs, applied to every MiniMax H3 model: `keep` is its topk_ratio,
-/// `warmup` its warmup_ratio; `reblock` and `reweight` off are its ablation modes.
-#[derive(Clone, Copy, Debug)]
-pub struct SparkOptions {
-    pub keep: f64,
-    pub warmup: f64,
-    pub min_tokens: usize,
-    pub reblock: bool,
-    pub reweight: bool,
-}
-
-impl SparkOptions {
-    fn sparse(&self) -> h3::SparseAttn {
-        h3::SparseAttn {
-            method: h3::SparseMethod::Spark { keep: self.keep, warmup: self.warmup, reblock: self.reblock, reweight: self.reweight },
-            // set from the schedule by `SparseAttn::for_schedule`
-            sigma_start: f32::INFINITY,
-            sigma_end: f32::NEG_INFINITY,
-            min_tokens: self.min_tokens,
-            dense_blocks: Vec::new(),
-            sinks: h3::SparseSinks::ExactKvAndRows,
-            extra_tokens: 0,
-            verbose: true,
-        }
-    }
-}
-
-impl Default for NativeOptions {
-    fn default() -> Self {
-        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, lossy: false, fp16_shortcuts: None, prune_refs: 0.0, ref_kv_refresh: 0, h3_compact: None, sol3: None, spark: None, fp4_yolo: false }
-    }
-}
 
 pub struct NativeEngine {
     gen: Mutex<Generator>,
@@ -187,87 +94,6 @@ fn internal(e: anyhow::Error) -> EngineError {
     match e.chain().find_map(|c| c.downcast_ref::<lora::Unsupported>()) {
         Some(u) => unsupported(u.0.clone()),
         None => EngineError::Internal(e),
-    }
-}
-
-impl NativeEngine {
-    pub fn new(o: &NativeOptions) -> anyhow::Result<Self> {
-        anyhow::ensure!(o.max_side > 0, "--max-side must be positive");
-        let max_pixels = o.max_side.checked_mul(o.max_side).ok_or_else(|| anyhow::anyhow!("--max-side is too large"))?;
-        let load = LoadOptions {
-            dit: PathBuf::new(),
-            te: PathBuf::new(),
-            vae: PathBuf::new(),
-            max_width: 1024,
-            max_height: 1024,
-            max_pixels,
-            reserve_vram_mb: o.reserve_vram_mb,
-            resident_blocks: None,
-            slots: 2,
-            threads: o.threads,
-            attn_variant: 0,
-            int8_attn: true,
-            int8_weights: o.int8_weights,
-            override_attention: o.override_attention,
-            lossy: o.lossy,
-            fp16_shortcuts: o.fp16_shortcuts,
-            prune_refs: o.prune_refs,
-            ref_kv_refresh: o.ref_kv_refresh,
-            h3_compact: o.h3_compact,
-            comfy_memory: o.comfy_memory,
-        };
-        let mut gen = Generator::new(&load)?;
-        gen.set_anima_fp4_weights(o.fp4_yolo);
-        Ok(Self {
-            gen: Mutex::new(gen),
-            live_previews: o.live_previews,
-            threads: o.threads,
-            always_sparse: o.sol3.map(|s| (s.sparse(), "Sol³ (--sol3)")).or(o.spark.map(|s| (s.sparse(), "Spark (--spark)"))),
-            vsr: Mutex::new(None),
-            int8_weights: o.int8_weights,
-            fp4_yolo: o.fp4_yolo,
-        })
-    }
-
-    /// SwarmUI always asks for previews, so the server's option decides.
-    fn preview_mode(&self, req: &SampleRequest) -> PreviewMode {
-        if self.live_previews { req.previews } else { PreviewMode::None }
-    }
-
-    fn gen(&self) -> std::sync::MutexGuard<'_, Generator> {
-        self.gen.lock().unwrap_or_else(|e| {
-            // A job panicked while it held the generator, possibly halfway through updating a cache (modulation,
-            // cross-attention k and v, baked LoRAs). Trust none of it: unload every model, and the next job loads
-            // them fresh.
-            let mut gen = e.into_inner();
-            if let Err(e) = gen.unload() {
-                tracing::warn!("native: unloading after a panic failed: {e:#}");
-            }
-            self.gen.clear_poison();
-            gen
-        })
-    }
-
-    fn load_model(&self, file: &ModelFile) -> EngineResult<ModelHandle> {
-        let _report = diffusion::cuda::profile::report("load_model");
-        // int8 weights are used as stored; `load_diffusion_model` refuses an fp8 cast of bf16 ones.
-        let (family, name) = match check_dit(file)? {
-            Family::Krea2 => (self.gen().ensure_krea(&file.path), "krea-2"),
-            Family::Anima => (self.gen().ensure_anima(&file.path), "anima"),
-            Family::Moss => (self.gen().ensure_moss(&file.path), "moss-image"),
-            Family::H3 => (self.gen().ensure_h3(&file.path), "minimax-h3"),
-            Family::H3Image => (self.gen().ensure_h3(&file.path), "minimax-h3-image"),
-            Family::Qwen21 => (self.gen().ensure_qwen21(&file.path), "qwen-image-2.1"),
-            Family::Ming => (self.gen().ensure_ming(&file.path), "ming-image"),
-            Family::Ideogram => (self.gen().ensure_ideogram(&file.path), "ideogram-4.6"),
-            Family::SenseNova => (self.gen().ensure_sensenova(&file.path), "sensenova-u1.5"),
-            Family::SeedVr2 => (self.gen().ensure_seedvr(&file.path), "seedvr2"),
-            Family::RelayVsr => (self.gen().ensure_relayvsr(&file.path), "relayvsr"),
-            Family::Sd if sd_file_is_xl(file)? => (self.gen().ensure_sd(&file.path), "stable-diffusion-xl-v1-base"),
-            Family::Sd => (self.gen().ensure_sd(&file.path), "stable-diffusion-v1"),
-        };
-        family.map_err(internal)?;
-        Ok(ModelHandle::new(Some(file.clone()), Some(name.into()), Opaque::none()))
     }
 }
 

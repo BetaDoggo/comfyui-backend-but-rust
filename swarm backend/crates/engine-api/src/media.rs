@@ -2,6 +2,9 @@
 //! itself reads or writes (to decode SwarmUI's base64 inputs and to encode
 //! outputs), so they use ComfyUI's layouts.
 
+#[path = "../../../../src/audio_resample.rs"]
+mod audio_resample;
+
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
@@ -229,30 +232,18 @@ impl AudioData {
         }
     }
 
-    /// Linear-interpolation resample. (ComfyUI uses a windowed-sinc resampler; this is the
-    /// server-side approximation for joining clips, not an inference input.)
+    /// Samples per channel after resampling, without allocating the result.
+    pub fn resampled_len(&self, rate: u32) -> usize {
+        audio_resample::output_len(self.num_samples(), self.sample_rate, rate)
+    }
+
+    /// Windowed-sinc resampling, shared with H3 reference audio.
     pub fn resampled(&self, rate: u32) -> Self {
         if rate == self.sample_rate || self.sample_rate == 0 {
             return self.clone();
         }
-        let n_out = (self.num_samples() as f64 * rate as f64 / self.sample_rate as f64).round() as usize;
-        let step = self.sample_rate as f64 / rate as f64;
-        let channels = self
-            .channels
-            .iter()
-            .map(|c| {
-                let out: Vec<f32> = (0..n_out)
-                    .map(|i| {
-                        let pos = i as f64 * step;
-                        let j = pos.floor() as usize;
-                        let t = (pos - j as f64) as f32;
-                        let a = c.get(j).copied().unwrap_or(0.0);
-                        let b = c.get(j + 1).copied().unwrap_or(a);
-                        a + (b - a) * t
-                    })
-                    .collect();
-                Arc::new(out)
-            })
+        let channels = self.channels.iter()
+            .map(|c| Arc::new(audio_resample::resample(c, self.sample_rate, rate)))
             .collect();
         Self { sample_rate: rate, channels }
     }
@@ -261,7 +252,7 @@ impl AudioData {
     /// lower sample rate is resampled up to the higher one.
     pub fn concat(&self, other: &AudioData) -> Self {
         let rate = self.sample_rate.max(other.sample_rate);
-        let (a, b) = (self.to_stereo().resampled(rate), other.to_stereo().resampled(rate));
+        let (a, b) = (self.resampled(rate).to_stereo(), other.resampled(rate).to_stereo());
         assert_eq!(a.channels.len(), b.channels.len(), "can't join audio with different channel counts");
         let channels = a.channels.iter().zip(&b.channels).map(|(x, y)| Arc::new([x.as_slice(), y.as_slice()].concat())).collect();
         Self { sample_rate: rate, channels }
@@ -269,12 +260,17 @@ impl AudioData {
 
     /// `SwarmEnsureAudio`: prepends silence so the clip lasts at least `seconds`.
     pub fn pad_start_to(&self, seconds: f64) -> Self {
-        let missing = (seconds * self.sample_rate as f64) as i64 - self.num_samples() as i64;
-        if missing <= 0 {
+        let target = (seconds * self.sample_rate as f64) as usize;
+        if target <= self.num_samples() {
             return self.clone();
         }
-        let pad = vec![0.0f32; missing as usize];
-        let channels = self.channels.iter().map(|c| Arc::new([pad.as_slice(), c.as_slice()].concat())).collect();
+        let missing = target - self.num_samples();
+        let channels = self.channels.iter().map(|c| {
+            let mut samples = Vec::with_capacity(target);
+            samples.resize(missing, 0.0);
+            samples.extend_from_slice(c);
+            Arc::new(samples)
+        }).collect();
         Self { sample_rate: self.sample_rate, channels }
     }
 }
@@ -355,6 +351,17 @@ mod tests {
         let boomerang = b.frames(&[0, 1, 2, 2, 1, 0]);
         assert_eq!(boomerang.count, 6);
         assert_eq!(boomerang.all_u8().as_ref(), &[10, 20, 30, 30, 20, 10]);
+    }
+
+    #[test]
+    fn audio_join_resamples_before_duplicating_mono() {
+        let mono = AudioData { sample_rate: 16000, channels: vec![Arc::new(vec![0., 1., -0.5, 0.25])] };
+        let last = AudioData { sample_rate: 32000, channels: vec![Arc::new(vec![0.75])] };
+        let joined = mono.concat(&last);
+        assert_eq!(joined.num_samples(), 9);
+        assert_eq!(joined.channels[0], joined.channels[1]);
+        assert!((joined.channels[0][1] - 0.73684174).abs() < 1e-6);
+        assert_eq!(joined.channels[0][8], 0.75);
     }
 
     #[test]

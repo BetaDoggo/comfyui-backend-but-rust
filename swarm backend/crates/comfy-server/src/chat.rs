@@ -174,6 +174,24 @@ impl ProgressSink for CallSink {
     }
 }
 
+struct CheckedModel {
+    file: ModelFile,
+    stamp: swarm_engine_api::handles::ModelFileStamp,
+}
+
+impl CheckedModel {
+    fn resolve(paths: &crate::models::ModelPaths, name: &str) -> Option<Self> {
+        let file = paths.resolve(ModelFolder::TextEncoders, name)?;
+        let stamp = (&file.path.metadata().ok()?).into();
+        Some(Self { file, stamp })
+    }
+
+    fn still_current(&self, paths: &crate::models::ModelPaths) -> bool {
+        Self::resolve(paths, &self.file.name)
+            .is_some_and(|now| now.file.path == self.file.path && now.stamp == self.stamp)
+    }
+}
+
 /// Parse the body and check the model together, off the async runtime. The raw
 /// bytes and the JSON tree can both contain long conversations.
 async fn prepare<T: Send + 'static>(
@@ -183,7 +201,7 @@ async fn prepare<T: Send + 'static>(
     parse: fn(&Json, u64) -> Result<(String, T), String>,
     check: fn(&dyn Engine, &ModelFile) -> Result<bool, String>,
     missing: &'static str,
-) -> Result<(String, T, ModelFile), Response> {
+) -> Result<(String, T, CheckedModel), Response> {
     let (env, engine) = (state.env.clone(), state.engine.clone());
     let task = tokio::task::spawn_blocking(move || {
         let json = serde_json::from_slice(&body)
@@ -192,8 +210,8 @@ async fn prepare<T: Send + 'static>(
         let (model, req) = parse(&json, seed).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
         drop(json);
         let not_found = || (StatusCode::NOT_FOUND, format!("'{model}' {missing}"));
-        let file = env.models.resolve(ModelFolder::TextEncoders, &model).ok_or_else(not_found)?;
-        if !check(engine.as_ref(), &file).map_err(|e| (StatusCode::BAD_REQUEST, e))? {
+        let file = CheckedModel::resolve(&env.models, &model).ok_or_else(not_found)?;
+        if !check(engine.as_ref(), &file.file).map_err(|e| (StatusCode::BAD_REQUEST, e))? {
             return Err(not_found());
         }
         Ok((model, req, file))
@@ -213,7 +231,7 @@ async fn run_text<T: Send + 'static>(
     state: &AppState,
     size: usize,
     operation: &'static str,
-    model: ModelFile,
+    model: CheckedModel,
     generate: impl FnOnce(&dyn Engine, &mut dyn ProgressSink) -> EngineResult<T> + Send + 'static,
 ) -> Result<T, Response> {
     let flag = Arc::new(AtomicBool::new(false));
@@ -222,8 +240,8 @@ async fn run_text<T: Send + 'static>(
     let Some(_request) = state.queue.call_until_drop(size, flag.clone(), Box::new(move |engine| {
         let result = if flag.load(Ordering::SeqCst) {
             Err(EngineError::Interrupted)
-        } else if env.models.resolve(model.folder, &model.name).is_none_or(|f| f.path != model.path) {
-            Err(EngineError::InvalidInput(format!("'{}' changed while queued, please retry", model.name)))
+        } else if !model.still_current(&env.models) {
+            Err(EngineError::InvalidInput(format!("'{}' changed while queued, please retry", model.file.name)))
         } else {
             generate(engine, &mut CallSink(flag))
         };
@@ -258,8 +276,8 @@ pub async fn chat_completions(State(s): State<AppState>, body: Bytes) -> Respons
         Ok(r) => r,
         Err(response) => return response,
     };
-    req.model = file;
-    let reply = match run_text(&s, size, "text generation", req.model.clone(), move |engine, sink| engine.generate_text(&req, sink)).await {
+    req.model = file.file.clone();
+    let reply = match run_text(&s, size, "text generation", file, move |engine, sink| engine.generate_text(&req, sink)).await {
         Ok(reply) => reply,
         Err(response) => return response,
     };
@@ -350,8 +368,8 @@ pub async fn tipo(State(s): State<AppState>, body: Bytes) -> Response {
         Ok(r) => r,
         Err(response) => return response,
     };
-    req.model = file;
-    let reply = match run_text(&s, size, "TIPO", req.model.clone(), move |engine, sink| engine.tipo(&req, sink)).await {
+    req.model = file.file.clone();
+    let reply = match run_text(&s, size, "TIPO", file, move |engine, sink| engine.tipo(&req, sink)).await {
         Ok(reply) => reply,
         Err(response) => return response,
     };
@@ -380,6 +398,22 @@ mod tests {
         let body: Json = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"]["type"], "server_error");
         assert_eq!(body["error"]["message"], "text model discovery failed");
+    }
+
+    #[test]
+    fn queued_model_detects_changes_even_at_the_same_path() {
+        let root = std::env::temp_dir().join(format!("queued-text-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("text_encoders");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.bin");
+        std::fs::write(&path, b"first").unwrap();
+        let paths = crate::models::ModelPaths::new(vec![root.clone()]);
+        let model = CheckedModel::resolve(&paths, "test.bin").unwrap();
+        assert!(model.still_current(&paths));
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(!model.still_current(&paths));
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(!model.still_current(&paths));
     }
 
     fn with(extra: Json) -> Result<(String, TextGenerateRequest), String> {

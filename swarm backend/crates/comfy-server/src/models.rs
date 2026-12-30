@@ -102,26 +102,69 @@ struct Catalog {
     names: HashMap<ModelFolder, OnceLock<Vec<String>>>,
     // Only execution needs a fingerprint across all folders for loader invalidation.
     generation: Option<u64>,
-    adapters: Option<AdapterFiles>,
+    resolved_files: Option<ResolvedFiles>,
 }
 
-/// Names are relative to the ordered roots. Re-resolve them on every job so a
-/// new higher-priority file with the same name invalidates the previous one.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct AdapterFiles(Arc<Mutex<HashMap<String, (PathBuf, Option<ModelFileStamp>)>>>);
+// Only standalone files with explicit names qualify. Sharded models and
+// implicit choices still need a fingerprint of the whole directory.
+fn track_by_name(folder: ModelFolder) -> bool {
+    matches!(folder, ModelFolder::Loras | ModelFolder::ClipVision | ModelFolder::ControlNet | ModelFolder::ModelPatches)
+}
 
-impl AdapterFiles {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Resolution {
+    path: PathBuf,
+    stamp: Option<ModelFileStamp>,
+}
+
+impl Resolution {
+    fn from_file(file: &ModelFile) -> Self {
+        Self { path: file.path.clone(), stamp: file.path.metadata().ok().map(|m| ModelFileStamp::from(&m)) }
+    }
+}
+
+// Tracking must stay bounded even across a long series of unrelated jobs.
+// On overflow invalidate at the next job boundary. Dropping an individual
+// lookup could leave a resident model with an unchecked dependency.
+const MAX_LOOKUPS: usize = 1024;
+
+#[derive(Debug, Default)]
+struct Lookups {
+    entries: HashMap<(ModelFolder, String), Option<Resolution>>,
+    overflow: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ResolvedFiles(Arc<Mutex<Lookups>>);
+
+impl ResolvedFiles {
+    fn record(&self, folder: ModelFolder, name: &str, file: Option<&ModelFile>) {
+        let mut files = self.0.lock().unwrap();
+        if files.overflow || name.len() > 64 * 1024 {
+            files.overflow = true;
+            return;
+        }
+        let full = files.entries.len() >= MAX_LOOKUPS;
+        if let std::collections::hash_map::Entry::Vacant(entry) = files.entries.entry((folder, name.replace('\\', "/"))) {
+            if full {
+                files.overflow = true;
+            } else {
+                entry.insert(file.map(Resolution::from_file));
+            }
+        }
+    }
+
     pub(crate) fn changed(&self, paths: &ModelPaths) -> bool {
+        // Recheck misses too. A newly available first choice can displace a fallback.
         let files = self.0.lock().unwrap();
-        files.iter().any(|(name, (path, stamp))| {
-            paths.resolve_untracked(ModelFolder::Loras, name).is_none_or(|f| {
-                f.path != *path || stamp.is_none() || f.path.metadata().ok().map(|m| ModelFileStamp::from(&m)) != *stamp
-            })
+        files.overflow || files.entries.iter().any(|((folder, name), old)| {
+            old.as_ref().is_some_and(|f| f.stamp.is_none())
+                || paths.resolve_untracked(*folder, name).as_ref().map(Resolution::from_file) != *old
         })
     }
 
     pub(crate) fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        *self.0.lock().unwrap() = Lookups::default();
     }
 }
 
@@ -141,15 +184,15 @@ impl ModelPaths {
         self.catalog(None)
     }
 
-    pub(crate) fn catalog(&self, adapters: Option<AdapterFiles>) -> Self {
+    pub(crate) fn catalog(&self, resolved_files: Option<ResolvedFiles>) -> Self {
         if self.generation().is_some() {
             return self.clone();
         }
-        let mut catalog = Catalog { adapters, ..Default::default() };
+        let mut catalog = Catalog { resolved_files, ..Default::default() };
         let mut generation = DefaultHasher::new();
         let mut scanned = BTreeMap::new();
         for folder in ModelFolder::ALL {
-            if folder == ModelFolder::Loras && catalog.adapters.is_some() {
+            if track_by_name(folder) && catalog.resolved_files.is_some() {
                 catalog.names.insert(folder, OnceLock::new());
                 continue;
             }
@@ -229,14 +272,13 @@ impl ModelPaths {
 
     /// Resolves a workflow model name to a file. Accepts `/` or `\` separators.
     pub fn resolve(&self, folder: ModelFolder, name: &str) -> Option<ModelFile> {
-        let file = self.resolve_untracked(folder, name)?;
-        if folder == ModelFolder::Loras {
-            if let Some(files) = self.snapshot.as_ref().and_then(|s| s.adapters.as_ref()) {
-                let stamp = file.path.metadata().ok().map(|m| ModelFileStamp::from(&m));
-                files.0.lock().unwrap().entry(file.name.clone()).or_insert((file.path.clone(), stamp));
+        let file = self.resolve_untracked(folder, name);
+        if track_by_name(folder) {
+            if let Some(files) = self.snapshot.as_ref().and_then(|s| s.resolved_files.as_ref()) {
+                files.record(folder, name, file.as_ref());
             }
         }
-        Some(file)
+        file
     }
 
     fn resolve_untracked(&self, folder: ModelFolder, name: &str) -> Option<ModelFile> {
@@ -293,6 +335,46 @@ fn walk(base: &Path, dir: &Path, folder: Option<ModelFolder>, out: &mut BTreeSet
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tracking_overflow_forces_a_refresh_without_losing_dependencies() {
+        let files = ResolvedFiles::default();
+        let paths = ModelPaths::new(vec![]);
+        for i in 0..MAX_LOOKUPS {
+            files.record(ModelFolder::Loras, &i.to_string(), None);
+        }
+        files.record(ModelFolder::Loras, "0", None);
+        assert!(!files.changed(&paths));
+        files.record(ModelFolder::Loras, "extra", None);
+        assert!(files.changed(&paths));
+        assert_eq!(files.0.lock().unwrap().entries.len(), MAX_LOOKUPS);
+        files.clear();
+        assert!(!files.changed(&paths));
+    }
+
+    #[test]
+    fn tracked_lookups_follow_search_order_and_missing_files() {
+        let root = std::env::temp_dir().join(format!("model-order-{}", uuid::Uuid::new_v4()));
+        let a = root.join("a/clip_vision");
+        let b = root.join("b/clip_vision");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let paths = ModelPaths::new(vec![root.join("a"), root.join("b")]);
+        let files = ResolvedFiles::default();
+        let env = paths.catalog(Some(files.clone()));
+        let folder = ModelFolder::ClipVision;
+        assert!(env.resolve(folder, "vision.bin").is_none());
+        std::fs::write(b.join("vision.bin"), b"second").unwrap();
+        assert!(files.changed(&paths));
+        files.clear();
+        assert_eq!(env.resolve(folder, "vision.bin").unwrap().path, b.join("vision.bin"));
+        std::fs::write(a.join("other.bin"), b"other").unwrap();
+        assert_eq!(env.generation(), paths.catalog(Some(files.clone())).generation());
+        assert!(!files.changed(&paths));
+        std::fs::write(a.join("vision.bin"), b"first").unwrap();
+        assert!(files.changed(&paths));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     use super::*;
 
     #[test]

@@ -50,13 +50,14 @@ pub struct H3Audio {
 impl H3Audio {
     /// Channels at `rate` Hz as `_encode_ref_audio` prepares them: resampled, the first two kept and mono in both.
     pub fn new(channels: &[&[f32]], rate: u32) -> Result<Self> {
-        let (Some(left), right) = (channels.first(), channels.get(1).or(channels.first())) else { bail!("reference audio without channels") };
+        let Some(left) = channels.first() else { bail!("reference audio without channels") };
         if left.is_empty() || rate == 0 || channels.iter().any(|c| c.len() != left.len()) {
             bail!("reference audio without samples");
         }
-        let left = h3vae::resample(left, rate, 32000);
-        let right = right.filter(|_| channels.len() > 1).map_or_else(|| left.clone(), |r| h3vae::resample(r, rate, 32000));
-        Ok(H3Audio { wave: [left, right].concat() })
+        if h3vae::audio_output_len(left.len(), rate, 32000) > (4usize << 30) / size_of::<[f32; 2]>() {
+            bail!("resampled reference audio would exceed 4 GiB");
+        }
+        Ok(H3Audio { wave: h3vae::stereo_32k(left, channels.get(1).copied(), rate) })
     }
 
     fn seconds(&self) -> f64 {
@@ -1085,6 +1086,15 @@ impl Generator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_audio_checks_expansion_and_keeps_the_first_pair() {
+        let samples = vec![0.; 17000];
+        assert!(H3Audio::new(&[&samples], 1).is_err());
+        assert!(H3Audio::new(&[&[1.], &[]], 32000).is_err());
+        let stereo = H3Audio::new(&[&[1., 2.], &[3., 4.], &[5., 6.]], 32000).unwrap();
+        assert_eq!(stereo.wave, [1., 2., 3., 4.]);
+    }
 
     #[test]
     fn entries_share_units_by_prompt_pictures_and_keyframes() {

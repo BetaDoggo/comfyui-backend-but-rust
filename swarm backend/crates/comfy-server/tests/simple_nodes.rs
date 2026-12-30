@@ -83,6 +83,9 @@ fn difference(got: &Value, want: &Json, tolerance: f64) -> Option<String> {
     }
     let expected = floats(&want["data"]);
     let stride = want["stride"].as_u64().unwrap() as usize;
+    if stride == 0 || data.len().div_ceil(stride) != expected.len() {
+        return Some(format!("{} samples for {} values at stride {stride}", expected.len(), data.len()));
+    }
     let pairs = || data.iter().step_by(stride).zip(&expected);
     let off = pairs().filter(|(a, b)| !close(**a as f64, **b as f64)).count();
     let most = pairs().map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);

@@ -6,11 +6,39 @@ use std::sync::Arc;
 
 use swarm_engine_api::{AudioData, AudioSilenceRequest, AudioTiling, ImageBatch, Latent, Mask, VaeDecodeAudioRequest, VaeEncodeAudioRequest};
 
-use super::{input_err, NodeOutput, NodeRegistry};
+use super::{input_err, NodeError, NodeOutput, NodeRegistry};
 use crate::encode;
 use crate::env::ServerEnv;
 use crate::schema::*;
 use crate::value::Value;
+
+fn check_audio(audio: &AudioData) -> Result<(), NodeError> {
+    if audio.sample_rate == 0 || audio.channels.is_empty() || audio.channels.iter().any(|c| c.len() != audio.num_samples()) {
+        return Err(input_err("audio needs a positive sample rate and equal-length channels"));
+    }
+    Ok(())
+}
+
+// Match the media process output budget. Check before resampling or
+// allocating silence, including for requests with very long durations.
+pub(super) fn check_audio_size(samples: usize, channels: usize) -> Result<(), NodeError> {
+    if samples.checked_mul(channels).is_none_or(|n| n > (4usize << 30) / size_of::<f32>()) {
+        return Err(input_err("decoded audio would exceed 4 GiB"));
+    }
+    Ok(())
+}
+
+fn join_audio(a: &AudioData, b: &AudioData) -> Result<AudioData, NodeError> {
+    check_audio(a)?;
+    check_audio(b)?;
+    let channels = a.channels.len().max(2);
+    if channels != b.channels.len().max(2) {
+        return Err(input_err("AudioConcat needs matching channel counts after expanding mono to stereo"));
+    }
+    let rate = a.sample_rate.max(b.sample_rate);
+    check_audio_size(a.resampled_len(rate).saturating_add(b.resampled_len(rate)), channels)?;
+    Ok(a.concat(b))
+}
 
 /// Width / height / frame count of an IMAGE as an INT (SwarmUI's `<extend:N>` frame math).
 fn image_int(r: &mut NodeRegistry, env: &ServerEnv, class: &'static str, display: &'static str, desc: &'static str, f: fn(&ImageBatch) -> u32) {
@@ -31,11 +59,11 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 .input(link("images", "IMAGE"))
                 .output("IMAGE", "IMAGE")
         },
-        |i, _| {
+        |i, ctx| {
             let img = i.image("images")?;
             // torch.cat((images, images.flip(0))): the last and first frames both appear twice.
-            let order: Vec<u32> = (0..img.count).chain((0..img.count).rev()).collect();
-            Ok(NodeOutput::one(Value::Image(img.frames(&order))))
+            let out = super::frames::repeat(img, 2, true, ctx.env.frame_limit, || ctx.check_interrupt())?;
+            Ok(NodeOutput::one(Value::Image(out)))
         },
     );
     r.add(
@@ -58,7 +86,7 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
             if start >= end {
                 return Err(input_err(format!("trimming {start} start and {} end frame(s) leaves none of the {}", img.count - end, img.count)));
             }
-            Ok(NodeOutput::one(Value::Image(img.frames(&(start..end).collect::<Vec<_>>()))))
+            Ok(NodeOutput::one(Value::Image(img.slice(start, end - start))))
         },
     );
     image_int(r, env, "SwarmCountFrames", "Swarm Count Frames", "Counts the number of frames in an image.", |b| b.count);
@@ -82,22 +110,15 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 .input(autogrow("images", "image", 1, 50, link("image", "IMAGE")))
                 .output("IMAGE", "IMAGE")
         },
-        |i, _| {
-            let mut images: Vec<ImageBatch> = i.group("images").into_iter().filter_map(|(_, v)| if let Value::Image(b) = v { Some(b.clone()) } else { None }).collect();
+        |i, ctx| {
+            let images: Vec<_> = i.group("images").into_iter().map(|(_, value)| match value {
+                Value::Image(b) => Ok(b),
+                _ => Err(input_err("BatchImagesNode expects image inputs")),
+            }).collect::<Result<_, _>>()?;
             if images.is_empty() {
                 return Err(input_err("BatchImagesNode needs at least one image"));
             }
-            // ComfyUI's batch_images: pad RGB with opaque alpha if any input has it, then resize
-            // everything to the first image (bilinear, center crop).
-            if images.iter().any(|b| b.channels == 4) {
-                images = images.iter().map(ImageBatch::to_rgba).collect();
-            }
-            let (w, h) = (images[0].width, images[0].height);
-            let mut out = images[0].clone();
-            for b in &images[1..] {
-                out = out.concat(&encode::resize(b, w, h, "bilinear", "center")?);
-            }
-            Ok(NodeOutput::one(Value::Image(out)))
+            Ok(NodeOutput::one(Value::Image(encode::batch_images(&images, ctx.env.frame_limit)?)))
         },
     );
 
@@ -114,7 +135,7 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         },
         |i, _| {
             let (a, b) = (i.audio("audio1")?, i.audio("audio2")?);
-            let joined = if i.string("direction")? == "before" { b.concat(a) } else { a.concat(b) };
+            let joined = if i.string("direction")? == "before" { join_audio(b, a)? } else { join_audio(a, b)? };
             Ok(NodeOutput::one(Value::Audio(joined)))
         },
     );
@@ -130,7 +151,10 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         |i, _| {
             // Swarm's fallback for "no audio" is an empty 48 kHz stereo clip.
             let audio = i.opt_audio("audio")?.cloned().unwrap_or_else(|| AudioData { sample_rate: 48000, channels: vec![Arc::new(vec![]), Arc::new(vec![])] });
-            Ok(NodeOutput::one(Value::Audio(audio.pad_start_to(i.float("target_duration")?))))
+            check_audio(&audio)?;
+            let duration = i.float("target_duration")?;
+            check_audio_size((duration * audio.sample_rate as f64) as usize, audio.channels.len())?;
+            Ok(NodeOutput::one(Value::Audio(audio.pad_start_to(duration))))
         },
     );
     r.add(
@@ -191,9 +215,10 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 .input(int_step("height", 512, 1, MAX_RESOLUTION, 1))
                 .output("MASK", "MASK")
         },
-        |i, _| {
+        |i, ctx| {
             let (w, h) = (i.uint("width")?, i.uint("height")?);
-            let mask = Mask { count: 1, height: h, width: w, data: Arc::new(vec![i.float("value")? as f32; (w * h) as usize]) };
+            let len = ctx.env.frame_limit.elements::<f32>([1, h as usize, w as usize, 1]).map_err(input_err)?;
+            let mask = Mask { count: 1, height: h, width: w, data: Arc::new(vec![i.float("value")? as f32; len]) };
             Ok(NodeOutput::one(Value::Mask(mask)))
         },
     );
@@ -211,4 +236,14 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
             Ok(NodeOutput::one(Value::Latent(latent)))
         },
     );
+}
+
+#[test]
+fn invalid_audio_joins_fail_before_allocating() {
+    let clip = |sample_rate, count| AudioData { sample_rate, channels: vec![Arc::new(vec![1.]); count] };
+    assert!(join_audio(&clip(1, 1), &clip(u32::MAX, 1)).is_err());
+    assert!(join_audio(&clip(0, 1), &clip(32000, 1)).is_err());
+    assert!(join_audio(&clip(32000, 2), &clip(32000, 6)).is_err());
+    assert!(join_audio(&clip(32000, 1), &clip(32000, 2)).is_ok());
+    assert!(check_audio_size(usize::MAX, 2).is_err());
 }

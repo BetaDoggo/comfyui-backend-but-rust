@@ -109,8 +109,9 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
     r.add(
         env,
         |_| NodeSchema::new("MaskToImage", "Convert Mask to Image", "image/mask").input(link("mask", "MASK")).output("IMAGE", "IMAGE"),
-        |i, _| {
+        |i, ctx| {
             let m = i.mask("mask")?;
+            ctx.env.frame_limit.elements::<f32>([m.count as usize, m.height as usize, m.width as usize, 3]).map_err(input_err)?;
             let data = m.data.iter().flat_map(|v| [*v, *v, *v]).collect();
             Ok(NodeOutput::one(Value::Image(ImageBatch::from_f32(m.count, m.height, m.width, 3, data))))
         },
@@ -125,13 +126,14 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 .input(combo("channel", &["red", "green", "blue", "alpha"]))
                 .output("MASK", "MASK")
         },
-        |i, _| {
+        |i, ctx| {
             let img = i.image("image")?;
             let c = ["red", "green", "blue", "alpha"].iter().position(|n| *n == i.string("channel").unwrap_or("red")).unwrap_or(0);
             if c as u32 >= img.channels {
                 return Err(input_err(format!("image has no {} channel", i.string("channel")?)));
             }
-            let mut data = Vec::with_capacity((img.count * img.height * img.width) as usize);
+            let len = ctx.env.frame_limit.elements::<f32>([img.count as usize, img.height as usize, img.width as usize, 1]).map_err(input_err)?;
+            let mut data = Vec::with_capacity(len);
             for f in 0..img.count {
                 data.extend(img.frame_f32(f).chunks(img.channels as usize).map(|px| px[c]));
             }

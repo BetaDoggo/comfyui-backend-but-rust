@@ -2,6 +2,12 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+fn frame_batch_mib(value: &str) -> Result<usize, String> {
+    let mib = value.parse::<usize>().map_err(|_| "expected a positive whole number of MiB")?;
+    crate::env::FrameLimit::new(mib).map_err(|e| e.to_string())?;
+    Ok(mib)
+}
+
 /// Command-line configuration. Defaults mirror ComfyUI (`127.0.0.1:8188`).
 #[derive(Parser, Debug, Clone)]
 #[command(name = "comfy-server", about = "ComfyUI-compatible API server for SwarmUI, backed by a native Rust engine")]
@@ -34,6 +40,10 @@ pub struct Config {
     /// ffmpeg binary used for mp4/webm/mov/mp3/flac/ogg encoding and video input decoding.
     #[arg(long, default_value = "ffmpeg")]
     pub ffmpeg: String,
+
+    /// Maximum size in MiB of one expanded CPU frame batch. Does not cap total RAM or VRAM.
+    #[arg(long, default_value_t = 4096, value_name = "MiB", value_parser = frame_batch_mib)]
+    pub max_frame_batch_mib: usize,
 
     /// The `web` folder of a comfy-canvas checkout: the node editor served at `/`, which SwarmUI shows in its Comfy
     /// Workflow tab. Without it there is no editor.
@@ -206,6 +216,7 @@ impl Config {
             input_dir: root.join("input"),
             temp_dir: root.join("temp"),
             ffmpeg: "ffmpeg".into(),
+            max_frame_batch_mib: 4096,
             canvas_dir: None,
             engine: "mock".into(),
             reserve_vram: None,

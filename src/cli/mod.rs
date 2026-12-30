@@ -8,6 +8,7 @@ use std::path::PathBuf;
 #[path = "../media_process.rs"]
 pub(crate) mod media_process;
 mod adapters;
+pub(crate) mod audio;
 pub(crate) mod dump;
 mod jobs;
 pub(crate) use jobs::{Batch, Jobs};

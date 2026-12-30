@@ -1269,46 +1269,10 @@ pub fn encode_audio(path: &std::path::Path, wave: &[f32], st: &Stream) -> Result
     Ok((latent, t))
 }
 
-/// `comfy.audio.resample`: band-limited sinc interpolation with a Hann window, of one channel from `from` to `to` Hz.
-pub fn resample(wave: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || from == 0 || wave.is_empty() {
-        return wave.to_vec();
-    }
-    let gcd = |mut a: u32, mut b: u32| {
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        a
-    };
-    let d = gcd(from, to);
-    let (orig, new) = ((from / d) as usize, (to / d) as usize);
-    let base = orig.min(new) as f64 * 0.99;
-    const WIDTH: f64 = 6.0;
-    let width = (WIDTH * orig as f64 / base).ceil() as usize;
-    let taps = 2 * width + orig;
-    let pi = std::f64::consts::PI;
-    let kernel: Vec<f32> = (0..new)
-        .flat_map(|j| {
-            (0..taps).map(move |i| {
-                let t = (-(j as f64) / new as f64 + (i as f64 - width as f64) / orig as f64) * base;
-                let t = t.clamp(-WIDTH, WIDTH);
-                let window = (t * pi / WIDTH / 2.0).cos().powi(2);
-                let x = t * pi;
-                let sinc = if x == 0.0 { 1.0 } else { x.sin() / x };
-                (sinc * window * base / orig as f64) as f32
-            })
-        })
-        .collect();
-    let target = ((new as f64 * wave.len() as f64 / orig as f64) as f32).ceil() as usize;
-    (0..target)
-        .map(|n| {
-            let (block, j) = (n / new, n % new);
-            let start = (block * orig) as i64 - width as i64;
-            let row = &kernel[j * taps..][..taps];
-            row.iter().enumerate().map(|(i, k)| usize::try_from(start + i as i64).ok().and_then(|p| wave.get(p)).map_or(0.0, |v| v * k)).sum()
-        })
-        .collect()
-}
+#[path = "audio_resample.rs"]
+mod audio_resample;
+pub use audio_resample::resample;
+pub(crate) use audio_resample::{output_len as audio_output_len, stereo_32k};
 
 #[cfg(test)]
 mod tests {

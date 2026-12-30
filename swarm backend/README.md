@@ -62,6 +62,20 @@ evictions and catalog invalidations. `PROFILE=1` enables [native diagnostics](..
 An existing `prompt_id` returns HTTP 409 while the job is queued, running or retained in history.
 FFmpeg stops on prompt interruption. Each process has a timeout of 1800 seconds by default, adjustable
 with `COMFY_FFMPEG_TIMEOUT_SECS`. The server accepts up to 4 GiB of raw RGB output per decode.
+`AudioConcat` resamples the lower-rate clip with a windowed-sinc filter and expands mono to stereo.
+The channel counts must then match. Each join, `SwarmEnsureAudio` padding operation and H3 reference
+audio conversion has a 4 GiB limit on the resulting float samples.
+
+Use `--max-frame-batch-mib` to bound an expanded CPU image or mask batch. The default is 4096 MiB.
+Set a positive whole number in ExtraArgs. For example, `--max-frame-batch-mib 1024` allows a
+1 GiB result. The server checks frame-rate conversion, repeated and boomerang frames, batching,
+`EmptyImage`, `SolidMask`, image scaling, padding, stitching, grids, bounding-box crops, and image/mask
+conversion nodes. Tile splitting checks the combined output size. Merging checks the canvas size.
+Missing or undersized tiles fail the job. If a smaller overlap needs fewer tiles, the merger uses
+the first tiles that fit and logs a warning, following the recorded ComfyUI output.
+Byte frames use one byte per channel. Floating-point frames use four. Exceeding the limit fails
+the node and records the error in history. The limit applies per checked allocation. Other live
+buffers, model memory, FFmpeg decoding and VRAM have separate costs.
 
 Send one `image` field per `/upload/image` request. The server waits for the complete form before saving.
 If the client disconnects during the save, the write can still finish. A failed overwrite leaves the previous
@@ -238,9 +252,12 @@ The editor offers only nodes the engine can run. The rest are in [Nodes that cou
 
 The server has its own versions of ComfyUI's nodes that only need plain code: numbers, text, regular expressions, maths,
 switches, lists, resizing, cropping, blending, colours and masks. A test compares their results with ComfyUI's own code on
-small inputs. They differ in these ways:
+small inputs. Switches run only the chosen input. `ImageScale` and `ImageBatch` share the CPU resizer used
+by the other image nodes. Lanczos uses the Pillow-style 8-bit path. Nearest-exact, area, bilinear and
+bicubic use floating-point samples.
 
-* Of a switch's inputs, only the chosen one runs, as in ComfyUI.
+Some differences remain.
+
 * A regular expression that is wrong, or that this server can't run, is an error. ComfyUI treats it as no match.
 * A regular expression group that took no part gives empty text, where ComfyUI gives None or fails.
 * `StringFormat` takes plain names with the usual formats. Others, such as `{a[0]}`, are refused.
@@ -249,7 +266,6 @@ small inputs. They differ in these ways:
 * The dataset text nodes, such as `ReplaceText`, give plain text, which ComfyUI wraps in a list. `MergeTextLists` gives a
   real list.
 * A picture without alpha gives an empty mask of its own size, not 64x64.
-* The older `ImageScale` and `ImageBatch` resize with a slightly different filter than these nodes, which match ComfyUI's.
 
 ## Plugging in the real engine
 
@@ -323,7 +339,8 @@ sizes repeat, and is freed when the server goes idle or is asked to free memory.
   HTTP 400 before any change, even if the same request also asks to clear the queue or history.
 * `POST /interrupt` accepts an empty body or `{}` for the current prompt. Send a UUID string in `prompt_id`
   to target a particular prompt. Malformed requests return HTTP 400.
-* Animated WebP needs FFmpeg with `libwebp_anim`. Encoding errors fail the job. GIF and WebP cannot carry
+* Animated WebP needs FFmpeg with `libwebp_anim`. The server passes RGBA frames to the WebP encoder
+  when the input has alpha. Encoding errors fail the job. GIF and WebP cannot carry
   audio. Use a video container for sound or save a separate audio output.
 
 ## Text generation

@@ -10,7 +10,7 @@ The checks, cheapest first:
 | All CPU checks, including the mock server | Rust | `cargo test-cpu` |
 | CLI parsing and validation, prompt tokens, samplers, latent operations, variation noise, Anima cache and LoRA state, file parsing and build-cache checks | Rust | `cargo test --locked -p diffusion-host-tests` |
 | Server on the mock engine | Rust | `cargo test -p comfy-server -p swarm-engine-api` |
-| CPU checks including synthetic video and animated WebP round trips | Rust and FFmpeg with `-display_rotation`, MPEG-4, libx264, AAC and `libwebp_anim` | `cargo test-cpu -- --include-ignored` |
+| CPU checks including synthetic audio, video and animated WebP round trips | Rust, FFprobe and FFmpeg with `-display_rotation`, MPEG-4, libx264, AAC and `libwebp_anim` | `cargo test-cpu -- --include-ignored` |
 | Native request mapping and checkpoint detection without a GPU | CUDA build and runtime libraries | `cargo test --release --locked -p native-engine --lib -- --skip tests::a_panic_unloads_and_unpoisons_the_generator` |
 | Full engine tests including prompts and sparse attention against ComfyUI's recorded output, and the native engine's request mapping | The CUDA build and a GPU | `cargo test --release` |
 | One model against ComfyUI, tensor by tensor | Checkpoints and a ComfyUI to run | A `tools/*_ref.py` script, then `diffusion --dump`, then a `*_cmp.py` script |
@@ -38,9 +38,21 @@ Device-wide peak memory readings require `nvidia-smi`. The disposable output dir
 ### Host checks
 
 Run `cargo test-cpu` inside the repository so Cargo finds the alias in [the workspace config](../.cargo/config.toml).
-The FFmpeg round trips are opt-in. On a build machine with the CUDA toolkit and no visible device, set `CUDA_ARCH`
+The FFmpeg round trips are opt-in. The CLI test probes and decodes a synthetic stereo WAV and checks
+each channel. The host audio tests compare resampled values with the previous dense filter and check
+a 44,101 Hz source at 32,000 Hz. The WebP tests encode synthetic frames with both lossy and
+lossless settings, decode the first frame and check that partially transparent pixels retain their alpha.
+On a build machine with the CUDA toolkit and no visible device, set `CUDA_ARCH`
 to the target GPU's compute capability before building the native tests. The skipped generator recovery test needs
 an actual CUDA device.
+
+The mock-server tests run oversized repeat, scale and frame-rate conversion requests under a 1 MiB
+frame limit. They check the error recorded in history and run a valid boomerang job on the same worker.
+Unit tests cover empty input, cancellation, byte and floating-point frames, and frame order.
+
+The server tests also check image resizing against `tests/latent_ops_golden.json`. They convert the
+recorded channel-first tensors to interleaved image batches and compare nearest-exact, bilinear,
+area and bicubic outputs. This check does not cover Lanczos or GPU execution.
 
 The host target includes the engine source modules and the original golden tests directly. It checks transfer bounds,
 pixel counts, legacy block placement and DynamicVRAM budgeting between driver polls. It runs the build script's cache

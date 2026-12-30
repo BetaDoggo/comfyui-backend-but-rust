@@ -8,6 +8,7 @@ mod colour;
 mod conditioning;
 mod controlnet;
 mod custom_sampling;
+mod frames;
 mod generic;
 mod guidance;
 mod ideogram;
@@ -338,9 +339,14 @@ macro_rules! typed_getters {
 impl NodeInputs {
     /// An input's whole list, on an `INPUT_IS_LIST` node (one item elsewhere).
     pub fn list(&self, name: &str) -> Result<Vec<Value>, NodeError> {
+        self.list_ref(name).map(<[Value]>::to_vec)
+    }
+
+    /// Borrow list inputs when the node only reads them.
+    pub fn list_ref(&self, name: &str) -> Result<&[Value], NodeError> {
         match (self.lists.get(name), self.values.get(name)) {
-            (Some(l), _) => Ok(l.clone()),
-            (None, Some(v)) => Ok(vec![v.clone()]),
+            (Some(l), _) => Ok(l),
+            (None, Some(v)) => Ok(std::slice::from_ref(v)),
             (None, None) => Err(input_err(format!("required input '{name}' is missing"))),
         }
     }

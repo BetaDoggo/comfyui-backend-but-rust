@@ -29,28 +29,6 @@ fn list_input_files(env: &ServerEnv) -> Vec<String> {
     out
 }
 
-/// `SwarmVideoResampleFPS`: keeps duration, changes frame count.
-fn resample_fps(frames: &ImageBatch, fps_in: f64, fps_out: f64, linear: bool) -> ImageBatch {
-    let n = frames.count as usize;
-    let out_n = ((n as f64 / fps_in * fps_out).round() as usize).max(1);
-    let len = frames.frame_len();
-    let mut data = Vec::with_capacity(out_n * len);
-    for k in 0..out_n {
-        let pos = (k as f64 * fps_in / fps_out).min((n - 1) as f64);
-        let a = pos.floor() as u32;
-        let b = (a + 1).min(frames.count - 1);
-        let t = (pos - a as f64) as f32;
-        if !linear || t == 0.0 || a == b {
-            let idx = if linear { a } else { pos.round() as u32 };
-            data.extend_from_slice(&frames.frame_f32(idx.min(frames.count - 1)));
-        } else {
-            let (fa, fb) = (frames.frame_f32(a), frames.frame_f32(b));
-            data.extend(fa.iter().zip(fb.iter()).map(|(x, y)| x * (1.0 - t) + y * t));
-        }
-    }
-    ImageBatch::from_f32(out_n as u32, frames.height, frames.width, frames.channels, data)
-}
-
 pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
     r.add(
         env,
@@ -81,14 +59,9 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
     r.add(
         env,
         |_| NodeSchema::new("ImageBatch", "Batch Images", "image/batch").input(link("image1", "IMAGE")).input(link("image2", "IMAGE")).output("IMAGE", "IMAGE"),
-        |i, _| {
-            let (mut a, mut b) = (i.image("image1")?.clone(), i.image("image2")?.clone());
-            // ComfyUI pads the RGB side with opaque alpha when batching RGB with RGBA.
-            if a.channels != b.channels {
-                (a, b) = (a.to_rgba(), b.to_rgba());
-            }
-            let b = encode::resize(&b, a.width, a.height, "bilinear", "center")?;
-            Ok(NodeOutput::one(Value::Image(a.concat(&b))))
+        |i, ctx| {
+            let images = [i.image("image1")?, i.image("image2")?];
+            Ok(NodeOutput::one(Value::Image(encode::batch_images(&images, ctx.env.frame_limit)?)))
         },
     );
 
@@ -117,13 +90,19 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 .input(link("alpha", "MASK"))
                 .output("IMAGE", "IMAGE")
         },
-        |i, _| {
+        |i, ctx| {
             let img = i.image("image")?;
-            let mask = encode::resize_mask(i.mask("alpha")?, img.width, img.height)?;
+            let mask = i.mask("alpha")?;
+            if img.count == 0 || mask.count == 0 || !matches!(img.channels, 3 | 4) {
+                return Err(input_err("JoinImageWithAlpha needs RGB or RGBA frames and a nonempty mask"));
+            }
             let n = img.count.max(mask.count);
-            let plane = (img.width * img.height) as usize;
-            let mut out = Vec::with_capacity(n as usize * plane * 4);
+            let len = ctx.env.frame_limit.elements::<f32>([n as usize, img.height as usize, img.width as usize, 4]).map_err(input_err)?;
+            let mask = encode::resize_mask(mask, img.width, img.height)?;
+            let plane = img.width as usize * img.height as usize;
+            let mut out = Vec::with_capacity(len);
             for b in 0..n {
+                ctx.check_interrupt()?;
                 let rgb = img.frame_f32(b.min(img.count - 1));
                 let c = img.channels as usize;
                 let m = &mask.data[(b.min(mask.count - 1) as usize) * plane..][..plane];
@@ -166,7 +145,7 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 .input(combo("crop", &["disabled", "center"]))
                 .output("IMAGE", "IMAGE")
         },
-        |i, _| {
+        |i, ctx| {
             let img = i.image("image")?;
             let (mut w, mut h) = (i.uint("width")?, i.uint("height")?);
             if w == 0 && h == 0 {
@@ -176,6 +155,9 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 w = ((img.width as f64) * h as f64 / img.height as f64).round().max(1.0) as u32;
             } else if h == 0 {
                 h = ((img.height as f64) * w as f64 / img.width as f64).round().max(1.0) as u32;
+            }
+            if (w, h) != (img.width, img.height) {
+                ctx.env.frame_limit.elements::<f32>([img.count as usize, h as usize, w as usize, img.channels as usize]).map_err(input_err)?;
             }
             Ok(NodeOutput::one(Value::Image(encode::resize(img, w, h, i.string("upscale_method")?, i.string("crop")?)?)))
         },
@@ -207,10 +189,17 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         |i, _| {
             let v = i.video("video")?;
             // Videos without a soundtrack get matching-length silence so downstream audio inputs still work.
-            let audio = v.audio.clone().unwrap_or_else(|| AudioData {
-                sample_rate: 44100,
-                channels: vec![Arc::new(vec![0.0; (v.frames.count as f64 / v.fps * 44100.0) as usize])],
-            });
+            let audio = match &v.audio {
+                Some(audio) => audio.clone(),
+                None => {
+                    if !v.fps.is_finite() || v.fps <= 0. {
+                        return Err(input_err("video needs a positive frame rate"));
+                    }
+                    let samples = (v.frames.count as f64 / v.fps * 44100.) as usize;
+                    super::video::check_audio_size(samples, 1)?;
+                    AudioData { sample_rate: 44100, channels: vec![Arc::new(vec![0.; samples])] }
+                }
+            };
             // Decoded frames are 8-bit sRGB (ComfyUI reports the stream's depth / "sRGB" by default).
             Ok(NodeOutput::values(vec![Value::Image(v.frames.clone()), Value::Audio(audio), Value::Float(v.fps), Value::Int(8), Value::Str("sRGB".into())]))
         },
@@ -227,13 +216,10 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 .input(combo_default("method", &["linear", "nearest"], "linear"))
                 .output("IMAGE", "images")
         },
-        |i, _| {
-            let (fin, fout) = (i.float("fps_in")?, i.float("fps_out")?);
-            let img = i.image("images")?;
-            if (fin - fout).abs() < 1e-6 || img.count == 0 {
-                return Ok(NodeOutput::one(Value::Image(img.clone())));
-            }
-            Ok(NodeOutput::one(Value::Image(resample_fps(img, fin, fout, i.string("method")? == "linear"))))
+        |i, ctx| {
+            let out = super::frames::resample(i.image("images")?, i.float("fps_in")?, i.float("fps_out")?,
+                i.string("method")?, ctx.env.frame_limit, || ctx.check_interrupt())?;
+            Ok(NodeOutput::one(Value::Image(out)))
         },
     );
 }

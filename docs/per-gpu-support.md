@@ -87,6 +87,9 @@ Negative Model on every GPU.
 | TIPO | Untried | Untried | Yes, CLI and server |
 | ComfyUI's simple nodes (values, text, image and mask maths) in a workflow | Yes, from the node editor. They run on the CPU | Untried | Untried |
 
+The server's [frame batch limit](../swarm%20backend/README.md) applies to CPU operations on every GPU
+generation. The new checks have been tested on the mock server. They are **Untried** in live GPU workflows.
+
 ## Speed
 
 At 1024x1024 unless noted. These are separate sessions on different systems, so read them as a rough guide, not a

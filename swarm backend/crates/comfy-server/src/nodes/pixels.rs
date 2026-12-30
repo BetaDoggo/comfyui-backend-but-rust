@@ -9,7 +9,7 @@ use swarm_engine_api::{ImageBatch, Mask};
 use super::stock::{add, read_annotated};
 use super::{input_err, NodeError, NodeInputs, NodeOutput, NodeRegistry, NodeResult};
 use crate::encode;
-use crate::env::ServerEnv;
+use crate::env::{FrameLimit, ServerEnv};
 use crate::resample::{common_upscale, from_u8, pil_lanczos, to_u8};
 use crate::value::Value;
 
@@ -131,21 +131,34 @@ impl Pixels {
         if w == 0 || h == 0 {
             return Err(input_err(format!("can't resize {}x{} to {w}x{h}", self.w, self.h)));
         }
-        let data = (0..self.n).flat_map(|i| from_u8(&pil_lanczos(&to_u8(self.frame(i)), [self.h, self.w, self.c], w, h))).collect();
-        Ok(Self::new(self.n, h, w, self.c, data))
+        self.upscale(w, h, "lanczos", false)
+    }
+
+    fn check_size(&self, limit: FrameLimit, w: usize, h: usize) -> Result<(), NodeError> {
+        limit.elements::<f32>([self.n, h, w, self.c]).map_err(input_err)?;
+        Ok(())
     }
 
     /// Repeats the last frame up to `n`.
-    fn extended(mut self, n: usize) -> Self {
-        let last = self.frame(self.n - 1).to_vec();
-        (self.n..n).for_each(|_| self.data.extend_from_slice(&last));
-        self.n = self.n.max(n);
-        self
+    fn extended(mut self, n: usize) -> Result<Self, NodeError> {
+        if self.n < n {
+            if self.n == 0 {
+                return Err(input_err("cannot extend an empty image batch"));
+            }
+            let len = self.h * self.w * self.c;
+            let last = self.data.len() - len;
+            self.data.reserve_exact((n - self.n) * len);
+            for _ in self.n..n {
+                self.data.extend_from_within(last..last + len);
+            }
+            self.n = n;
+        }
+        Ok(self)
     }
 
     /// `torch.cat` over the batch.
     pub fn concat(all: &[Self]) -> Result<Self, NodeError> {
-        let first = &all[0];
+        let first = all.first().ok_or_else(|| input_err("cannot concatenate an empty image list"))?;
         if let Some(b) = all.iter().find(|b| (b.h, b.w, b.c) != (first.h, first.w, first.c)) {
             let size = |p: &Self| format!("{}x{} with {} channels", p.w, p.h, p.c);
             return Err(input_err(format!("can't batch images of different sizes: {} and {}", size(first), size(b))));
@@ -531,7 +544,7 @@ fn porter_duff(i: &NodeInputs) -> NodeResult {
     Ok(NodeOutput::values(vec![Pixels::new(n, dst.h, dst.w, dst.c, colours).image(), Pixels::new(n, dst.h, dst.w, 1, masks).mask()]))
 }
 
-fn pad_image(i: &NodeInputs) -> NodeResult {
+fn pad_image(i: &NodeInputs, limit: FrameLimit) -> NodeResult {
     let p = image(i, "image")?;
     let split = |total: usize| (total / 2, total - total / 2);
     let ((left, right), (top, bottom)) = match i.string("padding_type")? {
@@ -549,6 +562,7 @@ fn pad_image(i: &NodeInputs) -> NodeResult {
     if left + right + top + bottom == 0 {
         return out(p);
     }
+    p.check_size(limit, p.w + left + right, p.h + top + bottom)?;
     if i.string("padding_style")? != "color" {
         let mirror = |v: usize, before: usize, size: usize| {
             let period = (2 * (size as i64 - 1)).max(1);
@@ -587,12 +601,15 @@ fn pad_image(i: &NodeInputs) -> NodeResult {
     out(padded)
 }
 
-fn stitch(i: &NodeInputs) -> NodeResult {
+fn stitch(i: &NodeInputs, limit: FrameLimit) -> NodeResult {
     let mut a = image(i, "image1")?;
     let Some(b) = i.opt_image("image2")? else { return out(a) };
     let mut b = Pixels::of(b);
     let n = a.n.max(b.n);
-    (a, b) = (a.extended(n), b.extended(n));
+    for p in [&a, &b] {
+        limit.elements::<f32>([n, p.h, p.w, p.c]).map_err(input_err)?;
+    }
+    (a, b) = (a.extended(n)?, b.extended(n)?);
     let direction = i.string("direction")?;
     let beside = ["left", "right"].contains(&direction);
     let color = match i.string("spacing_color")? {
@@ -605,31 +622,34 @@ fn stitch(i: &NodeInputs) -> NodeResult {
     if i.boolean("match_image_size")? {
         let aspect = b.w as f64 / b.h as f64;
         let (w, h) = if beside { ((a.h as f64 * aspect) as usize, a.h) } else { (a.w, (a.w as f64 / aspect) as usize) };
+        b.check_size(limit, w, h)?;
         b = b.upscale(w, h, "lanczos", false)?;
     } else {
         // a coloured spacing doesn't reach the padding, which is black then
         let grey = [if color == [1.0; 3] { 1.0 } else { 0.0 }; 4];
         let (h, w) = (a.h.max(b.h), a.w.max(b.w));
         for p in [&mut a, &mut b] {
+            p.check_size(limit, if beside { p.w } else { w }, if beside { h } else { p.h })?;
             let more = if beside { h - p.h } else { w - p.w };
             let (first, last) = (more / 2, more - more / 2);
             *p = p.pad(if beside { [0, first, 0, last] } else { [first, 0, last, 0] }, &grey);
         }
     }
     let c = a.c.max(b.c);
-    (a, b) = (a.padded_channels(c), b.padded_channels(c));
     let spacing = size(i, "spacing_width")?.next_multiple_of(2);
+    let (h, w) = if beside { (a.h, a.w + b.w + spacing) } else { (a.h + b.h + spacing, a.w) };
+    let len = limit.elements::<f32>([n, h, w, c]).map_err(input_err)?;
+    (a, b) = (a.padded_channels(c), b.padded_channels(c));
     let fill = [color[0], color[1], color[2], 1.0];
     let mut parts = if ["left", "up"].contains(&direction) { vec![b, a] } else { vec![a, b] };
     if spacing > 0 {
         let (h, w) = if beside { (parts[0].h, spacing) } else { (spacing, parts[0].w) };
         parts.insert(1, Pixels::full(n, h, w, &fill[..c]));
     }
-    let (h, w) = if beside { (parts[0].h, parts.iter().map(|p| p.w).sum()) } else { (parts.iter().map(|p| p.h).sum(), parts[0].w) };
     if parts.iter().any(|p| if beside { p.h != h } else { p.w != w }) {
         return Err(input_err("the images don't line up"));
     }
-    let mut data = Vec::with_capacity(n * h * w * c);
+    let mut data = Vec::with_capacity(len);
     for f in 0..n {
         if beside {
             for y in 0..h {
@@ -642,10 +662,11 @@ fn stitch(i: &NodeInputs) -> NodeResult {
     out(Pixels::new(n, h, w, c, data))
 }
 
-fn pad_for_outpaint(i: &NodeInputs) -> NodeResult {
+fn pad_for_outpaint(i: &NodeInputs, limit: FrameLimit) -> NodeResult {
     let p = image(i, "image")?;
     let [left, top, right, bottom] = [size(i, "left")?, size(i, "top")?, size(i, "right")?, size(i, "bottom")?];
     let f = size(i, "feathering")?;
+    limit.elements::<f32>([p.n.max(1), p.h + top + bottom, p.w + left + right, p.c]).map_err(input_err)?;
     let padded = p.pad([left, top, right, bottom], &[0.5; 4]);
     let mut m = Pixels::full(1, padded.h, padded.w, &[1.0]);
     let feathered = f > 0 && f * 2 < p.h && f * 2 < p.w;
@@ -661,14 +682,16 @@ fn pad_for_outpaint(i: &NodeInputs) -> NodeResult {
 }
 
 /// `_crop_image_with_mask`, then both to `width x height`.
-fn crop_to_mask(i: &NodeInputs) -> NodeResult {
+fn crop_to_mask(i: &NodeInputs, limit: FrameLimit) -> NodeResult {
     let images = image(i, "images")?.first(3);
     let mut masks = mask(i, "masks")?;
     if masks.n != images.n && masks.n != 1 {
         return Err(input_err(format!("Mask batch {} does not match image batch {}", masks.n, images.n)));
     }
-    masks = masks.upscale(images.w, images.h, "bilinear", false)?.extended(images.n);
     let (width, height) = (size(i, "width")?, size(i, "height")?);
+    images.check_size(limit, width, height)?;
+    limit.elements::<f32>([images.n, images.h, images.w, 1]).map_err(input_err)?;
+    masks = masks.upscale(images.w, images.h, "bilinear", false)?.extended(images.n)?;
     let (pad, grow) = (i.float("pad_factor")?, i.int("grow_mask")?);
     let background = hex(i.string("background")?).unwrap_or([0.0; 3]);
     let clamp = |mut p: Pixels| {
@@ -796,24 +819,29 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         let b = i.image("image")?;
         Ok(NodeOutput::values([b.width, b.height, b.count].map(|v| Value::Int(v as i64)).to_vec()))
     });
-    add(r, env, "ImageScaleBy", |i, _| {
+    add(r, env, "ImageScaleBy", |i, ctx| {
         let (p, by) = (image(i, "image")?, i.float("scale_by")?);
-        out(p.upscale(round(p.w as f64 * by), round(p.h as f64 * by), i.string("upscale_method")?, false)?)
+        let (w, h) = (round(p.w as f64 * by), round(p.h as f64 * by));
+        p.check_size(ctx.env.frame_limit, w, h)?;
+        out(p.upscale(w, h, i.string("upscale_method")?, false)?)
     });
-    add(r, env, "ImageScaleToTotalPixels", |i, _| {
+    add(r, env, "ImageScaleToTotalPixels", |i, ctx| {
         let p = image(i, "image")?;
         let by = (i.float("megapixels")? * 1024.0 * 1024.0 / (p.w * p.h) as f64).sqrt();
         let step = size(i, "resolution_steps")?.max(1);
         let side = |v: usize| round(v as f64 * by / step as f64) * step;
-        out(p.upscale(side(p.w), side(p.h), i.string("upscale_method")?, false)?)
+        let (w, h) = (side(p.w), side(p.h));
+        p.check_size(ctx.env.frame_limit, w, h)?;
+        out(p.upscale(w, h, i.string("upscale_method")?, false)?)
     });
-    add(r, env, "ImageScaleToMaxDimension", |i, _| {
+    add(r, env, "ImageScaleToMaxDimension", |i, ctx| {
         let (p, largest) = (image(i, "image")?, size(i, "largest_size")?);
         let other = |a: usize, b: usize| round(a as f64 / b as f64 * largest as f64);
         let (w, h) = if p.h > p.w { (other(p.w, p.h), largest) } else if p.w > p.h { (largest, other(p.h, p.w)) } else { (largest, largest) };
+        p.check_size(ctx.env.frame_limit, w, h)?;
         out(p.upscale(w, h, i.string("upscale_method")?, false)?)
     });
-    add(r, env, "FluxKontextImageScale", |i, _| {
+    add(r, env, "FluxKontextImageScale", |i, ctx| {
         const SIZES: [(usize, usize); 17] = [
             (672, 1568), (688, 1504), (720, 1456), (752, 1392), (800, 1328), (832, 1248), (880, 1184), (944, 1104), (1024, 1024),
             (1104, 944), (1184, 880), (1248, 832), (1328, 800), (1392, 752), (1456, 720), (1504, 688), (1568, 672),
@@ -821,22 +849,25 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         let p = image(i, "image")?;
         let off = |(w, h): &(usize, usize)| (p.w as f64 / p.h as f64 - *w as f64 / *h as f64).abs();
         let (w, h) = SIZES.into_iter().min_by(|a, b| off(a).total_cmp(&off(b))).unwrap();
+        p.check_size(ctx.env.frame_limit, w, h)?;
         out(p.upscale(w, h, "lanczos", true)?)
     });
-    add(r, env, "ResizeAndPadImage", |i, _| {
+    add(r, env, "ResizeAndPadImage", |i, ctx| {
         let p = image(i, "image")?;
         let (tw, th) = (size(i, "target_width")?, size(i, "target_height")?);
+        p.check_size(ctx.env.frame_limit, tw, th)?;
         let by = (tw as f64 / p.w as f64).min(th as f64 / p.h as f64);
         let q = p.upscale((p.w as f64 * by) as usize, (p.h as f64 * by) as usize, i.string("interpolation")?, false)?;
         let (x, y) = ((tw - q.w) / 2, (th - q.h) / 2);
         out(q.pad([x, y, tw - q.w - x, th - q.h - y], &[if i.string("padding_color")? == "black" { 0.0 } else { 1.0 }; 4]))
     });
     for (class, name, longer) in [("ResizeImagesByShorterEdge", "shorter_edge", false), ("ResizeImagesByLongerEdge", "longer_edge", true)] {
-        add(r, env, class, move |i, _| {
+        add(r, env, class, move |i, ctx| {
             let (p, edge) = (image(i, "images")?, size(i, name)?);
             let by_width = if longer { p.w > p.h } else { p.w < p.h };
             let other = |a: usize, b: usize| (a as f64 * (edge as f64 / b as f64)) as usize;
             let (w, h) = if by_width { (edge, other(p.h, p.w)) } else { (other(p.w, p.h), edge) };
+            p.check_size(ctx.env.frame_limit, w, h)?;
             out(p.pil_resize(w, h)?)
         });
     }
@@ -881,7 +912,7 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
             _ => p,
         })
     });
-    add(r, env, "ImageOffset", |i, _| {
+    add(r, env, "ImageOffset", |i, ctx| {
         let p = image(i, "image")?;
         let by = |name: &str, size: usize| -> Result<usize, NodeError> {
             let v = i.float(name)?;
@@ -890,20 +921,25 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         };
         let (dy, dx) = (by("unit.offset_y", p.h)?, by("unit.offset_x", p.w)?);
         let (ry, rx) = (size(i, "repeat_y")?, size(i, "repeat_x")?);
-        out(p.gather(p.h * ry, p.w * rx, &[], |y, x| Some(((y + p.h - dy) % p.h, (x + p.w - dx) % p.w))))
+        let w = p.w.checked_mul(rx).ok_or_else(|| input_err("image width overflow"))?;
+        let h = p.h.checked_mul(ry).ok_or_else(|| input_err("image height overflow"))?;
+        p.check_size(ctx.env.frame_limit, w, h)?;
+        out(p.gather(h, w, &[], |y, x| Some(((y + p.h - dy) % p.h, (x + p.w - dx) % p.w))))
     });
-    add(r, env, "ImagePadForOutpaint", |i, _| pad_for_outpaint(i));
-    add(r, env, "PadImageNode", |i, _| pad_image(i));
-    add(r, env, "ImageStitch", |i, _| stitch(i));
-    add(r, env, "EmptyImage", |i, _| {
+    add(r, env, "ImagePadForOutpaint", |i, ctx| pad_for_outpaint(i, ctx.env.frame_limit));
+    add(r, env, "PadImageNode", |i, ctx| pad_image(i, ctx.env.frame_limit));
+    add(r, env, "ImageStitch", |i, ctx| stitch(i, ctx.env.frame_limit));
+    add(r, env, "EmptyImage", |i, ctx| {
         let color = i.int("color")?;
         let px = [16, 8, 0].map(|s| (((color >> s) & 0xff) as f64 / 255.0) as f32);
-        out(Pixels::full(size(i, "batch_size")?, size(i, "height")?, size(i, "width")?, &px))
+        let (n, h, w) = (size(i, "batch_size")?, size(i, "height")?, size(i, "width")?);
+        ctx.env.frame_limit.elements::<f32>([n, h, w, 3]).map_err(input_err)?;
+        out(Pixels::full(n, h, w, &px))
     });
-    add(r, env, "RepeatImageBatch", |i, _| {
+    add(r, env, "RepeatImageBatch", |i, ctx| {
         let b = i.image("image")?;
-        let order: Vec<u32> = (0..i.uint("amount")?.max(1)).flat_map(|_| 0..b.count).collect();
-        Ok(NodeOutput::one(Value::Image(b.frames(&order))))
+        let out = super::frames::repeat(b, i.uint("amount")?.max(1), false, ctx.env.frame_limit, || ctx.check_interrupt())?;
+        Ok(NodeOutput::one(Value::Image(out)))
     });
 
     // ------------------------------------------------------------- pixel maths
@@ -1041,7 +1077,7 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         let data = p.data.chunks_exact(p.c).map(|px| ((int(px[0]) << 16) + (int(px[1]) << 8) + int(px[2]) == color) as u8 as f32).collect();
         Ok(NodeOutput::one(Pixels::new(p.n, p.h, p.w, 1, data).mask()))
     });
-    add(r, env, "ImageCropToMask", |i, _| crop_to_mask(i));
+    add(r, env, "ImageCropToMask", |i, ctx| crop_to_mask(i, ctx.env.frame_limit));
     add(r, env, "BatchMasksNode", |i, _| {
         let mut all = Vec::new();
         for (_, v) in i.group("masks") {

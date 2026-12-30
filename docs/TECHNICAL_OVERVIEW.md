@@ -74,7 +74,9 @@ CUDA runtime, cuBLASLt, GPU
 ```
 
 The real engine sits behind a Cargo feature (`--features native`). A default build of the server needs no CUDA toolkit and
-serves only the mock engine.
+serves only the mock engine. In `native-engine`, `options.rs` checks the dimensions and attention settings
+before `lifecycle.rs` creates the generator. The latter also handles checkpoint loading and recovery
+after a panic. The public engine options remain available at the crate root.
 
 ### Command line
 
@@ -89,15 +91,27 @@ File handling lives in [`src/cli_io.rs`](../src/cli_io.rs) and
 The server keeps the submitted JSON for history. It resolves recognized inputs against the current schemas for
 validation, then repeats that check when the job reaches the worker. Scheduling and execution both use the resolved
 edges. An iterative depth-first walk checks for cycles, records execution order and counts consumers of each result.
+The executor handles linked inputs and list expansion in `executor/inputs.rs`. The text and logic nodes use
+separate formatting, expression and regular expression modules under `python/`. Flat arithmetic chains
+evaluate iteratively, and nested expressions have a depth limit.
+
 The worker resolves switches on demand and checks for interruption between list items. After the last counted use,
 it drops the result values and keeps a completion marker. When a switch skips a whole branch, the worker also
 releases that branch's input links. Independently scheduled outputs still keep their inputs until they run.
 
 Validation lists only the model folders requested by those schemas, once per folder key. Before executing a graph,
 chat completion or TIPO request, the worker takes a fresh catalog and checks paths, sizes and modification times
-across model folders. LoRA names are listed on demand. Only previously resolved adapters are rechecked
-between jobs, including changes in search path precedence. Adding an unrelated adapter leaves resident
-weights alone. Other model folders retain full checks to cover implicit dependencies such as shards.
+across model folders. The worker lists LoRAs, CLIP Vision, ControlNet and model patches on demand.
+It rechecks names used by previous jobs, including failed lookups and changes in search path precedence.
+Adding an unrelated file in these folders leaves resident weights alone. Other folders retain full checks
+to cover implicit dependencies such as shards. Chat and TIPO also recheck the selected file's path and
+metadata before generation so a replacement while queued requires a retry.
+
+The executor caches up to 256 loader results keyed by node class and literal inputs. On overflow it
+evicts the least recently used entry. Model invalidation still clears the entire loader cache.
+If dependency tracking exceeds 1,024 distinct lookups or a name exceeds 64 KiB, the worker refreshes
+resident models at the next job boundary to avoid reusing a model with unchecked dependencies.
+
 The catalog and the native header cache also check device, inode and file status change time
 on Unix, and creation time on Windows. A change clears cached loader outputs and requests a model unload.
 An explicit unload clears parsed headers even if all the file metadata stayed the same.
@@ -120,12 +134,32 @@ opens the destination, writes the file and handles cleanup if the write fails. A
 interrupt these steps. New uploads atomically link a completed staging file to an unused name. Replacements finish writing to a
 sibling temporary file before renaming it into place.
 
+The server separates image and audio conversion from video handling and FFmpeg process management.
+Image and mask nodes share a resize plan across a batch. For nearest-exact, area, bilinear and bicubic,
+the server and the latent resizer calculate interpolation weights in `src/resize_taps.rs`.
+`ImageBatch` and `BatchImagesNode` allocate one result for the whole group. Matching byte batches
+stay in byte storage. Mixed shapes and alpha layouts are converted one frame at a time.
+
+The server checks expanded frame counts and buffer sizes before allocating them. The
+[`--max-frame-batch-mib` option](../swarm%20backend/README.md) controls the per-batch limit.
+Repeat, boomerang and nearest frame-rate conversion copy directly from the source batch in its
+original storage format. Linear interpolation writes floating-point output and reads byte inputs
+directly. These operations check cancellation between frames. Mask resizing shares the same
+reference-counted data between the mask and image representations.
+
 H3 reference videos are resized one frame at a time. The CLI reads an RGB frame stream from FFmpeg
 and limits decoding to the requested clip length. The native server converts frames lazily from the
 graph's image batch. Both paths retain the resized VAE input and the sampled vision frames.
-Video export feeds FFmpeg RGB24 frames individually. It borrows byte RGB frames and converts float or alpha
-frames as needed. When a video carries audio, the server interleaves PCM samples into a buffered WAV file,
-trimming or padding to the requested duration as it writes.
+The server feeds FFmpeg one frame at a time. WebP receives RGBA when the input has alpha.
+Other FFmpeg exports receive RGB24. Matching byte frames are borrowed directly. When a video carries
+audio, the server interleaves PCM samples into a buffered WAV file, trimming or padding to the requested
+duration as it writes. The CLI and server both stop the child process on a failed pipe operation.
+
+The CLI reads reference audio in chunks and retains the first two channels. H3 and `AudioConcat`
+share the windowed-sinc filter in `src/audio_resample.rs`. It calculates a single phase at a time,
+reusing that phase for all matching sample positions. This avoids a dense filter table when the
+input and output rates share few factors. H3 writes both channels into a single planar buffer at
+32 kHz, duplicating mono after resampling.
 
 The router owns the worker shutdown guard. Dropping the last router interrupts the current prompt, cancels queued
 work and wakes the worker. A separate thread joins it so waiting for GPU work does not block Tokio.

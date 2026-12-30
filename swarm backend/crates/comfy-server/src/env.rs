@@ -11,6 +11,7 @@ pub struct ServerEnv {
     pub input_dir: PathBuf,
     pub temp_dir: PathBuf,
     pub ffmpeg: String,
+    pub frame_limit: FrameLimit,
     /// See `Config::advertise_todo_nodes`.
     pub advertise_todo_nodes: bool,
     /// From `EngineInfo::attention_backends` (filled in by `build`).
@@ -27,6 +28,7 @@ impl ServerEnv {
     }
 
     pub fn from_config(cfg: &Config) -> std::io::Result<Self> {
+        let frame_limit = FrameLimit::new(cfg.max_frame_batch_mib)?;
         for d in [&cfg.output_dir, &cfg.input_dir, &cfg.temp_dir] {
             std::fs::create_dir_all(d)?;
         }
@@ -36,6 +38,7 @@ impl ServerEnv {
             input_dir: cfg.input_dir.clone(),
             temp_dir: cfg.temp_dir.clone(),
             ffmpeg: cfg.ffmpeg.clone(),
+            frame_limit,
             advertise_todo_nodes: cfg.advertise_todo_nodes,
             attention_backends: Vec::new(),
         })
@@ -67,5 +70,23 @@ impl ServerEnv {
             return None;
         }
         Some(p)
+    }
+}
+
+/// Bound the size of one expanded frame buffer before allocating it.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameLimit(usize);
+
+impl FrameLimit {
+    pub fn new(mib: usize) -> std::io::Result<Self> {
+        mib.checked_mul(1 << 20).filter(|&b| b > 0 && b <= isize::MAX as usize).map(Self)
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("--max-frame-batch-mib must be between 1 and {}", isize::MAX >> 20)))
+    }
+
+    pub fn elements<T>(&self, shape: [usize; 4]) -> Result<usize, String> {
+        let count = shape.into_iter().try_fold(1usize, usize::checked_mul);
+        count.filter(|&n| n.checked_mul(size_of::<T>()).is_some_and(|bytes| bytes <= self.0)).ok_or_else(|| {
+            format!("frame batch {shape:?} exceeds --max-frame-batch-mib {}", self.0 >> 20)
+        })
     }
 }

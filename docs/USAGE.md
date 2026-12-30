@@ -25,6 +25,8 @@ H.264 and AAC. H3 checks the individual reference noise tensor dimensions before
 FFmpeg and FFprobe have a per-process timeout of 1800 seconds. Set `COMFY_FFMPEG_TIMEOUT_SECS` to a
 positive number of seconds to change it. Captured media output is limited to 4 GiB per process.
 H3 reference video input streams one frame at a time, with a 512 MiB limit per decoded RGB frame.
+Reference audio uses the first two channels, duplicating mono. Each reference must fit in 4 GiB
+after conversion to stereo 32 kHz float samples. This also applies to `--ref-video-sound`.
 
 TIPO refuses `--ref-noise`. A reference noise tensor supplies one image at a time.
 For MOSS Image, `--image` requires `--snapref`. Only Anima takes `--init-image`, with `--denoise` above 0 and at most 1.

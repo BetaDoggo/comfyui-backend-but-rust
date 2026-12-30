@@ -1224,6 +1224,7 @@ fn run_triposplat(args: &Args, image: &Path) -> Result<()> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let _report = diffusion::cuda::profile::report("cli");
     if let Some(mib) = args.max_pinned_ram {
         diffusion::cuda::set_max_pinned_ram(mib)?;
         let result = run(args);

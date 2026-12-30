@@ -2,6 +2,7 @@
 #![allow(non_camel_case_types)]
 
 mod transfer;
+pub mod profile;
 use transfer::{check_range, check_rows};
 use anyhow::Result;
 use std::ffi::{c_void, CStr};
@@ -85,7 +86,7 @@ pub fn usage() -> usize {
 
 /// Wait for all work on the device, every stream included.
 pub fn device_sync() -> Result<()> {
-    check(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")
+    profile::wait(|| check(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize"))
 }
 
 pub fn err_str(e: i32) -> String {
@@ -291,7 +292,7 @@ impl Stream {
         Ok(Stream(s))
     }
     pub fn sync(&self) -> Result<()> {
-        ck!(cudaStreamSynchronize(self.0))
+        profile::wait(|| ck!(cudaStreamSynchronize(self.0)))
     }
     pub fn wait(&self, e: &Event) -> Result<()> {
         ck!(cudaStreamWaitEvent(self.0, e.0, 0))
@@ -371,7 +372,7 @@ impl Event {
         ck!(cudaEventRecord(self.0, s.0))
     }
     pub fn sync(&self) -> Result<()> {
-        ck!(cudaEventSynchronize(self.0))
+        profile::wait(|| ck!(cudaEventSynchronize(self.0)))
     }
     pub fn elapsed_ms(&self, since: &Event) -> Result<f32> {
         let mut ms = 0f32;
@@ -423,7 +424,8 @@ impl DevBuf {
             unsafe { cudaGetLastError() };
             return Err(e);
         }
-        USAGE.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+        let previous = USAGE.fetch_add(size, Ordering::Relaxed);
+        profile::allocated(previous + size);
         if let Some(u) = stream_users().get_mut(&(stream as usize)) {
             u.bufs += 1;
         }
@@ -442,7 +444,7 @@ impl DevBuf {
     /// The caller may reuse the host slice when this returns, including registered memory.
     pub fn upload(&self, off: usize, src: &[u8], s: &Stream) -> Result<()> {
         check_range(off, src.len(), self.size)?;
-        ck!(cudaMemcpyAsync(self.at(off), src.as_ptr() as *const c_void, src.len(), H2D, s.0))?;
+        profile::copy(ck!(cudaMemcpyAsync(self.at(off), src.as_ptr() as *const c_void, src.len(), H2D, s.0)), H2D, src.len())?;
         s.sync()
     }
     /// From a host buffer kept alive until the copy finishes on `s`.
@@ -451,7 +453,7 @@ impl DevBuf {
         check_range(at, len, src.size)?;
         src.transfer(s, || {
             let p = unsafe { src.ptr().add(at) };
-            ck!(cudaMemcpyAsync(self.at(off), p as *const c_void, len, H2D, s.0))
+            profile::copy(ck!(cudaMemcpyAsync(self.at(off), p as *const c_void, len, H2D, s.0)), H2D, len)
         })
     }
     /// Copy into a host buffer. Subsequent safe host access and transfers wait for the copy.
@@ -461,7 +463,7 @@ impl DevBuf {
         check_range(at, len, dst.size)?;
         dst.transfer(s, || {
             let p = unsafe { dst.ptr().add(at) };
-            ck!(cudaMemcpyAsync(p as *mut c_void, self.at(off), len, D2H, s.0))
+            profile::copy(ck!(cudaMemcpyAsync(p as *mut c_void, self.at(off), len, D2H, s.0)), D2H, len)
         })
     }
     /// Copy packed host rows into pitched device storage. All strides and offsets are bytes.
@@ -488,7 +490,7 @@ impl DevBuf {
 
     pub fn download(&self, off: usize, dst: &mut [u8], s: &Stream) -> Result<()> {
         check_range(off, dst.len(), self.size)?;
-        ck!(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, self.at(off), dst.len(), D2H, s.0))?;
+        profile::copy(ck!(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, self.at(off), dst.len(), D2H, s.0)), D2H, dst.len())?;
         s.sync()
     }
 }
@@ -523,7 +525,7 @@ impl Drop for DevBuf {
 /// # Safety
 /// `src` must point to `n` readable bytes that stay alive and unchanged until `s` has run the copy.
 pub unsafe fn memcpy_h2d(dst: *mut c_void, src: *const u8, n: usize, s: &Stream) -> Result<()> {
-    ck!(cudaMemcpyAsync(dst, src as *const c_void, n, H2D, s.0))
+    profile::copy(ck!(cudaMemcpyAsync(dst, src as *const c_void, n, H2D, s.0)), H2D, n)
 }
 #[allow(clippy::not_unsafe_ptr_arg_deref)] // device addresses: a bad one is a CUDA error or a wrong result, not host UB
 pub fn memcpy_d2d(dst: *mut c_void, src: *const c_void, n: usize, s: &Stream) -> Result<()> {
@@ -540,7 +542,7 @@ pub fn memcpy_2d_d2d(dst: *mut c_void, dpitch: usize, src: *const c_void, spitch
 /// `dst` must point to `height` rows of `dpitch` writable bytes, which nothing else reads or writes until `s` has run
 /// the copy.
 pub unsafe fn memcpy_2d_d2h(dst: *mut u8, dpitch: usize, src: *const c_void, spitch: usize, width: usize, height: usize, s: &Stream) -> Result<()> {
-    ck!(cudaMemcpy2DAsync(dst as *mut c_void, dpitch, src, spitch, width, height, D2H, s.0))
+    profile::copy(ck!(cudaMemcpy2DAsync(dst as *mut c_void, dpitch, src, spitch, width, height, D2H, s.0)), D2H, width.saturating_mul(height))
 }
 
 /// Rows of page-locked host memory to device memory, issued on `s`.
@@ -549,7 +551,7 @@ pub unsafe fn memcpy_2d_d2h(dst: *mut u8, dpitch: usize, src: *const c_void, spi
 /// `src` must point to `height` rows of `spitch` readable bytes that stay alive and unchanged until `s` has run the copy.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub unsafe fn memcpy_2d_h2d(dst: *mut c_void, dpitch: usize, src: *const u8, spitch: usize, width: usize, height: usize, s: &Stream) -> Result<()> {
-    ck!(cudaMemcpy2DAsync(dst, dpitch, src as *const c_void, spitch, width, height, H2D, s.0))
+    profile::copy(ck!(cudaMemcpy2DAsync(dst, dpitch, src as *const c_void, spitch, width, height, H2D, s.0)), H2D, width.saturating_mul(height))
 }
 
 // The CLI and server configure this once, before any worker can pin RAM.

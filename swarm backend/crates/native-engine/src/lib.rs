@@ -246,6 +246,7 @@ impl NativeEngine {
     }
 
     fn load_model(&self, file: &ModelFile) -> EngineResult<ModelHandle> {
+        let _report = diffusion::cuda::profile::report("load_model");
         // int8 weights are used as stored; `load_diffusion_model` refuses an fp8 cast of bf16 ones.
         let (family, name) = match check_dit(file)? {
             Family::Krea2 => (self.gen().ensure_krea(&file.path), "krea-2"),
@@ -326,6 +327,7 @@ impl Engine for NativeEngine {
     }
 
     fn load_text_encoder(&self, req: &LoadTextEncoder) -> EngineResult<TextEncoderHandle> {
+        let _report = diffusion::cuda::profile::report("load_text_encoder");
         let [file] = req.files.as_slice() else {
             return Err(unsupported("dual text encoders"));
         };
@@ -498,6 +500,7 @@ impl Engine for NativeEngine {
     }
 
     fn sample(&self, req: &SampleRequest, progress: &mut dyn ProgressSink) -> EngineResult<Latent> {
+        let _report = diffusion::cuda::profile::report("sample");
         let file = req.model.source.as_ref().ok_or_else(|| unsupported("a model without a source file"))?;
         let family = check_dit(file)?;
         check_sample(req)?;
@@ -584,6 +587,7 @@ impl Engine for NativeEngine {
     }
 
     fn vae_decode(&self, req: &VaeDecodeRequest, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        let _report = diffusion::cuda::profile::report("vae_decode");
         // a pi-H3 DWD run's frames come from its adapter's pixel head, which decoded them at the last step: they take
         // the VAE's place, and tiling has nothing left to split
         let (LatentSamples::AudioVideo { video: t, .. } | LatentSamples::Single(t)) = &req.latent.samples;
@@ -761,6 +765,7 @@ impl Engine for NativeEngine {
     }
 
     fn vae_decode_audio(&self, req: &VaeDecodeAudioRequest) -> EngineResult<AudioData> {
+        let _report = diffusion::cuda::profile::report("vae_decode_audio");
         self.decode_h3_audio(req)
     }
 
@@ -841,6 +846,7 @@ impl Engine for NativeEngine {
     }
 
     fn generate_text(&self, req: &TextGenerateRequest, progress: &mut dyn ProgressSink) -> EngineResult<TextReply> {
+        let _report = diffusion::cuda::profile::report("generate_text");
         self.run_text(req, progress)
     }
 
@@ -849,6 +855,7 @@ impl Engine for NativeEngine {
     }
 
     fn tipo(&self, req: &TipoRequest, progress: &mut dyn ProgressSink) -> EngineResult<TipoReply> {
+        let _report = diffusion::cuda::profile::report("tipo");
         self.run_tipo(req, progress)
     }
 

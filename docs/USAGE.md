@@ -4,6 +4,17 @@ How to run the command line, and how LoRAs and samplers behave. Timings are from
 RTX 5070 12 GB with PCIe 5.0 and 64 GB of RAM, unless said otherwise. To set up, see the [README](../README.md). For each model, see
 [Models](MODELS.md).
 
+## Local diagnostics
+
+Set `PROFILE=1` before starting the CLI or native server to add `[prof]` lines to stderr.
+The CLI reports the whole run. The server reports individual native operations, including sampling,
+which can include lazy model loading. Times are in milliseconds. Transfer counts cover successful
+copies submitted through the Rust CUDA wrappers. Sync time sums CPU time in explicit stream, event
+and device waits across threads, so it can exceed elapsed time. The counters include concurrent work.
+Device buffer and pinned peaks are process high-water marks for engine-managed allocations.
+Linux also reports peak resident memory and disk reads from `/proc/self` when available.
+Cached file reads need not reach disk. No extra GPU synchronization is requested for these counters.
+
 ## Command line flags
 
 `target/release/diffusion.exe` runs Krea 2 unless you pick another family.

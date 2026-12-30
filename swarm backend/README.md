@@ -56,6 +56,9 @@ compressed audio and video inputs. PNG, JPEG, standard GIF and PCM WAV are handl
 Video export converts one frame at a time. Audio export rejects inconsistent channel lengths and sizes that cannot
 fit a WAV header. The `/view` route streams saved files, including video, as the client reads them.
 
+Use `RUST_LOG=debug` to see per-node time, loader cache hits and misses during planning, capacity
+evictions and catalog invalidations. `PROFILE=1` enables [native diagnostics](../docs/USAGE.md#local-diagnostics).
+
 An existing `prompt_id` returns HTTP 409 while the job is queued, running or retained in history.
 FFmpeg stops on prompt interruption. Each process has a timeout of 1800 seconds by default, adjustable
 with `COMFY_FFMPEG_TIMEOUT_SECS`. The server accepts up to 4 GiB of raw RGB output per decode.

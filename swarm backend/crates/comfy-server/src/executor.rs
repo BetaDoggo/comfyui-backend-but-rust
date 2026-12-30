@@ -156,15 +156,18 @@ impl Executor {
     // Text calls and graph jobs share the same resident encoders. Both must
     // observe file replacements before using a model cached by its path.
     fn execution_env(&self) -> ServerEnv {
+        let started = std::time::Instant::now();
         let env = ServerEnv { models: self.env.models.catalog(Some(self.adapters.clone())), ..(*self.env).clone() };
         let generation = env.models.generation();
         let previous = *self.catalog_generation.lock().unwrap();
         if previous.is_some() && (previous != generation || self.adapters.changed(&self.env.models)) {
+            tracing::debug!(reason = if previous != generation { "model catalog" } else { "used adapter" }, "invalidating resident models");
             self.adapters.clear();
             self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.engine.free_memory(true, true);
         }
         *self.catalog_generation.lock().unwrap() = generation;
+        tracing::debug!(elapsed_us = started.elapsed().as_micros() as u64, "catalog validation complete");
         env
     }
 
@@ -349,18 +352,21 @@ impl Executor {
         let mut ui = None;
         for run in 0..runs {
             ctx.check_interrupt()?;
-            let id = &ctx.node_id;
-            let inputs = self.resolve_inputs(id, node, schema, results, run)?;
+            let id = ctx.node_id.clone();
+            let inputs = self.resolve_inputs(&id, node, schema, results, run)?;
             tracing::debug!("executing {id} ({}){}", node.class_type, if runs > 1 { format!(", item {} of {runs}", run + 1) } else { String::new() });
             // A panicking node must fail this prompt without killing the worker.
+            let started = std::time::Instant::now();
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (def.exec)(&inputs, ctx)))
                 .map_err(|p| NodeError::Other(anyhow::anyhow!("internal error in {}: {}", node.class_type, panic_message(&p))))?;
             ctx.check_interrupt()?;
+            tracing::debug!(node = %id, class = %node.class_type, elapsed_us = started.elapsed().as_micros() as u64, success = out.is_ok(), "node execution");
             let out = out?;
             if runs == 1 && def.cacheable && out.lists.is_empty() {
                 if let Some(key) = Self::cache_key(node) {
                     let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
                     if cache.len() >= 256 {
+                        tracing::debug!(evicted = cache.len(), "loader cache capacity reached");
                         cache.clear();
                     }
                     cache.insert(key, out.values.clone());
@@ -436,12 +442,14 @@ impl Executor {
         // Loader nodes with unchanged literal inputs are reused, and reported as cached.
         let mut results: Results = HashMap::new();
         let mut cached_ids = Vec::new();
+        let mut lookups = 0usize;
         {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             for id in &order {
                 let node = &graph.nodes[id];
                 let cacheable = self.registry.get(&node.class_type).is_some_and(|d| d.cacheable);
                 if let Some(key) = cacheable.then(|| Self::cache_key(node)).flatten() {
+                    lookups += 1;
                     if let Some(v) = cache.get(&key) {
                         results.insert(id.clone(), v.iter().map(|x| vec![x.clone()]).collect());
                         cached_ids.push(id.clone());
@@ -449,6 +457,7 @@ impl Executor {
                 }
             }
         }
+        tracing::debug!(hits = cached_ids.len(), misses = lookups - cached_ids.len(), "loader cache lookups");
         send(&mut messages, "execution_cached", json!({ "nodes": cached_ids, "prompt_id": pid, "timestamp": now_ms() }), true);
 
         let mut executed: Vec<String> = cached_ids;

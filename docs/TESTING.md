@@ -316,6 +316,23 @@ writes UTF-16 or a byte-order mark, and the tests can't read either.
 
 ## Comparing one model with ComfyUI
 
+For Anima, pass the same `--dit`, `--te` and `--vae` file paths to `tools/anima_ref.py` and the CLI.
+Match the prompt, seed, size, steps, sampler, scheduler and CFG. Use a single image at CFG 1 first so
+ComfyUI cannot batch the positive and negative branches together in the block dumps.
+
+```bash
+python tools/anima_cmp.py refout/anima/ref.safetensors refout/anima/ours.safetensors
+```
+
+`final_out` compares the first prediction before unpatching. `samples_model` compares final latents at
+sampler scale. For older reference dumps the comparator needs `COMFY_DIR` or `ref/ComfyUI` to convert
+the raw samples with `Wan21.process_in`. It skips the last block if the reference lacks the block index.
+Only compare matching indices, since Anima-Gem has more blocks than base Anima.
+
+When refreshing sampler results, check the names against `src/samplers.rs` before replacing the golden
+file. Check the sampler lists in the server's
+`stock_schemas.json` fixture against the same checkout when the upstream list changes.
+
 Each model family has a script that runs ComfyUI's pipeline headless and dumps its tensors, and the CLI's `--dump` writes
 the same tensors from this engine. A compare script then reports where they part. For MOSS Image:
 

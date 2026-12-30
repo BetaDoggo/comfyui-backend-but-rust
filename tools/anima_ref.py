@@ -2,6 +2,7 @@
 
 usage: python anima_ref.py <out_dir> [prompt] [--seed N] [--size W H] [--steps N] [--cfg X]
                            [--sampler er_sde] [--scheduler simple] [--negative TEXT] [--repeat N]
+                           [--dit FILE] [--te FILE] [--vae FILE]
 
 --repeat runs the sampler that many times; the timings of the later runs are the warm baseline.
 """
@@ -25,6 +26,9 @@ ap.add_argument("--sampler", default="er_sde")
 ap.add_argument("--scheduler", default="simple")
 ap.add_argument("--negative", default="")
 ap.add_argument("--repeat", type=int, default=1)
+ap.add_argument("--dit")
+ap.add_argument("--te")
+ap.add_argument("--vae")
 args, _ = ap.parse_known_args()
 sys.argv = [sys.argv[0]]
 
@@ -39,9 +43,9 @@ import comfy.utils
 import comfy.sample
 import comfy.samplers
 
-DIT = os.path.join(comfy_env.models_root(), r"Stable-diffusion\animaInt8Mxfp8_turboV11Int8.safetensors")
-TE = os.path.join(comfy_env.models_root(), r"clip\qwen_3_600m.safetensors")
-VAE = os.path.join(comfy_env.models_root(), r"VAE\qwen_image_vae.safetensors")
+DIT = args.dit or comfy_env.model("Stable-diffusion", "animaInt8Mxfp8_turboV11Int8.safetensors")
+TE = args.te or comfy_env.model("clip", "qwen_3_600m.safetensors")
+VAE = args.vae or comfy_env.model("VAE", "qwen_image_vae.safetensors")
 
 os.makedirs(args.out, exist_ok=True)
 dump = {}
@@ -109,7 +113,8 @@ dm.blocks[0].self_attn.register_forward_hook(mk("block0_self_attn"))
 dm.blocks[0].cross_attn.register_forward_hook(mk("block0_cross_attn"))
 dm.blocks[0].mlp.register_forward_hook(mk("block0_mlp"))
 dm.blocks[0].register_forward_hook(mk("block0_out"))
-dm.blocks[len(dm.blocks) - 1].register_forward_hook(mk("blocklast_out"))
+put("last_block_index", torch.tensor(len(dm.blocks) - 1))
+dm.blocks[-1].register_forward_hook(mk("blocklast_out"))
 dm.final_layer.register_forward_hook(mk("final_out"))
 
 w, h = args.size
@@ -126,12 +131,14 @@ for run in range(args.repeat):
     print(f"run {run}: sample time {time.perf_counter() - t1:.3f}s ({(time.perf_counter() - t1) / args.steps:.3f} s/step)")
 put("samples", samples)
 
-ms = model.get_model_object("model_sampling")
-put("sigmas", comfy.samplers.calculate_sigmas(ms, "simple", args.steps))
+put("samples_model", model.model.process_latent_in(samples))
+# KSampler also discards the penultimate sigma for some solvers.
+put("sigmas", comfy.samplers.KSampler(model, args.steps, "cpu", args.sampler, args.scheduler).sigmas)
 
 vae = comfy.sd.VAE(sd=comfy.utils.load_torch_file(VAE))
 t2 = time.perf_counter()
-img = vae.decode(samples)
+with torch.inference_mode():
+    img = vae.decode(samples)
 torch.cuda.synchronize()
 print("vae time", time.perf_counter() - t2, img.shape)
 put("image", img)

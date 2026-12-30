@@ -74,6 +74,7 @@ Negative Model on every GPU.
 |---|---|---|---|
 | [GPU calibration](USAGE.md#gpu-calibration) | **CLI** benchmark and **SwarmUI** generation with the INT8 tile profile on the RTX 2060, confirmed by the maintainer. `--auto-attention` generation **Untried** | Untried | Untried |
 | `--auto-fp16-shortcuts` | Synthetic comparison only, generation **Untried** | Blocked | Blocked |
+| `ab3` sampler | **CLI** on Anima Turbo | Untried | Untried |
 | Int8 attention (the default for most families) | Yes | Untried | Yes |
 | `--attention flash` | Yes, as tiled fp16 attention; slower than int8 | Untried, FlashAttention-2 | Yes, FlashAttention-2 |
 | `--attention fp4`, `--fp4-weights`, `--fp4-yolo` (Anima) | Blocked | Blocked | Yes, test options with worse pictures |

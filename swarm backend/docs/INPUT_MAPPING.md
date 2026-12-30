@@ -279,6 +279,10 @@ audio flow shifts; Qwen3-VL 32B encoding with multimodal refs; keyframe conditio
 
 ## 5. MOSS Image
 
+For MOSS and Qwen Image 2.1, the native engine preserves the text node choice even with one
+unweighted string. `CLIPTextEncode` accepts turns beginning with `<|im_start|>` directly.
+`SwarmTextEncodeAdvanced` tokenizes the leaves separately and wraps them in the model template.
+
 **Detected as:** compat class `moss-image` (VAE family `flux-2`), standard res 1024², `LorasTargetTextEnc = false`.
 
 | Role | Node | File SwarmUI asks for | Notes |

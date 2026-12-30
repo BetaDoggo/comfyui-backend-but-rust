@@ -183,8 +183,14 @@ impl Qwen21 {
             te.enc.ws.leave_ram_for(m.dit.blocks.layouts.iter().map(|l| l.size).sum());
         }
         let conds = prompt.chunks.iter().map(|segments| {
-            let (ids, weights) = te.enc.qwen21_tokens(segments, images.len())?;
-            let rows = chunk_weights(segments, &weights, te::qwen21_rows(&ids, images.len())).rows;
+            let (ids, rows) = if prompt.leaves {
+                let (ids, weights) = te.enc.qwen21_tokens(segments, images.len())?;
+                let rows = chunk_weights(segments, &weights, te::qwen21_rows(&ids, images.len())).rows;
+                (ids, rows)
+            } else {
+                let [(text, 1.0)] = segments.as_slice() else { bail!("expected one unweighted Qwen Image 2.1 prompt") };
+                (te::qwen21_plain_tokens(te.enc.tokenizer(), text, images.len())?, Vec::new())
+            };
             te.enc.encode_qwen21(&ids, &refs, false, &rows, prompt.scale, st)
         }).collect::<Result<Vec<_>>>();
         if stage {

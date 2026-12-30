@@ -56,7 +56,7 @@ pub(crate) fn single_prompt(c: &Conditioning, family: Family) -> EngineResult<(&
         [p] if p.start_percent == 0.0 && p.end_percent == 1.0 => p.chunks.clone(),
         _ => return Err(unsupported("<alternate> and <fromto> prompts on this model")),
     };
-    Ok((cond, Prompt { chunks, scale: if m.zeroed { 0.0 } else { m.multiplier as f32 } }))
+    Ok((cond, Prompt { chunks, leaves: cond.leaves, scale: if m.zeroed { 0.0 } else { m.multiplier as f32 } }))
 }
 
 /// A side's conditioning entries, for the families that mix several as ComfyUI's `calc_cond_batch` does: SwarmUI's
@@ -88,7 +88,7 @@ pub(crate) fn conds(c: &Conditioning, family: Family, (lh, lw): (usize, usize)) 
         for p in pieces {
             let (start_percent, end_percent) = if ranged { (m.start_percent, m.end_percent) } else { (p.start_percent, p.end_percent) };
             let region = Region { start_percent, end_percent, mask: mask.clone() };
-            out.push((cond, m, Cond { prompt: Prompt { chunks: p.chunks, scale }, region }));
+            out.push((cond, m, Cond { prompt: Prompt { chunks: p.chunks, leaves: cond.leaves, scale }, region }));
         }
     }
     Ok(out)

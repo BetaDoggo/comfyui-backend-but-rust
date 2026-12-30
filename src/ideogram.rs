@@ -646,7 +646,7 @@ pub fn tokens(tok: &crate::tokenizer::Tokenizer, prompt: &str, images: usize) ->
     } else {
         TEMPLATE.replace("{}", &format!("{}{prompt}", crate::te::VISION_BLOCK.repeat(images)))
     };
-    let ids = tok.encode(&text).context("tokenizing the prompt")?;
+    let ids = tok.encode(&crate::tokenizer::unescape(&text)).context("tokenizing the prompt")?;
     let pads = ids.iter().filter(|&&t| t == crate::te::IMAGE_PAD).count();
     if pads < images {
         return Err(crate::lora::Unsupported(format!("{images} prompt images on a prompt with its own turns and {pads} <|image_pad|> for them")).into());
@@ -661,6 +661,7 @@ mod tests {
     #[test]
     fn prompt_images_go_before_the_prompt() {
         let tok = crate::tokenizer::Tokenizer::new().unwrap();
+        assert_eq!(tokens(&tok, r"pine\(tree\)", 0).unwrap(), tokens(&tok, "pine(tree)", 0).unwrap());
         let plain = tokens(&tok, "a lighthouse", 0).unwrap();
         let ids = tokens(&tok, "a lighthouse", 2).unwrap();
         // "<|im_start|>user\n" is 3 tokens, then each picture's vision start, pad and end

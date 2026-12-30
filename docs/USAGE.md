@@ -56,6 +56,10 @@ H3 reference video input streams one frame at a time, with a 512 MiB limit per d
 Reference audio uses the first two channels, duplicating mono. Each reference must fit in 4 GiB
 after conversion to stereo 32 kHz float samples. This also applies to `--ref-video-sound`.
 
+The CLI treats MOSS and Qwen Image 2.1 prompts as plain ComfyUI text. Starting a prompt with
+`<|im_start|>` supplies your own chat turns. Qwen preserves surrounding whitespace. MOSS trims
+ordinary prompts before wrapping them. MOSS, H3 and Ideogram read `\(` and `\)` as literal parentheses.
+
 TIPO refuses `--ref-noise`. A reference noise tensor supplies one image at a time.
 For MOSS Image, `--image` requires `--snapref`. Only Anima takes `--init-image`, with `--denoise` above 0 and at most 1.
 SD, SDXL and Ming-Image refuse `--image`. SD and SDXL take their text encoder from the checkpoint and refuse `--te`.
@@ -247,6 +251,8 @@ target/release/diffusion.exe --anima --sampler dpmpp_2m_sde_gpu --scheduler karr
 
 They are ports of ComfyUI's code in f32 ([`src/samplers.rs`](../src/samplers.rs)), running on the host between model evaluations.
 Evaluations cost what they did: Anima at 122 ms and Krea 2 at 574 ms at 1024x1024, with the latent's transfers included.
+`--sampler ab3` uses an extra evaluation at the midpoint of the first nonzero interval, then integrates
+up to three past derivatives on the actual sigma grid. Repeated sigma values cost no evaluation.
 The Brownian samplers reimplement `torchsde.BrownianTree` and `numpy.random.SeedSequence`, for the CPU and GPU variants.
 
 `tools/sampler_ref.py` runs ComfyUI's own samplers on an analytic mock model, and `tests/samplers_match_comfy.rs` replays that:

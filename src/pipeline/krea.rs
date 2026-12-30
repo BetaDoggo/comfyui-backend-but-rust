@@ -546,7 +546,7 @@ mod tests {
     /// The first chunk's weights of `s` as leaves, with prompt images of `image_tokens` tokens.
     fn weights(s: &[(&str, f32)], image_tokens: &[usize]) -> ChunkWeights {
         let tok = tokenizer::Tokenizer::new().unwrap();
-        let prompt = Prompt { chunks: vec![segments(s)], scale: 1.0 };
+        let prompt = Prompt::new(segments(s));
         krea_chunks(&tok, &prompt, true, image_tokens).unwrap().swap_remove(0).weights
     }
 

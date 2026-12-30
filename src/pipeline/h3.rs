@@ -1,7 +1,7 @@
 //! MiniMax H3: its diffusion model, text encoder with its vision tower, video and audio decoders, the VAE encoder for
 //! reference pictures and keyframes, and encoded prompts.
 
-use super::tokens::h3_tokens;
+use super::tokens::h3_with_prefix;
 use super::{PLAIN, Side, nothing_for, regions, remember, run_sampler, scale_rows, touch};
 use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Sampling, SharedTe, Stats, Step, TokenKey, CONTEXTS, VISION_CACHE};
 use crate::cuda::{self, DevBuf, Stream};
@@ -439,6 +439,11 @@ fn units<K: PartialEq, C: PartialEq>(positive: impl IntoIterator<Item = (K, C)>,
 /// which has no template.
 pub fn h3_presentation(t: &tokenizer::Tokenizer, label: &str, pictures: usize, videos: &[(usize, bool)], audios: usize, segments: &[(String, f32)])
     -> Result<(Vec<u32>, Vec<f32>)> {
+    let ids = h3_prefix(t, label, pictures, videos, audios)?;
+    h3_with_prefix(t, ids, segments, true)
+}
+
+fn h3_prefix(t: &tokenizer::Tokenizer, label: &str, pictures: usize, videos: &[(usize, bool)], audios: usize) -> Result<Vec<u32>> {
     let mut ids = Vec::new();
     let vision = [h3te::VISION_START, h3te::IMAGE_PAD, h3te::VISION_END];
     for i in 1..=pictures {
@@ -460,15 +465,7 @@ pub fn h3_presentation(t: &tokenizer::Tokenizer, label: &str, pictures: usize, v
     for j in 1..=audios {
         ids.extend(t.encode(&format!("<Audio {}>: ", sounds + j))?);
     }
-    let mut factors = vec![1.0; ids.len()];
-    if ids.is_empty() {
-        return h3_tokens(t, segments);
-    }
-    for (text, weight) in segments {
-        ids.extend(t.encode(text)?);
-        factors.resize(ids.len(), *weight);
-    }
-    Ok((ids, factors))
+    Ok(ids)
 }
 
 impl H3 {
@@ -506,7 +503,8 @@ impl H3 {
     fn key(&self, prompt: &Prompt, c: &H3Conds) -> Result<H3Key> {
         let tok = self.tokenizer.as_ref().context("no H3 tokenizer")?;
         let sampled: Vec<(usize, bool)> = c.videos.iter().map(|v| (v.sampled, v.soundtrack.is_some())).collect();
-        let (ids, mut factors) = h3_presentation(tok, &c.label, c.pictures.len(), &sampled, c.audios.len(), prompt.segments()?)?;
+        let prefix = h3_prefix(tok, &c.label, c.pictures.len(), &sampled, c.audios.len())?;
+        let (ids, mut factors) = h3_with_prefix(tok, prefix, prompt.segments()?, prompt.leaves)?;
         factors.iter_mut().for_each(|f| *f *= prompt.scale);
         let mut blocks: Vec<Vec<PromptImage>> = c.pictures.iter().map(|p| vec![p.vision.clone()]).collect();
         blocks.extend(c.videos.iter().flat_map(|v| v.vision.iter().map(|p| p.to_vec())));

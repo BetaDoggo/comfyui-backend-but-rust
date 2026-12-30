@@ -109,6 +109,9 @@ fn samplers_match_comfy() {
                 want_evals.len(), worst_step.0 + 1, worst_step.1));
         }
     }
+    for &name in samplers::SAMPLERS {
+        assert!(worst.contains_key(name), "missing ComfyUI recording for {name}");
+    }
     for (name, e) in &worst {
         eprintln!("{name:32} worst relative error {e:.2e}");
     }

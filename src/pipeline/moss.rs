@@ -1,6 +1,6 @@
 //! MOSS Image: its diffusion model, its Qwen3.5 text encoder, the Flux 2 VAE and the prompts encoded through them.
 
-use super::tokens::moss_tokens;
+use super::tokens::{moss_plain_tokens, moss_tokens};
 use super::{regions, Side, crop, distinct, nothing_for, remember, run_batches, scale_rows, touch, upload, PLAIN};
 use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, SkipLayers, Stats, Step, TokenKey, CONTEXTS};
 use crate::cuda::{self, DevBuf, Stream};
@@ -200,7 +200,16 @@ impl Moss {
             let (text, prefix) = resolved.as_ref().map_or((segments.as_slice(), None), |(text, prefix)| {
                 (text.as_slice(), (!prefix.artists.is_empty()).then(|| prefix.clone()))
             });
-            let (ids, mut factors) = moss_tokens(t, text)?;
+            let (ids, mut factors) = if prompt.leaves {
+                moss_tokens(t, text)?
+            } else {
+                let s = match text {
+                    [] => "", // MOSS-TARD stripped the last artist
+                    [(s, 1.0)] => s.as_str(),
+                    _ => bail!("expected one unweighted MOSS prompt"),
+                };
+                moss_plain_tokens(t, s)?
+            };
             factors.iter_mut().for_each(|f| *f *= prompt.scale);
             tokens.push((ids, factors));
             artists.push(prefix);

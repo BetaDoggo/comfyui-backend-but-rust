@@ -7,6 +7,7 @@ Everything from sampler_object() down is ComfyUI's code. Only calc_cond_batch is
 analytic model the Rust test uses, so no checkpoint is needed. It runs on CUDA like a real generation:
 the default noise sampler changes its seed on the CPU.
 """
+import inspect
 import json
 import math
 import os
@@ -106,9 +107,10 @@ def swarm_sigmas(ms, scheduler, steps, lw, lh):
             s = np.exp(np.interp(np.linspace(0, 1, steps + 1), xs, ys))[::-1].copy()
         s[-1] = 0
         return torch.FloatTensor(s)
-    if scheduler == "ideogram4":
-        return ideogram4_sigmas(steps, lw * 16, lh * 16, 0, 1.75)
-    return ideogram4_sigmas(steps, lw * 16, lh * 16, 0.5, 1.75)
+    # Older ComfyUI fixed alpha at 0.5. The version with Ideogram 4.6 requires it explicitly.
+    kwargs = {"alpha": 0.5} if "alpha" in inspect.signature(ideogram4_sigmas).parameters else {}
+    mu = 0.0 if scheduler == "ideogram4" else 0.5
+    return ideogram4_sigmas(steps, lw * 16, lh * 16, mu, 1.75, **kwargs)
 
 
 KIND = None

@@ -123,8 +123,8 @@ pub(crate) fn run_moss(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) ->
     let n = 128 * (args.height / 16) * (args.width / 16);
     for batch in jobs.iter() {
         let r = pipeline::MossRequest {
-            positive: vec![pipeline::Cond::plain(Prompt::text(batch.prompt.trim()))],
-            negative: vec![pipeline::Cond::plain(Prompt::text(args.negative.trim()))],
+            positive: vec![pipeline::Cond::plain(Prompt::text(batch.prompt))],
+            negative: vec![pipeline::Cond::plain(Prompt::text(&args.negative))],
             width: args.width,
             height: args.height,
             sampling: args.batch_sampling(fam.sampler, ms, batch, (args.width / 16, args.height / 16))?,

@@ -11,7 +11,7 @@ type V = Vec<f32>;
 
 pub const SAMPLERS: &[&str] = &[
     "euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp", "heun", "heunpp2", "exp_heun_2_x0", "exp_heun_2_x0_sde", "dpm_2",
-    "dpm_2_ancestral", "lms", "dpm_fast", "dpm_adaptive", "dpmpp_2s_ancestral", "dpmpp_2s_ancestral_cfg_pp", "dpmpp_sde", "dpmpp_sde_gpu",
+    "dpm_2_ancestral", "lms", "ab3", "dpm_fast", "dpm_adaptive", "dpmpp_2s_ancestral", "dpmpp_2s_ancestral_cfg_pp", "dpmpp_sde", "dpmpp_sde_gpu",
     "dpmpp_2m", "dpmpp_2m_cfg_pp", "dpmpp_2m_sde", "dpmpp_2m_sde_gpu", "dpmpp_2m_sde_heun", "dpmpp_2m_sde_heun_gpu", "dpmpp_3m_sde",
     "dpmpp_3m_sde_gpu", "ddpm", "lcm", "ipndm", "ipndm_v", "deis", "cfgpp_ud10_ab", "res_multistep", "res_multistep_cfg_pp",
     "res_multistep_ancestral", "res_multistep_ancestral_cfg_pp", "gradient_estimation", "gradient_estimation_cfg_pp", "er_sde", "seeds_2",
@@ -1410,6 +1410,42 @@ impl Run<'_> {
         Ok(x)
     }
 
+    /// ComfyUI's variable-step Adams-Bashforth. Start with an explicit midpoint step,
+    /// then integrate the derivative history even on the last interval down to zero.
+    fn ab3(&mut self, mut x: V, s: &[f32]) -> Result<V> {
+        let mut nodes = Vec::with_capacity(4);
+        let mut history = Vec::with_capacity(3);
+        for (i, pair) in s.windows(2).enumerate() {
+            let (t, end) = (pair[0], pair[1]);
+            if t == end {
+                continue;
+            }
+            if history.len() == 3 {
+                history.remove(0);
+                nodes.remove(0);
+            }
+            let den = self.den(&x, t)?;
+            history.push(to_d(&x, &den, t));
+            nodes.push(t);
+            let order = history.len();
+            if order == 1 {
+                let mid = ((t as f64 + end as f64) * 0.5) as f32;
+                let xm = lc(&[(&x, 1.0), (&history[0], (end - t) * 0.5)]);
+                let dm = to_d(&xm, &self.den(&xm, mid)?, mid);
+                x = lc(&[(&x, 1.0), (&dm, end - t)]);
+            } else {
+                nodes.push(end);
+                let terms: Vec<_> = history.iter().rev().enumerate()
+                    .map(|(j, d)| (d.as_slice(), lms_coeff(order, &nodes, order - 1, j))).collect();
+                let delta = lc(&terms);
+                nodes.pop();
+                x.iter_mut().zip(delta).for_each(|(v, dx)| *v += dx);
+            }
+            self.done(i)?;
+        }
+        Ok(x)
+    }
+
     fn cfgpp_ud10_ab(&mut self, mut x: V, s: &[f32]) -> Result<V> {
         const HISTORY: f32 = 0.25;
         const UNCOND_HISTORY: f32 = 0.1;
@@ -2402,6 +2438,7 @@ pub fn sample(sampler: &str, ms: ModelSampling, sigmas: &[f32], noise: &[f32], l
         "dpm_2" => r.dpm_2(x, s),
         "dpm_2_ancestral" => r.dpm_2_ancestral(x, s),
         "lms" => r.lms(x, s),
+        "ab3" => r.ab3(x, s),
         "dpm_fast" => r.dpm_fast(x, s),
         "dpm_adaptive" => r.dpm_adaptive(x, s),
         "dpmpp_2s_ancestral" => r.dpmpp_2s_ancestral(x, s),
@@ -2443,6 +2480,21 @@ pub fn sample(sampler: &str, ms: ModelSampling, sigmas: &[f32], noise: &[f32], l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ab3_skips_repeated_sigmas_and_starts_at_the_first_real_interval() {
+        let mut evals = Vec::new();
+        let mut eval = |x: &[f32], t, _| {
+            evals.push(t);
+            Ok(Eval { denoised: x.iter().map(|v| v - t * t).collect(), uncond: None })
+        };
+        let mut steps = Vec::new();
+        let result = sample("ab3", ModelSampling::Flow { shift: 1.0 }, &[1., 1., 0.5, 0.5, 0.25, 0., 0.],
+            &[1.], None, 0, Batch::single(1024), &mut eval, &mut |i, n| { steps.push((i, n)); Ok(()) }).unwrap();
+        assert_eq!(evals, [1., 0.75, 0.5, 0.25]);
+        assert_eq!(steps, [(2, 6), (4, 6), (5, 6)]);
+        assert!((result[0] - 0.5).abs() < 1e-6);
+    }
 
     #[test]
     fn schedule_boundaries() {

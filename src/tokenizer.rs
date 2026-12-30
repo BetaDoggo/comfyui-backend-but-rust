@@ -6,6 +6,7 @@ use fancy_regex::Regex;
 use std::collections::HashMap;
 use unicode_normalization::UnicodeNormalization;
 
+pub(crate) const MOSS_PAD: u32 = 248044;
 pub const MOSS_TEMPLATE: &str = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n";
 
 const VOCAB: &str = include_str!("../assets/qwen25_tokenizer/vocab.json");
@@ -217,25 +218,12 @@ pub const CLIP_CHUNK: usize = 77;
 /// `SDTokenizer.max_word_length`: a segment this long may be split between chunks.
 const MAX_WORD: usize = 8;
 
-/// transformers' `CLIPTokenizer` as ComfyUI runs it, without ftfy: its `BasicTokenizer` cleans and lowercases the text,
-/// then byte-level BPE with `</w>` ending each word.
+/// ComfyUI's CLIPTokenizer: NFC and lowercase, then byte-level BPE with `</w>` ending each word.
 pub struct ClipTokenizer {
     vocab: HashMap<String, u32>,
     ranks: HashMap<(String, String), u32>,
     re: Regex,
     byte_enc: [char; 256],
-}
-
-/// `BasicTokenizer._is_chinese_char`.
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x20000..=0x2A6DF | 0x2A700..=0x2B73F | 0x2B740..=0x2B81F | 0x2B820..=0x2CEAF
-        | 0xF900..=0xFAFF | 0x2F800..=0x2FA1F)
-}
-
-/// Format characters (category Cf), which `BasicTokenizer._is_control` drops with the control characters.
-fn is_format(c: char) -> bool {
-    matches!(c as u32, 0xAD | 0x600..=0x605 | 0x61C | 0x6DD | 0x70F | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064
-        | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0xE0001 | 0xE0020..=0xE007F)
 }
 
 impl ClipTokenizer {
@@ -251,25 +239,10 @@ impl ClipTokenizer {
         Ok(ClipTokenizer { vocab, ranks, re: Regex::new(CLIP_PATTERN)?, byte_enc: bytes_to_unicode() })
     }
 
-    /// `BasicTokenizer(strip_accents=False, do_split_on_punc=False).tokenize`, joined with spaces.
+    /// The CLIP regex skips whitespace. Keep adjacent letters together in every script.
+    /// The tokenizer lowercases each code point independently, including Greek sigma.
     fn clean(text: &str) -> String {
-        let mut s = String::with_capacity(text.len());
-        for c in text.chars() {
-            if c == '\0' || c == '\u{fffd}' || (c.is_control() && !matches!(c, '\t' | '\n' | '\r')) || is_format(c) {
-                continue;
-            }
-            if c.is_whitespace() {
-                s.push(' ');
-            } else if is_cjk(c) {
-                s.push(' ');
-                s.push(c);
-                s.push(' ');
-            } else {
-                s.push(c);
-            }
-        }
-        let norm: String = s.nfc().collect();
-        norm.split_whitespace().map(|w| w.to_lowercase()).collect::<Vec<_>>().join(" ")
+        text.nfc().flat_map(char::to_lowercase).collect()
     }
 
     /// The ids of `text`, without the start and end tokens the tokenizer adds.
@@ -370,7 +343,7 @@ pub fn clip_chunks(t: &ClipTokenizer, segments: &[(String, f32)], pad: u32) -> R
 }
 
 const T5_JSON: &[u8] = include_bytes!("../assets/t5_tokenizer/tokenizer.json");
-const QWEN_PAD: u32 = 151643;
+pub(crate) const QWEN_PAD: u32 = 151643;
 const T5_END: u32 = 1;
 
 /// T5 tokenizer (ids only: Anima's adapter embeds them itself).
@@ -439,6 +412,11 @@ fn weights_inner(text: &str, weight: f64, out: &mut Vec<(String, f32)>) {
     }
 }
 
+/// ComfyUI's SDTokenizer takes `\(` and `\)` as escaped parentheses, even with weights disabled.
+pub(crate) fn unescape(text: &str) -> String {
+    text.replace("\\)", ")").replace("\\(", "(")
+}
+
 /// ComfyUI's emphasis syntax: `(text:1.2)` and `(text)`, `\(` and `\)` being literal.
 pub fn token_weights(text: &str, weight: f32) -> Vec<(String, f32)> {
     let escaped = text.replace("\\)", "\0\u{1}").replace("\\(", "\0\u{2}");
@@ -482,6 +460,15 @@ mod tests {
         // the turn markers are left out
         assert_eq!(d.text(&t.encode("fog<|im_end|>").unwrap()), "fog");
         assert!(d.token(151_900).is_empty());
+    }
+
+    #[test]
+    fn clip_unicode_matches_comfy() {
+        let t = ClipTokenizer::new().unwrap();
+        assert_eq!(t.encode("湖畔").unwrap(), [162, 117, 244, 163, 243, 498]);
+        assert_eq!(t.encode("ΟΣ").unwrap(), [138, 123, 139, 481]);
+        assert_eq!(t.encode("cafe\u{301}  \t— 夕日").unwrap(), [15304, 2005, 23170, 243, 37156]);
+        assert_eq!(t.encode("red\u{200b}boat").unwrap(), [736, 9844, 4440]);
     }
 
     #[test]

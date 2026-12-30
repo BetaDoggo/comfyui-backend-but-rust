@@ -6,6 +6,7 @@ use crate::cuda::{memcpy_2d_d2d, memcpy_d2d, DevBuf, Stream};
 use crate::ffi::{k, null, off, s, DT_F32, PM, PRO_PLAIN, PRO_RMS, PRO_SWIGLU};
 use crate::offload::{plan, Layout, WeightSet};
 use crate::st::SafeTensors;
+pub(crate) use crate::tokenizer::unescape;
 use crate::tokenizer::Tokenizer;
 use crate::vision::Embeds;
 use anyhow::Result;
@@ -99,7 +100,7 @@ const THETA: f32 = 5_000_000.0;
 pub const IMAGE_PAD: u32 = 151655;
 pub(crate) const IM_START: u32 = 151644;
 /// `<|endoftext|>`, ComfyUI's pad token for Qwen3-VL, which SwarmUI drops from each prompt piece's tokens.
-pub(crate) const PAD: u32 = 151643;
+pub(crate) const PAD: u32 = crate::tokenizer::QWEN_PAD;
 /// One picture's place in a prompt, its tokens in place of the pad.
 pub const VISION_BLOCK: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
@@ -175,6 +176,19 @@ pub fn qwen21_weight_rows(weights: &[f32], rows: usize) -> Vec<(usize, f32)> {
     weights.iter().enumerate().filter(|(_, &w)| w != 1.0).filter_map(|(i, &w)| at(i).map(|p| (p, w))).collect()
 }
 
+/// Plain CLIPTextEncode tokenizes the entire turn together. A prompt with its own turns
+/// bypasses the template, and literal pad tokens are retained.
+pub(crate) fn qwen21_plain_tokens(tok: &Tokenizer, text: &str, images: usize) -> Result<Vec<u32>> {
+    check_embedding(text)?;
+    let text = unescape(text);
+    let text = if text.starts_with("<|im_start|>") { text } else { qwen21_prompt(&text, images) };
+    let ids = tok.encode(&text)?;
+    if ids.iter().filter(|&&t| t == IMAGE_PAD).count() < images {
+        return Err(crate::lora::Unsupported("too few <|image_pad|> tokens for Qwen Image 2.1 prompt images".into()).into());
+    }
+    Ok(ids)
+}
+
 /// Qwen Image 2.1's tokens of one `<break>` chunk of (text, weight) segments with `images` prompt images, and each
 /// token's weight, as SwarmTextEncodeAdvanced's `combine_leaves(per_leaf=True)` builds them: each segment tokenized
 /// alone, without pad tokens, and put in the template where `wrap_in_shell` finds the text goes. The template's
@@ -188,8 +202,7 @@ pub fn qwen21_tokens(tok: &Tokenizer, segments: &[(String, f32)], images: usize)
         if names_embedding(text) {
             return Err(crate::lora::Unsupported("textual inversion embeddings in prompts".into()).into());
         }
-        // the tokenizer's escape_important: `\(` and `\)` are parentheses
-        let text = text.replace("\\)", ")").replace("\\(", "(");
+        let text = unescape(text);
         for id in tok.encode(&text)?.into_iter().filter(|&t| t != PAD) {
             ids.push(id);
             weights.push(*weight);
@@ -214,11 +227,6 @@ pub fn image_prompt(prompt: &str, count: usize) -> String {
         text.push_str(&format!("Picture {i}: {VISION_BLOCK}"));
     }
     text
-}
-
-/// ComfyUI's SDTokenizer takes `\(` and `\)` as escaped parentheses, even with weights disabled.
-pub(crate) fn unescape(text: &str) -> String {
-    text.replace("\\)", ")").replace("\\(", "(")
 }
 
 /// ComfyUI's SDTokenizer reads a word starting `embedding:` at the start or after whitespace as an embedding, and drops
@@ -607,6 +615,22 @@ mod tests {
         let block = VISION_BLOCK;
         assert_eq!(image_prompt("lake", 1), format!("lakePicture 1: {block}"));
         assert_eq!(image_prompt("a input_image_2", 2), format!("a input_image_2Picture 1: {block}Picture 2: {block}"));
+    }
+
+    #[test]
+    fn qwen21_plain_turns_and_swarm_leaves() {
+        let tok = Tokenizer::new().unwrap();
+        let plain = |s| qwen21_plain_tokens(&tok, s, 0).unwrap();
+        let swarm = |s: &str| qwen21_tokens(&tok, &[(s.to_string(), 1.0)], 0).unwrap().0;
+        let turn = "<|im_start|>user\nlake<|im_end|>";
+        assert_eq!(plain(turn), [151644, 872, 198, 62110, 151645]);
+        assert!(qwen21_plain_tokens(&tok, turn, 1).is_err());
+        assert_eq!(swarm(turn).len(), 27);
+        assert_eq!(&plain("\nwater")[14..18], &[151644, 872, 271, 12987]);
+        assert_eq!(&swarm("\nwater")[14..18], &[151644, 872, 198, 198]);
+        let pad = "lake <|endoftext|> sunrise";
+        assert!(plain(pad).contains(&PAD));
+        assert!(!swarm(pad).contains(&PAD));
     }
 
     /// SwarmTextEncodeAdvanced's tokens on ComfyUI's QwenImage21Tokenizer, from SwarmUI's own code: the ids after the

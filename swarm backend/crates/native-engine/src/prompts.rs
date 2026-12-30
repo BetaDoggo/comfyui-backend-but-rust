@@ -131,8 +131,6 @@ fn encode_chunks(req: &TextEncodeRequest, family: Family) -> Result<Encoded, Str
     match &req.mode {
         // Qwen tokenizers run with weights disabled, Anima's T5 tokens take ComfyUI's emphasis.
         TextEncodeMode::Plain { text } if family == Family::Anima => Ok(Encoded::Whole(vec![token_weights(text, 1.0)])),
-        // MOSSImageTokenizer trims a plain prompt; SwarmTextEncodeAdvanced's leaves skip that.
-        TextEncodeMode::Plain { text } if family == Family::Moss => Ok(Encoded::Whole(vec![vec![(text.trim().to_string(), 1.0)]])),
         // CLIPTextEncode parses ComfyUI's (word:1.2) emphasis
         TextEncodeMode::Plain { text } if family == Family::Sd => Ok(Encoded::Whole(vec![token_weights(text, 1.0)])),
         TextEncodeMode::Sdxl { text_g, text_l, .. } if family == Family::Sd => {

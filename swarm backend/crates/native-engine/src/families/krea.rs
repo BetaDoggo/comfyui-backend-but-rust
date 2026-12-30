@@ -36,7 +36,7 @@ fn krea_attn_token_weights(c: &Conditioning, positive: &DeferredCond) -> EngineR
     if !cond.leaves || piece.chunks.iter().flatten().all(|(_, w)| *w == 1.0) {
         return Ok(None);
     }
-    let mut entry = KreaEntry::new(Prompt { chunks: piece.chunks, scale: 1.0 }, cond.images.clone());
+    let mut entry = KreaEntry::new(Prompt { chunks: piece.chunks, leaves: true, scale: 1.0 }, cond.images.clone());
     entry.leaves = true;
     Ok(Some(entry))
 }

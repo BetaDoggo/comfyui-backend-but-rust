@@ -314,7 +314,7 @@ async fn object_info_has_what_swarm_reads() {
     // SnapRef Moss lists its files in the LoRA folder as the node does, as `loras/<name>`
     assert_eq!(info["SnapRefMossAdvanced"]["input"]["required"]["adapter"][0], json!(["loras/snapref_moss_v1_pre1.safetensors"]));
     let samplers = &info["SwarmKSampler"]["input"]["required"]["sampler_name"][0];
-    for s in ["euler", "er_sde", "res_multistep"] {
+    for s in ["euler", "ab3", "er_sde", "res_multistep"] {
         assert!(samplers.as_array().unwrap().contains(&json!(s)));
     }
     let clip_types = &info["CLIPLoader"]["input"]["required"]["type"][0];

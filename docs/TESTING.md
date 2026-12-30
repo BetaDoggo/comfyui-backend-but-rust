@@ -16,6 +16,27 @@ The checks, cheapest first:
 | One model against ComfyUI, tensor by tensor | Checkpoints and a ComfyUI to run | A `tools/*_ref.py` script, then `diffusion --dump`, then a `*_cmp.py` script |
 | SwarmUI end to end | A SwarmUI install | A separate SwarmUI instance pointed at `comfy-server` |
 
+### Fixed-seed backend regression
+
+After a native release build, `python tools/gpu_regression.py` starts a disposable loopback server on a
+free port. The default run uses the mock engine and synthetic catalog entries. It checks job submission,
+PNG output, history, interruption and recovery. It never starts SwarmUI or changes its settings.
+
+For an opt-in GPU run, use an Anima checkpoint with its corresponding encoder and VAE. Set `MODELS_ROOT`
+or pass `--models-root`, and supply paths relative to their respective catalog folders. For example,
+
+```bash
+python tools/gpu_regression.py --native --dit anima/anima-preview.safetensors --te qwen_3_600m.safetensors --vae qwen_image_vae.safetensors
+```
+
+This runs a fixed-seed lighthouse prompt cold, warm and after unloading. Optional `--lora NAME` tests an
+adapter and its removal. `--alternate NAME` switches to another compatible Anima checkpoint and back.
+`--interrupt` cancels a running job and tests recovery. The script checks exact PNG bytes, including for
+an optional `--reference FILE`. On a different build or GPU, a mismatch alone does not establish a defect.
+Device-wide peak memory readings require `nvidia-smi`. The disposable output directory is removed at exit.
+
+### Host checks
+
 Run `cargo test-cpu` inside the repository so Cargo finds the alias in [the workspace config](../.cargo/config.toml).
 The FFmpeg round trips are opt-in. On a build machine with the CUDA toolkit and no visible device, set `CUDA_ARCH`
 to the target GPU's compute capability before building the native tests. The skipped generator recovery test needs

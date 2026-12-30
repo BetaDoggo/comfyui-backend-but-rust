@@ -14,7 +14,7 @@ What works and what doesn't, by status and priority. P0 comes first in each grou
 | Priority | Area | Item | Notes |
 |---|---|---|---|
 | P0 | Server | ComfyUI HTTP and websocket protocol | /prompt, /history, /queue, /interrupt, /free, /object_info and the binary image frames. Tested against real SwarmUI. |
-| P0 | Server | Swarm backend connection | Connects as "ComfyUI API By URL". Swarm reads the model list and features and generates. |
+| P0 | Server | Swarm backend connection | Connects as "ComfyUI API By URL". Swarm reads the model list and features and generates. The maintainer confirmed the native build at `a0a559b` works in SwarmUI. |
 | P0 | Server | Runs beside a real ComfyUI backend | Live test: Krea 2 stayed here and Anima went to ComfyUI. First job isn't pinned without Exact Backend ID. |
 | P0 | Server | Model folder scanning | Uses Swarm's and ComfyUI's folder names, including Stable-diffusion, clip and VAE. |
 | P0 | Server | Start script | start-backend.bat builds, starts the server and prints the connection steps. |

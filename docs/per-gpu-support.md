@@ -46,8 +46,8 @@ is recorded. See [What to do next](#what-to-do-next).
 | Ming-Image 0.2 Design | Images with alpha | Untried | **SwarmUI** | |
 | MiniMax-H3-Image | Images, and edits | **CLI** (NVFP4 text to image and one edit) | **SwarmUI** (int8) | Text to image at 512x512 with shortcuts disabled and at 512x512 and 1024x1024 with `--fp16-shortcuts`. The 1024x1024 edit used `--fp16-shortcuts`. Int8 and edits with shortcuts disabled untried on the 2060. NVFP4 untried on the 30, 40 and 50-series |
 | MiniMax H3, `w6a8` or int8 ConvRot | Video with audio | Untried | **SwarmUI** | Dense attention only |
-| MiniMax H3, tela's NVFP4 file | Video with audio | **SwarmUI** with pi-H3 | **SwarmUI** | Tiled fp16 products with f32 accumulation. Without an adapter **Untried** |
-| pi-H3 adapters | Video with audio, in 2 or 4 steps | **SwarmUI** | **SwarmUI** | 1.5 two-step DWD on NVFP4 from 256x192 at 5 frames through [768x448 at 73 frames](MODELS.md#minimax-h3) with stereo audio. Other adapters and the w6a8 base **Untried** on the 2060 |
+| MiniMax H3, tela's NVFP4 file | Video with audio | **SwarmUI** with pi-H3 | **SwarmUI** | Int8 products with a pi-H3 DWD adapter and `--fp16-shortcuts`, otherwise tiled fp16 with f32 accumulation. Without an adapter **Untried** |
+| pi-H3 adapters | Video with audio, in 2 or 4 steps | **SwarmUI** | **SwarmUI** | 1.5 two-step DWD on NVFP4 from 256x192 at 5 frames through [768x448 at 73 frames](MODELS.md#minimax-h3) with stereo audio, in SwarmUI with the earlier tiled fp16 products. The maintainer confirmed the [int8 ones](MODELS.md#pi-h3-in-int8-on-the-rtx-2060) in SwarmUI too. Other adapters and the w6a8 base **Untried** on the 2060 |
 | HyperFlow H3 Flash (`ref2va`) | Video with audio, in 6 steps | Untried | **SwarmUI** | |
 | Pixal3D, with BiRefNet | A 3D mesh from an image | Untried | **CLI**, **Server** | |
 | Idol (TripoSplat) | A 3D gaussian splat from an image | Untried | **CLI**, **Server** | |
@@ -149,7 +149,7 @@ pin limit. Other cards and SwarmUI are **Untried** with the MOSS changes.
 | Convolutions (VAEs, SD's UNet) | fp16, on CUTLASS's sm_75 kernel, with an extra copy of the input | bf16 VAEs, fp16 UNet | |
 | Exact attention | Tiled fp16 | FlashAttention-2 | |
 | Native FP4 matrix multiply and attention | None | None | Yes |
-| MiniMax H3 video NVFP4 | Decode packed operands in tiles to fp16. With `--fp16-shortcuts`, fuse the two pi-H3 up projections (ranks 32 and 64) | Tiled fp16 with separate corrections where native FP4 is unavailable, **Untried** on 30 and 40-series | Native FP4 |
+| MiniMax H3 video NVFP4 | Decode packed operands in tiles to fp16. With `--fp16-shortcuts` and a pi-H3 DWD adapter, rotated int8 through the fused sm_75 kernel, then both low-rank corrections in one pass | Tiled fp16 with separate corrections where native FP4 is unavailable, **Untried** on 30 and 40-series | Native FP4 |
 | Shared memory a block | 64 KB, so some kernels use smaller tiles | More | |
 
 Kernels that need sm_80 sit behind `HAS_SM80` ([`csrc/common.cuh`](../csrc/common.cuh)) and return -402 without it. The

@@ -43,7 +43,7 @@ fn matches_the_bf16_gemm() {
     let st = Stream::new().unwrap();
     assert_eq!(unsafe { ffi::gpu_blas_init(64 << 20) }, 0);
     // Exercise startup and reconfiguration in one process. The same switch
-    // gates the general GEMM path and pi-H3's fused corrections.
+    // gates the general GEMM path and pi-H3's int8 linears.
     let turing = cuda::device_cc().unwrap() == 75;
     for (requested, expected) in [(None, turing), (Some(false), false), (None, turing)] {
         assert_eq!(cuda::configure_fp16_shortcuts(requested).unwrap(), expected);

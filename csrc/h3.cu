@@ -124,7 +124,7 @@ GPU_API int gpu_gemm(const void*, int64_t, const void*, int64_t, void*, int64_t,
                      int, int, int, float, float, void*);
 
 // Pack the two low-rank operands in 8-column panels for mma.m16n8k8.
-// A warp scales each row by an independent power of two for each rank.
+// A warp scales each row by an independent power of two for each rank. Without a `b` its columns are zero.
 struct H3Pairs {
     unsigned* data;
     float2* inv;
@@ -134,7 +134,7 @@ __global__ void h3_pairs_kernel(const bf16* a, const bf16* b, H3Pairs pack, int 
     int row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
     // Fill the last warp tile too, so every lane can participate in the MMA.
     const int src = min(row, rows - 1);
-    float x = float(a[src * 32 + lane]), y = float(b[src * 64 + lane]), z = float(b[src * 64 + lane + 32]);
+    float x = float(a[src * 32 + lane]), y = b ? float(b[src * 64 + lane]) : 0.f, z = b ? float(b[src * 64 + lane + 32]) : 0.f;
     auto exponent = [](float mx) {
         return mx > 0.f && !isinf(mx) ? max(-110, min(126, ilogbf(mx))) - 14 : 0;
     };
@@ -146,17 +146,17 @@ __global__ void h3_pairs_kernel(const bf16* a, const bf16* b, H3Pairs pack, int 
     dst[64 * pack.stride] = __float2half_rn(ldexpf(z, -q));
 }
 
-// A warp computes 32 x 32 outputs. Keep both corrections in registers and
-// round after the base and each correction, like three separate bf16 writes.
-__global__ void h3_correct_kernel(const float* acc, const float* xs, const float* ws, bf16* out, int width, int rows, int ldd,
-                                  H3Pairs a, H3Pairs w) {
+// Adds the rank-32 correction, and with `Adapter` the rank-64 one, to the base product already in `out`. A warp computes 32 x 32 outputs, keeps the
+// corrections in registers and rounds after each one, like separate bf16 writes.
+template <bool Adapter>
+__global__ void h3_correct_kernel(bf16* out, int rows, int ldd, H3Pairs a, H3Pairs w) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int row = blockIdx.y * 64 + (warp / 2) * 32 + lane / 4;
     const int col = blockIdx.x * 64 + (warp % 2) * 32;
-    float d[2][2][4][4] = {};
+    float d[Adapter ? 2 : 1][2][4][4] = {};
 #pragma unroll
-    for (int k = 0; k < 12; ++k) {
+    for (int k = 0; k < (Adapter ? 12 : 4); ++k) {
         unsigned x[4], y[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -179,48 +179,152 @@ __global__ void h3_correct_kernel(const float* acc, const float* xs, const float
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             int c = col + 8 * j + lane % 4 * 2;
+            auto* at = reinterpret_cast<__nv_bfloat162*>(out + (int64_t)r * ldd + c);
+            const __nv_bfloat162 base = *at;
             bf16 v[2];
 #pragma unroll
             for (int t = 0; t < 2; ++t) {
                 int e = (i % 2) * 2 + t;
-                float base = rnd<bf16>(acc[r * width + c + t] * xs[r] * ws[c + t]);
-                float val = rnd<bf16>(base + d[0][i / 2][j][e] * a.inv[r].x * w.inv[c + t].x);
-                v[t] = __float2bfloat16_rn(val + d[1][i / 2][j][e] * a.inv[r].y * w.inv[c + t].y);
+                float val = rnd<bf16>(__bfloat162float(t ? base.y : base.x) + d[0][i / 2][j][e] * a.inv[r].x * w.inv[c + t].x);
+                if constexpr (Adapter) val += d[1][i / 2][j][e] * a.inv[r].y * w.inv[c + t].y;
+                v[t] = __float2bfloat16_rn(val);
             }
-            *reinterpret_cast<__nv_bfloat162*>(out + (int64_t)r * ldd + c) = __halves2bfloat162(v[0], v[1]);
+            *at = __halves2bfloat162(v[0], v[1]);
         }
     }
 #endif
 }
 
-// Reuse the serial int8 replacement slot. Never expand a whole projection.
-GPU_API int gpu_h3_fp4_f16(const uint8_t* a, const uint8_t* sfa, const float* xs, const uint8_t* w, const uint8_t* sfw,
-                           const float* ws, bf16* out, int ldd, int m, int n, int k, half* scratch, size_t bytes,
-                           const bf16* mid, const bf16* up, const bf16* adapter, void* stream) {
-    if (m <= 0 || n <= 0 || k <= 0 || k % 128 || ldd < n) return -1;
-    // The widest input (MLP down) needs a smaller tile to fit the same 147 MiB.
-    const int limit = mid ? (k == 14336 ? 2304 : 4096) : 2048;
-    const int rows = std::min(limit, m), cols = std::min(2048, n);
-    const int padded = (rows + 63) / 64 * 64;
-    if (mid || up || adapter) {
-        if (!mid || !up || !adapter || n % 64 || ldd % 2 || device_cc() != 75) return -1;
+// H4 x H4 of fht256_rows_smem over 16 values, 4 digits of the index at a time. Row d of 0.5 * H4 is half the sum
+// less the value at 3 - d.
+__device__ __forceinline__ void h16(float* v) {
+    auto h4 = [](float& a, float& b, float& c, float& d) {
+        const float h = 0.5f * (a + b + c + d), x = a, y = b;
+        a = h - d, b = h - c, c = h - y, d = h - x;
+    };
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) h4(v[i], v[4 + i], v[8 + i], v[12 + i]);
+}
+
+// tela's NVFP4 rows to ConvRot int8, each scaled by its own largest rotated value. A block converts one row; 16 lanes
+// rotate a group of 256, in two rounds. Lane i holds elements 16 i to 16 i + 15 at both ends, and i's column between.
+constexpr int kH3RotPad = 16 * 17;  // 17 floats per lane keep 16 lanes on different banks both ways
+__global__ void h3_int8_kernel(const uint8_t* q, const uint8_t* sf, const float* ws, int8_t* out, float* scales, int first, int n, int k) {
+    extern __shared__ float wbuf[];
+    __shared__ float red[33];
+    const int r = first + blockIdx.x, i = threadIdx.x % 16;
+    float* wb = wbuf + threadIdx.x / 16 * kH3RotPad;
+    float v[2][16], mx = 0.f;
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const int g = (threadIdx.x + t * blockDim.x) / 16;  // group of 256
+        const int b = g * 16 + i;                           // block of 16, with one scale
+        if (g < k / 256) {
+            const uint64_t bits = reinterpret_cast<const uint64_t*>(q)[(int64_t)r * (k / 16) + b];
+            const float s = e4m3(sf[((int64_t)(b / 8) * n + r) * 8 + b % 8]);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) wb[i * 17 + j] = image_e2m1((unsigned)(bits >> (4 * j)) & 15) * s;
+        }
+        __syncwarp();
+        if (g < k / 256) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) v[t][j] = wb[j * 17 + i];
+            h16(v[t]);
+        }
+        __syncwarp();
+        if (g < k / 256) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) wb[j * 17 + i] = v[t][j];
+        }
+        __syncwarp();
+        if (g < k / 256) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) v[t][j] = wb[i * 17 + j];
+            h16(v[t]);
+#pragma unroll
+            for (int j = 0; j < 16; ++j) mx = fmaxf(mx, fabsf(v[t][j]));
+        }
+        __syncwarp();
     }
+    mx = fmaxf(block_max(mx, red), 1e-30f);
+    if (!threadIdx.x) scales[blockIdx.x] = mx / 127.f * ws[r];
+    const float inv = 127.f / mx;
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const int g = (threadIdx.x + t * blockDim.x) / 16;
+        if (g >= k / 256) break;
+        alignas(16) int8_t o[16];
+#pragma unroll
+        for (int j = 0; j < 16; ++j) o[j] = (int8_t)max(-127, min(127, __float2int_rn(v[t][j] * inv)));
+        reinterpret_cast<uint4*>(out + (int64_t)blockIdx.x * k)[g * 16 + i] = *reinterpret_cast<const uint4*>(o);
+    }
+}
+
+int turing_int8_rows(const int8_t* a, const int8_t* w, const float* xs, const float* ws, bf16* out, int m, int n, int k, int ldd, cudaStream_t st);
+
+// pi-H3's NVFP4 linears on sm_75: out [m, n] = a . rot(w) + mid32 . up + mid64 . adapter, the last only with an
+// `adapter`. The rows are int8 behind the rotation (gpu_h3_quant without `sf`). The weight becomes int8 the same way in `scratch`, since these tensor cores
+// multiply int8 at twice fp16's rate, and activations in int8 lose less than the file's FP4.
+GPU_API int gpu_h3_fp4_int8(const int8_t* a, const float* xs, const uint8_t* w, const uint8_t* sfw, const float* ws, bf16* out,
+                            int m, int n, int k, char* scratch, size_t bytes, const bf16* mid, const bf16* up, const bf16* adapter,
+                            void* stream) {
+    // 127 * 127 * k must fit the int32 sums, and a row's groups the block's threads
+    if (m <= 0 || n <= 0 || n % 256 || k <= 0 || k % 256 || k > 16384 || !mid || !up) return -1;
+    if (device_cc() != 75) return -402;
+    constexpr int kRows = 4096;
     constexpr size_t pair_bytes = 96 * sizeof(half) + sizeof(float2);
-    const size_t aux = mid ? (padded + cols) * pair_bytes : 0;
-    if (bytes < aux + (size_t)(rows + cols) * k * sizeof(half) + rows * cols * sizeof(float)) return -2;
-    half *x = scratch, *weight = x + rows * k;
-    float* acc = reinterpret_cast<float*>(weight + cols * k);
+    const int rows = std::min(m, kRows), padded = (rows + 63) / 64 * 64;
+    auto need = [&](int cols) { return (size_t)cols * (k + sizeof(float) + pair_bytes) + padded * pair_bytes; };
+    int cols = n;
+    // 512 columns fill the product's groups of tiles
+    for (int parts = 2; need(cols) > bytes; ++parts) {
+        const int next = ((n + parts - 1) / parts + 511) / 512 * 512;
+        if (next >= cols && cols <= 512) return -2;
+        cols = next;
+    }
+    auto* w8 = reinterpret_cast<int8_t*>(scratch);
+    auto* s8 = reinterpret_cast<float*>(scratch + (size_t)cols * k);
     auto pairs = [&](int offset, int stride) {
-        auto data = reinterpret_cast<char*>(acc + rows * cols) + offset * pair_bytes;
+        char* data = reinterpret_cast<char*>(s8 + cols) + offset * pair_bytes;
         return H3Pairs{reinterpret_cast<unsigned*>(data), reinterpret_cast<float2*>(data + stride * 96 * sizeof(half)), stride};
     };
+    const int threads = (k / 32 + 31) / 32 * 32;
+    auto st = (cudaStream_t)stream;
+    for (int c = 0; c < n; c += cols) {
+        const int width = std::min(cols, n - c);
+        h3_int8_kernel<<<width, threads, threads / 16 * kH3RotPad * sizeof(float), st>>>(w, sfw, ws, w8, s8, c, n, k);
+        KCHECK();
+        h3_pairs_kernel<<<width / 4, 128, 0, st>>>(up + (int64_t)c * 32, adapter ? adapter + (int64_t)c * 64 : nullptr, pairs(padded, cols), width);
+        KCHECK();
+        for (int r = 0; r < m; r += rows) {
+            const int h = std::min(rows, m - r);
+            bf16* o = out + (int64_t)r * n + c;
+            const int err = turing_int8_rows(a + (int64_t)r * k, w8, xs + r, s8, o, h, width, k, n, st);
+            if (err) return err;
+            h3_pairs_kernel<<<(h + 63) / 64 * 16, 128, 0, st>>>(mid + (int64_t)r * 32, adapter ? mid + (int64_t)m * 32 + (int64_t)r * 64 : nullptr, pairs(0, padded), h);
+            KCHECK();
+            const dim3 grid(width / 64, (h + 63) / 64);
+            if (adapter) h3_correct_kernel<true><<<grid, 128, 0, st>>>(o, h, n, pairs(0, padded), pairs(padded, cols));
+            else h3_correct_kernel<false><<<grid, 128, 0, st>>>(o, h, n, pairs(0, padded), pairs(padded, cols));
+            KCHECK();
+        }
+    }
+    return 0;
+}
+
+// Reuse the serial int8 replacement slot. Never expand a whole projection.
+GPU_API int gpu_h3_fp4_f16(const uint8_t* a, const uint8_t* sfa, const float* xs, const uint8_t* w, const uint8_t* sfw,
+                           const float* ws, bf16* out, int ldd, int m, int n, int k, half* scratch, size_t bytes, void* stream) {
+    if (m <= 0 || n <= 0 || k <= 0 || k % 128 || ldd < n) return -1;
+    const int rows = std::min(2048, m), cols = std::min(2048, n);
+    if (bytes < (size_t)(rows + cols) * k * sizeof(half) + rows * cols * sizeof(float)) return -2;
+    half *x = scratch, *weight = x + rows * k;
+    float* acc = reinterpret_cast<float*>(weight + cols * k);
     auto st = (cudaStream_t)stream;
     for (int r = 0; r < m; r += rows) {
         const int h = std::min(rows, m - r), na = h * (k / 16);
-        if (mid) {
-            h3_pairs_kernel<<<(h + 63) / 64 * 16, 128, 0, st>>>(mid + r * 32, mid + m * 32 + r * 64, pairs(0, padded), h);
-            KCHECK();
-        }
         h3_unpack_kernel<<<(na + 255) / 256, 256, 0, st>>>(a, sfa, x, r, (m + 127) / 128 * 128, k / 16, na);
         KCHECK();
         for (int c = 0; c < n; c += cols) {
@@ -229,14 +333,7 @@ GPU_API int gpu_h3_fp4_f16(const uint8_t* a, const uint8_t* sfa, const float* xs
             KCHECK();
             const int err = gpu_gemm(x, k, weight, k, acc, width, nullptr, h, width, k, 1, DT_F16, DT_F32, 1.f, 0.f, stream);
             if (err) return err;
-            if (mid) {
-                h3_pairs_kernel<<<width / 4, 128, 0, st>>>(up + c * 32, adapter + c * 64, pairs(padded, cols), width);
-                KCHECK();
-                h3_correct_kernel<<<dim3(width / 64, (h + 63) / 64), 128, 0, st>>>(acc, xs + r, ws + c, out + (int64_t)r * ldd + c,
-                    width, h, ldd, pairs(0, padded), pairs(padded, cols));
-            } else {
-                h3_scale_kernel<<<dim3((width + 255) / 256, h), 256, 0, st>>>(acc, xs + r, ws + c, out + (int64_t)r * ldd + c, width, ldd);
-            }
+            h3_scale_kernel<<<dim3((width + 255) / 256, h), 256, 0, st>>>(acc, xs + r, ws + c, out + (int64_t)r * ldd + c, width, ldd);
             KCHECK();
         }
     }

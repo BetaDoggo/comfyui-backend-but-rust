@@ -415,12 +415,12 @@ using TuringMma = cutlass::gemm::threadblock::DefaultMma<
 
 template <bool Residual>
 __global__ void turing_int8(const int8_t* a, const int8_t* w, const float* xs, const float* ws, const bf16* gate,
-                            const bf16* resid, bf16* out, int m, int n, int k,
+                            const bf16* resid, bf16* out, int m, int n, int k, int ldd, int group,
                             TuringMma::IteratorA::Params pa, TuringMma::IteratorB::Params pb) {
 #if __CUDA_ARCH__ == 750
     __shared__ TuringMma::SharedStorage storage;
-    // Visit four adjacent column tiles before advancing the row, for L2 reuse of both inputs.
-    const int row = (blockIdx.x / 4) * 128, col = (blockIdx.y * 4 + blockIdx.x % 4) * 128;
+    // Visit `group` adjacent column tiles before advancing the row, for L2 reuse of both inputs.
+    const int row = (blockIdx.x / group) * 128, col = (blockIdx.y * group + blockIdx.x % group) * 128;
     const int tid = threadIdx.x, warp = cutlass::canonical_warp_idx_sync(), lane = tid % 32;
     TuringMma::IteratorA ia(pa, const_cast<int8_t*>(a), {m, k}, tid, {row, 0});
     TuringMma::IteratorB ib(pb, const_cast<int8_t*>(w), {k, n}, tid, {0, col});
@@ -438,7 +438,7 @@ __global__ void turing_int8(const int8_t* a, const int8_t* w, const float* xs, c
         const float x = xs[r + i * 8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int b = c + j * 8, at = (r + i * 8) * n + b;
+            const int b = c + j * 8, at = (r + i * 8) * ldd + b;
             const auto weights = *reinterpret_cast<const Columns<float, 2>*>(ws + b);
             Pair result;
             #pragma unroll
@@ -469,11 +469,24 @@ static int turing_launch(const int8_t* a, const int8_t* w, const float* xs, cons
                          const void* resid, void* out, int m, int n, int k, cudaStream_t st) {
     const dim3 grid(4 * ((m + 127) / 128), n / 512);
     turing_int8<Residual><<<grid, 128, 0, st>>>(a, w, xs, ws, (const bf16*)gate, (const bf16*)resid,
-        (bf16*)out, m, n, k, cutlass::layout::RowMajor(k), cutlass::layout::ColumnMajor(k));
+        (bf16*)out, m, n, k, n, 4, cutlass::layout::RowMajor(k), cutlass::layout::ColumnMajor(k));
     return (int)cudaGetLastError();
 }
 } // namespace
 #endif
+
+// The fused product for csrc/h3.cu, into rows of stride ldd: any n in multiples of 256, up to 65536 rows.
+int turing_int8_rows(const int8_t* a, const int8_t* w, const float* xs, const float* ws, bf16* out, int m, int n, int k, int ldd, cudaStream_t st) {
+#ifdef FUSED_INT8_SM75
+    if (n % 256 || m > 65536) return -1;
+    const int group = n % 512 ? 2 : 4;
+    turing_int8<false><<<dim3(group * ((m + 127) / 128), n / (128 * group)), 128, 0, st>>>(a, w, xs, ws, nullptr, nullptr, out, m, n, k, ldd, group,
+        cutlass::layout::RowMajor(k), cutlass::layout::ColumnMajor(k));
+    return (int)cudaGetLastError();
+#else
+    return -402;
+#endif
+}
 
 // Below sm_80 the fallback multiplies to int32 through cuBLASLt. Apply the epilogue to four columns
 // at a time, or one for unaligned rows or pointers.

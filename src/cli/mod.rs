@@ -233,7 +233,7 @@ pub(super) struct Args {
     /// MiniMax H3) runs its attention in bf16 flash attention instead of f32
     #[arg(long)]
     pub(super) lossy: bool,
-    /// Use scaled fp16 for large bf16 products and fuse pi-H3 corrections.
+    /// Use scaled fp16 for large bf16 products, and int8 for pi-H3's NVFP4 linears.
     /// On by default on Turing (sm_75). Rounding can change generated images.
     #[arg(long, visible_alias = "fp16-shortcut", conflicts_with = "no_fp16_shortcuts")]
     pub(super) fp16_shortcuts: bool,

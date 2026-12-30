@@ -639,12 +639,17 @@ and column scales and bf16 rounding. The default tiles have at most 2048 rows an
 separate GEMMs for the low-rank corrections. These tiles reuse the w6a8 decode buffer, so the int8
 replacement copies run on the compute stream to avoid overwriting a live tile.
 
-On sm_75 with `--fp16-shortcuts`, pi-H3's rank-32 base and rank-64 adapter up projections share the
-output kernel. Each operand row gets a separate power-of-two scale for each rank. A warp multiplies
-eight columns at a time on fp16 tensor cores with f32 sums and rounds to bf16 after the base product
-and each addition. This saves two passes over the output. The tiles take up to 4096 rows (2304 in the
-MLP down projection) to reuse each unpacked weight across more tokens. The packed corrections and
-larger tiles fit in the same 147 MiB. The reduction order and the resulting frames can change.
+On sm_75 with `--fp16-shortcuts`, pi-H3's NVFP4 linears run in int8 (`gpu_h3_fp4_int8`), since Turing's tensor
+cores multiply int8 at twice fp16's rate and the product reads half the bytes. One kernel decodes a weight row,
+applies ConvRot's 256-wide rotation and rounds the row to int8 by its largest value. It keeps 16 values a thread in
+registers, so a rotation takes two passes through shared memory. `gpu_h3_quant` rounds the smoothed activations behind
+the same rotation, which cancels in the product. The weight then goes through the fused sm_75 int8 kernel. It
+lives in the same 147 MiB buffer, in two halves for the MLP input. A FP4 row's block scales are gone after this, so
+the values differ slightly from the file's, but int8 activations lose less than FP4 ones.
+
+A last kernel adds the rank-32 base pair and, where the adapter has one, its rank-64 pair (pi-H3 has none on QKV).
+Each operand row gets a separate power-of-two scale for each rank. A warp multiplies eight columns at a time on fp16
+tensor cores with f32 sums and rounds to bf16 after each addition. LoRA branches of other ranks add in separate passes.
 
 With native FP4, pi-H3's int8 replacement weights normally stay in pinned RAM. A copy stream stages two weights
 at a time. The MLP input projection uses the 147 MiB buffer normally used to decode w6a8. The other

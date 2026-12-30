@@ -38,8 +38,8 @@ struct QuantParams {
     const int* idx;      // PLAIN, quantizing: the row of x each output row reads; null = in order
     uint8_t* sf;         // if set: q is NVFP4 for gemm_fp4.cu, [M, K/2] e2m1 with these e4m3 scales per 16 of k,
     int sf_rows;         //   stored [K/128][sf_rows][8]
-    const bf16* smooth;  // NVFP4: SmoothQuant's per-column divisor, applied after the prologue; the quotient isn't
-                         //   rounded again, as tela quantizes it
+    const bf16* smooth;  // SmoothQuant's per-column divisor, applied after the prologue; the quotient isn't rounded
+                         //   again, as tela quantizes it
 };
 
 // |x| as an e2m1 code (0, 0.5, 1, 1.5, 2, 3, 4, 6), rounded to nearest even and saturated, with x's sign in bit 3: the
@@ -329,7 +329,7 @@ __global__ void __launch_bounds__(Width ? Width / (8 * quant_groups<PRO, Width>)
     }
     const float scale = fmaxf(fminf(amax, finite_max<T>()) * (1.f / 127.f), 1.0e-30f);
     if (threadIdx.x == 0) p.scales[m] = scale;
-    const float scale_t = rnd<T>(scale);
+    const float scale_t = p.smooth ? scale : rnd<T>(scale);
     int8_t* q = p.q + m * (int64_t)K;
 #pragma unroll
     for (int gi = 0; gi < G; ++gi) {
@@ -340,7 +340,8 @@ __global__ void __launch_bounds__(Width ? Width / (8 * quant_groups<PRO, Width>)
         int8_t* ob = reinterpret_cast<int8_t*>(o);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            float t = rnd<T>(rnd<T>(v[gi][j]) / scale_t);
+            // a smoothed row has no reference to match, so it is rounded once
+            float t = p.smooth ? v[gi][j] / scale_t : rnd<T>(rnd<T>(v[gi][j]) / scale_t);
             ob[j] = (int8_t)fminf(127.f, fmaxf(-128.f, nearbyintf(t)));
         }
         *reinterpret_cast<uint2*>(q + c) = *reinterpret_cast<uint2*>(o);
@@ -435,24 +436,27 @@ GPU_API int gpu_quant_rows_fp4(int dtype, int prologue, const void* x, int64_t x
 
 // gpu_quant_rows_fp4 with PRO_PLAIN of bf16 rows divided column by column by `smooth` (bf16 [K]), SmoothQuant's
 // scales, without a rotation: the activations of an SVDQuant NVFP4 checkpoint's linears (MiniMax H3's from tela).
+// With a null `sf`, q is [M, K] int8 behind ConvRot's rotation instead, for gpu_h3_fp4_int8.
 GPU_API int gpu_quant_rows_fp4_smooth(const void* x, int64_t x_stride, const void* smooth, void* q, void* sf, float* scales, int M, int K,
                                         int sf_rows, void* stream) {
-    if ((K % 256) != 0 || sf_rows < M || !smooth) return -1;
-    QuantParams p{x, x_stride, nullptr, 0, 0, nullptr, 0.f, nullptr, nullptr, (int8_t*)q, scales, K, 0, nullptr,
+    if ((K % 256) != 0 || (sf && sf_rows < M) || !smooth) return -1;
+    QuantParams p{x, x_stride, nullptr, 0, 0, nullptr, 0.f, nullptr, nullptr, (int8_t*)q, scales, K, !sf, nullptr,
                   nullptr, nullptr, (uint8_t*)sf, sf_rows, (const bf16*)smooth};
     return launch_quant<bf16, PRO_PLAIN>(p, M, (cudaStream_t)stream);
 }
 
-// Produce the bf16 input to both low-rank corrections and the FP4 input to the base GEMM.
+// Produce the bf16 input to both low-rank corrections and the FP4 input to the base GEMM, or with a null `sf` its
+// rotated int8 input, as gpu_quant_rows_fp4_smooth.
 GPU_API int gpu_h3_quant(int pro, const void* x, const void* scale, const void* shift, float eps, const void* smooth,
                          void* activation, void* q, void* sf, float* scales, int M, int K, int sf_rows, void* stream) {
-    if (K % 256 || sf_rows < M || !smooth || !activation) return -1;
-    QuantParams p{x, pro == PRO_SWIGLU ? 2 * K : K, nullptr, 0, K, nullptr, eps, scale, shift, (int8_t*)q, scales, K, 0,
+    if (K % 256 || (sf && sf_rows < M) || !smooth || !activation) return -1;
+    QuantParams p{x, pro == PRO_SWIGLU ? 2 * K : K, nullptr, 0, K, nullptr, eps, scale, shift, (int8_t*)q, scales, K, !sf,
                   nullptr, nullptr, nullptr, (uint8_t*)sf, sf_rows, (const bf16*)smooth};
+    const size_t rot = sf ? 0 : kRotPad * sizeof(float);
     if (pro == PRO_ADALN && K == 5376 && scale && shift)
-        quant_rows_kernel<bf16, PRO_ADALN, true><<<M, 512, 0, (cudaStream_t)stream>>>(p, (bf16*)activation);
+        quant_rows_kernel<bf16, PRO_ADALN, true><<<M, 512, 16 * rot, (cudaStream_t)stream>>>(p, (bf16*)activation);
     else if (pro == PRO_SWIGLU && K == 14336)
-        quant_rows_kernel<bf16, PRO_SWIGLU, true><<<M, 448, 0, (cudaStream_t)stream>>>(p, (bf16*)activation);
+        quant_rows_kernel<bf16, PRO_SWIGLU, true><<<M, 448, 14 * rot, (cudaStream_t)stream>>>(p, (bf16*)activation);
     else return -2;
     KCHECK();
     return 0;

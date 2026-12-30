@@ -1385,7 +1385,7 @@ impl Dit {
         let nvfp4 = units.iter().any(|u| u.lins.contains(&Lin::Nvfp4));
         let tiled_fp4 = nvfp4 && unsafe { crate::ffi::gpu_fp4_gemm_supported() } != 1;
         if tiled_fp4 {
-            eprintln!("MiniMax H3 NVFP4: tiled fp16 products, f32 accumulation");
+            eprintln!("MiniMax H3 NVFP4: no native FP4 on this GPU, so its linears run in tiled fp16 (pi-H3's in int8 on Turing with fp16 shortcuts)");
         }
         let float_video_head = hyper.is_some() || nvfp4 || int8_video;
         let mut blocks = WeightSet::lazy("h3 blocks", st.clone(), layouts, Plan { resident: 0, slots: 0 }, threads)?;
@@ -2120,10 +2120,14 @@ impl Dit {
         // of the next fc1 into the same slot would overwrite its operands.
         let spare = if extra > 0 && !self.tiled_fp4 { crate::comfy_memory::spare_async(extra, st)? } else { None };
         let mut copies = spare.as_ref().map(|small| ReplacementCopies::new(&self.replaced, &wdec, small, st)).transpose()?;
-        let fused_f16 = self.tiled_fp4 && self.dwd.is_some() && unsafe { crate::ffi::gpu_fp16_shortcuts_enabled() } == 1
+        // Turing's tensor cores multiply int8 at twice fp16's rate: pi-H3's NVFP4 linears run there as rotated int8.
+        let turing_int8 = self.tiled_fp4 && self.dwd.is_some() && unsafe { crate::ffi::gpu_fp16_shortcuts_enabled() } == 1
             && crate::cuda::device_cc()? == 75;
         if self.prof.on() && !self.replaced.is_empty() {
             eprintln!("[prof] H3 replacement copies: {}", if copies.is_some() { "overlapped" } else { "serial" });
+            if self.tiled_fp4 {
+                eprintln!("[prof] H3 NVFP4 linears: {}", if turing_int8 { "int8" } else { "tiled fp16" });
+            }
         }
 
         for b in 0..self.blocks.len() {
@@ -2151,6 +2155,10 @@ impl Dit {
             };
             let replaced = self.replaced.get(b);
             let pi_fp4 = |m: usize| self.nvfp4 && self.dwd.is_some() && replaced.is_none_or(|a| a[m].is_none());
+            let branch = self.branches.get(b);
+            // whether linear `m` takes its rows in rotated int8 rather than FP4, for gpu_h3_fp4_int8
+            let as_int8 = |m: usize| turing_int8 && pi_fp4(m) && u.ranks[RANK_SLOT[m]] == 32;
+            let block_scales = |m: usize, at: usize| if as_int8(m) { null() as PM } else { off(sfa.ptr(), at) };
             // Keep the bf16 activation for the low-rank pairs while quantizing the same rows.
             let modulate = |m: usize, j: usize| -> Result<()> {
                 for (i, seg) in segs.iter().enumerate() {
@@ -2158,7 +2166,7 @@ impl Dit {
                     if pi_fp4(m) {
                         let smooth = wp(&format!("sm_{}", MODULES[m].0));
                         k!(gpu_h3_quant(PRO_ADALN, xs, sc, sh, EPS, smooth, off(attn.ptr(), seg.0 * F * 2),
-                            off(a8.ptr(), seg.0 * F / 2), off(sfa.ptr(), seg.0 * 8), off(asc.ptr(), seg.0 * 4),
+                            off(a8.ptr(), if as_int8(m) { seg.0 * F } else { seg.0 * F / 2 }), block_scales(m, seg.0 * 8), off(asc.ptr(), seg.0 * 4),
                             rows, F as i32, lpad as i32, s(st)))?;
                     } else if matches!(u.lins[m], Lin::LowRank | Lin::Nvfp4 | Lin::ImageFp4) {
                         k!(gpu_prologue_rows(DT_BF16, PRO_ADALN, xs, fi, null(), 0, 0, null(), EPS, sc, sh, off(attn.ptr(), seg.0 * F * 2), fi, rows, F as i32, s(st)))?;
@@ -2181,7 +2189,6 @@ impl Dit {
             let (dn, up, r) = (|slot: usize| wp(&format!("dn{slot}")), |slot: usize| wp(&format!("up{slot}")), u.ranks);
             // an NVFP4 linear `m` of bf16 rows `x` (`k` wide) into `n` columns of `out`: the smoothed rows in NVFP4 times the
             // weight, then the rank-32 pair, or a LakonLab adapter's int8 replacement in their place; and any LoRA branch added on
-            let branch = self.branches.get(b);
             let mut nvfp4 = |m: usize, x: PM, k: usize, n: usize, out: PM, ldo: usize| -> Result<()> {
                 let (key, slot) = (MODULES[m].0, RANK_SLOT[m]);
                 if u.lins[m] == Lin::ImageFp4 {
@@ -2203,14 +2210,13 @@ impl Dit {
                 } else {
                     // Attention output is already bf16. The other pi-H3 prologues also wrote FP4.
                     if !pi_fp4(m) || m == 1 {
-                        k!(gpu_quant_rows_fp4_smooth(x, k as i64, wp(&format!("sm_{key}")), a8.ptr(), sfa.ptr(), asc.ptr(), l as i32, k as i32, lpad as i32, s(st)))?;
+                        k!(gpu_quant_rows_fp4_smooth(x, k as i64, wp(&format!("sm_{key}")), a8.ptr(), block_scales(m, 0), asc.ptr(), l as i32, k as i32, lpad as i32, s(st)))?;
                     }
-                    let fuse = if self.tiled_fp4 {
-                        fused_f16 && adapter.is_some_and(|br| br.rank == 64)
-                    } else {
-                        adapter.is_none_or(|br| br.rank == 64)
-                    };
-                    if fuse && pi_fp4(m) && ldo == n && r[slot] == 32 {
+                    // the product adds the rank-32 pair, and a rank-64 branch such as pi-H3's; int8 leaves other branches to the end
+                    let fused = adapter.filter(|br| br.rank == 64);
+                    let fuse = if self.tiled_fp4 { as_int8(m) } else { pi_fp4(m) && r[slot] == 32 && ldo == n && (adapter.is_none() || fused.is_some()) };
+                    if fuse {
+                        anyhow::ensure!(ldo == n, "a fused linear into a strided output");
                         // Preserve cuBLAS's original down-projection shapes. A single 96-wide
                         // product changes the reduction order. Both up projections share the FP4 tile.
                         let down = |w: PM, rank: i64, dst: PM| {
@@ -2218,22 +2224,26 @@ impl Dit {
                                 DT_BF16, DT_BF16, 1.0, 0.0, s(st)))
                         };
                         down(dn(slot), 32, mid)?;
-                        if let Some(br) = adapter {
+                        if let Some(br) = fused {
                             down(br.down.ptr(), 64, off(mid, l * 32 * 2))?;
-                            if self.tiled_fp4 {
-                                return k!(gpu_h3_fp4_f16(a8.ptr(), sfa.ptr(), asc.ptr(), wp(&format!("w_{key}")),
-                                    wp(&format!("sf_{key}")), wp(&format!("ws_{key}")), out, ldo as i32, l as i32, n as i32, k as i32,
-                                    wdec.ptr(), wdec.size(), mid, up(slot), br.up.ptr(), s(st)));
+                        }
+                        let fused_up = fused.map_or(null(), |br| br.up.ptr());
+                        if self.tiled_fp4 {
+                            k!(gpu_h3_fp4_int8(a8.ptr(), asc.ptr(), wp(&format!("w_{key}")), wp(&format!("sf_{key}")), wp(&format!("ws_{key}")), out,
+                                l as i32, n as i32, k as i32, wdec.ptr(), wdec.size(), mid, up(slot), fused_up, s(st)))?;
+                            if let Some(br) = adapter.filter(|br| br.rank != 64) {
+                                low_rank(x, k, k, br.down.ptr(), br.rank, &[Up { col: 0, rank: br.rank, w: br.up.ptr(), first: 0, rows: n, out, ldo, acc: true }], mid, l, st)?;
                             }
+                            return Ok(());
                         }
                         return k!(gpu_h3_fp4_gemm(a8.ptr(), sfa.ptr(), asc.ptr(), wp(&format!("w_{key}")),
                             wp(&format!("sf_{key}")), wp(&format!("ws_{key}")), mid, up(slot),
-                            adapter.map_or(null(), |br| br.up.ptr()), out, l as i32, n as i32, k as i32, s(st)));
+                            fused_up, out, l as i32, n as i32, k as i32, s(st)));
                     }
                     let (w, sf, ws) = (wp(&format!("w_{key}")), wp(&format!("sf_{key}")), wp(&format!("ws_{key}")));
                     if self.tiled_fp4 {
                         k!(gpu_h3_fp4_f16(a8.ptr(), sfa.ptr(), asc.ptr(), w, sf, ws, out, ldo as i32, l as i32, n as i32, k as i32,
-                            wdec.ptr(), wdec.size(), null(), null(), null(), s(st)))?;
+                            wdec.ptr(), wdec.size(), s(st)))?;
                     } else {
                         k!(gpu_fp4_gemm(a8.ptr(), sfa.ptr(), asc.ptr(), w, sf, ws, null(), null(), null(), out,
                             ldo as i64, l as i64, n as i64, k as i64, s(st)))?;
@@ -2344,7 +2354,7 @@ impl Dit {
                 let lrin = lrin.as_ref().context("NVFP4 layers without their buffers")?;
                 if pi_fp4(3) {
                     k!(gpu_h3_quant(PRO_SWIGLU, hid.ptr(), null(), null(), 0.0, wp("sm_d"), lrin.ptr(), a8.ptr(),
-                        sfa.ptr(), asc.ptr(), l as i32, FFN as i32, lpad as i32, s(st)))?;
+                        block_scales(3, 0), asc.ptr(), l as i32, FFN as i32, lpad as i32, s(st)))?;
                 } else {
                     k!(gpu_prologue_rows(DT_BF16, PRO_SWIGLU, hid.ptr(), (2 * FFN) as i64, null(), 0, FFN as i64, null(), 0.0, null(), null(), lrin.ptr(), FFN as i64, l as i32,
                         FFN as i32, s(st)))?;

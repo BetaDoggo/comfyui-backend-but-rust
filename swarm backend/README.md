@@ -88,7 +88,7 @@ The VRAM reserve must fit a signed byte count. The server checks both limits bef
 Extra flags: `--reserve-vram MB` (left for the desktop and other apps), `--max-side 2048`, `--live-previews` (off by default), `--no-quant` (runs bf16 Anima and MOSS Image checkpoints in bf16 instead of quantizing them to int8 as they load, and keeps SD 1.x and SDXL's transformer linears in fp16), `--lossy` (faster Anima cross-attention and MOSS Image activation, WeGen2's attention and shared experts in int8, and the
 prompt pictures' vision tower in bf16 flash attention,
 with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--fp16-shortcuts` (alias `--fp16-shortcut`, on by default for Turing sm_75 only,
-runs large bf16 products in scaled fp16, speeds up MiniMax-H3-Image edits and fuses pi-H3 NVFP4 corrections),
+runs large bf16 products in scaled fp16, speeds up MiniMax-H3-Image edits and runs pi-H3's NVFP4 linears in int8),
 `--no-fp16-shortcuts` (restores the previous precision on Turing. Rounding can change pixels. In SwarmUI,
 replace any enable flag in ExtraArgs with this flag and restart the backend), `--fp4-yolo` (Anima's FP4 test,
 untested in SwarmUI: bf16 Anima checkpoints load with NVFP4 projections, and attention is FP4 unless a generation picks a

@@ -83,7 +83,7 @@ pub struct Config {
     #[arg(long, default_value_t = false)]
     pub lossy: bool,
 
-    /// Native engine only. Use scaled fp16 for large bf16 products and fuse pi-H3 corrections.
+    /// Native engine only. Use scaled fp16 for large bf16 products, and int8 for pi-H3's NVFP4 linears.
     /// On by default on Turing (sm_75). Rounding can change generated images.
     #[arg(long, visible_alias = "fp16-shortcut", conflicts_with = "no_fp16_shortcuts")]
     pub fp16_shortcuts: bool,

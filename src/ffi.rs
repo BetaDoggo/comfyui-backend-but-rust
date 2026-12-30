@@ -88,15 +88,19 @@ extern "C" {
     pub fn gpu_quant_rows_fp4(dtype: i32, prologue: i32, x: P, x_stride: i64, norm_w: P, eps: f32, mod_scale: P,
         mod_shift: P, q: PM, sf: PM, scales: PM, m: i32, k: i32, sf_rows: i32, rotate: i32, s: PM) -> i32;
     /// `gpu_quant_rows_fp4` of plain bf16 rows each divided by `smooth` (bf16 [k]) column by column, unrotated: the
-    /// activations of an SVDQuant NVFP4 linear.
+    /// activations of an SVDQuant NVFP4 linear. A null `sf` writes them as rotated int8 [m, k], for `gpu_h3_fp4_int8`.
     pub fn gpu_quant_rows_fp4_smooth(x: P, x_stride: i64, smooth: P, q: PM, sf: PM, scales: PM, m: i32, k: i32, sf_rows: i32, s: PM) -> i32;
-    /// H3 AdaLN or SwiGLU, writing both the unsmoothed bf16 rows and their smoothed FP4 representation.
+    /// H3 AdaLN or SwiGLU, writing both the unsmoothed bf16 rows and their smoothed FP4 representation, or with a null
+    /// `sf` the smoothed rows in rotated int8.
     pub fn gpu_h3_quant(pro: i32, x: P, scale: P, shift: P, eps: f32, smooth: P, activation: PM, q: PM, sf: PM, scales: PM,
         m: i32, k: i32, sf_rows: i32, s: PM) -> i32;
     /// H3 block-scaled FP4 product via tiled fp16 inputs and f32 accumulation.
-    /// For sm_75 fp16 shortcuts, pass both corrections as below. Otherwise pass three nulls.
     pub fn gpu_h3_fp4_f16(a: P, sfa: P, xs: P, w: P, sfw: P, ws: P, d: PM, ldd: i32, m: i32, n: i32, k: i32,
-        scratch: PM, bytes: usize, mid: P, up: P, adapter: P, s: PM) -> i32;
+        scratch: PM, bytes: usize, s: PM) -> i32;
+    /// The same product on sm_75 with rotated int8 rows, the weight converted to rotated int8 in `scratch`, plus the
+    /// corrections, laid out as below. -402 on other GPUs.
+    pub fn gpu_h3_fp4_int8(a: P, xs: P, w: P, sfw: P, ws: P, d: PM, m: i32, n: i32, k: i32, scratch: PM, bytes: usize,
+        mid: P, up: P, adapter: P, s: PM) -> i32;
     /// FP4 GEMM with bf16 corrections. mid holds [m,32] followed by [m,64] when adapter is non-null.
     /// up and adapter hold [n,32] and [n,64] respectively. Output is contiguous [m,n].
     pub fn gpu_h3_fp4_gemm(a: P, sfa: P, xs: P, w: P, sfw: P, ws: P, mid: P, up: P, adapter: P, d: PM,

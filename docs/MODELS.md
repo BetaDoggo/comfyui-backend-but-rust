@@ -411,7 +411,8 @@ The CLI and server enable `--fp16-shortcuts` by default on Turing (sm_75) only. 
 to restore the previous precision setting. Turing tensor cores support fp16 and lack bf16, so the engine
 scales each row into fp16 range, multiplies in fp16 with f32 accumulation and scales the result back.
 Different rounding can change the image. Small products and LoRA baking generally stay in bf16.
-The fused pi-H3 NVFP4 up projections are an exception.
+The corrections of pi-H3's NVFP4 linears are an exception. The flag also runs those linears
+[in int8](#pi-h3-in-int8-on-the-rtx-2060).
 
 On an RTX 2060 (6 GB, Linux), Anima turbo v1.2 through the CLI at 1024x1024, 8 steps, CFG 1, one prompt and seed:
 
@@ -1449,7 +1450,8 @@ bf16 correction, with `1/smooth_scale` folded into `lora_down` when the file loa
 The engine reads the file in place. Its block scales are rearranged into the GEMM's tile order in RAM (about 1.2 GB). The refiner is
 bf16. The patch projections and output heads run in float32 even when stored in bf16. The RTX 50-series uses
 native FP4. On builds or GPUs without that kernel the engine unpacks tiles of both operands into fp16 on the GPU,
-accumulates in float32 and applies the same row scales and low-rank corrections. LoRAs on the block linears run
+accumulates in float32 and applies the same row scales and low-rank corrections. With a pi-H3 DWD adapter, Turing
+runs these linears [in int8](#pi-h3-in-int8-on-the-rtx-2060) instead. LoRAs on the block linears run
 beside them as bf16 pairs in VRAM, as tela's `:branch` does; only plain LoRA pairs can, and others are refused. LoRAs
 on any other tensor bake as usual. A LakonLab adapter such as pi-H3's DWD adapter works too:
 - its small tensors and head replace the file's;
@@ -1497,8 +1499,8 @@ comparison at 7,659 rows, increasing the row tile from 2,048 to 4,096 (2,560 for
 projection) reduced the four base products from 263.8 to 254.3 ms, medians of nine alternating
 pairs. Some bf16 results changed.
 
-On the RTX 2060 with `--fp16-shortcuts`, the output kernel now combines the rank-32 and rank-64 up
-projections and uses up to 4,096 rows (2,304 for MLP down) within the existing 147 MiB buffer.
+On the RTX 2060 with `--fp16-shortcuts`, a later build combined the rank-32 and rank-64 up
+projections in the output kernel and used up to 4,096 rows (2,304 for MLP down) within the existing 147 MiB buffer.
 With the same CLI settings above, the second evaluation fell from 4.06 to 3.58 s, including 3.37 s
 for projections. Waiting for blocks took under 1 ms. The two evaluations together took 10.25 s
 against 11.15 s. The fresh process took 40.9 s overall against 35.4 s. Text encoding still took
@@ -1513,7 +1515,34 @@ Both clips decoded with stereo AAC, with 25.80 and 25.86 dB PSNR against the cor
 earlier SwarmUI clips. Backend swap and disk swap stayed at zero. System-wide zram use
 rose by 90 MiB and 44 MiB respectively.
 
-W4A8 isn't built. On an RTX 5070 (12 GB), one CLI run of NVFP4 with pi-H3 1.5's 2-step DWD adapter,
+#### pi-H3 in int8 on the RTX 2060
+
+On sm_75 with `--fp16-shortcuts`, its default, pi-H3's NVFP4 linears now multiply in int8 instead of tiled fp16.
+The GPU decodes each weight, applies ConvRot's rotation and rounds every row to int8 just before its product. The
+activations take the same rotation in place of FP4. `--no-fp16-shortcuts` keeps the file's FP4 values, in tiled fp16.
+
+CLI runs before and after, with pi-H3 1.5's two-step adapter, `euler`, `piflow_1_5`, CFG 1, seed 42,
+`--max-pinned-ram 4096`, `PROFILE=1` and a 14 GiB soft memory limit. The first two rows are two prompts in one
+process. Each figure is from a single run.
+
+| Clip | Second evaluation | Its projections | Both evaluations | PSNR between builds |
+|---|---:|---:|---:|---:|
+| 448x320, 39 frames | 3.57 → 2.10 s | 3.35 → 1.71 s | 11.22 → 9.50 s | 29.1 dB |
+| 448x320, 39 frames, next prompt | 3.56 → 1.96 s | 3.34 → 1.71 s | 7.78 → 5.78 s | 27.6 dB |
+| 576x384, 56 frames | 7.59 → 4.24 s | 6.92 → 3.51 s | 16.40 → 11.94 s | 27.3 dB |
+
+The first evaluation of a clip still waits for blocks, now for longer since it computes faster: 1.89 s against
+0.64 s for the second prompt. In the frames inspected the scenes and their motion matched, with changes in detail.
+With `--no-fp16-shortcuts` the first clip's second evaluation took 3.91 s. It was 28.3 dB from the earlier build's
+clip, so rounding between the two fp16 paths alone moves the pixels about as far.
+
+In isolation, one block's four products with both corrections took 26 ms at 1,833 rows and 106 ms at 7,659, against
+62 and 245 ms in tiled fp16. The base products of blocks 0 and 2 were compared with the same weights times unquantized
+activations, some from a real run and some synthetic. Int8 came within 1.2 to 1.7% and FP4 activations within 6 to 10%.
+The maintainer confirmed that this build works in SwarmUI. No clip was compared with ComfyUI or with an unquantized
+model, and the timings above are from the CLI.
+
+W4A8 isn't built for native FP4. On an RTX 5070 (12 GB), one CLI run of NVFP4 with pi-H3 1.5's 2-step DWD adapter,
 `euler`, `piflow_1_5`, CFG 1, seed 42 and `PROFILE=1` made a 512x384 clip of 22 frames at 24 fps with stereo
 audio. The lighthouse and shoreline stayed consistent across the frames. The first job took 136.4 s including
 89.70 s encoding text, 26.42 s sampling (25.97 and 0.46 s per evaluation) and 2.23 s for the DWD head.

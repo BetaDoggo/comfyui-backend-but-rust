@@ -4,6 +4,7 @@ refout/
 *.png
 __pycache__/
 prof/
+gpu-profile.json
 outputs/
 *.log
 *.safetensors

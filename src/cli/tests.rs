@@ -216,3 +216,15 @@ fn h3_video_output_depends_on_detected_mode() {
     assert!(explicit.video_out().is_err());
     assert_eq!(explicit.out(), std::path::Path::new("test.PNG"));
 }
+
+#[test]
+fn gpu_calibration_is_opt_in() {
+    let parse = |flags: &[&str]| Args::try_parse_from(std::iter::once("test").chain(flags.iter().copied()));
+    assert!(parse(&["--benchmark-gpu", "test.json"]).is_ok());
+    assert!(parse(&["--benchmark-gpu", "test.json", "--anima"]).is_err());
+    assert!(parse(&["--gpu-profile", "p", "--auto-attention", "--auto-fp16-shortcuts"]).is_ok());
+    assert!(parse(&["--auto-attention"]).is_err());
+    assert!(parse(&["--gpu-profile", "p", "--auto-attention", "--attention", "flash"]).is_err());
+    assert!(parse(&["--gpu-profile", "p", "--auto-fp16-shortcuts", "--no-fp16-shortcuts"]).is_err());
+    assert!(parse(&["--gpu-profile", "p", "--no-fp16-shortcuts", "--attention", "flash"]).is_ok());
+}

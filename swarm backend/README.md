@@ -179,6 +179,18 @@ SwarmUI sent every Krea 2 job here and Anima to ComfyUI, keeping each model on t
 Nothing guarantees where the first job goes when both are idle. Set **Exact Backend ID** in a preset to pin a model to
 this backend. The two share the GPU: the native engine re-plans DiT residency from live free VRAM for each request.
 
+## GPU calibration
+
+Create a profile with the [CLI benchmark](../docs/USAGE.md#gpu-calibration). For the native server, put
+`--gpu-profile "/absolute/path/to/gpu-profile.json"` in the self-starting backend's ExtraArgs or the server
+command and restart it. The server reads the file once. Removing the options and restarting restores the defaults.
+An incompatible profile stops startup with an error. The mock engine refuses profiles.
+
+Add `--auto-attention` to opt into the measured dense attention default. Workflow attention patches take priority.
+Ming-Image keeps its checkpoint policy, sparse requests keep their own settings and WeGen2 keeps flash.
+This option conflicts with `--fp4-yolo` and `--override-attention`. On sm_75 you can separately opt into
+`--auto-fp16-shortcuts` instead of either manual shortcut flag. Both auto settings can change pixels.
+
 ## Let SwarmUI start it
 
 The comfy-rust backend extension in [`swarm-extension/`](swarm-extension) adds a **comfy-rust Self-Starting** backend type,

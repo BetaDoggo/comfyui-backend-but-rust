@@ -339,6 +339,20 @@ The gains come from running the same kernels with less around them, not from bet
 
 This also sets the limit. Where GPU time is already almost all GEMM and attention, as with MOSS Image, the gain is small.
 
+### Optional GPU calibration
+
+`src/calibration/bench.rs` times warmed kernels with CUDA events, rotating candidates and comparing medians.
+For INT8, each alternative must reproduce the default BF16 bytes. A tile must cut elapsed time by more than 5%
+in the sweep and again head-to-head. The profile stores measurements. `src/calibration/policy.rs` validates the
+device and shape list and derives the selection. Bump the profile version when changing the candidate set,
+measurement protocol or kernel semantics.
+
+At startup `--gpu-profile` installs an immutable lookup for `gpu_int8_gemm` in `csrc/gemm.cu`. Only aligned,
+bias-free BF16 outputs qualify. Turing uses its fused 128/256-column kernels, newer GPUs the existing CUTLASS
+configuration table. Projections match exact dimensions, except the Turing sample with 4120 rows covers
+4097 through 4224 rows, which use the same number of row tiles. A declined tile falls back to standard dispatch.
+Separate opt-ins control [precision and attention](USAGE.md#gpu-calibration).
+
 ## How parity is checked
 
 The scripts in [`tools/`](../tools) run the real ComfyUI pipeline and compare tokens, hidden states, single model

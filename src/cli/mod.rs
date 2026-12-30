@@ -23,6 +23,18 @@ mod tests;
     family (docs/USAGE.md)")]
 // The flags in the `mode` group pick the model or tool that runs, so clap refuses any two of them together.
 pub(super) struct Args {
+    /// Benchmark synthetic CUDA workloads, save a new GPU profile and exit. No models required.
+    #[arg(long, exclusive = true, value_name = "FILE")]
+    pub(super) benchmark_gpu: Option<PathBuf>,
+    /// Use the profile's faster attention mode (can change pixels).
+    #[arg(long, requires = "gpu_profile", conflicts_with_all = ["attention", "override_attention", "sparse"])]
+    pub(super) auto_attention: bool,
+    /// Use measured INT8 tiles from a local diffusion --benchmark-gpu run.
+    #[arg(long, value_name = "FILE")]
+    pub(super) gpu_profile: Option<PathBuf>,
+    /// Select Turing FP16 shortcuts by measured speed (can change pixels).
+    #[arg(long, requires = "gpu_profile", conflicts_with_all = ["fp16_shortcuts", "no_fp16_shortcuts"])]
+    pub(super) auto_fp16_shortcuts: bool,
     /// Text prompt
     #[arg(short, long, default_value = "a red fox sitting in a snowy forest, golden hour, photograph")]
     pub(super) prompt: String,

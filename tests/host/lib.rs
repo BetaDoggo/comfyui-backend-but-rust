@@ -2,6 +2,8 @@
 #![cfg(test)]
 
 extern crate self as diffusion;
+#[path = "../../src/calibration/policy.rs"]
+mod calibration_policy;
 #[path = "../../src/cuda/transfer.rs"]
 mod transfer;
 #[path = "../../src/offload/planning.rs"]

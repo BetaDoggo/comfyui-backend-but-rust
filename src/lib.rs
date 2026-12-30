@@ -8,6 +8,7 @@ pub mod birefnet;
 pub mod comfy_memory;
 pub mod clip;
 pub mod cuda;
+pub mod calibration;
 pub mod dino3;
 pub mod dit;
 pub mod families;

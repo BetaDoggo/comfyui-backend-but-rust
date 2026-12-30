@@ -12,6 +12,15 @@ fn frame_batch_mib(value: &str) -> Result<usize, String> {
 #[derive(Parser, Debug, Clone)]
 #[command(name = "comfy-server", about = "ComfyUI-compatible API server for SwarmUI, backed by a native Rust engine")]
 pub struct Config {
+    /// Use measured INT8 tiles from a local diffusion --benchmark-gpu run.
+    #[arg(long, value_name = "FILE")]
+    pub gpu_profile: Option<PathBuf>,
+    /// Use the measured attention default unless a workflow selects a backend (can change pixels).
+    #[arg(long, requires = "gpu_profile", conflicts_with_all = ["override_attention", "fp4_yolo"])]
+    pub auto_attention: bool,
+    /// Select Turing FP16 shortcuts by measured speed (can change pixels).
+    #[arg(long, requires = "gpu_profile", conflicts_with_all = ["fp16_shortcuts", "no_fp16_shortcuts"])]
+    pub auto_fp16_shortcuts: bool,
     #[arg(long, default_value = "127.0.0.1")]
     pub listen: String,
 
@@ -208,6 +217,9 @@ impl Config {
     /// Config for tests: everything under one temp directory, no mock delay.
     pub fn for_tests(root: &std::path::Path) -> Self {
         Self {
+            gpu_profile: None,
+            auto_fp16_shortcuts: false,
+            auto_attention: false,
             listen: "127.0.0.1".into(),
             port: 0,
             models_roots: vec![root.join("models")],
@@ -270,4 +282,16 @@ fn fp16_shortcut_flags() {
     assert_eq!(parse(&["--fp16-shortcut"]).unwrap().fp16_shortcuts(), Some(true));
     assert_eq!(parse(&["--no-fp16-shortcuts"]).unwrap().fp16_shortcuts(), Some(false));
     assert_eq!(parse(&["--fp16-shortcuts", "--no-fp16-shortcuts"]).unwrap_err().kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+#[test]
+fn gpu_calibration_flags() {
+    let parse = |flags: &[&str]| Config::try_parse_from(std::iter::once("test").chain(flags.iter().copied()));
+    let cfg = parse(&[]).unwrap();
+    assert!(cfg.gpu_profile.is_none() && !cfg.auto_attention && !cfg.auto_fp16_shortcuts);
+    assert!(parse(&["--auto-fp16-shortcuts"]).is_err());
+    assert!(parse(&["--auto-attention"]).is_err());
+    assert!(parse(&["--gpu-profile", "p", "--auto-attention", "--auto-fp16-shortcuts"]).is_ok());
+    assert!(parse(&["--gpu-profile", "p", "--auto-attention", "--fp4-yolo"]).is_err());
+    assert!(parse(&["--gpu-profile", "p", "--auto-fp16-shortcuts", "--fp16-shortcuts"]).is_err());
 }

@@ -18,7 +18,7 @@ impl NativeEngine {
             slots: 2,
             threads: o.threads,
             attn_variant: 0,
-            int8_attn: true,
+            int8_attn: o.default_int8_attention,
             int8_weights: o.int8_weights,
             override_attention: o.override_attention,
             lossy: o.lossy,
@@ -37,6 +37,7 @@ impl NativeEngine {
             always_sparse: o.sol3.map(|s| (s.sparse(), "Sol³ (--sol3)")).or(o.spark.map(|s| (s.sparse(), "Spark (--spark)"))),
             vsr: Mutex::new(None),
             int8_weights: o.int8_weights,
+            default_int8_attention: o.default_int8_attention,
             fp4_yolo: o.fp4_yolo,
         })
     }

@@ -34,6 +34,7 @@ use diffusion::h3;
 use diffusion::lora::{self, Lora};
 use diffusion::nvvfx;
 pub use diffusion::cuda::set_max_pinned_ram;
+pub use diffusion::calibration::install as install_gpu_profile;
 pub use options::{NativeOptions, Sol3Options, SparkOptions, COMFY_HEADROOM_MB};
 use diffusion::pipeline::{Cancelled, Generator};
 use swarm_engine_api::*;
@@ -59,6 +60,7 @@ pub struct NativeEngine {
     vsr: Mutex<Option<nvvfx::SuperRes>>,
     /// MOSS Image and Anima bf16 files are quantized to int8 as they load (off with the server's `--no-quant`).
     int8_weights: bool,
+    default_int8_attention: bool,
     /// `--fp4-yolo`
     fp4_yolo: bool,
 }
@@ -341,6 +343,9 @@ impl Engine for NativeEngine {
                 )));
             }
             settings.sparse = Some(sparse.clone());
+        }
+        if !settings.attention_chosen && settings.sparse.is_none() && family != Family::Ming {
+            settings.int8_attention = self.default_int8_attention;
         }
         if req.scheduler == "hyperflow" && h3::hyperflow_config(&file.path).is_none() {
             return Err(unsupported("the hyperflow scheduler on a model other than HyperFlow H3 Flash"));

@@ -4,6 +4,7 @@
 #include "common.cuh"
 #include <cublasLt.h>
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <cstring>
@@ -475,12 +476,14 @@ static int turing_tiles(const int8_t* a, const int8_t* w, const float* xs, const
     return (int)cudaGetLastError();
 }
 
+static int turing_width(int64_t m, int64_t n) { return n >= 12288 && m >= 512 ? 256 : 128; }
+
 // Both widths sum the same integers. As timed on an RTX 2060, 256 columns read less and win on wide projections,
 // but leave SMs idle on narrow ones and short inputs.
 template <bool Residual>
 static int turing_launch(const int8_t* a, const int8_t* w, const float* xs, const float* ws, const void* gate,
                          const void* resid, void* out, int m, int n, int k, cudaStream_t st) {
-    if (n >= 12288 && m >= 512) return turing_tiles<256, Residual>(a, w, xs, ws, gate, resid, out, m, n, k, n, 2, st);
+    if (turing_width(m, n) == 256) return turing_tiles<256, Residual>(a, w, xs, ws, gate, resid, out, m, n, k, n, 2, st);
     return turing_tiles<128, Residual>(a, w, xs, ws, gate, resid, out, m, n, k, n, 4, st);
 }
 } // namespace
@@ -624,11 +627,62 @@ static int int8_gemm_below_sm80(const int8_t* A, const int8_t* W, const float* x
     }
 }
 
+// Profile identity is queried from CUDA so a profile follows the physical GPU across device reordering.
+GPU_API int gpu_calibration_device(char* name, unsigned char* uuid, int* sms, int* driver) {
+    cudaDeviceProp p{};
+    cudaError_t err = cudaGetDeviceProperties(&p, 0);
+    if (err != cudaSuccess) return (int)err;
+    memcpy(name, p.name, 256);
+    memcpy(uuid, p.uuid.bytes, 16);
+    *sms = p.multiProcessorCount;
+    return (int)cudaDriverGetVersion(driver);
+}
+
+extern "C" int cutlass_int8_selected_config(int64_t, int64_t, int64_t);
+GPU_API int gpu_default_tile(int64_t m, int64_t n, int64_t k) {
+#ifdef FUSED_INT8_SM75
+    if (device_cc() == 75 && turing_projection(m, n, k)) return turing_width(m, n);
+#endif
+    return device_cc() >= 80 ? cutlass_int8_selected_config(m, n, k) : -1;
+}
+
+extern "C" bool launch_cutlass_int8_dequant_config(const void*, const void*, const void*, const void*, void*,
+    int64_t, int64_t, int64_t, int, int, cudaStream_t);
+
+// Only the bias-free BF16 epilogue was calibrated. Keep all other entry points on their regular dispatch.
+GPU_API int gpu_calibration_tile(const int8_t* a, const int8_t* w, const float* xs, const float* ws, void* d,
+                                int64_t m, int64_t n, int64_t k, int config, void* stream) {
+    cudaStream_t st = (cudaStream_t)stream;
+#ifdef FUSED_INT8_SM75
+    if (device_cc() == 75 && turing_projection(m, n, k)) {
+        if (config == 128) return turing_tiles<128, false>(a, w, xs, ws, nullptr, nullptr, d, m, n, k, n, 4, st);
+        if (config == 256) return turing_tiles<256, false>(a, w, xs, ws, nullptr, nullptr, d, m, n, k, n, 2, st);
+    }
+#endif
+    if (device_cc() < 80) return -402;
+    bool ok = launch_cutlass_int8_dequant_config(a, w, xs, ws, d, m, n, k, DT_BF16, config, st);
+    KCHECK();
+    return ok ? 0 : -402;
+}
+
+// Installed once at startup. The callback only looks up immutable data, never timing during inference.
+using TileLookup = int (*)(int64_t, int64_t, int64_t);
+static std::atomic<TileLookup> calibrated_tile{nullptr};
+GPU_API void gpu_set_tile_lookup(TileLookup lookup) { calibrated_tile.store(lookup); }
+
 // D[M,N] = (A[M,K] . W[N,K]^T) * xs[m] * ws[n] + bias[n]
 GPU_API int gpu_int8_gemm(const int8_t* A, const int8_t* W, const float* xs, const float* ws, const void* bias,
                             void* D, int64_t M, int64_t N, int64_t K, int out_dt, void* stream) {
     if (M == 0 || N == 0) return 0;
     cudaStream_t st = (cudaStream_t)stream;
+    auto lookup = calibrated_tile.load(std::memory_order_acquire);
+    if (lookup && !bias && out_dt == DT_BF16 && !(((uintptr_t)A | (uintptr_t)W | (uintptr_t)D | (uintptr_t)ws | (uintptr_t)xs) & 15)) {
+        int config = lookup(M, N, K);
+        if (config >= 0) {
+            int err = gpu_calibration_tile(A, W, xs, ws, D, M, N, K, config, stream);
+            if (err != -402) return err;
+        }
+    }
     if (device_cc() < 80) {
         if (K == 0) return 0;
 #ifdef FUSED_INT8_SM75

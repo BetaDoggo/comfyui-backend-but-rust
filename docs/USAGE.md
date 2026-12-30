@@ -15,6 +15,34 @@ Device buffer and pinned peaks are process high-water marks for engine-managed a
 Linux also reports peak resident memory and disk reads from `/proc/self` when available.
 Cached file reads need not reach disk. No extra GPU synchronization is requested for these counters.
 
+## GPU calibration
+
+Run this once with other GPU work stopped. It uses CUDA device 0 and synthetic data, without opening checkpoints.
+Choose a new filename each time. On Windows use `target\release\diffusion.exe`.
+
+```bash
+target/release/diffusion --benchmark-gpu gpu-profile.json
+```
+
+Add these options to a normal generation command or to the native server. Omitting all of them restores the usual
+defaults. Restart the server after changing them.
+
+| Option | Effect |
+|---|---|
+| `--gpu-profile gpu-profile.json` | Use measured INT8 tiles on matching bias-free projections with BF16 output. Leaves precision, attention and weight quantization unchanged. |
+| `--auto-attention` | Requires the profile. Choose flash if it takes over 5% less time than INT8 at 2048 tokens, eight heads of width 128. Otherwise choose INT8. This can change pixels and longer sequences may favour another backend. |
+| `--auto-fp16-shortcuts` | Requires the profile and sm_75. Enable shortcuts if a 2048-square BF16 product with conversion to scaled FP16 takes over 5% less time than the ordinary path. This changes the whole shortcut setting, including H3 optimizations, and can change pixels. |
+
+For manual control, use the matching explicit option instead of its auto flag. The CLI rejects `--auto-attention`
+with explicit attention or sparse attention. The server honours explicit workflow attention choices. See
+[server setup](../swarm%20backend/README.md#gpu-calibration). The convolution and pinned upload timings are
+diagnostics. They do not adjust VRAM limits or offloading. These microbenchmarks cannot predict time per image.
+
+The profile includes the GPU UUID. Keep it local. The loader checks the GPU identity, compute capability, SM count,
+CUDA driver API version and profile version. Rerun after changes to the driver, clocks, power settings or hardware
+configuration, even when the identifier stays the same. The benchmark only measures operations already available
+through CUDA. It does not modify the GPU or enable unsupported instructions.
+
 ## Command line flags
 
 `target/release/diffusion.exe` runs Krea 2 unless you pick another family.

@@ -44,7 +44,21 @@ impl Args {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if let Some(path) = &args.benchmark_gpu {
+        return diffusion::calibration::benchmark(path);
+    }
+    if let Some(path) = &args.gpu_profile {
+        let choices = diffusion::calibration::install(path)?;
+        if args.auto_fp16_shortcuts {
+            args.fp16_shortcuts = choices.fp16_shortcuts.context("--auto-fp16-shortcuts requires sm_75")?;
+            args.no_fp16_shortcuts = !args.fp16_shortcuts;
+        }
+        if args.auto_attention {
+            eprintln!("GPU profile selected --attention {}", choices.attention);
+            args.attention = Some(choices.attention.into());
+        }
+    }
     let _report = diffusion::cuda::profile::report("cli");
     if let Some(mib) = args.max_pinned_ram {
         diffusion::cuda::set_max_pinned_ram(mib)?;

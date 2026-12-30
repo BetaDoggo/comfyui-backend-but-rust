@@ -132,6 +132,14 @@ The scripts read these through [`tools/comfy_env.py`](../tools/comfy_env.py), wh
 ones that need ComfyUI's dynamic memory path. `cfg_ref`, `latent_ops_ref`, `partial_ref` and `swarm_prompt_ref` also
 take the SwarmUI folder as their first argument, in place of `SWARM_DIR`.
 
+## Checking GPU calibration
+
+Run `cargo test --release -p diffusion --test gpu_profile -- --ignored --nocapture` with a CUDA GPU.
+This runs the [synthetic benchmark](USAGE.md#gpu-calibration) and a projection with known output before and
+after loading a test profile. The test favours one verified alternative to exercise dispatch even if the default
+wins on this GPU. It needs no models. For end-to-end comparisons use the same seed and warm model with and
+without the profile. Check tile selection alone for identical output before testing optional precision changes.
+
 ## Benchmarking the Rust CLI
 
 [bench.py](../tools/bench.py) runs the release CLI directly with Python 3.9+ and the standard library.

@@ -19,6 +19,8 @@ pub struct NativeOptions {
     pub int8_weights: bool,
     /// Int8 attention on every block of a checkpoint that marks which blocks take it (`--override-attention`).
     pub override_attention: bool,
+    /// Default for dense attention when the workflow has no attention patch.
+    pub default_int8_attention: bool,
     /// Faster paths whose images aren't byte-identical to the default ones (`--lossy`, see `LoadOptions::lossy`).
     pub lossy: bool,
     /// None selects the GPU default (on for Turing). See `LoadOptions::fp16_shortcuts`.
@@ -72,7 +74,7 @@ impl SparkOptions {
 
 impl Default for NativeOptions {
     fn default() -> Self {
-        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, lossy: false, fp16_shortcuts: None, prune_refs: 0.0, ref_kv_refresh: 0, h3_compact: None, sol3: None, spark: None, fp4_yolo: false }
+        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, default_int8_attention: true, lossy: false, fp16_shortcuts: None, prune_refs: 0.0, ref_kv_refresh: 0, h3_compact: None, sol3: None, spark: None, fp4_yolo: false }
     }
 }
 

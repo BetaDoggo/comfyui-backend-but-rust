@@ -29,6 +29,9 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
     if !(keep > 0.0 && keep <= 100.0) || !(0.0..=100.0).contains(&warmup) {
         anyhow::bail!("--spark-keep takes a percent above 0 up to 100, and --spark-warmup one from 0 to 100");
     }
+    if cfg.gpu_profile.is_some() && cfg.engine != "native" {
+        anyhow::bail!("--gpu-profile needs --engine native");
+    }
     if cfg.max_pinned_ram.is_some() && cfg.engine != "native" {
         anyhow::bail!("--max-pinned-ram needs --engine native");
     }
@@ -48,6 +51,18 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
             if let Some(mib) = cfg.max_pinned_ram {
                 native_engine::set_max_pinned_ram(mib)?;
             }
+            let mut default_int8_attention = true;
+            let mut fp16_shortcuts = cfg.fp16_shortcuts();
+            if let Some(path) = &cfg.gpu_profile {
+                let profile = native_engine::install_gpu_profile(path)?;
+                if cfg.auto_attention {
+                    default_int8_attention = profile.attention == "int8";
+                    eprintln!("GPU profile selected {} as the default attention backend", profile.attention);
+                }
+                if cfg.auto_fp16_shortcuts {
+                    fp16_shortcuts = Some(profile.fp16_shortcuts.ok_or_else(|| anyhow::anyhow!("--auto-fp16-shortcuts requires sm_75"))?);
+                }
+            }
             // Serves every family the diffusion library runs; the checkpoint picks which.
             let options = native_engine::NativeOptions {
                 reserve_vram_mb: cfg.reserve_vram.unwrap_or(512),
@@ -56,7 +71,8 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
                 live_previews: cfg.live_previews,
                 int8_weights: !cfg.no_quant,
                 lossy: cfg.lossy,
-                fp16_shortcuts: cfg.fp16_shortcuts(),
+                default_int8_attention,
+                fp16_shortcuts,
                 prune_refs: cfg.prune_refs,
                 ref_kv_refresh: cfg.ref_kv_refresh,
                 h3_compact: cfg.h3_compact(),

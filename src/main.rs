@@ -1005,7 +1005,7 @@ fn run_h3(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     }
     let mut videos = Vec::new();
     for p in &args.ref_video {
-        let mut v = pipeline::ref2va_video(&read_video(p)?, frames, true)?;
+        let mut v = read_video(p, frames)?;
         if args.ref_video_sound {
             v.soundtrack = Some(Arc::new(read_audio(p)?));
         }

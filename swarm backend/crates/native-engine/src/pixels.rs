@@ -11,15 +11,14 @@ pub(crate) fn first_rgb(b: &ImageBatch) -> PromptImage {
 }
 
 /// Every frame of a batch as RGB, its alpha dropped as `frames[..., :3]` does.
-pub(crate) fn rgb_frames(b: &ImageBatch) -> Vec<PromptImage> {
+pub(crate) fn rgb_frames(b: &ImageBatch) -> impl Iterator<Item = PromptImage> + '_ {
     let channels = b.channels as usize;
     (0..b.count)
-        .map(|i| PromptImage {
+        .map(move |i| PromptImage {
             width: b.width as usize,
             height: b.height as usize,
             rgb: b.frame_f32(i).chunks_exact(channels).flat_map(|px| [0, 1, 2].map(|c| px[c.min(channels - 1)])).collect(),
         })
-        .collect()
 }
 
 /// RGB frames of a batch, with alpha over white as SwarmTextEncodeAdvanced does.

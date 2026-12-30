@@ -174,32 +174,81 @@ pub fn h3_clip_frames(frames: usize) -> usize {
 /// reference canvas (never up), cut to the clip's length and down to the 17k + 5 grid, with every twelfth frame (2 fps)
 /// for the vision tower, in pairs, the last repeated to make the pairs even. `vae` keeps the frames for the VAE.
 pub fn ref2va_video(frames: &[PromptImage], clip_frames: usize, vae: bool) -> Result<H3Video> {
-    let Some(first) = frames.first() else { bail!("a reference video without frames") };
-    let (vw, vh) = (first.width, first.height);
-    if frames.iter().any(|f| (f.width, f.height) != (vw, vh)) {
-        bail!("a reference video whose frames differ in size");
+    let mut builder = ReferenceVideo::new(vae);
+    for frame in frames.iter().take(clip_frames) {
+        builder.push(frame)?;
     }
-    let (mut cw, mut ch) = adapt_canvas(vw, vh);
-    if vw * vh < cw * ch {
-        let side = |v: usize| ((v as f64 / 32.0).round_ties_even() as usize * 32).max(32);
-        (cw, ch) = (side(vw), side(vh));
+    builder.finish()
+}
+
+/// Resize one decoded frame at a time. Keep the VAE's contiguous pixels and
+/// one frame per half second for the vision tower, never the entire source.
+pub struct ReferenceVideo {
+    source: Option<(usize, usize)>,
+    canvas: (usize, usize),
+    count: usize,
+    pixels: Option<Vec<f32>>,
+    picked: Vec<PromptImage>,
+}
+
+impl ReferenceVideo {
+    pub fn new(vae: bool) -> Self {
+        Self { source: None, canvas: (0, 0), count: 0, pixels: vae.then(Vec::new), picked: Vec::new() }
     }
-    let mut n = frames.len().min(clip_frames);
-    if n < 5 {
-        bail!("MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)");
+
+    pub fn push(&mut self, frame: &PromptImage) -> Result<()> {
+        let (w, h) = (frame.width, frame.height);
+        if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(3)) != Some(frame.rgb.len()) {
+            bail!("invalid reference video frame size");
+        }
+        if let Some(source) = self.source {
+            if source != (w, h) {
+                bail!("a reference video whose frames differ in size");
+            }
+        } else {
+            self.source = Some((w, h));
+            let (cw, ch) = adapt_canvas(w, h);
+            self.canvas = if w * h < cw * ch {
+                let side = |v: usize| ((v as f64 / 32.0).round_ties_even() as usize * 32).max(32);
+                (side(w), side(h))
+            } else {
+                (cw, ch)
+            };
+        }
+        if self.pixels.is_some() || self.count % 12 == 0 {
+            let resized = resize(frame, self.canvas.0, self.canvas.1);
+            if let Some(rgb) = &mut self.pixels {
+                rgb.try_reserve(resized.rgb.len())?;
+                rgb.extend_from_slice(&resized.rgb);
+            }
+            if self.count % 12 == 0 {
+                self.picked.push(resized);
+            }
+        }
+        self.count += 1;
+        Ok(())
     }
-    while n % 17 != 5 {
-        n -= 1;
+
+    pub fn finish(mut self) -> Result<H3Video> {
+        if self.count < 5 {
+            bail!("MiniMax H3 reference videos need at least 5 frames (~0.2s at 24 fps)");
+        }
+        let frames = (self.count - 5) / 17 * 17 + 5;
+        let sampled = frames.div_ceil(12);
+        self.picked.truncate(sampled);
+        if sampled % 2 == 1 {
+            self.picked.push(self.picked[sampled - 1].clone());
+        }
+        let mut iter = self.picked.into_iter();
+        let vision = std::iter::from_fn(|| Some([iter.next()?, iter.next()?])).collect();
+        let (width, height) = self.canvas;
+        let latent = self.pixels.map(|mut rgb| {
+            rgb.truncate(frames * width * height * 3);
+            Arc::new(VideoFrames { width, height, frames, rgb })
+        });
+        Ok(H3Video { vision, sampled, latent, soundtrack: None })
     }
-    let resized: Vec<PromptImage> = frames[..n].iter().map(|f| resize(f, cw, ch)).collect();
-    let mut picked: Vec<PromptImage> = resized.iter().step_by(12).cloned().collect();
-    let sampled = picked.len();
-    if sampled % 2 == 1 {
-        picked.push(picked[sampled - 1].clone());
-    }
-    let vision = picked.chunks_exact(2).map(|p| [p[0].clone(), p[1].clone()]).collect();
-    let latent = vae.then(|| Arc::new(VideoFrames { width: cw, height: ch, frames: n, rgb: resized.iter().flat_map(|f| f.rgb.iter().copied()).collect() }));
-    Ok(H3Video { vision, sampled, latent, soundtrack: None })
+
 }
 
 /// `<T.T seconds>` of a vision block of a video's `frames` frames at 2 fps: the mean of its two frames' times, the last
@@ -1062,6 +1111,20 @@ mod tests {
         let (ids, factors) = h3_presentation(&t, "<Picture {}>: ", 1, &[(2, true)], 1, &prompt).unwrap();
         assert_eq!(ids, want);
         assert_eq!(factors.len(), ids.len());
+    }
+
+    #[test]
+    fn streamed_reference_discards_partial_grid_and_pairs_last_frame() {
+        let mut builder = ReferenceVideo::new(true);
+        for i in 0..21 {
+            builder.push(&PromptImage { width: 32, height: 32, rgb: vec![i as f32; 32 * 32 * 3] }).unwrap();
+        }
+        let v = builder.finish().unwrap();
+        assert_eq!((v.sampled, v.vision.len()), (1, 1));
+        assert_eq!(v.vision[0][1].rgb[0], 0.0);
+        let latent = v.latent.unwrap();
+        assert_eq!(latent.rgb.len(), 5 * 32 * 32 * 3);
+        assert_eq!(latent.rgb.last(), Some(&4.0));
     }
 
     #[test]

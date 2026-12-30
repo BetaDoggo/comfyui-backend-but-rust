@@ -40,15 +40,15 @@ pub(super) fn read_png_alpha(path: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>, u
     Ok((rgb, transparent.then_some(alpha), info.width as usize, info.height as usize))
 }
 
-/// The frames of a video at 24 fps through ffmpeg, RGB 0 to 1.
-pub(super) fn read_video(path: &Path) -> Result<Vec<diffusion::vision::PromptImage>> {
-    let frames = crate::cli::video::read_frames(path)?;
-    let (width, height) = (frames.width, frames.height);
-    let pictures: Vec<_> = frames.rgb.chunks_exact(width * height * 3).map(|f| diffusion::vision::PromptImage {
-        width, height, rgb: f.iter().map(|&v| v as f32 / 255.0).collect(),
-    }).collect();
-    eprintln!("{}: {} frames of {width}x{height}", path.display(), pictures.len());
-    Ok(pictures)
+/// Convert and resize each RGB frame before asking for the next.
+pub(super) fn read_video(path: &Path, limit: usize) -> Result<pipeline::H3Video> {
+    let mut builder = pipeline::ReferenceVideo::new(true);
+    crate::cli::video::read_frames(path, limit, |width, height, bytes| {
+        builder.push(&diffusion::vision::PromptImage {
+            width, height, rgb: bytes.iter().map(|&v| v as f32 / 255.0).collect(),
+        })
+    })?;
+    builder.finish()
 }
 
 /// The sound of a file through ffmpeg, as it decodes it, for `--ref-audio`.

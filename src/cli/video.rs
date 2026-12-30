@@ -38,38 +38,50 @@ impl super::Args {
     }
 }
 
-pub(crate) struct Frames {
-    pub width: usize,
-    pub height: usize,
-    pub rgb: Vec<u8>,
+/// Image2pipe gives each frame a small PPM header containing its dimensions
+/// after autorotation. Only one 8-bit frame has to be resident at a time.
+pub(crate) fn read_frames(
+    path: &Path, limit: usize, consume: impl FnMut(usize, usize, &[u8]) -> Result<()> + Send,
+) -> Result<()> {
+    let command = &mut Command::new("ffmpeg");
+    command.args(["-hide_banner", "-nostdin", "-xerror", "-i"]).arg(path)
+        .args(["-map", "0:v:0", "-r", "24", "-frames:v", &limit.to_string(), "-f", "image2pipe", "-c:v", "ppm", "-pix_fmt", "rgb24", "pipe:1"]);
+    let result = super::media_process::run_with_reader(command, None::<fn(std::process::ChildStdin) -> std::io::Result<()>>, || false, |pipe| {
+        read_ppm(std::io::BufReader::new(pipe), consume).map_err(std::io::Error::other)?;
+        Ok(Vec::new())
+    }).with_context(|| format!("decoding {}", path.display()))?;
+    if !result.status.success() {
+        bail!("ffmpeg failed on {}: {}", path.display(), String::from_utf8_lossy(&result.stderr).trim());
+    }
+    Ok(())
 }
 
-pub(crate) fn read_frames(path: &Path) -> Result<Frames> {
-    let out = super::media_process::capture(Command::new("ffmpeg")
-        .args(["-hide_banner", "-nostdin", "-xerror", "-i"])
-        .arg(path)
-        .args(["-map", "0:v:0", "-r", "24", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]))
-        .context("running ffmpeg")?;
-    let log = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        bail!("ffmpeg failed on {}: {}", path.display(), log.trim());
+fn read_ppm(mut input: impl std::io::BufRead, mut consume: impl FnMut(usize, usize, &[u8]) -> Result<()>) -> Result<()> {
+    let mut rgb = Vec::new();
+    let mut line = String::new();
+    let mut count = 0;
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            break;
+        }
+        anyhow::ensure!(line.trim() == "P6", "invalid RGB frame header");
+        line.clear();
+        input.read_line(&mut line)?;
+        let (w, h) = line.trim().split_once(' ').context("missing frame dimensions")?;
+        let (w, h) = (w.parse::<usize>()?, h.parse::<usize>()?);
+        let bytes = w.checked_mul(h).and_then(|v| v.checked_mul(3)).context("frame size overflow")?;
+        anyhow::ensure!(bytes > 0 && bytes <= 512 << 20, "invalid or oversized RGB frame");
+        line.clear();
+        input.read_line(&mut line)?;
+        anyhow::ensure!(line.trim() == "255", "expected 8-bit RGB");
+        rgb.resize(bytes, 0);
+        input.read_exact(&mut rgb)?;
+        consume(w, h, &rgb)?;
+        count += 1;
     }
-    decoded(&log, out.stdout)
-}
-
-fn decoded(log: &str, rgb: Vec<u8>) -> Result<Frames> {
-    // Rotation metadata can swap width and height between input and output.
-    let (_, output) = log.rsplit_once("Output #0").context("missing ffmpeg output stream")?;
-    let (width, height) = output.lines().find(|l| l.contains("Stream #") && l.contains("Video:"))
-        .and_then(|line| line.split([' ', ',']).find_map(|word| {
-            let (w, h) = word.split_once('x')?;
-            Some((w.parse::<usize>().ok()?, h.parse::<usize>().ok()?))
-        })).context("missing decoded video dimensions")?;
-    let size = width.checked_mul(height).and_then(|n| n.checked_mul(3)).context("video frame size overflow")?;
-    if size == 0 || rgb.is_empty() || rgb.len() % size != 0 {
-        bail!("missing or incomplete video frame");
-    }
-    Ok(Frames { width, height, rgb })
+    anyhow::ensure!(count != 0, "no decoded frames");
+    Ok(())
 }
 
 /// Only remove a file we exclusively created, including on encoder failure.
@@ -211,13 +223,17 @@ mod tests {
 
     #[test]
     fn use_decoded_dimensions_and_require_whole_frames() {
-        let log = "Stream #0:0: Video: mpeg4, 4x2\nOutput #0, rawvideo\n  Stream #0:0: Video: rawvideo, rgb24, 2x4, 24 fps";
-        let frames = decoded(log, vec![0; 24]).unwrap();
-        assert_eq!((frames.width, frames.height), (2, 4));
-        for len in [0, 23, 25] {
-            assert!(decoded(log, vec![0; len]).is_err());
+        let valid = b"P6\n2 1\n255\nabcdef";
+        for len in 0..valid.len() {
+            assert!(read_ppm(&valid[..len], |_, _, _| Ok(())).is_err());
         }
-        assert!(decoded(&log.replace("2x4", "0x4"), vec![0; 24]).is_err());
+        let mut count = 0;
+        read_ppm(valid.repeat(2).as_slice(), |w, h, rgb| {
+            assert_eq!((w, h, rgb), (2, 1, &b"abcdef"[..]));
+            count += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]
@@ -250,8 +266,15 @@ mod tests {
         assert_eq!(std::fs::read(&neighbor.0)?, b"keep");
         assert!(Command::new("ffmpeg").args(["-y", "-v", "error", "-display_rotation", "90", "-i"])
             .arg(&original.0).args(["-c", "copy"]).arg(&rotated.0).status()?.success());
-        let frames = read_frames(&rotated.0)?;
-        assert_eq!((frames.width, frames.height, frames.rgb.len()), (32, 64, 32 * 64 * 3 * 12));
+        for limit in [5, 24] {
+            let mut count = 0;
+            read_frames(&rotated.0, limit, |w, h, rgb| {
+                assert_eq!((w, h, rgb.len()), (32, 64, 32 * 64 * 3));
+                count += 1;
+                Ok(())
+            })?;
+            assert_eq!(count, limit.min(12));
+        }
         Ok(())
     }
 }

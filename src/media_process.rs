@@ -23,6 +23,15 @@ pub fn run(
     writer: Option<impl FnOnce(ChildStdin) -> io::Result<()> + Send>,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<Output> {
+    run_with_reader(command, writer, cancelled, |stdout| collect(stdout, 4 << 30))
+}
+
+pub fn run_with_reader(
+    command: &mut Command,
+    writer: Option<impl FnOnce(ChildStdin) -> io::Result<()> + Send>,
+    cancelled: impl Fn() -> bool,
+    read: impl FnOnce(std::process::ChildStdout) -> io::Result<Vec<u8>> + Send,
+) -> io::Result<Output> {
     let seconds = std::env::var("COMFY_FFMPEG_TIMEOUT_SECS").ok()
         .and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(1800);
     let mut child = command.stdin(if writer.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -31,7 +40,7 @@ pub fn run(
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     std::thread::scope(|scope| {
-        let out = scope.spawn(move || collect(stdout, 4 << 30));
+        let out = scope.spawn(move || read(stdout));
         let err = scope.spawn(move || collect(stderr, 16 << 20));
         let input = writer.map(|write| {
             let pipe = child.stdin.take().unwrap();

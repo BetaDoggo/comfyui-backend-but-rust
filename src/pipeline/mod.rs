@@ -29,7 +29,7 @@ mod text;
 mod tokens;
 
 pub use anima::{AnimaRequest, RefrainPictures, RefrainRequest, SnapRefRequest, StyleRequest};
-pub use h3::{adapt_canvas, h3_clip_frames, h3_presentation, image_pictures, ref2va_pictures, ref2va_size, ref2va_video, resize as h3_resize, size_short_edge, H3Audio, H3Conds, H3Picture, H3Request, H3Stage, H3Video, VideoFrames};
+pub use h3::{adapt_canvas, h3_clip_frames, h3_presentation, image_pictures, ref2va_pictures, ref2va_size, ref2va_video, resize as h3_resize, size_short_edge, H3Audio, H3Conds, H3Picture, H3Request, H3Stage, H3Video, ReferenceVideo, VideoFrames};
 pub use ideogram::IdeogramRequest;
 pub use input::{Prompt, Reference};
 pub use krea::{KreaEntry, KreaRequest};

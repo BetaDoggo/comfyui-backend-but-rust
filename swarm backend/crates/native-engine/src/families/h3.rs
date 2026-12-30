@@ -76,7 +76,11 @@ fn h3_conds(cond: &DeferredCond, meta: &CondMeta, family: Family, sh: &h3::Shape
         // the videos are cut to the clip's length, as SwarmUI's node gives it
         let clip = diffusion::pipeline::h3_clip_frames(r.length.max(1) as usize);
         for (frames, sound) in r.videos.iter().filter(|(b, _)| b.count > 0) {
-            let mut v = diffusion::pipeline::ref2va_video(&rgb_frames(frames), clip, vae.is_some()).map_err(|e| unsupported(format!("{e:#}")))?;
+            let mut builder = diffusion::pipeline::ReferenceVideo::new(vae.is_some());
+            for frame in rgb_frames(frames).take(clip) {
+                builder.push(&frame).map_err(|e| unsupported(format!("{e:#}")))?;
+            }
+            let mut v = builder.finish().map_err(|e| unsupported(format!("{e:#}")))?;
             v.soundtrack = sound.as_ref().map(h3_audio).transpose()?;
             out.videos.push(v);
         }

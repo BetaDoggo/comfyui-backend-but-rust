@@ -117,6 +117,9 @@ opens the destination, writes the file and handles cleanup if the write fails. A
 interrupt these steps. New uploads atomically link a completed staging file to an unused name. Replacements finish writing to a
 sibling temporary file before renaming it into place.
 
+H3 reference videos are resized one frame at a time. The CLI reads an RGB frame stream from FFmpeg
+and limits decoding to the requested clip length. The native server converts frames lazily from the
+graph's image batch. Both paths retain the resized VAE input and the sampled vision frames.
 Video export feeds FFmpeg RGB24 frames individually. It borrows byte RGB frames and converts float or alpha
 frames as needed. When a video carries audio, the server interleaves PCM samples into a buffered WAV file,
 trimming or padding to the requested duration as it writes.

@@ -694,6 +694,43 @@ pub struct BeersImageRequest {
     pub kappa: f64,
 }
 
+/// DreamLite2's three files.
+#[derive(Clone, Debug)]
+pub struct DreamLite2Files {
+    /// `diffusion_models` or `checkpoints`: Base or Mobile.
+    pub model: ModelFile,
+    /// `text_encoders`: Qwen3.5 0.8B.
+    pub text_encoder: ModelFile,
+    /// `vae`: TAEF2.
+    pub vae: ModelFile,
+}
+
+/// `DreamLite2Generate`: DreamLite2's text to image, or with pictures an edit or a composition of them, by the model's own
+/// schedule and guidance.
+#[derive(Clone, Debug)]
+pub struct DreamLite2ImageRequest {
+    pub files: DreamLite2Files,
+    pub prompt: String,
+    /// What the guidance leads away from; unread when both are 1.
+    pub negative: String,
+    /// Edit these pictures (RGB or RGBA, any size: the engine resizes them as the model's code does); none is text to
+    /// image.
+    pub pictures: Vec<ImageBatch>,
+    /// An edit takes the trained size nearest the first picture's shape instead of `width` and `height`.
+    pub match_picture: bool,
+    /// Multiples of 32.
+    pub width: u32,
+    pub height: u32,
+    /// The first image's seed; image `i` takes `seed + i`.
+    pub seed: u64,
+    pub batch_size: u32,
+    pub steps: u32,
+    /// Text guidance; 1 turns it off, as Mobile needs.
+    pub cfg: f64,
+    /// An edit's guidance by its pictures; 1 turns it off, as Mobile needs.
+    pub image_cfg: f64,
+}
+
 /// `WeGen2ImageGenerate`: WeGen2's text to image, or with pictures an edit or a composition of them. One file holds the
 /// model, its tokenizer and its pixel patchify, and it draws in pixels with its own sampler: there is no VAE, text
 /// encoder, sampler or scheduler to choose.

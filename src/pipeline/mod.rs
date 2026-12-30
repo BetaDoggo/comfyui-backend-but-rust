@@ -18,6 +18,7 @@ mod ming;
 mod moss;
 mod nemotron;
 mod beers;
+mod dreamlite2;
 mod wegen2;
 mod qwen21;
 mod relayvsr;
@@ -37,6 +38,7 @@ pub use ming::MingRequest;
 pub use moss::{MossRequest, RefRead, SnapRefMossRequest};
 pub use nemotron::NemotronRequest;
 pub use beers::{BeersRequest, Probe as BeersProbe};
+pub use dreamlite2::{DreamLite2Picture, DreamLite2Request, Probe as DreamLite2Probe};
 pub use wegen2::WegenRequest;
 pub use qwen21::Qwen21Request;
 pub use relayvsr::{Frames as RelayVsrFrames, RelayVsrRequest};
@@ -758,6 +760,7 @@ enum Kind {
     SenseNova,
     Nemotron,
     Beers,
+    DreamLite2,
     Wegen,
     Ideogram,
 }
@@ -798,6 +801,7 @@ enum Family {
     SenseNova(sensenova::SenseNova),
     Nemotron(nemotron::Nemotron),
     Beers(beers::Beers),
+    DreamLite2(dreamlite2::DreamLite2),
     Wegen(wegen2::Wegen),
     Ideogram(ideogram::Ideogram),
 }
@@ -815,6 +819,7 @@ impl Family {
             Kind::SenseNova => Family::SenseNova(Default::default()),
             Kind::Nemotron => Family::Nemotron(Default::default()),
             Kind::Beers => Family::Beers(Default::default()),
+            Kind::DreamLite2 => Family::DreamLite2(Default::default()),
             Kind::Wegen => Family::Wegen(Default::default()),
             Kind::Ideogram => Family::Ideogram(Default::default()),
         }
@@ -833,6 +838,7 @@ impl Family {
             Family::SenseNova(_) => Kind::SenseNova,
             Family::Nemotron(_) => Kind::Nemotron,
             Family::Beers(_) => Kind::Beers,
+            Family::DreamLite2(_) => Kind::DreamLite2,
             Family::Wegen(_) => Kind::Wegen,
             Family::Ideogram(_) => Kind::Ideogram,
         })
@@ -851,6 +857,7 @@ impl Family {
             Family::SenseNova(f) => f,
             Family::Nemotron(f) => f,
             Family::Beers(f) => f,
+            Family::DreamLite2(f) => f,
             Family::Wegen(f) => f,
             Family::Ideogram(f) => f,
         })

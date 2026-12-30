@@ -705,6 +705,14 @@ impl Engine for NativeEngine {
         self.load_beers(model)
     }
 
+    fn dreamlite2_image(&self, req: &DreamLite2ImageRequest, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        self.generate_dreamlite2(req, progress)
+    }
+
+    fn dreamlite2_load(&self, files: &DreamLite2Files) -> EngineResult<()> {
+        self.load_dreamlite2(files)
+    }
+
     fn wegen2_image(&self, req: &WegenImageRequest, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
         self.generate_wegen2(req, progress)
     }

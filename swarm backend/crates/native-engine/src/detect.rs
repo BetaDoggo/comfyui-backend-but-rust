@@ -215,6 +215,12 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
             file.name
         )));
     }
+    if dreamlite2_file(&file.path) {
+        return Err(unsupported(format!(
+            "{}: DreamLite2 runs only through its own node, DreamLite2Generate. In SwarmUI, install the DreamLite2 extension (swarm backend/dreamlite2-extension), which sends it for this model",
+            file.name
+        )));
+    }
     let Some(p) = diffusion::dit::key_prefix(|k| h.get(k).is_some()) else {
         return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6, SenseNova U1.6, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image models", file.name)));
     };
@@ -330,6 +336,11 @@ pub(crate) fn wegen2_file(path: &std::path::Path) -> bool {
 /// Whether `path` is either shard of Beers-CPT, from the headers of it and the shards beside it.
 pub(crate) fn beers_file(path: &std::path::Path) -> bool {
     diffusion::st::SafeTensors::open_shards(path).is_ok_and(|s| diffusion::beers::is_beers(|k| s.has(k)))
+}
+
+/// Whether `path` is DreamLite2's transformer, from its header alone.
+pub(crate) fn dreamlite2_file(path: &std::path::Path) -> bool {
+    diffusion::st::SafeTensors::open(path).is_ok_and(|s| diffusion::dreamlite2::is_dreamlite2(&s))
 }
 
 // Text catalog requests ask several questions about each encoder. Validate

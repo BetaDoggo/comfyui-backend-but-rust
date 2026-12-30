@@ -157,6 +157,12 @@ The original repository states no license for the weights. It page-locks the fil
 much free RAM. In SwarmUI it runs through the [WeGen2 extension](swarm%20backend/wegen2-extension/README.md), not tested
 there yet; see [Models](docs/MODELS.md#wegen2).
 
+DreamLite2 uses `diffusion_models/DreamLite2/dreamlite2_mobile.safetensors` or `dreamlite2_base.safetensors` with
+`text_encoders/qwen3.5_0.8b.safetensors` and `VAE/DreamLite2/taef2.safetensors`, the files of
+[ByteDance/DreamLite2](https://huggingface.co/ByteDance/DreamLite2) as released but renamed; the
+[DreamLite2 extension](swarm%20backend/dreamlite2-extension/README.md), which runs it in SwarmUI, says which is which. The
+weights are under CC BY-NC 4.0. It works in SwarmUI, per the maintainer; see [Models](docs/MODELS.md#dreamlite2).
+
 ### Generate from the command line
 
 ```bash

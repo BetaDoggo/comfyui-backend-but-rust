@@ -294,8 +294,18 @@ pub(super) struct Args {
     /// (50 schedule points), --cfg (text guidance, 4), --image-cfg (an edit's image guidance, 1), --count and --image
     #[arg(long, group = "mode")]
     pub(super) wegen2: bool,
+    /// Run DreamLite2 (text to image; with --image, an edit or a composition of the pictures, in order); --dit then
+    /// defaults to its Mobile file, --te and --vae to its text encoder and autoencoder. Takes --prompt, --prompt-file,
+    /// --negative, --seed, --width, --height (multiples of 32), --steps, --cfg, --image-cfg, --count, --batch and --image.
+    /// Mobile defaults to 4 steps without guidance, Base to 20 with --cfg 7.5, or 4 for an edit
+    #[arg(long, group = "mode")]
+    pub(super) dreamlite2: bool,
+    /// DreamLite2: compare the text encoder, the first step, the latent and the image with a dump of
+    /// tools/dreamlite2_ref.py, whose prompt and settings it takes (--image gives an edit's pictures)
+    #[arg(long)]
+    pub(super) dreamlite2_ref: Option<PathBuf>,
     /// Beers: an edit's guidance by its pictures (default 1.25; 1 skips the unconditional branch). WeGen2: its image
-    /// guidance (default 1, off)
+    /// guidance (default 1, off). DreamLite2 Base: an edit's guidance by its pictures (default 1.5)
     #[arg(long)]
     pub(super) image_cfg: Option<f32>,
     /// Beers: the two-end-dense schedule's kappa (default 0.35)

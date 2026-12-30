@@ -260,6 +260,7 @@ the baked weights match ComfyUI's bit for bit. Sampling then runs the normal int
 | TripoSplat / Idol | `src/triposplat.rs`, fp16 | DINOv3 ViT-H, `src/dino3.rs`, and the Flux 2 VAE's encoder | Octree gaussian decoder, `src/triposplat.rs` |
 | Nemotron-Labs-Image | `src/nemotron.rs`, a Nemotron-H language model (Mamba-2, attention, MoE) writing visual tokens: bf16 dense weights, nvfp4 experts | its own tokenizer, in the same file | the L24-SQ ViT token decoder, f32, in the same file |
 | Beers-CPT | `src/beers.rs`, Qwen3-VL 4B with three diffusion heads, int8 ConvRot from the bf16 release at load | the same language model, with the same tokenizer as Krea 2's | none: it draws 16x16 pixel patches; its vision tower reads them back each step |
+| DreamLite2 | `src/dreamlite2.rs`, a 0.39B transformer between ConvNeXt stages, f32, or fp16 products on Turing | Qwen3.5 0.8B, bf16 weights and f32 activations, `src/dreamlite2_te.rs` | TAEF2, the same, `src/dreamlite2_vae.rs` |
 | WeGen2 | `src/wegen2.rs`, a 48-layer MoE transformer with understanding and generation weights (A-MoT): nvfp4 routed experts, the rest int8 ConvRot from bf16 at load | the same transformer's understanding side, with its own tokenizer in the same file | none: it draws 32x32 pixel tokens through two convolutions and an MLP |
 | SD 1.x and SDXL | `src/unet.rs`, fp16, transformer linears int8 by default | CLIP-L, and OpenCLIP bigG on SDXL, `src/clip.rs` | The 4-channel KL VAE, `src/sdvae.rs` |
 
@@ -315,7 +316,7 @@ The server's native engine turns SwarmUI's requests into the generator's.
 [`detect.rs`](../swarm%20backend/crates/native-engine/src/detect.rs) tells what a file is from its header, shared files read
 the prompts, the model's patches and the sampling, and each family has a file in
 [`families/`](../swarm%20backend/crates/native-engine/src/families/mod.rs) that refuses what its pipeline can't honour. RTX
-Video Super Resolution, 3D, Nemotron-Labs-Image, Beers-CPT, WeGen2 and background removal are in
+Video Super Resolution, 3D, Nemotron-Labs-Image, Beers-CPT, DreamLite2, WeGen2 and background removal are in
 [`tools/`](../swarm%20backend/crates/native-engine/src/tools/mod.rs).
 
 ### CLI generation
@@ -614,6 +615,38 @@ RoPE, the 2x2 unmerge, and the HiGate's mix, rounding as the model's bf16 code d
 
 Every matrix of the vision tower, language model and heads is quantized to int8 ConvRot as the bf16 shards load, one
 weight set of all their blocks in execution order, so the memory manager streams them as it does any family.
+
+### DreamLite2
+
+[`src/dreamlite2.rs`](../src/dreamlite2.rs) follows ByteDance's `dreamlite2` package. A latent of 32 channels at an eighth
+of the picture's size goes down through two levels of three ConvNeXt blocks each, to a quarter of that size. There it is
+tokens for twenty transformer blocks: two with softmax attention, sixteen with linear attention, two with softmax again,
+each followed by cross-attention to the prompt. Two more levels bring it back up, each block fused with the output of its
+twin on the way down. The noise level reaches the ConvNeXt blocks as a scale and shift, and the transformer blocks as
+AdaLN.
+
+The linear attention's features are `elu(x) + 1`, and its rotation applies to the numerator alone. Its sums are made in
+fixed parts and added in order, not with atomics, so a run repeats to the byte. [`csrc/dreamlite2.cu`](../csrc/dreamlite2.cu)
+holds that, the depthwise convolution, the group norm, per-head norms and rotation at the model's head sizes, and the
+autoencoder's small kernels; matrix products are the shared GEMM.
+
+On Turing, `--fp16-shortcuts` (the default there) keeps the weights that multiply the picture's rows as fp16, each row
+scaled by a power of two, packed once at load. The activations are packed the same way for each product, whose sums and
+result are f32. The softmax attention has its own fp16 kernel for heads of 32, on the multiply it shares with `attn.cu`
+([`csrc/mma.cuh`](../csrc/mma.cuh)), and the autoencoder's convolutions go through the U-Nets' fp16 one in strips.
+
+An edit's pictures go down the same way as the noise and their tokens join the output's, each at its own place on the
+rotation's picture axis. The model wants as many tokens from a picture as the output has, so the first is resized to the
+output's size, and the others to the trained size nearest their shape with that many (Pillow's Lanczos, as the model's
+code does it).
+
+Guidance runs up to three branches a step: the prompt and pictures, the pictures alone, and neither (blank latents in the
+pictures' place). They share a noise level and a noisy latent, so the way down runs once for the latent and once for each
+picture, and only the transformer and the way up run for each branch.
+
+The text encoder is the 9B Qwen3.5 of MOSS Image at 0.8B's widths, with bf16 weights expanded to f32 as each is used. Its
+tokenizer splits words as the release's `tokenizer.json` does, which keeps combining marks with their word; the other
+Qwen3.5 tokenizer here follows ComfyUI's.
 
 ### WeGen2
 

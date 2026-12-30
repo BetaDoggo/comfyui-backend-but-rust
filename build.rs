@@ -107,6 +107,7 @@ const UNITS: &[Unit] = &[
     unit("steppe.cu"),
     unit("snapref_moss.cu"),
     unit("refrain.cu"),
+    unit("dreamlite2.cu"),
     unit("isnetis.cu"),
     Unit { quiet: true, ..unit("sd.cu") },
     Unit { quiet: true, ..unit("vendor/w6a8_requant.cu") },

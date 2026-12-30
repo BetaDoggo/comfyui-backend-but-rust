@@ -3,6 +3,7 @@
 // no kernels: sm_75 runs tiled attention in fp16 on its tensor cores (gpu_tiled), older GPUs exact attention in f32
 // (gpu_exact); both leave out the lse the same way.
 #include "common.cuh"
+#include "mma.cuh"
 
 // ---------------------------------------------------------------------------------------------
 // Exact attention in f32 for GPUs below sm_75, which have no tensor cores: one block takes 64 query rows of one (batch, head) through the keys KCH at a
@@ -129,17 +130,6 @@ struct Tiled {
     // The 128-row tiles read Q straight into registers. Smaller tiles reuse Q's space for K.
     static constexpr int SMEM = (V_OFFSET + VD * VP) * 2;
 };
-
-// D += A * B on the tensor cores: a 16x8 tile of f32, A 16x8 and B 8x8 in fp16, each a thread's fragments. Turing's
-// fp16 multiply is 8 wide (the 16-wide one needs sm_80).
-__device__ __forceinline__ void mma1688(float* d, const uint* a, uint b) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
-    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(b));
-#else
-    for (int i = 0; i < 4; ++i) d[i] += (float)a[i & 1] * (float)b;
-#endif
-}
 
 // two bf16 as one fp16 pair
 __device__ __forceinline__ uint bf2_to_h2(uint x) {

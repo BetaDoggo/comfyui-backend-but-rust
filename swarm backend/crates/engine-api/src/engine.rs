@@ -188,6 +188,16 @@ pub trait Engine: Send + Sync + 'static {
         Err(EngineError::Unsupported("Beers-CPT (BeersImageLoad)".into()))
     }
 
+    /// See [`DreamLite2ImageRequest`]: the images, RGB. Default: unsupported.
+    fn dreamlite2_image(&self, _req: &DreamLite2ImageRequest, _progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        Err(EngineError::Unsupported("DreamLite2 (DreamLite2Generate)".into()))
+    }
+
+    /// Loads DreamLite2 without generating, for SwarmUI's model preload. Default: unsupported.
+    fn dreamlite2_load(&self, _files: &DreamLite2Files) -> EngineResult<()> {
+        Err(EngineError::Unsupported("DreamLite2 (DreamLite2Load)".into()))
+    }
+
     /// See [`WegenImageRequest`]: the images, RGB. Default: unsupported.
     fn wegen2_image(&self, _req: &WegenImageRequest, _progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
         Err(EngineError::Unsupported("WeGen2 (WeGen2ImageGenerate)".into()))

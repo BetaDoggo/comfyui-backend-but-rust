@@ -33,6 +33,7 @@ mod broke_style_ref;
 mod text;
 mod three_d;
 mod beers;
+mod dreamlite2;
 mod wegen2;
 mod nemotron;
 mod nvidia_vsr;
@@ -203,6 +204,7 @@ impl NodeRegistry {
         nemotron::register(&mut r, env);
         ideogram::register(&mut r, env);
         beers::register(&mut r, env);
+        dreamlite2::register(&mut r, env);
         wegen2::register(&mut r, env);
         refrain::register(&mut r, env);
         snapref::register(&mut r, env);

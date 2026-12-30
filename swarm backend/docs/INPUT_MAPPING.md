@@ -722,3 +722,20 @@ and the H3 tiling options are accepted and change nothing. The engine refuses:
 * `dtype` `float32`
 * a latent of another VAE than the model's
 * `VAEDecode` of an AyVAE latent, and AyVAE through `VAELoader`
+
+## 21. DreamLite2 (through the DreamLite2 extension)
+
+DreamLite2 samples with its own schedule and guides an edit by its text and its pictures apart. ComfyUI has no node for it
+and SwarmUI no graph, so the server offers its own nodes, and the [DreamLite2 extension](../dreamlite2-extension/README.md)
+sends them in place of SwarmUI's whole workflow when a DreamLite2 model is selected.
+
+| Node | Inputs | Engine |
+|---|---|---|
+| `DreamLite2Generate` | `unet_name` (`diffusion_models/` or `Stable-Diffusion/`), `clip_name` (`text_encoders/`), `vae_name` (`VAE/`), `prompt`, `negative`, `width`, `height` (multiples of 32), `seed`, `batch_size`, `steps` (Steps), `cfg` (CFG Scale, or 1 for Mobile), `image_cfg` (DreamLite2 Image CFG, or 1 for Mobile), `match_picture` (DreamLite2 Match Picture Shape), and the Autogrow `images.image_1` to `images.image_8`, one `LoadImage` per Prompt Image | `DreamLite2ImageRequest` to `Engine::dreamlite2_image`, which returns the images as an RGB `IMAGE` for `SaveImage` |
+| `DreamLite2Load` (output node) | `unet_name`, `clip_name`, `vae_name` | `Engine::dreamlite2_load`: loads the model without generating, for SwarmUI's model preload |
+
+Image `i` of a batch takes seed `seed + i`. With any pictures the request is an edit or composition, and each frame of each
+`IMAGE` is one picture, in order, its alpha dropped. With `match_picture` the output takes the trained size nearest the
+first picture's shape and `width` and `height` aren't used. The extension finds the text encoder and the autoencoder by
+their file names. The engine refuses LoRAs, sizes off the 32-pixel grid, a guidance below 1, and files that aren't
+DreamLite2's. There is no sampler or scheduler to send.

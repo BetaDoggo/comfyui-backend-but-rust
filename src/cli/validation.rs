@@ -64,6 +64,8 @@ impl Args {
             self.check_nemotron()
         } else if self.beers {
             self.check_beers()
+        } else if self.dreamlite2 {
+            self.check_dreamlite2()
         } else if self.wegen2 {
             self.check_wegen2()
         } else {
@@ -127,7 +129,7 @@ impl Args {
     }
 
     fn check_sampler_flags(&self) -> Result<()> {
-        if self.generate_text || self.tipo || self.nemotron || self.beers || self.wegen2 {
+        if self.generate_text || self.tipo || self.nemotron || self.beers || self.dreamlite2 || self.wegen2 {
             if self.sampler.is_some() {
                 bail!("--sampler does not apply to this mode");
             }
@@ -169,6 +171,21 @@ impl Args {
         ];
         if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
             bail!("Beers doesn't take {flag}");
+        }
+        Ok(())
+    }
+
+    fn check_dreamlite2(&self) -> Result<()> {
+        let unused = [
+            (!self.lora.is_empty(), "--lora"),
+            (!self.ref_image.is_empty() || self.init_image.is_some(), "--ref-image / --init-image"),
+            (self.style_image.is_some() || self.snapref.is_some(), "--style-image / --snapref"),
+            (self.shift.is_some() || self.kappa.is_some(), "--shift / --kappa (the model's schedule shifts by the picture's size)"),
+            (self.ref_noise.is_some() || self.dump.is_some() || self.beers_ref.is_some(), "--ref-noise / --dump / --beers-ref (see --dreamlite2-ref)"),
+            (!self.steer.is_empty() || self.concept.is_some(), "--steer / --concept"),
+        ];
+        if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
+            bail!("DreamLite2 doesn't take {flag}");
         }
         Ok(())
     }

@@ -15,6 +15,8 @@ const VOCAB35: &str = include_str!("../assets/qwen35_tokenizer/vocab.json");
 const MERGES35: &str = include_str!("../assets/qwen35_tokenizer/merges.txt");
 const CONFIG35: &str = include_str!("../assets/qwen35_tokenizer/tokenizer_config.json");
 const PRETOKENIZE: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Qwen3.5's own `tokenizer.json`, where combining marks belong to the word they are in.
+const PRETOKENIZE_MARKS: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 pub struct Tokenizer {
     vocab: HashMap<String, u32>,
@@ -69,6 +71,11 @@ impl Tokenizer {
     /// The tokenizer of Qwen3.5 text encoders.
     pub fn qwen35() -> Result<Self> {
         Self::build(VOCAB35, MERGES35, CONFIG35)
+    }
+
+    /// Qwen3.5's tokenizer as its `tokenizer.json` splits words, for models whose own code runs that file.
+    pub fn qwen35_marks() -> Result<Self> {
+        Ok(Tokenizer { re: Regex::new(PRETOKENIZE_MARKS)?, ..Self::qwen35()? })
     }
 
     /// SenseNova's tokenizer: Qwen2.5's, with the tokens `SenseNovaQwen2Tokenizer` adds as special ones, which take the

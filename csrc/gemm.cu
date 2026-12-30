@@ -240,6 +240,39 @@ static int gemm_as_f16(const In* A, int64_t lda, const bf16* W, int64_t ldw, Out
     return r ? r : (int)cudaGetLastError();
 }
 
+// f32 weight rows [n][k] to the scaled fp16 rows and the scales that undo them, which gpu_scaled_f16_gemm takes: the
+// packing above done once, for weights that stay in VRAM.
+GPU_API int gpu_scaled_f16_pack(const float* w, half* out, float* inv, int64_t n, int64_t k, void* stream) {
+    pack_rows(w, k, out, inv, k, nullptr, (int)n, (cudaStream_t)stream);
+    KCHECK();
+    return 0;
+}
+
+// D[M,N] = A[M,K] . W[N,K]^T (+ bias) (+ beta * D), f32 but for the product's inputs: W packed by gpu_scaled_f16_pack, and
+// A's rows packed the same way here. The sums are f32.
+GPU_API int gpu_scaled_f16_gemm(const float* A, int64_t lda, const half* W, int64_t ldw, const float* ws, float* D, int64_t ldd,
+                                const float* bias, int64_t M, int64_t N, int64_t K, float beta, void* stream) {
+    cudaStream_t st = (cudaStream_t)stream;
+    const int64_t limit = std::min(F16_GEMM_BYTES / (K * 2), F16_GEMM_BYTES / (N * 4));
+    const int64_t rows = std::min({M, std::max(limit / 128 * 128, (int64_t)8), (int64_t)65408});
+    auto up = [](int64_t b) { return (b + 255) / 256 * 256; };
+    const int64_t na = up(rows * K * 2), ns = up(rows * N * 4);
+    char* p = (char*)scratch_alloc(na + ns + up(rows * 4), st);
+    if (!p) return (int)cudaErrorMemoryAllocation;
+    half* a = (half*)p;
+    float *acc = (float*)(p + na), *xs = (float*)(p + na + ns);
+    int r = 0;
+    for (int64_t m = 0; m < M && !r; m += rows) {
+        const int64_t h = std::min(rows, M - m);
+        pack_rows(A + m * lda, lda, a, xs, K, nullptr, (int)h, st);
+        r = gpu_gemm(a, K, W, ldw, acc, N, nullptr, h, N, K, 1, DT_F16, DT_F32, 1.f, 0.f, st);
+        if (r) break;
+        f16_gemm_epilogue_kernel<float><<<dim3((unsigned)((N + 255) / 256), (unsigned)h), 256, 0, st>>>(acc, xs, ws, bias, D + m * ldd, N, ldd, 1.f, beta);
+    }
+    scratch_free(p, st);
+    return r ? r : (int)cudaGetLastError();
+}
+
 GPU_API int gpu_h3_image_dequant(const void*, const void*, const float*, void*, int, int, void*);
 
 // Decode directly into the fp16 GEMM's weight buffer where enabled, preserving

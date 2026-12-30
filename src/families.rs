@@ -173,6 +173,16 @@ pub const BEERS: &str = "Stable-diffusion/Beers-CPT";
 /// WeGen2 in the file tools/wegen2_convert.py writes: the model, its tokenizer and its pixel patchify in one.
 pub const WEGEN2: &str = "diffusion_models/WeGen2-nvfp4.safetensors";
 
+/// DreamLite2's release: Mobile by default, as it is the faster of the two; Base is `dreamlite2_base.safetensors`
+/// beside it, with the same text encoder and autoencoder.
+pub struct DreamLite2Files {
+    pub dit: &'static str,
+    pub te: &'static str,
+}
+pub const DREAMLITE2: DreamLite2Files =
+    DreamLite2Files { dit: "diffusion_models/DreamLite2/dreamlite2_mobile.safetensors", te: "text_encoders/qwen3.5_0.8b.safetensors" };
+pub const DREAMLITE2_VAE: &str = "VAE/DreamLite2/taef2.safetensors";
+
 pub const QWEN_IMAGE_VAE: &str = "VAE/qwen_image_vae.safetensors";
 pub const FLUX2_VAE: &str = "VAE/flux2-vae.safetensors";
 

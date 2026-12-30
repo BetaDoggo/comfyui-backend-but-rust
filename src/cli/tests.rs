@@ -21,7 +21,7 @@ fn h3_compact_flags() {
 
 #[test]
 fn fixed_sampling_modes_reject_both_flags_before_loading() {
-    for mode in ["--generate-text", "--tipo", "--nemotron", "--beers", "--wegen2"] {
+    for mode in ["--generate-text", "--tipo", "--nemotron", "--beers", "--dreamlite2", "--wegen2"] {
         for (flag, value) in [("--scheduler", "simple"), ("--sampler", "euler")] {
             let args = Args::try_parse_from(["test", mode, flag, value]).unwrap();
             assert!(args.validate_generation().unwrap_err().to_string().contains(flag));
@@ -56,6 +56,7 @@ fn modes_accept_their_own_options_without_files() {
         &["--tipo", "--tipo-caption"],
         &["--nemotron", "--batch", "8"],
         &["--beers", "--shift", "3"],
+        &["--dreamlite2", "--image", "lake.png", "--image-cfg", "1.5"],
         &["--wegen2", "--image", "lake.png"],
         &["--h3", "--riflex", "15"],
         &["--anima", "--image", "lake.png", "--snapref", "adapter"],
@@ -74,6 +75,7 @@ fn invalid_combinations_fail_before_loading() {
         (&["--tipo", "--thinking"], "--thinking"),
         (&["--nemotron", "--batch", "9"], "--batch"),
         (&["--beers", "--vae", "missing"], "--vae"),
+        (&["--dreamlite2", "--shift", "3"], "--shift"),
         (&["--wegen2", "--negative", "fog"], "--negative"),
         (&["--h3", "--riflex", "16"], "--riflex"),
         (&["--h3-image", "--batch", "2"], "--batch"),

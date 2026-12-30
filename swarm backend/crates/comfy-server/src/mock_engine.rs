@@ -811,6 +811,29 @@ impl Engine for MockEngine {
         Ok(())
     }
 
+    fn dreamlite2_image(&self, req: &DreamLite2ImageRequest, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
+        tracing::info!(
+            "[mock] dreamlite2_image {} {} {} {}x{} match {} seed {} x{} steps {} cfg {} image_cfg {} pictures {:?}",
+            req.files.model.name, req.files.text_encoder.name, req.files.vae.name, req.width, req.height, req.match_picture, req.seed, req.batch_size,
+            req.steps, req.cfg, req.image_cfg, req.pictures.iter().map(|p| (p.count, p.width, p.height)).collect::<Vec<_>>()
+        );
+        for s in 0..=req.steps {
+            if progress.interrupted() {
+                return Err(EngineError::Interrupted);
+            }
+            progress.progress(s, req.steps);
+        }
+        // grey, 8 levels lighter for each picture an edit got, so a test can see they arrived
+        let pictures: u32 = req.pictures.iter().map(|p| p.count).sum();
+        let n = (req.batch_size * req.width * req.height * 3) as usize;
+        Ok(ImageBatch::from_u8(req.batch_size, req.height, req.width, 3, vec![(128 + 8 * pictures.min(15)) as u8; n]))
+    }
+
+    fn dreamlite2_load(&self, files: &DreamLite2Files) -> EngineResult<()> {
+        tracing::info!("[mock] dreamlite2_load {}", files.model.name);
+        Ok(())
+    }
+
     fn wegen2_image(&self, req: &WegenImageRequest, progress: &mut dyn ProgressSink) -> EngineResult<ImageBatch> {
         tracing::info!(
             "[mock] wegen2_image {} {}x{} seed {} x{} steps {} cfg {} image_cfg {} pictures {:?}",

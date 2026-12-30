@@ -150,6 +150,9 @@ fn run(args: Args) -> Result<()> {
     if args.beers {
         return runners::run_beers(&args, &jobs, load);
     }
+    if args.dreamlite2 {
+        return runners::run_dreamlite2(&args, &jobs, load);
+    }
     if args.wegen2 {
         return runners::run_wegen2(&args, &jobs, load);
     }

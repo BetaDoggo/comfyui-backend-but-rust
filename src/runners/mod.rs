@@ -26,6 +26,8 @@ pub(super) use nemotron::run_nemotron;
 
 mod beers;
 pub(super) use beers::run_beers;
+mod dreamlite2;
+pub(super) use dreamlite2::run_dreamlite2;
 
 mod wegen2;
 pub(super) use wegen2::run_wegen2;

@@ -573,6 +573,19 @@ fn wegen2_files_are_told_by_their_metadata() {
 }
 
 #[test]
+fn dreamlite2_is_told_by_its_layers() {
+    let files = Files::new("dreamlite2");
+    let keys = ["dl2_patch_embed.weight", "dl2_time_mlp.1.weight", "full_attention_blocks_before.0.attn1.to_q.weight"];
+    let file = |name: &str, n: usize| files.file(name, &keys[..n].iter().map(|k| (*k, "BF16", &[0usize][..])).collect::<Vec<_>>());
+    let model = file("dreamlite2_mobile", 3);
+    assert!(dreamlite2_file(&model.path));
+    assert!(!dreamlite2_file(&file("part", 2).path));
+    // the normal loader points at the extension rather than listing the families
+    let e = check_dit(&model).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("DreamLite2 extension"), "{e}");
+}
+
+#[test]
 fn beers_is_told_by_its_shards_together() {
     let files = Files::new("beers");
     let first = files.file("model-00001-of-00002", &[

@@ -53,6 +53,7 @@ is recorded. See [What to do next](#what-to-do-next).
 | Idol (TripoSplat) | A 3D gaussian splat from an image | Untried | **CLI**, **Server** | |
 | Nemotron-Labs-Image | Images | Untried | **SwarmUI** | Even 12 GB holds only some of its experts |
 | Beers-CPT | Images, and edits | Untried | **SwarmUI** | Not worth using on any GPU |
+| DreamLite2 | Images, edits and compositions | **SwarmUI** | Untried | Base and Mobile. Turing multiplies in fp16 on its tensor cores (`--no-fp16-shortcuts` for f32); every other GPU runs f32 |
 | WeGen2 | Images, edits and compositions | Blocked | **CLI** | Its kernels need sm_80; refused before the 39.6 GB file is read |
 | RelayVSR | Video upscaled x2 or x4 | Blocked | **SwarmUI** | Its kernels need sm_80; refused before its files are read |
 | Steppe, with AyVAE | Pictures upscaled 2x, 4x or 8x, and latents translated between VAEs | **SwarmUI** | Untried | The 20M and 500M AyVAE upscalers and the Wan 2.1 and SD 1.5 translators. Its other released files are untried on any card; its video upscalers are refused on every GPU |

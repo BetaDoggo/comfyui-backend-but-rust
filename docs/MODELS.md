@@ -55,7 +55,7 @@ shows, and never drops the setting. **Not tested** means the code accepts it but
 | Seamless Tileable | Refused | Refused | Refused | Refused | Refused | Refused | - |
 | Background removal | - | - | - | - | - | - | Yes (BiRefNet) |
 
-HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Ideogram 4.6, Idol, SeedVR2, RelayVSR, Steppe, RTX Video Super Resolution, Nemotron-Labs-Image, Beers-CPT and WeGen2 aren't in this matrix; their own sections below say what they
+HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Ideogram 4.6, Idol, SeedVR2, RelayVSR, Steppe, RTX Video Super Resolution, Nemotron-Labs-Image, Beers-CPT, DreamLite2 and WeGen2 aren't in this matrix; their own sections below say what they
 take. ControlNet, regions, IP-Adapter, style models, GLIGEN, LoRA hooks and embeddings are refused on every family. Anima
 takes both `(word:1.2)` and `<weight>`; Qwen Image 2.1's encoder reads `(word:1.2)` as plain text. SD 1.x and SDXL take
 `(word:1.2)` in a plain prompt and `<weight>` through SwarmUI's text node, which reads parentheses literally, as
@@ -2652,6 +2652,75 @@ Measured on an RTX 5070, 1024x1024, warm, 75 steps: text to image 17.8 s (two ev
 Refused: LoRAs, other text encoders, VAEs and samplers, sizes that aren't multiples of 32, a CFG or image CFG below 1,
 and pictures more than 200 times as long as they are wide. Not tested: 2048x2048 (the model card's default size),
 batches above 1, and edits with more than one picture.
+
+## DreamLite2
+
+[ByteDance/DreamLite2](https://huggingface.co/ByteDance/DreamLite2) runs from the CLI (`--dreamlite2`) and through the
+server's `DreamLite2Generate` node, which the [DreamLite2 extension](../swarm%20backend/dreamlite2-extension/README.md)
+sends from SwarmUI. ComfyUI has no port, so this one follows the model's own `dreamlite2` package.
+[Technical overview](TECHNICAL_OVERVIEW.md#dreamlite2) has the design.
+
+It is a 0.39B rectified flow transformer that makes pictures from text, edits one, or combines several. Base takes 20
+steps with guidance; Mobile is distilled to 4 steps without it. Both share a Qwen3.5 0.8B text encoder and TAEF2, a tiny
+autoencoder. The release's files are read as they are, renamed:
+
+| In the release | In SwarmUI's `Models/` |
+|---|---|
+| `DreamLite2-mobile/transformer/diffusion_pytorch_model.safetensors` | `diffusion_models/DreamLite2/dreamlite2_mobile.safetensors` (774 MB) |
+| `DreamLite2-base/transformer/diffusion_pytorch_model.safetensors` | `diffusion_models/DreamLite2/dreamlite2_base.safetensors` (1.55 GB) |
+| `DreamLite2-mobile/text_encoder/model.safetensors` | `text_encoders/qwen3.5_0.8b.safetensors` (1.75 GB) |
+| `DreamLite2-mobile/vae/diffusion_pytorch_model.safetensors` | `VAE/DreamLite2/taef2.safetensors` (11 MB) |
+
+The weights are under CC BY-NC 4.0, which doesn't allow commercial use.
+
+### Times on the RTX 2060
+
+Requests to the native server at 1024x1024 with the model warm and a prompt it had already read, PNG saving included. The
+fp16 column is the default on this card; f32 is `--no-fp16-shortcuts` and what every newer GPU runs. The f32 column was
+measured before the depthwise convolution was tiled, which has since taken 8 to 27% off its denoising with the same bytes:
+
+| | fp16 | f32 |
+|---|---|---|
+| Mobile, text to image, 4 steps | 0.59 s | 1.4 s |
+| Mobile, edit of one picture, 4 steps | 1.0 s | 2.5 s |
+| Base, text to image, 20 steps, CFG 7.5 | 4.1 s | 9.4 s |
+| Base, edit of one picture, 20 steps, CFG 4, image CFG 1.5 | 10.6 s | 25.6 s |
+| Base, the same edit with image CFG 1 | 7.2 s | 17.3 s |
+
+In fp16 the matrix products of the transformer and the autoencoder, the softmax attention over the picture and the
+autoencoder's convolutions multiply on the tensor cores. Their sums, the norms, the linear attention, the
+cross-attention and the text encoder stay f32.
+
+Loading takes 1 to 3 s. In fp16 the whole GPU showed at most 3.6 GB in use at 1024x1024, with 0.5 GB
+of that the desktop's, and 4.7 GB at 2048x2048 (4.4 GB and 4.8 GB in f32). When less is free, the text encoder and then the transformer leave VRAM for RAM
+between stages: in fp16 two 1280x768 pictures then took 2.2 s, with the same bytes. That was forced with
+`--reserve-vram`, not run on a smaller card.
+
+### Against the model's own code
+
+`tools/dreamlite2_ref.py` runs ByteDance's code and `--dreamlite2-ref` compares. The dumps are in f32, on the same GPU:
+
+| | First prediction, relative error: f32 | fp16 | Picture, PSNR: f32 | fp16 |
+|---|---|---|---|---|
+| Mobile, text to image, 1024x1024 | 5.6e-5 | 1.6e-3 | 73.8 dB | 61.5 dB |
+| Base, text to image with CFG, 768x1024 | 4.8e-6 | 3.8e-4 | 76.5 dB | 59.7 dB |
+| Mobile, edit, 1024x1024 | 9.0e-6 | 3.0e-3 | 83.7 dB | 61.0 dB |
+| Base, edit with both guidances, 1024x1024 | 3.7e-6 | 2.2e-3 | 80.2 dB | 58.7 dB |
+| Mobile, composition of two pictures | 8.6e-6 | not measured | 90.5 dB | not measured |
+
+ByteDance's pipeline itself runs in bf16. Its own bf16 and f32 first predictions differ by 4.5e-2 on the first of these
+prompts, so in fp16 too this engine is far closer to the f32 model than the published pipeline is. The timestep isn't rounded to bf16
+here as it is there.
+
+The same request gives the same bytes every time in either precision. The CLI and the server were compared in f32.
+
+Base follows edits more fully than Mobile: asked for a snowy night, Base put snow on the rocks and in the air, and Mobile
+mostly turned the scene to night. Mobile at 20 steps instead of 4 made a similar picture, no better.
+
+Not tested: more than two pictures, and GPUs other than the RTX 2060.
+
+Refused: LoRAs, samplers, schedules and shifts other than the model's, sizes that aren't multiples of 32, and guidance
+below 1.
 
 ## WeGen2
 

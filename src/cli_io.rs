@@ -53,19 +53,17 @@ pub(super) fn read_video(path: &Path) -> Result<Vec<diffusion::vision::PromptIma
 
 /// The sound of a file through ffmpeg, as it decodes it, for `--ref-audio`.
 pub(super) fn read_audio(path: &Path) -> Result<pipeline::H3Audio> {
-    let probe = std::process::Command::new("ffprobe")
+    let probe = crate::cli::media_process::capture(std::process::Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate,channels", "-of", "csv=p=0"])
-        .arg(path)
-        .output()
+        .arg(path))
         .context("running ffprobe")?;
     let found = String::from_utf8_lossy(&probe.stdout);
     let (rate, channels) = found.trim().split_once(',').with_context(|| format!("{}: no sound", path.display()))?;
     let (rate, channels): (u32, usize) = (rate.trim().parse()?, channels.trim().parse()?);
-    let out = std::process::Command::new("ffmpeg")
+    let out = crate::cli::media_process::capture(std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
-        .args(["-map", "0:a:0", "-f", "f32le", "-"])
-        .output()
+        .args(["-map", "0:a:0", "-f", "f32le", "-"]))
         .context("running ffmpeg")?;
     if !out.status.success() {
         bail!("ffmpeg failed on {}", path.display());

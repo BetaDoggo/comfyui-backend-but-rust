@@ -99,7 +99,7 @@ fn prompts_restart_seeds_and_number_outputs_and_dumps_separately() {
     assert_eq!(groups[0].seed_at(1), 0);
     assert_eq!(groups.iter().map(|b| (b.index, b.len, b.seed)).collect::<Vec<_>>(),
         [(0, 2, u64::MAX), (2, 1, 1), (3, 2, u64::MAX), (5, 1, 1)]);
-    assert_eq!(jobs.output(&args.out, groups[3].index), PathBuf::from("output_5.png"));
+    assert_eq!(jobs.output(args.out(), groups[3].index), PathBuf::from("output_5.png"));
     let dump = PathBuf::from("step.safetensors");
     assert_eq!(jobs.dump(&dump, groups[3]), PathBuf::from("step_3.safetensors"));
     let single = Jobs::new(&parse(&["-n", "2", "--batch", "2"])).unwrap();
@@ -196,4 +196,14 @@ fn video_geometry_is_checked_before_loading_h3() {
     }
     let args = Args::try_parse_from(["test", "--h3", "--frames", "6"]).unwrap();
     assert_eq!(args.video_frames().unwrap(), 22);
+}
+
+#[test]
+fn h3_video_output_depends_on_detected_mode() {
+    let args = Args::try_parse_from(["test", "--h3"]).unwrap();
+    assert_eq!(args.out(), std::path::Path::new("output.png"));
+    assert_eq!(args.video_out().unwrap(), std::path::Path::new("output.mp4"));
+    let explicit = Args::try_parse_from(["test", "--h3", "-o", "test.PNG"]).unwrap();
+    assert!(explicit.video_out().is_err());
+    assert_eq!(explicit.out(), std::path::Path::new("test.PNG"));
 }

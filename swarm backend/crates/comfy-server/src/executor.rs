@@ -354,7 +354,9 @@ impl Executor {
             tracing::debug!("executing {id} ({}){}", node.class_type, if runs > 1 { format!(", item {} of {runs}", run + 1) } else { String::new() });
             // A panicking node must fail this prompt without killing the worker.
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (def.exec)(&inputs, ctx)))
-                .map_err(|p| NodeError::Other(anyhow::anyhow!("internal error in {}: {}", node.class_type, panic_message(&p))))??;
+                .map_err(|p| NodeError::Other(anyhow::anyhow!("internal error in {}: {}", node.class_type, panic_message(&p))))?;
+            ctx.check_interrupt()?;
+            let out = out?;
             if runs == 1 && def.cacheable && out.lists.is_empty() {
                 if let Some(key) = Self::cache_key(node) {
                     let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -394,6 +396,10 @@ impl Executor {
     }
 
     fn run_shared_prompt(&self, item: &Arc<QueueItem>) -> SharedHistory {
+        crate::encode::with_queue(&self.queue, || self.execute_prompt(item))
+    }
+
+    fn execute_prompt(&self, item: &Arc<QueueItem>) -> SharedHistory {
         let sid = item.client_id.clone();
         let pid = item.prompt_id.clone();
         let mut messages: Vec<(String, Json)> = Vec::new();

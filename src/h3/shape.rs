@@ -44,6 +44,16 @@ impl Shape {
         Shape { t: 1, h: height / 16, w: width / 16, audio_t: 0 }
     }
 
+    /// ComfyUI stores the video and audio streams as separate tensors.
+    pub fn check_noise(&self, video: &[usize], audio: Option<&[usize]>) -> anyhow::Result<()> {
+        let expected = [1, VCH, self.t, self.h, self.w];
+        let still = self.audio_t == 0 && self.t == 1 && video == [1, VCH, self.h, self.w];
+        anyhow::ensure!(video == expected || still, "invalid --ref-noise video dimensions {video:?}, expected {expected:?}");
+        let sound = [1, ACH, 2, self.audio_t];
+        anyhow::ensure!(audio == (self.audio_t != 0).then_some(sound.as_slice()), "invalid --ref-noise audio dimensions {audio:?}, expected {sound:?}");
+        Ok(())
+    }
+
     pub fn video_len(&self) -> usize {
         VCH * self.t * self.h * self.w
     }
@@ -60,6 +70,17 @@ impl Shape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noise_streams_must_match_their_own_axes() {
+        let sh = Shape::new(512, 256, 5);
+        let video = [1, 24, 2, 16, 32];
+        let audio = [1, 32, 2, 8];
+        sh.check_noise(&video, Some(&audio)).unwrap();
+        assert!(sh.check_noise(&[1, 24, 2, 32, 16], Some(&audio)).is_err());
+        assert!(sh.check_noise(&video, Some(&[1, 32, 2, 7])).is_err());
+        Shape::image(512, 256).check_noise(&[1, 24, 16, 32], None).unwrap();
+    }
 
     #[test]
     fn frames_snap_to_the_grid() {

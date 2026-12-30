@@ -11,6 +11,18 @@ pub(super) fn parse_windows(value: &str) -> Result<diffusion::h3window::ContextW
 }
 
 impl super::Args {
+    pub(crate) fn out(&self) -> &Path {
+        self.out.as_deref().unwrap_or(Path::new("output.png"))
+    }
+
+    pub(crate) fn video_out(&self) -> Result<&Path> {
+        let path = self.out.as_deref().unwrap_or(Path::new("output.mp4"));
+        match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+            "" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "webm" => bail!("H3 video needs a video container supporting H.264 and AAC, e.g. --out output.mp4"),
+            _ => Ok(path),
+        }
+    }
+
     pub(crate) fn video_frames(&self) -> Result<usize> {
         let requested = self.frames.unwrap_or(5);
         if requested == 0 {
@@ -33,11 +45,10 @@ pub(crate) struct Frames {
 }
 
 pub(crate) fn read_frames(path: &Path) -> Result<Frames> {
-    let out = Command::new("ffmpeg")
+    let out = super::media_process::capture(Command::new("ffmpeg")
         .args(["-hide_banner", "-nostdin", "-xerror", "-i"])
         .arg(path)
-        .args(["-map", "0:v:0", "-r", "24", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"])
-        .output()
+        .args(["-map", "0:v:0", "-r", "24", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"]))
         .context("running ffmpeg")?;
     let log = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
@@ -124,7 +135,7 @@ impl<'a> PlanarFrames<'a> {
     }
 
     /// Reuse one RGB24 frame as FFmpeg consumes the clip.
-    pub fn write_rgb(&self, mut writer: impl Write) -> Result<()> {
+    pub fn write_rgb(&self, mut writer: impl Write) -> std::io::Result<()> {
         let bytes = self.width * self.height * 3;
         let mut frame = Vec::with_capacity(bytes);
         for pixel in self.pixels() {
@@ -163,19 +174,16 @@ pub(crate) fn write_video(out: &Path, frames: &PlanarFrames<'_>, stereo: &[f32])
         b.extend_from_slice(&((v * 32767.0).round() as i16).to_le_bytes());
     }
     let wav = Scratch::write(out, "wav", &b)?;
-    let mut child = Command::new("ffmpeg")
+    let mut command = Command::new("ffmpeg");
+    command
         .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-r", "24", "-i", "-", "-i"])
         .arg(&wav.0)
         .args(["-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest"])
-        .arg(out)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
+        .arg(out);
+    let result = super::media_process::run(&mut command, Some(|pipe| frames.write_rgb(pipe)), || false)
         .context("running ffmpeg")?;
-    let written = frames.write_rgb(child.stdin.take().context("missing ffmpeg input pipe")?);
-    let status = child.wait()?;
-    written.context("sending frames to ffmpeg")?;
-    if !status.success() {
-        bail!("ffmpeg failed");
+    if !result.status.success() {
+        bail!("ffmpeg failed: {}", String::from_utf8_lossy(&result.stderr).trim());
     }
     Ok(())
 }

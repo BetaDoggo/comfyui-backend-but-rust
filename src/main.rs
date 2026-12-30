@@ -250,7 +250,7 @@ fn run_anima(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()
         for (j, latent) in latents.chunks_exact(n).enumerate() {
             let i = batch.index + j;
             let rgb = gen.decode_latent(latent, args.width, args.height, None)?;
-            let path = jobs.output(&args.out, i);
+            let path = jobs.output(args.out(), i);
             std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
                 .with_context(|| format!("writing {}", path.display()))?;
             eprintln!("[{i}] saved {} (seed {})", path.display(), batch.seed_at(j));
@@ -404,7 +404,7 @@ fn run_moss(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()>
             let t1 = Instant::now();
             let rgb = gen.decode_moss(latent, args.width, args.height, None)?;
             eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
-            let path = jobs.output(&args.out, i);
+            let path = jobs.output(args.out(), i);
             std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
                 .with_context(|| format!("writing {}", path.display()))?;
             eprintln!("[{i}] saved {} (seed {})", path.display(), batch.seed_at(j));
@@ -454,7 +454,7 @@ fn run_sd(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
             let t1 = Instant::now();
             let rgb = gen.decode_sd(latent, args.width, args.height, None)?;
             eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
-            let path = jobs.output(&args.out, i);
+            let path = jobs.output(args.out(), i);
             std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
                 .with_context(|| format!("writing {}", path.display()))?;
             eprintln!("[{i}] saved {} (seed {})", path.display(), batch.seed_at(j));
@@ -511,7 +511,7 @@ fn run_qwen21(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<(
             let t1 = Instant::now();
             let rgba = gen.decode_qwen21(latent, args.width, args.height, None)?;
             eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
-            let path = jobs.output(&args.out, i);
+            let path = jobs.output(args.out(), i);
             write_rgba_png(&path, &rgba, args.width, args.height)?;
             eprintln!("[{i}] saved {} (seed {})", path.display(), batch.seed_at(j));
         }
@@ -551,7 +551,7 @@ fn run_ming(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()>
             let t1 = Instant::now();
             let rgba = gen.decode_ming(latent, args.width, args.height, None)?;
             eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
-            let path = jobs.output(&args.out, i);
+            let path = jobs.output(args.out(), i);
             write_rgba_png(&path, &rgba, args.width, args.height)?;
             eprintln!("[{i}] saved {} (seed {})", path.display(), batch.seed_at(j));
         }
@@ -599,7 +599,7 @@ fn run_ideogram(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result
             let t1 = Instant::now();
             let rgb = gen.decode_ideogram(latent, args.width, args.height, None)?;
             eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
-            let path = jobs.output(&args.out, i);
+            let path = jobs.output(args.out(), i);
             std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
                 .with_context(|| format!("writing {}", path.display()))?;
             eprintln!("[{i}] saved {} (seed {})", path.display(), batch.seed_at(j));
@@ -622,16 +622,20 @@ fn run_h3_image(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions, dit: Path
     let grid: Vec<f32> = h3::image_sigmas(&st::SafeTensors::open(&dit)?)?.iter().map(|g| *g as f32).collect();
     let ms = ModelSampling::Grid(diffusion::samplers::SigmaGrid::new(&grid)?);
     let shape = h3::Shape::image(args.width, args.height);
+    let reference_noise = match &args.ref_noise {
+        Some(p) => {
+            let file = st::SafeTensors::open(p)?;
+            shape.check_noise(&file.info("noise")?.shape, None)?;
+            Some(file.f32_vec("noise", false)?)
+        }
+        None => None,
+    };
     let mut gen = pipeline::Generator::new(&load)?;
     let t0 = Instant::now();
     gen.ensure_h3(&dit)?;
     gen.ensure_h3_te(&te)?;
     eprintln!("MiniMax-H3-Image ready in {:.1}s", t0.elapsed().as_secs_f64());
     gen.set_loras(&args.model_loras())?;
-    let reference_noise = match &args.ref_noise {
-        Some(p) => Some(st::SafeTensors::open(p)?.f32_vec("noise", false)?),
-        None => None,
-    };
     // the heads are distilled for their grid's steps: --steps left at its default takes them
     let steps = args.steps.unwrap_or(grid.len() - 1);
     let mut sampling = pipeline::Sampling::new(args.sampler.as_deref().unwrap_or(families::H3_IMAGE.sampler), args.scheduler(), ms, steps, args.cfg(), args.seed, (args.width / 16, args.height / 16))?;
@@ -674,7 +678,7 @@ fn run_h3_image(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions, dit: Path
             dump.insert("image".into(), ("F32".into(), vec![1, h, w, 3], pixels.dump_bytes()));
             write_safetensors(&jobs.dump(d, batch), &dump)?;
         }
-        let out = jobs.output(&args.out, batch.index);
+        let out = jobs.output(args.out(), batch.index);
         std::fs::write(&out, pipeline::encode_png(w, h, &rgb)?)?;
         eprintln!("saved {} (seed {}), {:.1}s in all", out.display(), batch.seed, t_all.elapsed().as_secs_f64());
     }
@@ -705,7 +709,7 @@ fn run_nemotron(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result
         })?;
         for (j, rgb) in images.iter().enumerate() {
             let img_i = batch.index + j;
-            let path = jobs.output(&args.out, img_i);
+            let path = jobs.output(args.out(), img_i);
             std::fs::write(&path, pipeline::encode_png(args.width, args.height, rgb)?).with_context(|| format!("writing {}", path.display()))?;
             eprintln!("[{img_i}] saved {} (seed {}) after {:.1}s", path.display(), batch.seed_at(j), t0.elapsed().as_secs_f64());
         }
@@ -813,7 +817,7 @@ fn run_beers(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()
         }
         for (j, rgb) in images.iter().enumerate() {
             let img_i = batch.index + j;
-            let path = jobs.output(&args.out, img_i);
+            let path = jobs.output(args.out(), img_i);
             std::fs::write(&path, pipeline::encode_png(width, height, rgb)?).with_context(|| format!("writing {}", path.display()))?;
             eprintln!("[{img_i}] saved {} (seed {}) after {:.1}s", path.display(), batch.seed_at(j), t0.elapsed().as_secs_f64());
         }
@@ -858,7 +862,7 @@ fn run_wegen2(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<(
         })?;
         for (j, rgb) in images.iter().enumerate() {
             let img_i = batch.index + j;
-            let path = jobs.output(&args.out, img_i);
+            let path = jobs.output(args.out(), img_i);
             std::fs::write(&path, pipeline::encode_png(args.width, args.height, rgb)?).with_context(|| format!("writing {}", path.display()))?;
             eprintln!("[{img_i}] saved {} (seed {}) after {:.1}s", path.display(), batch.seed_at(j), t0.elapsed().as_secs_f64());
         }
@@ -970,11 +974,16 @@ fn run_h3(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     }
     let ms = args.model_sampling(fam)?;
     let sparse = args.sparse_attention(ms)?;
+    let output = args.video_out()?;
     let frames = args.video_frames()?;
     if args.width % 32 != 0 || args.height % 32 != 0 {
         bail!("MiniMax H3 needs a width and height in multiples of 32");
     }
     let shape = h3::Shape::new(args.width, args.height, frames);
+    let reference = args.ref_noise.as_deref().map(st::SafeTensors::open).transpose()?;
+    if let Some(st) = &reference {
+        shape.check_noise(&st.info("noise0")?.shape, Some(&st.info("noise1")?.shape))?;
+    }
     let mut gen = pipeline::Generator::new(&load)?;
     let t0 = Instant::now();
     gen.ensure_h3(&dit)?;
@@ -1015,10 +1024,9 @@ fn run_h3(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     // clips one after another, each prompt with seed, seed + 1, ..., with the models loaded once
     for batch in jobs.iter() {
         let seed = batch.seed;
-        let out = jobs.output(&args.out, batch.index);
-        let mut noise = match &args.ref_noise {
-            Some(p) => {
-                let st = st::SafeTensors::open(p)?;
+        let out = jobs.output(output, batch.index);
+        let mut noise = match &reference {
+            Some(st) => {
                 let mut v = st.f32_vec("noise0", false)?;
                 v.extend(st.f32_vec("noise1", false)?);
                 v
@@ -1096,7 +1104,7 @@ fn run_remove_background(args: &Args, image: &Path) -> Result<()> {
         return diffusion::birefnet::check(&model, r);
     }
     let (rgba, w, h) = read_rgba(image)?;
-    let out = if args.out.extension().is_some_and(|e| e == "png") { args.out.clone() } else { args.out.with_extension("png") };
+    let out = if args.out().extension().is_some_and(|e| e == "png") { args.out().to_owned() } else { args.out().with_extension("png") };
     write_rgba_png(&out, &cut_out(&model, &rgba, w, h)?, w, h)?;
     eprintln!("saved {}", out.display());
     Ok(())
@@ -1119,7 +1127,7 @@ fn run_super_res(args: &Args, image: &Path) -> Result<()> {
     let out = sr.run(Frame::U8(&rgb))?;
     eprintln!("[vsr] {w}x{h} to {}x{} in {:.1} ms", out_size.0, out_size.1, t.elapsed().as_secs_f64() * 1e3);
     let rgba: Vec<u8> = out.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect();
-    let path = if args.out.extension().is_some_and(|e| e == "png") { args.out.clone() } else { args.out.with_extension("png") };
+    let path = if args.out().extension().is_some_and(|e| e == "png") { args.out().to_owned() } else { args.out().with_extension("png") };
     write_rgba_png(&path, &rgba, out_size.0, out_size.1)?;
     eprintln!("saved {}", path.display());
     Ok(())
@@ -1169,7 +1177,7 @@ fn run_pixal3d(args: &Args, image: &Path) -> Result<()> {
     }
     let (rgb, mask) = diffusion::pixal3d::split_rgba(&rgba);
     let mesh = diffusion::pixal3d::run(&paths, &rgb, &mask, w, h, &p, args.threads, &mut progress)?;
-    let out = if args.out.extension().is_some_and(|e| e == "glb") { args.out.clone() } else { args.out.with_extension("glb") };
+    let out = if args.out().extension().is_some_and(|e| e == "glb") { args.out().to_owned() } else { args.out().with_extension("glb") };
     std::fs::write(&out, diffusion::pixal3d::glb(&mesh))?;
     eprintln!("saved {}", out.display());
     Ok(())
@@ -1208,7 +1216,7 @@ fn run_triposplat(args: &Args, image: &Path) -> Result<()> {
     }
     let (rgb, mask) = diffusion::pixal3d::split_rgba(&rgba);
     let splat = diffusion::triposplat::run(&paths, &rgb, &mask, w, h, &p, args.threads, &mut progress)?;
-    let out = if args.out.extension().is_some_and(|e| e == "ply") { args.out.clone() } else { args.out.with_extension("ply") };
+    let out = if args.out().extension().is_some_and(|e| e == "ply") { args.out().to_owned() } else { args.out().with_extension("ply") };
     std::fs::write(&out, diffusion::triposplat::ply(&splat))?;
     eprintln!("saved {}", out.display());
     Ok(())
@@ -1381,7 +1389,7 @@ fn run_krea(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()>
         let (rgb, _) = gen.generate_krea(&req, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
         for (j, rgb) in rgb.chunks_exact(args.width * args.height * 3).enumerate() {
             let img_i = batch.index + j;
-            let path = jobs.output(&args.out, img_i);
+            let path = jobs.output(args.out(), img_i);
             std::fs::write(&path, pipeline::encode_png(args.width, args.height, rgb)?)
                 .with_context(|| format!("writing {}", path.display()))?;
             eprintln!("[{img_i}] saved {} (seed {})", path.display(), batch.seed_at(j));

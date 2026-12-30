@@ -193,6 +193,9 @@ impl Inner {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum AdmissionError { Duplicate, Full }
+
 pub struct PromptQueue {
     inner: Mutex<Inner>,
     cv: Condvar,
@@ -222,15 +225,25 @@ impl PromptQueue {
     }
 
     pub fn push(&self, item: QueueItem) -> bool {
+        self.admit(item).is_ok()
+    }
+
+    pub(crate) fn admit(&self, item: QueueItem) -> Result<(), AdmissionError> {
         let size = item.size();
         let mut g = self.inner.lock().unwrap();
+        if g.pending.iter().any(|(_, p)| p.prompt_id == item.prompt_id)
+            || g.running.as_ref().is_some_and(|p| p.prompt_id == item.prompt_id)
+            || g.history.iter().any(|(_, h)| h.item.prompt_id == item.prompt_id)
+        {
+            return Err(AdmissionError::Duplicate);
+        }
         if !g.accepts(size) {
-            return false;
+            return Err(AdmissionError::Full);
         }
         let pos = g.pending.partition_point(|(_, p)| p.number <= item.number);
         g.pending.insert(pos, (size, Arc::new(item)));
         self.cv.notify_one();
-        true
+        Ok(())
     }
 
     pub fn call(&self, bytes: usize, call: Call) -> bool {
@@ -420,6 +433,20 @@ mod tests {
             item, status_str: "success".into(), completed: true, outputs: Map::new(), meta: Map::new(),
             messages: vec![("execution_success".into(), json!({"timestamp": 1}))],
         }
+    }
+
+    #[test]
+    fn prompt_id_is_reserved_until_history_eviction() {
+        let q = PromptQueue::new(1);
+        let submit = || q.admit(queued("same", 0));
+        submit().unwrap();
+        assert_eq!(submit(), Err(AdmissionError::Duplicate));
+        let Some(Work::Prompt(item)) = q.next_shared_work(Some(Duration::ZERO)) else { panic!() };
+        assert_eq!(submit(), Err(AdmissionError::Duplicate));
+        q.finish_shared(completed(item));
+        assert_eq!(submit(), Err(AdmissionError::Duplicate));
+        q.clear_history();
+        submit().unwrap();
     }
 
     #[test]

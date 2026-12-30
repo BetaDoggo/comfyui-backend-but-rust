@@ -9,6 +9,11 @@ RTX 5070 12 GB with PCIe 5.0 and 64 GB of RAM, unless said otherwise. To set up,
 `target/release/diffusion.exe` runs Krea 2 unless you pick another family.
 Generation requires positive `--width`, `--height`, `--count`, `--batch` and `--slots` values.
 When provided, `--steps` must be positive and `--cfg` and `--shift` must be finite.
+H3 video defaults to `output.mp4`. Still images default to `output.png`. The video container must support
+H.264 and AAC. H3 checks the individual reference noise tensor dimensions before FreeNoise or sampling.
+FFmpeg and FFprobe have a per-process timeout of 1800 seconds. Set `COMFY_FFMPEG_TIMEOUT_SECS` to a
+positive number of seconds to change it. Captured media output is limited to 4 GiB per process.
+
 TIPO refuses `--ref-noise`. A reference noise tensor supplies one image at a time.
 For MOSS Image, `--image` requires `--snapref`. Only Anima takes `--init-image`, with `--denoise` above 0 and at most 1.
 SD, SDXL and Ming-Image refuse `--image`. SD and SDXL take their text encoder from the checkpoint and refuse `--te`.

@@ -5,7 +5,27 @@
 
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+
+#[path = "../../../../src/media_process.rs"]
+mod media_process;
+
+thread_local! {
+    static ACTIVE_QUEUE: std::cell::RefCell<std::sync::Weak<crate::queue::PromptQueue>> = Default::default();
+}
+
+/// Bind cancellation to this worker for the duration of one graph, including
+/// any custom nodes that call the public encoding functions.
+pub(crate) fn with_queue<T>(queue: &std::sync::Arc<crate::queue::PromptQueue>, f: impl FnOnce() -> T) -> T {
+    struct Restore(std::sync::Weak<crate::queue::PromptQueue>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTIVE_QUEUE.set(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(ACTIVE_QUEUE.replace(std::sync::Arc::downgrade(queue)));
+    f()
+}
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -342,27 +362,14 @@ fn write_rgb_frames(out: &mut impl Write, frames: &ImageBatch) -> std::io::Resul
 
 /// Runs ffmpeg, optionally feeding video frames and returning `(stdout, stderr)`.
 fn run_ffmpeg(ffmpeg: &str, args: &[&str], stdin: Option<&ImageBatch>) -> Result<(Vec<u8>, String)> {
-    let mut child = Command::new(ffmpeg)
-        .args(args)
-        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to start ffmpeg ('{ffmpeg}'); install it or pass --ffmpeg"))?;
-    let (out, written) = std::thread::scope(|s| -> std::io::Result<_> {
-        let writer = stdin.map(|data| {
-            let mut pipe = child.stdin.take().unwrap();
-            s.spawn(move || write_rgb_frames(&mut pipe, data))
-        });
-        let out = child.wait_with_output()?;
-        let written = writer.map(|w| w.join().map_err(|_| std::io::Error::other("ffmpeg writer panicked"))?).transpose();
-        Ok((out, written))
-    })?;
+    let writer = stdin.map(|data| move |mut pipe: std::process::ChildStdin| write_rgb_frames(&mut pipe, data));
+    let queue = ACTIVE_QUEUE.with_borrow(|q| q.upgrade());
+    let out = media_process::run(Command::new(ffmpeg).args(args), writer, || queue.as_ref().is_some_and(|q| q.is_interrupted()))
+        .with_context(|| format!("running ffmpeg ('{ffmpeg}')"))?;
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if !out.status.success() {
         bail!("ffmpeg failed ({}): {}", out.status, stderr.trim());
     }
-    written.context("feeding frames to ffmpeg")?;
     Ok((out.stdout, stderr))
 }
 

@@ -98,22 +98,23 @@ fn create_upload(path: &Path, name: String, write: impl FnOnce(&mut std::fs::Fil
     let (stem, ext) = leaf.rfind('.').map_or((leaf, ""), |i| leaf.split_at(i));
     let mut candidate = path.to_owned();
     let mut i = 0u64;
-    let mut file = loop {
-        match std::fs::File::create_new(&candidate) {
-            Ok(f) => break f,
+    // Publish the completed file without ever replacing a concurrent upload.
+    let staging = path.with_file_name(format!(".upload-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = std::fs::File::create_new(&staging)?;
+    let result = write(&mut file).and_then(|()| file.flush());
+    drop(file);
+    let published = result.and_then(|()| loop {
+        match std::fs::hard_link(&staging, &candidate) {
+            Ok(()) => break Ok(()),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 i += 1;
                 candidate.set_file_name(format!("{stem} ({i}){ext}"));
             }
-            Err(e) => return Err(e),
+            Err(e) => break Err(e),
         }
-    };
-    let result = write(&mut file).and_then(|()| file.flush());
-    drop(file);
-    if let Err(e) = result {
-        let _ = std::fs::remove_file(candidate);
-        return Err(e);
-    }
+    });
+    let _ = std::fs::remove_file(staging);
+    published?;
     Ok(if i == 0 { name } else { format!("{}{stem} ({i}){ext}", &name[..start]) })
 }
 
@@ -200,6 +201,7 @@ mod tests {
         std::fs::write(&path, b"original").unwrap();
         let result = create_upload(&path, "nested.folder/input".into(), |f| {
             f.write_all(b"partial")?;
+            assert!(!folder.join("input (1)").exists());
             Err(io::Error::other("simulated write error"))
         });
         assert!(result.is_err());

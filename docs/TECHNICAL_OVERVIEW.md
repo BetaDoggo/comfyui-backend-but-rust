@@ -114,7 +114,7 @@ under the queue lock, then encode the response on a blocking thread. A history e
 reads it. WebSocket delivery writes the event ID, format code and encoded media into a single frame buffer.
 The `/view` handler streams files in bounded chunks. Once the entire upload form arrives, one blocking task
 opens the destination, writes the file and handles cleanup if the write fails. A client disconnect cannot
-interrupt these steps. New uploads claim a name by exclusive creation. Replacements finish writing to a
+interrupt these steps. New uploads atomically link a completed staging file to an unused name. Replacements finish writing to a
 sibling temporary file before renaming it into place.
 
 Video export feeds FFmpeg RGB24 frames individually. It borrows byte RGB frames and converts float or alpha

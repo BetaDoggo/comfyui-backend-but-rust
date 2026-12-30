@@ -18,7 +18,7 @@ use media::{upload_image, view};
 use crate::env::ServerEnv;
 use crate::graph;
 use crate::nodes::NodeRegistry;
-use crate::queue::{FreeRequest, PromptQueue, QueueItem};
+use crate::queue::{AdmissionError, FreeRequest, PromptQueue, QueueItem};
 use crate::ws::{server_feature_flags, Hub};
 
 #[derive(Clone)]
@@ -209,7 +209,10 @@ async fn post_prompt(State(s): State<AppState>, body: Bytes) -> Response {
     if let (Some(cid), Some(obj)) = (&client_id, extra.as_object_mut()) {
         obj.insert("client_id".into(), json!(cid));
     }
-    if !s.queue.push(QueueItem { number, prompt_id: prompt_id.clone(), prompt, extra_data: extra, outputs, client_id }) {
+    if let Err(reason) = s.queue.admit(QueueItem { number, prompt_id: prompt_id.clone(), prompt, extra_data: extra, outputs, client_id }) {
+        if reason == AdmissionError::Duplicate {
+            return (StatusCode::CONFLICT, AxJson(json!({ "error": { "type": "duplicate_prompt_id", "message": "prompt_id already in use" }, "node_errors": {} }))).into_response();
+        }
         return (StatusCode::TOO_MANY_REQUESTS, AxJson(json!({ "error": { "type": "queue_full", "message": "engine queue full" } }))).into_response();
     }
     s.hub.send_json("status", json!({ "status": { "exec_info": { "queue_remaining": s.queue.remaining() } } }), None);

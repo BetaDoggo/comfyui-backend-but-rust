@@ -5,6 +5,8 @@ use diffusion::families::{self, Defaults};
 use diffusion::samplers::ModelSampling;
 use std::path::PathBuf;
 
+#[path = "../media_process.rs"]
+pub(crate) mod media_process;
 mod adapters;
 pub(crate) mod dump;
 mod jobs;
@@ -49,8 +51,8 @@ pub(super) struct Args {
     #[arg(long, default_value_t = 1)]
     pub(super) batch: usize,
     /// Output path; with several images, "_<i>" is inserted before the extension
-    #[arg(short, long, default_value = "output.png")]
-    pub(super) out: PathBuf,
+    #[arg(short, long, help = "Output path [default: output.mp4 for H3 video, output.png for images]")]
+    pub(super) out: Option<PathBuf>,
     /// Folder holding Stable-diffusion/, clip/ and VAE/ (default: $MODELS_ROOT, else ./models)
     #[arg(long)]
     pub(super) models: Option<PathBuf>,

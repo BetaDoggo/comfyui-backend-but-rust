@@ -92,7 +92,10 @@ releases that branch's input links. Independently scheduled outputs still keep t
 
 Validation lists only the model folders requested by those schemas, once per folder key. Before executing a graph,
 chat completion or TIPO request, the worker takes a fresh catalog and checks paths, sizes and modification times
-across all folders. The catalog and the native header cache also check device, inode and file status change time
+across model folders. LoRA names are listed on demand. Only previously resolved adapters are rechecked
+between jobs, including changes in search path precedence. Adding an unrelated adapter leaves resident
+weights alone. Other model folders retain full checks to cover implicit dependencies such as shards.
+The catalog and the native header cache also check device, inode and file status change time
 on Unix, and creation time on Windows. A change clears cached loader outputs and requests a model unload.
 An explicit unload clears parsed headers even if all the file metadata stayed the same.
 

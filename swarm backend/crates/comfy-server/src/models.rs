@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use swarm_engine_api::handles::ModelFileStamp;
 use std::path::{Component, Path, PathBuf};
 
 use swarm_engine_api::{ModelFile, ModelFolder, NVIDIA_VSR_MODEL};
@@ -101,6 +102,27 @@ struct Catalog {
     names: HashMap<ModelFolder, OnceLock<Vec<String>>>,
     // Only execution needs a fingerprint across all folders for loader invalidation.
     generation: Option<u64>,
+    adapters: Option<AdapterFiles>,
+}
+
+/// Names are relative to the ordered roots. Re-resolve them on every job so a
+/// new higher-priority file with the same name invalidates the previous one.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AdapterFiles(Arc<Mutex<HashMap<String, (PathBuf, Option<ModelFileStamp>)>>>);
+
+impl AdapterFiles {
+    pub(crate) fn changed(&self, paths: &ModelPaths) -> bool {
+        let files = self.0.lock().unwrap();
+        files.iter().any(|(name, (path, stamp))| {
+            paths.resolve_untracked(ModelFolder::Loras, name).is_none_or(|f| {
+                f.path != *path || stamp.is_none() || f.path.metadata().ok().map(|m| ModelFileStamp::from(&m)) != *stamp
+            })
+        })
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
 }
 
 impl ModelPaths {
@@ -110,19 +132,27 @@ impl ModelPaths {
             return self.clone();
         }
         let names = ModelFolder::ALL.into_iter().map(|f| (f, OnceLock::new())).collect();
-        let catalog = Catalog { names, generation: None };
+        let catalog = Catalog { names, ..Default::default() };
         Self { snapshot: Some(Arc::new(catalog)), ..self.clone() }
     }
 
     /// Full catalog for execution. A directory can feed multiple folder keys.
     pub fn snapshot(&self) -> Self {
+        self.catalog(None)
+    }
+
+    pub(crate) fn catalog(&self, adapters: Option<AdapterFiles>) -> Self {
         if self.generation().is_some() {
             return self.clone();
         }
-        let mut catalog = Catalog::default();
+        let mut catalog = Catalog { adapters, ..Default::default() };
         let mut generation = DefaultHasher::new();
         let mut scanned = BTreeMap::new();
         for folder in ModelFolder::ALL {
+            if folder == ModelFolder::Loras && catalog.adapters.is_some() {
+                catalog.names.insert(folder, OnceLock::new());
+                continue;
+            }
             let mut names = BTreeSet::new();
             for dir in self.dirs(folder) {
                 folder.hash(&mut generation);
@@ -199,6 +229,17 @@ impl ModelPaths {
 
     /// Resolves a workflow model name to a file. Accepts `/` or `\` separators.
     pub fn resolve(&self, folder: ModelFolder, name: &str) -> Option<ModelFile> {
+        let file = self.resolve_untracked(folder, name)?;
+        if folder == ModelFolder::Loras {
+            if let Some(files) = self.snapshot.as_ref().and_then(|s| s.adapters.as_ref()) {
+                let stamp = file.path.metadata().ok().map(|m| ModelFileStamp::from(&m));
+                files.0.lock().unwrap().entry(file.name.clone()).or_insert((file.path.clone(), stamp));
+            }
+        }
+        Some(file)
+    }
+
+    fn resolve_untracked(&self, folder: ModelFolder, name: &str) -> Option<ModelFile> {
         let normalized = name.replace('\\', "/");
         // Model names come from relative catalog entries, including for chat and TIPO.
         if !Path::new(&normalized).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)) {

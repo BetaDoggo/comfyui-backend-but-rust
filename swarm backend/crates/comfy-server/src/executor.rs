@@ -104,6 +104,7 @@ pub struct Executor {
     /// Loader outputs reused across prompts, keyed by class + literal inputs.
     cache: Mutex<HashMap<String, Vec<Value>>>,
     catalog_generation: Mutex<Option<u64>>,
+    adapters: crate::models::AdapterFiles,
 }
 
 struct PromptEvents<'a> {
@@ -142,7 +143,7 @@ impl EventSink for PromptEvents<'_> {
 
 impl Executor {
     pub fn new(registry: Arc<NodeRegistry>, engine: Arc<dyn Engine>, env: Arc<ServerEnv>, queue: Arc<PromptQueue>, hub: Arc<Hub>) -> Self {
-        Self { registry, engine, env, queue, hub, cache: Mutex::new(HashMap::new()), catalog_generation: Mutex::new(None) }
+        Self { registry, engine, env, queue, hub, cache: Mutex::new(HashMap::new()), catalog_generation: Mutex::new(None), adapters: Default::default() }
     }
 
     fn recover(&self, operation: impl FnOnce()) {
@@ -155,10 +156,11 @@ impl Executor {
     // Text calls and graph jobs share the same resident encoders. Both must
     // observe file replacements before using a model cached by its path.
     fn execution_env(&self) -> ServerEnv {
-        let env = self.env.snapshot();
+        let env = ServerEnv { models: self.env.models.catalog(Some(self.adapters.clone())), ..(*self.env).clone() };
         let generation = env.models.generation();
         let previous = *self.catalog_generation.lock().unwrap();
-        if previous.is_some() && previous != generation {
+        if previous.is_some() && (previous != generation || self.adapters.changed(&self.env.models)) {
+            self.adapters.clear();
             self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
             self.engine.free_memory(true, true);
         }
@@ -178,6 +180,7 @@ impl Executor {
                 Some(Work::Shutdown) => break,
                 Some(Work::Free(FreeRequest { unload_models, free_memory })) => {
                     if unload_models {
+                        self.adapters.clear();
                         self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
                     }
                     self.recover(|| self.engine.free_memory(unload_models, free_memory));
@@ -525,6 +528,28 @@ mod tests {
         QueueItem {
             number: 0, prompt_id: id.into(), prompt, outputs: vec!["4".into()], extra_data: Json::Null, client_id: None,
         }
+    }
+
+    #[test]
+    fn unrelated_adapter_changes_keep_loaders_hot() {
+        use swarm_engine_api::ModelFolder;
+        let root = std::env::temp_dir().join(format!("adapter-cache-{}", uuid::Uuid::new_v4()));
+        let env = Arc::new(ServerEnv::from_config(&Config::for_tests(&root)).unwrap());
+        let dir = root.join("models/loras");
+        std::fs::create_dir_all(&dir).unwrap();
+        let used = dir.join("used.bin");
+        std::fs::write(&used, b"one").unwrap();
+        let ex = Executor::new(Arc::new(NodeRegistry::default()), Arc::new(MockEngine::new(0)),
+            env, Arc::new(PromptQueue::new(1)), Arc::new(Hub::default()));
+        ex.execution_env().models.resolve(ModelFolder::Loras, "used.bin").unwrap();
+        ex.cache.lock().unwrap().insert("loader".into(), vec![Value::Int(1)]);
+        std::fs::write(dir.join("other.bin"), b"new").unwrap();
+        assert_eq!(ex.execution_env().models.list(ModelFolder::Loras).len(), 2);
+        assert!(ex.cache.lock().unwrap().contains_key("loader"));
+        std::fs::write(used, b"replacement").unwrap();
+        ex.execution_env();
+        assert!(ex.cache.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

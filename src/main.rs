@@ -1297,6 +1297,7 @@ fn run(args: Args) -> Result<()> {
         fp16_shortcuts: args.fp16_shortcuts(),
         prune_refs: args.prune_refs.unwrap_or(0.0),
         ref_kv_refresh: args.ref_kv_refresh.unwrap_or(0),
+        h3_compact: args.h3_compact(),
         comfy_memory: (!args.legacy_offload).then(|| args.reserve_vram.unwrap_or(diffusion::comfy_memory::DEFAULT_HEADROOM_MB)),
     };
     if args.h3 || args.h3_image {

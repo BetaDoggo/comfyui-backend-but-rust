@@ -47,7 +47,7 @@ is recorded. See [What to do next](#what-to-do-next).
 | MiniMax-H3-Image | Images, and edits | **CLI** (NVFP4 text to image and one edit) | **SwarmUI** (int8) | Text to image at 512x512 with shortcuts disabled and at 512x512 and 1024x1024 with `--fp16-shortcuts`. The 1024x1024 edit used `--fp16-shortcuts`. Int8 and edits with shortcuts disabled untried on the 2060. NVFP4 untried on the 30, 40 and 50-series |
 | MiniMax H3, `w6a8` or int8 ConvRot | Video with audio | Untried | **SwarmUI** | Dense attention only |
 | MiniMax H3, tela's NVFP4 file | Video with audio | **SwarmUI** with pi-H3 | **SwarmUI** | Int8 products with a pi-H3 DWD adapter and `--fp16-shortcuts`, otherwise tiled fp16 with f32 accumulation. Without an adapter **Untried** |
-| pi-H3 adapters | Video with audio, in 2 or 4 steps | **SwarmUI** | **SwarmUI** | 1.5 two-step DWD on NVFP4 from 256x192 at 5 frames through [768x448 at 73 frames](MODELS.md#minimax-h3) with stereo audio, in SwarmUI with the earlier tiled fp16 products. The maintainer confirmed the [int8 ones](MODELS.md#pi-h3-in-int8-on-the-rtx-2060) in SwarmUI too, also with the low-rank pairs merged into the int8 weight. Other adapters and the w6a8 base **Untried** on the 2060 |
+| pi-H3 adapters | Video with audio, in 2 or 4 steps | **SwarmUI** | **SwarmUI** | 1.5 two-step DWD on NVFP4 from 256x192 at 5 frames through [768x448 at 73 frames](MODELS.md#minimax-h3) with stereo audio, in SwarmUI with the earlier tiled fp16 products. The maintainer confirmed the [int8 ones](MODELS.md#pi-h3-in-int8-on-the-rtx-2060) in SwarmUI too, also with the low-rank pairs merged into the int8 weight. [832x1216 at 124 frames](MODELS.md#pi-h3-in-int8-on-the-rtx-2060) fits through the CLI only so far. Other adapters and the w6a8 base **Untried** on the 2060 |
 | HyperFlow H3 Flash (`ref2va`) | Video with audio, in 6 steps | Untried | **SwarmUI** | |
 | Pixal3D, with BiRefNet | A 3D mesh from an image | Untried | **CLI**, **Server** | |
 | Idol (TripoSplat) | A 3D gaussian splat from an image | Untried | **CLI**, **Server** | |
@@ -76,6 +76,7 @@ Negative Model on every GPU.
 | `--attention fp4`, `--fp4-weights`, `--fp4-yolo` (Anima) | Blocked | Blocked | Yes, test options with worse pictures |
 | `--fp16-shortcuts` | **Default** on sm_75. Tested on Anima, Steppe, MiniMax-H3-Image NVFP4 and pi-H3 NVFP4 | Off, explicit enable refused | Off, explicit enable refused |
 | `--no-fp16-shortcuts` | Restores the previous precision setting | Already off | Already off |
+| `--h3-compact`, `--no-h3-compact` (MiniMax H3 NVFP4 video) | **CLI** with pi-H3 | Untried | `--h3-compact` refused, already off |
 | `--no-quant` (bf16 weights) | Yes, on Anima; slow without `--fp16-shortcuts` | Untried | Yes |
 | MiniMax H3 sparse attention (`--sparse`, `--sol3`, `--spark`) | Blocked | Untried | Yes |
 | Streaming blocks from RAM | Yes | Untried | Yes |
@@ -149,7 +150,7 @@ pin limit. Other cards and SwarmUI are **Untried** with the MOSS changes.
 | Convolutions (VAEs, SD's UNet) | fp16, on CUTLASS's sm_75 kernel, with an extra copy of the input | bf16 VAEs, fp16 UNet | |
 | Exact attention | Tiled fp16 | FlashAttention-2 | |
 | Native FP4 matrix multiply and attention | None | None | Yes |
-| MiniMax H3 video NVFP4 | Decode packed operands in tiles to fp16. With `--fp16-shortcuts` and a pi-H3 DWD adapter, rotated int8 through the fused sm_75 kernel, with both low-rank pairs added into the weight | Tiled fp16 with separate corrections where native FP4 is unavailable, **Untried** on 30 and 40-series | Native FP4 |
+| MiniMax H3 video NVFP4 | Decode packed operands in tiles to fp16. With `--fp16-shortcuts` and a pi-H3 DWD adapter, rotated int8 through the fused sm_75 kernel, with both low-rank pairs added into the weight. Above 16,384 tokens, shared buffers and the MLP in two parts | Tiled fp16 with separate corrections where native FP4 is unavailable, **Untried** on 30 and 40-series | Native FP4 |
 | Shared memory a block | 64 KB, so some kernels use smaller tiles | More | |
 
 Kernels that need sm_80 sit behind `HAS_SM80` ([`csrc/common.cuh`](../csrc/common.cuh)) and return -402 without it. The

@@ -16,6 +16,12 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
     if cfg.ref_kv_refresh > 1 && (cfg.sol3 || cfg.spark) {
         anyhow::bail!("--ref-kv-refresh with --sol3 or --spark: the reused keys and values don't take sparse attention");
     }
+    if cfg.h3_compact && (cfg.sol3 || cfg.spark) {
+        anyhow::bail!("--h3-compact with --sol3 or --spark: the shared buffers don't take sparse attention");
+    }
+    if cfg.h3_compact().is_some() && cfg.engine != "native" {
+        anyhow::bail!("--h3-compact and --no-h3-compact need --engine native");
+    }
     if (cfg.sol3 || cfg.spark) && cfg.engine != "native" {
         anyhow::bail!("--sol3 and --spark need --engine native");
     }
@@ -53,6 +59,7 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
                 fp16_shortcuts: cfg.fp16_shortcuts(),
                 prune_refs: cfg.prune_refs,
                 ref_kv_refresh: cfg.ref_kv_refresh,
+                h3_compact: cfg.h3_compact(),
                 fp4_yolo: cfg.fp4_yolo,
                 override_attention: cfg.override_attention,
                 sol3: cfg.sol3.then(|| native_engine::Sol3Options {

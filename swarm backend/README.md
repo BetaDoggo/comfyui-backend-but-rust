@@ -101,7 +101,10 @@ with Use Sparse Attention is refused while it is on, and its exact tokens use in
 `--spark-keep 20`, `--spark-warmup 20` and `--spark-min-tokens 12288`, and `--spark-no-reblock` and `--spark-no-reweight`
 as its ablations; a workflow with Use Sparse Attention is refused while it is on; works in SwarmUI per the maintainer, see
 [Spark](../docs/MODELS.md#spark)), `--prune-refs TAU` (MiniMax H3 leaves out a reference video's tokens that
-barely change; untested on real clips, see [MiniMax H3](../docs/MODELS.md#minimax-h3)), `--ref-kv-refresh N` (MiniMax H3
+barely change; untested on real clips, see [MiniMax H3](../docs/MODELS.md#minimax-h3)), `--h3-compact` and `--no-h3-compact` (MiniMax H3's
+NVFP4 checkpoint on a GPU without native FP4: always or never share buffers to use less VRAM, where the default does so
+above 16,384 tokens; `--h3-compact` is refused with `--sol3` or `--spark`, and for H3 videos that can't take it; see
+[MODELS.md](../docs/MODELS.md#pi-h3-in-int8-on-the-rtx-2060)), `--ref-kv-refresh N` (MiniMax H3
 computes the keyframes' and references' rows every N evaluations and reuses their keys and values in between; refused
 with `--sol3` and `--spark`; untested on real clips)
 and `--extra-model-paths-config <file>` (a ComfyUI `extra_model_paths` YAML, repeatable, searched before `--models-root`).

@@ -679,6 +679,16 @@ bf16 before adding it. The H3 attention workspace shares storage with the quanti
 The attention output and the low-rank SwiGLU input also share a buffer. Each pair is used at
 different points on the same compute stream.
 
+Without native FP4, an evaluation of NVFP4 H3 above 16,384 tokens (`COMPACT_ROWS`) keeps less at once, with int8 attention
+and no sparse attention. `--h3-compact` and `--no-h3-compact` override the length. The attention writes its output over the spent Q, K and V, which its workspace holds in int8 by then. The
+low-rank pairs' bf16 rows lie in that workspace behind the quantized ones, in place of the separate attention buffer. The MLP
+runs in two parts, so its 28,672-wide rows take less than Q, K and V do. With pi-H3's
+int8 products the output is byte-identical; tiled fp16 goes through cuBLAS, which rounds differently for another row count. The cost is
+making the int8 MLP weights once per part. A run that dumps its intermediate values keeps the separate buffers.
+
+The DWD pixel head frees the DiT's features once they're expanded. When its buffers wouldn't fit in free VRAM with 512 MiB to
+spare, it runs its rows in quarter-size chunks and its windows in half-size batches, with the same output.
+
 The text encoder decodes its nvfp4 weights to float32 for cuBLAS only for prompts longer than 128 tokens. Shorter ones go
 through `gpu_nvfp4_gemm`, which decodes the weights in shared memory as it multiplies them, to the same values, with q, k
 and v, and gate and up, each one launch: writing and reading back 100 GB of float32 weights per prompt cost more than

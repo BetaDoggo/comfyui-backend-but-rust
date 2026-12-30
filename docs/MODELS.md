@@ -1557,6 +1557,21 @@ evaluations, a prototype of the merged weight came as close to the unquantized p
 corrections did: 0.72% against 0.71% for QKV and within 0.01 points for the others (0.98 to 1.35%). The
 maintainer confirmed that this build works in SwarmUI. The wider tiles haven't been timed in other models.
 
+At 832x1216 and 124 frames, sampling used to stop with `cudaMallocAsync of 1011 MB: out of memory`: the weights
+were already streamed, but the buffers for the clip's own rows didn't fit. Above 16,384 tokens the evaluation now shares
+its buffers and runs the MLP in two parts, and the pixel head frees its features early and works in smaller pieces when
+VRAM is short. One CLI run with the settings above then finished in 157.9 s, 129.5 s of it for the two evaluations and
+5.35 s for the pixel head. `nvidia-smi` peaked at 5,255 MiB, with about 700 MiB in use before the run. The video and
+stereo audio were saved and the frames inspected looked clean; the sound wasn't judged.
+
+Neither change moves the output in int8. With the shared buffers forced on, a 448x320 clip of 39 frames was byte-identical, and its
+second evaluation took 2.28 s against 1.92 s, since each MLP weight is made twice. Forced on again
+in three later runs it took 2.13 to 2.89 s: the products still cost about 0.3 s more, and the rest was waiting for blocks to
+stream, which varied from run to run. With `--no-fp16-shortcuts` the shared buffers alone were byte-identical too, but
+the two-part MLP changes the row counts cuBLAS sees, and that clip was 30.0 dB from the usual one. The pixel head alone gave the same
+bytes at 832x1216 and 124 frames, in 6.1 s either way. SwarmUI hasn't been tried at this size.
+`--h3-compact` always shares the buffers and `--no-h3-compact` never does.
+
 W4A8 isn't built for native FP4. On an RTX 5070 (12 GB), one CLI run of NVFP4 with pi-H3 1.5's 2-step DWD adapter,
 `euler`, `piflow_1_5`, CFG 1, seed 42 and `PROFILE=1` made a 512x384 clip of 22 frames at 24 fps with stereo
 audio. The lighthouse and shoreline stayed consistent across the frames. The first job took 136.4 s including

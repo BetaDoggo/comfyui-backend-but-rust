@@ -96,6 +96,9 @@ pub struct LoadOptions {
     /// evaluations of a prompt side and reuses them in between (0 or 1 computes them every time; see
     /// [`crate::h3::Dit::begin_ref_kv`]).
     pub ref_kv_refresh: usize,
+    /// `--h3-compact` and `--no-h3-compact`: MiniMax H3's NVFP4 video model without native FP4 shares its buffers to use
+    /// less VRAM. None does so for long clips only (see [`crate::h3::Dit::set_compact`]).
+    pub h3_compact: Option<bool>,
     /// `Some(headroom MB)`: ComfyUI's DynamicVRAM memory management ([`crate::comfy_memory`]), the default, keeping
     /// that much VRAM free (ComfyUI's `--reserve-vram`, 256 MB by default). `slots` is then its cast buffer count, and
     /// `resident_blocks` is refused. `None` is the legacy planner (`--legacy-offload`).
@@ -556,6 +559,7 @@ struct Env {
     fp16_shortcuts: bool,
     prune_refs: f32,
     ref_kv_refresh: usize,
+    h3_compact: Option<bool>,
     /// Re-plan DiT block residency from live free VRAM (--legacy-offload, unless --resident-blocks is forced).
     dynamic: bool,
     /// ComfyUI's memory management decides residency as it runs (the default; off with `--legacy-offload`).
@@ -908,6 +912,7 @@ impl Generator {
             fp16_shortcuts,
             prune_refs: o.prune_refs,
             ref_kv_refresh: o.ref_kv_refresh,
+            h3_compact: o.h3_compact,
             dynamic: o.resident_blocks.is_none() && o.comfy_memory.is_none(),
             comfy: o.comfy_memory.is_some(),
         };

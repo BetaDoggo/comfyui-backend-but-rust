@@ -17,6 +17,8 @@ impl Args {
             (self.riflex.is_some(), "--riflex"),
             (self.ref_kv_refresh.is_some(), "--ref-kv-refresh"),
             (self.prune_refs.is_some(), "--prune-refs"),
+            (self.h3_compact, "--h3-compact"),
+            (self.no_h3_compact, "--no-h3-compact"),
             (self.sparse.is_some(), "--sparse"),
         ];
         if let Some((_, name)) = flags.iter().find(|(present, _)| *present) {

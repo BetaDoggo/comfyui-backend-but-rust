@@ -485,6 +485,8 @@ const RANK_SLOT: [usize; 4] = [0, 3, 4, 5];
 /// The first output row of each of [`MODULES`] among a block's, and how many there are.
 const INT8_ROW: [usize; 4] = [0, QKV, QKV + F, QKV + F + 2 * FFN];
 const INT8_ROWS: usize = QKV + 2 * F + 2 * FFN;
+/// Unless `--h3-compact` or `--no-h3-compact` decides, above this many tokens an evaluation without native FP4 shares its buffers and halves the MLP, to fit long clips.
+const COMPACT_ROWS: usize = 16384;
 /// Low-rank ranks are zero-padded to this, so every stride is 16-byte aligned.
 const RANK_ALIGN: usize = 8;
 
@@ -1184,6 +1186,8 @@ pub struct Dit {
     /// `--ref-kv-refresh`: the conditioning rows' keys and values are computed every this many evaluations of a prompt
     /// side and reused in between; 0 or 1 computes them every time
     ref_kv_refresh: usize,
+    /// `--h3-compact`; None shares the buffers above [`COMPACT_ROWS`] tokens
+    compact: Option<bool>,
     /// each side's cache, by its conditioning rows' buffer
     ref_kv: Vec<(usize, RefKv)>,
     /// tela's SVDQuant NVFP4 release: every block linear is [`Lin::Nvfp4`]
@@ -1405,7 +1409,7 @@ impl Dit {
         }
         Ok(Dit { globals, gl, blocks, units, refiner, table, inv_freq, tdim, hyper, mid_width, int8_attn: true, attn_variant: 0,
             sparse: None, sparse_logged: Vec::new(), spark_plan: None, block_ids, shifts: (SHIFT_VIDEO as f32, SHIFT_AUDIO as f32), float_video_head, pdd, dense_refiner,
-            dwd: None, dwd_features: None, ref_kv_refresh: 0, ref_kv: Vec::new(), nvfp4, tiled_fp4, branches: Vec::new(), replaced: Vec::new(), int8_scales: None, prof: crate::prof::Prof::new() })
+            dwd: None, dwd_features: None, ref_kv_refresh: 0, compact: None, ref_kv: Vec::new(), nvfp4, tiled_fp4, branches: Vec::new(), replaced: Vec::new(), int8_scales: None, prof: crate::prof::Prof::new() })
     }
 
     /// Apply a LakonLab adapter's small tensors (`ad`) over the w6a8 checkpoint `st`, or take them back out (`None`). Its
@@ -1667,6 +1671,21 @@ impl Dit {
         st.sync()?;
         self.ref_kv.clear();
         self.ref_kv_refresh = refresh;
+        Ok(())
+    }
+
+    /// Whether an evaluation can share its buffers: NVFP4 video without native FP4, int8 attention and nothing sparse.
+    fn can_compact(&self) -> bool {
+        self.tiled_fp4 && self.int8_attn && self.sparse.is_none()
+    }
+
+    /// Always share the evaluations' buffers (`--h3-compact`), never (`--no-h3-compact`), or by the clip's length. Set the
+    /// attention first: forcing it on is refused where it can't be done. MiniMax-H3-Image, a model of its own, ignores it.
+    pub fn set_compact(&mut self, compact: Option<bool>) -> Result<()> {
+        if compact == Some(true) && !self.is_image() && !self.can_compact() {
+            return Err(crate::lora::Unsupported("--h3-compact on this MiniMax H3 run: it needs the NVFP4 checkpoint, a GPU without native FP4, int8 attention and no sparse attention".into()).into());
+        }
+        self.compact = compact;
         Ok(())
     }
 
@@ -2038,8 +2057,14 @@ impl Dit {
 
         // tokens
         let x = DevBuf::alloc_async(l * F * 2, st)?;
+        // A long NVFP4 clip on a GPU without native FP4 keeps less at once: the attention output goes over the spent q, k and
+        // v, the bf16 rows lie behind their quantized ones in the attention's workspace, and the MLP runs in two parts.
+        // int8 attention copies q, k and v before it writes. In int8 the bytes are the same; tiled fp16 rounds differently
+        // in two parts, as cuBLAS does for another row count.
+        let compact = self.can_compact() && probe.is_none() && self.compact.unwrap_or(l > COMPACT_ROWS);
+        let part = if compact { l.div_ceil(2).next_multiple_of(128) } else { l };
         // qkv, the gate-up rows and the f32 rows at either end are never live together; qkv holds the reused keys too
-        let hid = DevBuf::alloc_async((l * 2 * FFN).max(lk * QKV) * 2, st)?;
+        let hid = DevBuf::alloc_async((part * 2 * FFN).max(lk * QKV) * 2, st)?;
         let (qkv, fbuf) = (&hid, &hid);
         let up = DevBuf::alloc_async((rows.len() + arows.len()) * 4, st)?;
         up.upload(0, &f32_bytes(&rows), st)?;
@@ -2057,12 +2082,14 @@ impl Dit {
         self.prof.mark("embed", st)?;
 
         // Attention consumes QKV after the input GEMM and finishes before the next quantization.
-        let a8 = DevBuf::alloc_async((l * FFN).max(self.attn_workspace(lk)), st)?;
+        let a8 = DevBuf::alloc_async((if compact { (l * 3 * INNER).max(part * 3 * FFN) + 256 } else { l * FFN }).max(self.attn_workspace(lk)), st)?;
         let ws = &a8;
         let asc = DevBuf::alloc_async(l * 4, st)?;
         // The attention output is dead by the time SwiGLU writes its low-rank input.
         let low_rank_input = self.hyper.is_some() || self.nvfp4 || self.image_fp4();
-        let attn = DevBuf::alloc_async(l * (if low_rank_input { FFN } else { INNER }) * 2, st)?;
+        let attn = DevBuf::alloc_async(if compact { 0 } else { l * (if low_rank_input { FFN } else { INNER }) * 2 }, st)?;
+        // the bf16 rows a linear `width` wide reads, `rows` of them
+        let input = |rows: usize, width: usize| if compact { off(a8.ptr(), (rows * width).next_multiple_of(256)) } else { attn.ptr() };
         let wdec = DevBuf::alloc_async(self.decode_bytes(), st)?;
         let sparse = self.sparse_work(l, sigma, (sh.t, th, tw), st)?;
         let modf = DevBuf::alloc_async(trows * MODS * 4, st)?;
@@ -2074,8 +2101,7 @@ impl Dit {
             false => (None, None),
         };
         // the NVFP4 activations' block scales, by tiles of 128 columns over the rows rounded up to 128
-        let lpad = l.next_multiple_of(128);
-        let sfa = DevBuf::alloc_async(if self.nvfp4 { FFN / 16 * lpad } else { 0 }, st)?;
+        let sfa = DevBuf::alloc_async(if self.nvfp4 { FFN / 16 * l.next_multiple_of(128) } else { 0 }, st)?;
         if let Some(p) = probe.as_mut() {
             p("x_in", &x, l * F * 2);
         }
@@ -2139,6 +2165,7 @@ impl Dit {
             eprintln!("[prof] H3 replacement copies: {}", if copies.is_some() { "overlapped" } else { "serial" });
             if self.tiled_fp4 {
                 eprintln!("[prof] H3 NVFP4 linears: {}", if turing_int8 { "int8" } else { "tiled fp16" });
+                eprintln!("[prof] H3 buffers: {}", if compact { "shared, MLP in two parts" } else { "separate" });
             }
         }
 
@@ -2171,38 +2198,49 @@ impl Dit {
             // whether linear `m` takes its rows in rotated int8 rather than FP4, for gpu_h3_fp4_int8
             let as_int8 = |m: usize| turing_int8 && pi_fp4(m) && u.ranks[RANK_SLOT[m]] == 32;
             let block_scales = |m: usize, at: usize| if as_int8(m) { null() as PM } else { off(sfa.ptr(), at) };
-            // Keep the bf16 activation for the low-rank pairs while quantizing the same rows.
-            let modulate = |m: usize, j: usize| -> Result<()> {
+            // Keep the bf16 activation for the low-rank pairs while quantizing the same rows, `r0..r1`, to the start of the
+            // buffers.
+            let modulate = |m: usize, j: usize, (r0, r1): (usize, usize)| -> Result<()> {
+                let to = input(r1 - r0, F);
                 for (i, seg) in segs.iter().enumerate() {
-                    let (xs, rows, (sc, sh)) = (off(xp, seg.0 * F * 2), seg.1 as i32, (fold(i, j), vecs(seg, 3 * j)));
+                    let (first, end) = (seg.0.max(r0), (seg.0 + seg.1).min(r1));
+                    if first >= end {
+                        continue;
+                    }
+                    let (xs, rows, (sc, sh)) = (off(xp, first * F * 2), (end - first) as i32, (fold(i, j), vecs(seg, 3 * j)));
+                    let at = first - r0;
                     if pi_fp4(m) {
                         let smooth = wp(&format!("sm_{}", MODULES[m].0));
-                        k!(gpu_h3_quant(PRO_ADALN, xs, sc, sh, EPS, smooth, off(attn.ptr(), seg.0 * F * 2),
-                            off(a8.ptr(), if as_int8(m) { seg.0 * F } else { seg.0 * F / 2 }), block_scales(m, seg.0 * 8), off(asc.ptr(), seg.0 * 4),
-                            rows, F as i32, lpad as i32, s(st)))?;
+                        k!(gpu_h3_quant(PRO_ADALN, xs, sc, sh, EPS, smooth, off(to, at * F * 2),
+                            off(a8.ptr(), if as_int8(m) { at * F } else { at * F / 2 }), block_scales(m, at * 8), off(asc.ptr(), at * 4),
+                            rows, F as i32, (r1 - r0).next_multiple_of(128) as i32, s(st)))?;
                     } else if matches!(u.lins[m], Lin::LowRank | Lin::Nvfp4 | Lin::ImageFp4) {
-                        k!(gpu_prologue_rows(DT_BF16, PRO_ADALN, xs, fi, null(), 0, 0, null(), EPS, sc, sh, off(attn.ptr(), seg.0 * F * 2), fi, rows, F as i32, s(st)))?;
+                        k!(gpu_prologue_rows(DT_BF16, PRO_ADALN, xs, fi, null(), 0, 0, null(), EPS, sc, sh, off(to, at * F * 2), fi, rows, F as i32, s(st)))?;
                     } else {
-                        k!(gpu_quant_rows(DT_BF16, PRO_ADALN, xs, fi, null(), 0, 0, null(), EPS, sc, sh, off(a8.ptr(), seg.0 * F), off(asc.ptr(), seg.0 * 4), rows, F as i32, 1, s(st)))?;
+                        k!(gpu_quant_rows(DT_BF16, PRO_ADALN, xs, fi, null(), 0, 0, null(), EPS, sc, sh, off(a8.ptr(), at * F), off(asc.ptr(), at * 4), rows, F as i32, 1, s(st)))?;
                     }
                 }
                 Ok(())
             };
-            // x += gate * y, segment by segment, for a low-rank output in `y`
-            let add_gated = |y: PM, j: usize| -> Result<()> {
+            // x += gate * y, segment by segment, for a low-rank output in `y` of the rows `r0..r1`
+            let add_gated = |y: PM, j: usize, (r0, r1): (usize, usize)| -> Result<()> {
+                let (xp, sel, l) = (off(xp, r0 * F * 2), off(sel_d.ptr(), r0 * 4), r1 - r0);
                 if self.nvfp4 && self.dwd.is_some() {
-                    return k!(gpu_h3_gated(xp, y, off(modb.ptr(), j * F * 2), sel_d.ptr(), l as i32, F as i32, s(st)));
+                    return k!(gpu_h3_gated(xp, y, off(modb.ptr(), j * F * 2), sel, l as i32, F as i32, s(st)));
                 }
                 for seg in &segs {
-                    k!(gpu_add_gated_bf16(off(xp, seg.0 * F * 2), fi, off(y, seg.0 * F * 2), fi, vecs(seg, j), seg.1 as i32, F as i32, s(st)))?;
+                    let (first, end) = (seg.0.max(r0), (seg.0 + seg.1).min(r1));
+                    if first < end {
+                        k!(gpu_add_gated_bf16(off(xp, (first - r0) * F * 2), fi, off(y, (first - r0) * F * 2), fi, vecs(seg, j), (end - first) as i32, F as i32, s(st)))?;
+                    }
                 }
                 Ok(())
             };
             let (dn, up, r) = (|slot: usize| wp(&format!("dn{slot}")), |slot: usize| wp(&format!("up{slot}")), u.ranks);
-            // an NVFP4 linear `m` of bf16 rows `x` (`k` wide) into `n` columns of `out`: the smoothed rows in NVFP4 times the
+            // an NVFP4 linear `m` of `l` bf16 rows `x` (`k` wide) into `n` columns of `out`: the smoothed rows in NVFP4 times the
             // weight, then the rank-32 pair, or a LakonLab adapter's int8 replacement in their place; and any LoRA branch added on
-            let mut nvfp4 = |m: usize, x: PM, k: usize, n: usize, out: PM, ldo: usize| -> Result<()> {
-                let (key, slot) = (MODULES[m].0, RANK_SLOT[m]);
+            let mut nvfp4 = |m: usize, x: PM, l: usize, k: usize, n: usize, out: PM, ldo: usize| -> Result<()> {
+                let (key, slot, lpad) = (MODULES[m].0, RANK_SLOT[m], l.next_multiple_of(128));
                 if u.lins[m] == Lin::ImageFp4 {
                     return image_fp4_linear(x, wp(&format!("w_{key}")), wp(&format!("s_{key}")), wp(&format!("c_{key}")),
                         out, &wdec, l, n, k, st);
@@ -2274,10 +2312,10 @@ impl Dit {
                 k!(gpu_adaln_weight(wp("n1"), vecs(seg, 1), fold(i, 0), F as i32, s(st)))?;
                 k!(gpu_adaln_weight(wp("n2"), vecs(seg, 4), fold(i, 1), F as i32, s(st)))?;
             }
-            modulate(0, 0)?;
+            modulate(0, 0, (0, l))?;
             self.prof.mark("quant", st)?;
             if matches!(u.lins[0], Lin::Nvfp4 | Lin::ImageFp4) {
-                nvfp4(0, attn.ptr(), F, QKV, q, QKV)?;
+                nvfp4(0, input(l, F), l, F, QKV, q, QKV)?;
                 self.prof.mark("fp4", st)?;
             } else if u.lins[0] == Lin::LowRank {
                 let ups: Vec<Up> =
@@ -2320,7 +2358,7 @@ impl Dit {
                     self.prof.mark("sparse attn", st)?;
                 }
                 _ => {
-                    self.attention_rows(q, attn.ptr(), ws.ptr(), l, lk, st)?;
+                    self.attention_rows(q, if compact { q } else { attn.ptr() }, ws.ptr(), l, lk, st)?;
                     self.prof.mark("attn", st)?;
                 }
             }
@@ -2332,13 +2370,17 @@ impl Dit {
             }
             if matches!(u.lins[1], Lin::Nvfp4 | Lin::ImageFp4) {
                 // q, k and v are spent, so their buffer takes the output
-                nvfp4(1, attn.ptr(), INNER, F, hid.ptr(), F)?;
-                add_gated(hid.ptr(), 2)?;
+                let from = input(l, INNER);
+                if compact {
+                    crate::cuda::memcpy_d2d(from, q, l * INNER * 2, st)?;
+                }
+                nvfp4(1, from, l, INNER, F, hid.ptr(), F)?;
+                add_gated(hid.ptr(), 2, (0, l))?;
                 self.prof.mark("fp4", st)?;
             } else if u.lins[1] == Lin::LowRank {
                 // q, k and v are spent, so their buffer takes the output
                 low_rank(attn.ptr(), INNER, INNER, dn(3), r[3], &[Up { col: 0, rank: r[3], w: up(3), first: 0, rows: F, out: hid.ptr(), ldo: F, acc: false }], mid, l, st)?;
-                add_gated(hid.ptr(), 2)?;
+                add_gated(hid.ptr(), 2, (0, l))?;
                 self.prof.mark("lowrank", st)?;
             } else {
                 k!(gpu_quant_rows(DT_BF16, PRO_PLAIN, attn.ptr(), INNER as i64, null(), 0, 0, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), l as i32, INNER as i32, 1, s(st)))?;
@@ -2348,48 +2390,55 @@ impl Dit {
                 residual(w, wp("c_o"), INNER, 2)?;
             }
             self.prof.mark("gemm", st)?;
-            modulate(2, 1)?;
-            self.prof.mark("quant", st)?;
-            if matches!(u.lins[2], Lin::Nvfp4 | Lin::ImageFp4) {
-                nvfp4(2, attn.ptr(), F, 2 * FFN, hid.ptr(), 2 * FFN)?;
-                self.prof.mark("fp4", st)?;
-            } else if u.lins[2] == Lin::LowRank {
-                // the up rows are [gate; value], as the SwiGLU kernels read them
-                let half = |first: usize, out: PM| Up { col: 0, rank: r[4], w: up(4), first, rows: FFN, out, ldo: 2 * FFN, acc: false };
-                low_rank(attn.ptr(), F, F, dn(4), r[4], &[half(0, hid.ptr()), half(FFN, off(hid.ptr(), FFN * 2))], mid, l, st)?;
-                self.prof.mark("lowrank", st)?;
+            let nvfp4_mlp = u.lins[2..].iter().all(|v| matches!(v, Lin::Nvfp4 | Lin::ImageFp4));
+            if nvfp4_mlp {
+                let lrin = lrin.is_some().then(|| input(part, FFN)).context("NVFP4 layers without their buffers")?;
+                for r0 in (0..l).step_by(part) {
+                    let (r1, rows) = ((r0 + part).min(l), part.min(l - r0));
+                    modulate(2, 1, (r0, r1))?;
+                    self.prof.mark("quant", st)?;
+                    nvfp4(2, input(rows, F), rows, F, 2 * FFN, hid.ptr(), 2 * FFN)?;
+                    if pi_fp4(3) {
+                        k!(gpu_h3_quant(PRO_SWIGLU, hid.ptr(), null(), null(), 0.0, wp("sm_d"), lrin, a8.ptr(),
+                            block_scales(3, 0), asc.ptr(), rows as i32, FFN as i32, rows.next_multiple_of(128) as i32, s(st)))?;
+                    } else {
+                        k!(gpu_prologue_rows(DT_BF16, PRO_SWIGLU, hid.ptr(), (2 * FFN) as i64, null(), 0, FFN as i64, null(), 0.0, null(), null(), lrin, FFN as i64, rows as i32,
+                            FFN as i32, s(st)))?;
+                    }
+                    nvfp4(3, lrin, rows, FFN, F, hid.ptr(), F)?;
+                    add_gated(hid.ptr(), 5, (r0, r1))?;
+                    self.prof.mark("fp4", st)?;
+                }
             } else {
-                let w = weight(2, 2 * FFN, F)?;
-                self.prof.mark("w6", st)?;
-                k!(gpu_int8_gemm(a8.ptr(), w, asc.ptr(), wp("c_up"), null(), hid.ptr(), l as i64, (2 * FFN) as i64, fi, DT_BF16, s(st)))?;
-                self.prof.mark("gemm", st)?;
-            }
-            if matches!(u.lins[3], Lin::Nvfp4 | Lin::ImageFp4) {
-                let lrin = lrin.as_ref().context("NVFP4 layers without their buffers")?;
-                if pi_fp4(3) {
-                    k!(gpu_h3_quant(PRO_SWIGLU, hid.ptr(), null(), null(), 0.0, wp("sm_d"), lrin.ptr(), a8.ptr(),
-                        block_scales(3, 0), asc.ptr(), l as i32, FFN as i32, lpad as i32, s(st)))?;
+                anyhow::ensure!(!compact && !u.lins[2..].iter().any(|v| matches!(v, Lin::Nvfp4 | Lin::ImageFp4)), "block {b} has one NVFP4 MLP linear");
+                modulate(2, 1, (0, l))?;
+                self.prof.mark("quant", st)?;
+                if u.lins[2] == Lin::LowRank {
+                    // the up rows are [gate; value], as the SwiGLU kernels read them
+                    let half = |first: usize, out: PM| Up { col: 0, rank: r[4], w: up(4), first, rows: FFN, out, ldo: 2 * FFN, acc: false };
+                    low_rank(attn.ptr(), F, F, dn(4), r[4], &[half(0, hid.ptr()), half(FFN, off(hid.ptr(), FFN * 2))], mid, l, st)?;
+                    self.prof.mark("lowrank", st)?;
                 } else {
+                    let w = weight(2, 2 * FFN, F)?;
+                    self.prof.mark("w6", st)?;
+                    k!(gpu_int8_gemm(a8.ptr(), w, asc.ptr(), wp("c_up"), null(), hid.ptr(), l as i64, (2 * FFN) as i64, fi, DT_BF16, s(st)))?;
+                    self.prof.mark("gemm", st)?;
+                }
+                if u.lins[3] == Lin::LowRank {
+                    let lrin = lrin.as_ref().context("low-rank layers without their buffers")?;
                     k!(gpu_prologue_rows(DT_BF16, PRO_SWIGLU, hid.ptr(), (2 * FFN) as i64, null(), 0, FFN as i64, null(), 0.0, null(), null(), lrin.ptr(), FFN as i64, l as i32,
                         FFN as i32, s(st)))?;
+                    low_rank(lrin.ptr(), FFN, FFN, dn(5), r[5], &[Up { col: 0, rank: r[5], w: up(5), first: 0, rows: F, out: hid.ptr(), ldo: F, acc: false }], mid, l, st)?;
+                    add_gated(hid.ptr(), 5, (0, l))?;
+                    self.prof.mark("lowrank", st)?;
+                } else {
+                    k!(gpu_quant_rows(DT_BF16, PRO_SWIGLU, hid.ptr(), (2 * FFN) as i64, null(), 0, FFN as i64, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), l as i32, FFN as i32, 1,
+                        s(st)))?;
+                    self.prof.mark("quant", st)?;
+                    let w = weight(3, F, FFN)?;
+                    self.prof.mark("w6", st)?;
+                    residual(w, wp("c_d"), FFN, 5)?;
                 }
-                nvfp4(3, lrin.ptr(), FFN, F, hid.ptr(), F)?;
-                add_gated(hid.ptr(), 5)?;
-                self.prof.mark("fp4", st)?;
-            } else if u.lins[3] == Lin::LowRank {
-                let lrin = lrin.as_ref().context("low-rank layers without their buffers")?;
-                k!(gpu_prologue_rows(DT_BF16, PRO_SWIGLU, hid.ptr(), (2 * FFN) as i64, null(), 0, FFN as i64, null(), 0.0, null(), null(), lrin.ptr(), FFN as i64, l as i32,
-                    FFN as i32, s(st)))?;
-                low_rank(lrin.ptr(), FFN, FFN, dn(5), r[5], &[Up { col: 0, rank: r[5], w: up(5), first: 0, rows: F, out: hid.ptr(), ldo: F, acc: false }], mid, l, st)?;
-                add_gated(hid.ptr(), 5)?;
-                self.prof.mark("lowrank", st)?;
-            } else {
-                k!(gpu_quant_rows(DT_BF16, PRO_SWIGLU, hid.ptr(), (2 * FFN) as i64, null(), 0, FFN as i64, null(), 0.0, null(), null(), a8.ptr(), asc.ptr(), l as i32, FFN as i32, 1,
-                    s(st)))?;
-                self.prof.mark("quant", st)?;
-                let w = weight(3, F, FFN)?;
-                self.prof.mark("w6", st)?;
-                residual(w, wp("c_d"), FFN, 5)?;
             }
             self.prof.mark("gemm", st)?;
             self.blocks.release(b, st)?;
@@ -2421,7 +2470,7 @@ impl Dit {
         k!(gpu_gemm(cd.ptr(), td as i64, self.g("fa_w"), td as i64, fm.ptr(), (2 * F) as i64, self.g("fa_b"), 2, (2 * F) as i64, td as i64, 1, DT_F32, DT_F32, 1.0, 0.0, s(st)))?;
         let fb = DevBuf::alloc_async(2 * 2 * F * 2, st)?;
         k!(gpu_f32_to_bf16(fm.ptr(), fb.ptr(), (4 * F) as i64, s(st)))?;
-        let h16 = &attn;
+        let h16 = if compact { &a8 } else { &attn };
         for (row, first, n) in [(0usize, al, vr), (1, a0, ar)].into_iter().filter(|s| s.2 > 0) {
             let (shift, scale) = (off(fb.ptr(), row * 2 * F * 2), off(fb.ptr(), (row * 2 + 1) * F * 2));
             k!(gpu_adaln_weight(self.g("fn"), scale, folded.ptr(), F as i32, s(st)))?;

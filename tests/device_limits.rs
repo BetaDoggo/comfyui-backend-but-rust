@@ -181,6 +181,7 @@ fn wegen2_and_relayvsr_refuse_older_gpus() {
         fp16_shortcuts: None,
         prune_refs: 0.0,
         ref_kv_refresh: 0,
+        h3_compact: None,
         comfy_memory: None,
     })
     .unwrap();

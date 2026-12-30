@@ -114,6 +114,14 @@ pub struct Config {
     #[arg(long, default_value_t = 0, value_name = "N")]
     pub ref_kv_refresh: usize,
 
+    /// Native engine only. MiniMax H3's NVFP4 video checkpoint on a GPU without native FP4: always share buffers and run the
+    /// MLP in two parts, to use less VRAM. By default only above 16384 tokens. Not with --sol3 or --spark.
+    #[arg(long, conflicts_with = "no_h3_compact")]
+    pub h3_compact: bool,
+    /// Native engine only. Never share MiniMax H3's buffers, even for a long clip, which then needs more VRAM.
+    #[arg(long)]
+    pub no_h3_compact: bool,
+
     /// native engine: Sol³ sparse attention on every MiniMax H3 generation, as MagoNodes' Sol³ Sparse Attention node.
     /// A workflow with its own sparse attention node is refused while this is on.
     #[arg(long, default_value_t = false, conflicts_with = "spark")]
@@ -182,6 +190,11 @@ impl Config {
         (self.fp16_shortcuts || self.no_fp16_shortcuts).then_some(self.fp16_shortcuts)
     }
 
+    /// None leaves it to the clip's length.
+    pub fn h3_compact(&self) -> Option<bool> {
+        (self.h3_compact || self.no_h3_compact).then_some(self.h3_compact)
+    }
+
     /// Config for tests: everything under one temp directory, no mock delay.
     pub fn for_tests(root: &std::path::Path) -> Self {
         Self {
@@ -209,6 +222,8 @@ impl Config {
             override_attention: false,
             prune_refs: 0.0,
             ref_kv_refresh: 0,
+            h3_compact: false,
+            no_h3_compact: false,
             sol3: false,
             sol3_dense_steps: None,
             sol3_dense_blocks: None,
@@ -225,6 +240,15 @@ impl Config {
             advertise_todo_nodes: false,
         }
     }
+}
+
+#[test]
+fn h3_compact_flags() {
+    let parse = |flags: &[&str]| Config::try_parse_from(std::iter::once("test").chain(flags.iter().copied()));
+    assert_eq!(parse(&[]).unwrap().h3_compact(), None);
+    assert_eq!(parse(&["--h3-compact"]).unwrap().h3_compact(), Some(true));
+    assert_eq!(parse(&["--no-h3-compact"]).unwrap().h3_compact(), Some(false));
+    assert_eq!(parse(&["--h3-compact", "--no-h3-compact"]).unwrap_err().kind(), clap::error::ErrorKind::ArgumentConflict);
 }
 
 #[test]

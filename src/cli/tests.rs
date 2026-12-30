@@ -11,6 +11,15 @@ fn fp16_shortcut_flags() {
 }
 
 #[test]
+fn h3_compact_flags() {
+    let parse = |flags: &[&str]| Args::try_parse_from(std::iter::once("test").chain(flags.iter().copied()));
+    assert_eq!(parse(&[]).unwrap().h3_compact(), None);
+    assert_eq!(parse(&["--h3-compact"]).unwrap().h3_compact(), Some(true));
+    assert_eq!(parse(&["--no-h3-compact"]).unwrap().h3_compact(), Some(false));
+    assert_eq!(parse(&["--h3-compact", "--no-h3-compact"]).unwrap_err().kind(), clap::error::ErrorKind::ArgumentConflict);
+}
+
+#[test]
 fn fixed_sampling_modes_reject_both_flags_before_loading() {
     for mode in ["--generate-text", "--tipo", "--nemotron", "--beers", "--wegen2"] {
         for (flag, value) in [("--scheduler", "simple"), ("--sampler", "euler")] {

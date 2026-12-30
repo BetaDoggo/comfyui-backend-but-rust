@@ -240,6 +240,13 @@ pub(super) struct Args {
     /// Disable fp16 shortcuts, including on Turing.
     #[arg(long)]
     pub(super) no_fp16_shortcuts: bool,
+    /// MiniMax H3's NVFP4 video checkpoint on a GPU without native FP4: always share buffers and run the MLP in two parts, to
+    /// use less VRAM. By default only above 16384 tokens. Refused with sparse or flash attention and on other H3 files
+    #[arg(long, conflicts_with = "no_h3_compact")]
+    pub(super) h3_compact: bool,
+    /// Never share MiniMax H3's buffers, even for a long clip, which then needs more VRAM.
+    #[arg(long)]
+    pub(super) no_h3_compact: bool,
     /// MiniMax H3: drop a reference video's tokens that change by less than this many standard deviations of its latent
     /// from their last kept copy, so still parts are read once (the first latent frame stays whole). Not byte-identical
     /// to the default; 0, the default, keeps every token
@@ -612,6 +619,11 @@ pub(super) struct Args {
 impl Args {
     pub(super) fn fp16_shortcuts(&self) -> Option<bool> {
         (self.fp16_shortcuts || self.no_fp16_shortcuts).then_some(self.fp16_shortcuts)
+    }
+
+    /// None leaves it to the clip's length.
+    pub(super) fn h3_compact(&self) -> Option<bool> {
+        (self.h3_compact || self.no_h3_compact).then_some(self.h3_compact)
     }
 
     /// `--attention`: INT8 unless flash is asked for. FP4 is Anima's alone, and set apart (`fp4_attention`).

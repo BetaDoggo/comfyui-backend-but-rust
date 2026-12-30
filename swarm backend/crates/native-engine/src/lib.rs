@@ -74,6 +74,8 @@ pub struct NativeOptions {
     /// `--ref-kv-refresh`: MiniMax H3 reuses the keyframes' and references' keys and values between refreshes every this
     /// many evaluations (`LoadOptions::ref_kv_refresh`; 0 or 1 off).
     pub ref_kv_refresh: usize,
+    /// `--h3-compact` and `--no-h3-compact`: MiniMax H3's shared buffers (`LoadOptions::h3_compact`; None by length).
+    pub h3_compact: Option<bool>,
     /// Sol³ sparse attention on every MiniMax H3 generation (`--sol3`).
     pub sol3: Option<Sol3Options>,
     /// Spark-H3 sparse attention on every MiniMax H3 generation (`--spark`), when `sol3` isn't set.
@@ -136,7 +138,7 @@ impl SparkOptions {
 
 impl Default for NativeOptions {
     fn default() -> Self {
-        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, lossy: false, fp16_shortcuts: None, prune_refs: 0.0, ref_kv_refresh: 0, sol3: None, spark: None, fp4_yolo: false }
+        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, lossy: false, fp16_shortcuts: None, prune_refs: 0.0, ref_kv_refresh: 0, h3_compact: None, sol3: None, spark: None, fp4_yolo: false }
     }
 }
 
@@ -211,6 +213,7 @@ impl NativeEngine {
             fp16_shortcuts: o.fp16_shortcuts,
             prune_refs: o.prune_refs,
             ref_kv_refresh: o.ref_kv_refresh,
+            h3_compact: o.h3_compact,
             comfy_memory: o.comfy_memory,
         };
         let mut gen = Generator::new(&load)?;

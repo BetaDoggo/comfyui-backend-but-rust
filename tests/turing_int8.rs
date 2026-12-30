@@ -198,3 +198,42 @@ fn moss_quantization_matches_padded_rows() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+// H3's compact layout writes the attention output over its own q, k and v rows.
+#[test]
+fn int8_attention_writes_over_its_inputs() -> anyhow::Result<()> {
+    cuda::init(0)?;
+    if cuda::device_cc()? != 75 {
+        return Ok(());
+    }
+    let st = Stream::new()?;
+    const H: usize = 8;
+    const INNER: usize = H * 128;
+    for l in [385usize, 9001] {
+        let mut seed = 42u32;
+        let rows: Vec<u8> = (0..l * 3 * INNER).flat_map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            bf16::from_f32((seed >> 16) as f32 / 32768.0 - 1.0).to_le_bytes()
+        }).collect();
+        let q = DevBuf::alloc(rows.len())?;
+        q.upload(0, &rows, &st)?;
+        let (n, row) = (l as i32, (3 * INNER) as i64);
+        let ws = DevBuf::alloc(unsafe { gpu_int8_attn_workspace(1, H as i32, H as i32, n, n) } as usize)?;
+        let out = DevBuf::alloc(l * INNER * 2)?;
+        let run = |to: &DevBuf| -> anyhow::Result<Vec<u8>> {
+            let rc = unsafe {
+                gpu_int8_attn(q.ptr(), q.at(INNER * 2), q.at(2 * INNER * 2), to.ptr(), ws.ptr(), 1, n, n, H as i32, H as i32,
+                    l as i64 * row, row, 128, l as i64 * row, row, 128, l as i64 * row, row, 128, (l * INNER) as i64, INNER as i64, 128,
+                    1.0 / 128f32.sqrt(), st.raw())
+            };
+            assert_eq!(rc, 0);
+            let mut bytes = vec![0; l * INNER * 2];
+            to.download(0, &mut bytes, &st)?;
+            Ok(bytes)
+        };
+        let apart = run(&out)?;
+        assert!(apart.iter().any(|&b| b != 0));
+        assert!(apart == run(&q)?, "{l} rows");
+    }
+    Ok(())
+}

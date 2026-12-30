@@ -793,6 +793,7 @@ impl Generator {
         if env.ref_kv_refresh > 1 && r.sparse.is_some() && r.conds.iter().any(H3Conds::packs) {
             return Err(lora::Unsupported("--ref-kv-refresh with sparse attention".into()).into());
         }
+        dit.set_compact(env.h3_compact)?;
         dit.begin_ref_kv(env.ref_kv_refresh, st)?;
         if r.conds.len() != r.positive.len() {
             bail!("{} sets of pictures and keyframes for {} positive entries", r.conds.len(), r.positive.len());
@@ -968,6 +969,7 @@ impl Generator {
             // the schedule's next sigma after the nearest one, as HyperFlow's ComfyUI node finds it
             let i = (0..sigmas.len()).min_by(|&a, &b| (sigmas[a] - sigma).abs().total_cmp(&(sigmas[b] - sigma).abs())).unwrap_or(0);
             let next = sigmas.get(i + 1).or(sigmas.last()).copied().unwrap_or(0.0);
+            let dumping = dumped && first.is_some();
             let mut keep = |name: &str, b: &DevBuf, bytes: usize| {
                 if let (true, Some(d)) = (dumped, first.as_mut()) {
                     let mut v = vec![0u8; bytes];
@@ -984,7 +986,9 @@ impl Generator {
             };
             match windows {
                 None => {
-                    if let Some(kept) = call(x, &r.shape, den, Some(&mut keep))? {
+                    // a probed evaluation keeps every buffer apart
+                    let probe: Option<&mut dyn FnMut(&str, &DevBuf, usize)> = if dumping { Some(&mut keep) } else { None };
+                    if let Some(kept) = call(x, &r.shape, den, probe)? {
                         dwd_features = Some(kept);
                     }
                 }
@@ -1061,8 +1065,7 @@ impl Generator {
             }
             let head = &mut f.dwd.as_mut().unwrap().1;
             head.place(cuda::device_free()?.saturating_sub(env.reserve + (3 << 30) + h3dwd::activation_bytes(grid)))?;
-            let pixels = head.decode(&features, grid, st)?;
-            drop(features);
+            let pixels = head.decode(features, grid, st)?;
             head.park()?;
             eprintln!("DWD head: {} frames of {}x{} in {:.2}s", pixels.t, pixels.w, pixels.h, t1.elapsed().as_secs_f64());
             f.dwd_pixels = Some(pixels);

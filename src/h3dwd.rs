@@ -121,7 +121,7 @@ struct Geometry {
 /// every window's query rows and key rows) and, for each row, where its attention output is.
 type Kind = (Vec<i32>, Vec<((usize, usize), Vec<i32>, Vec<i32>)>, Vec<i32>);
 
-fn geometry((t, h, w): (usize, usize, usize), st: &Stream) -> Result<Geometry> {
+fn geometry((t, h, w): (usize, usize, usize), max_windows: usize, st: &Stream) -> Result<Geometry> {
     let hw = h * w;
     let nb = t.div_ceil(BLOCK);
     let starts: Vec<usize> = (0..=nb).map(|b| (b * BLOCK).min(t) * hw + b * S).collect();
@@ -176,7 +176,7 @@ fn geometry((t, h, w): (usize, usize, usize), st: &Stream) -> Result<Geometry> {
                 for (x0, x1) in spans(w, sp, WINDOW) {
                     let q: Vec<i32> = (t0..t1).flat_map(|f| (y0..y1).flat_map(move |y| (x0..x1).map(move |x| (f, y, x)))).map(|(f, y, x)| row(f, y, x) as i32).collect();
                     let key = (q.len(), q.len() + gk.len());
-                    let g = match groups.iter_mut().find(|g| g.0 == key && g.1.len() < MAX_WINDOWS * key.0) {
+                    let g = match groups.iter_mut().find(|g| g.0 == key && g.1.len() < max_windows * key.0) {
                         Some(g) => g,
                         None => {
                             groups.push((key, Vec::new(), Vec::new()));
@@ -327,12 +327,16 @@ impl Refiner {
 
     /// bf16 features `[t * th * tw, width]` of a `(t, th, tw)` H3 token grid, in its (t, y, x) order, to RGB f32
     /// `[3, frames, 32th, 32tw]` in 0..1: `refine` then `MiniMaxH3DWD.decode`, fp16 values as it returns them.
-    pub fn decode(&mut self, features: &DevBuf, (t, th, tw): (usize, usize, usize), st: &Stream) -> Result<Clip> {
+    /// The features are freed once they're expanded, before the layers take their buffers.
+    pub fn decode(&mut self, features: DevBuf, (t, th, tw): (usize, usize, usize), st: &Stream) -> Result<Clip> {
         self.prof.mark("start", st)?;
         let (h, w) = (th * 2, tw * 2);
         let hw = h * w;
         let tokens = t * th * tw;
         ensure!(features.size() >= tokens * self.width * 2, "DWD features of {} bytes for {tokens} tokens", features.size());
+        // short of memory, smaller chunks of rows and batches of windows: the same arithmetic, in more calls
+        let tight = activation_bytes((t, th, tw)) + (512 << 20) > crate::cuda::device_free()?;
+        let (chunk_rows, max_windows) = if tight { (CHUNK_ROWS / 4, MAX_WINDOWS / 2) } else { (CHUNK_ROWS, MAX_WINDOWS) };
         // the frames' host memory, written once on another thread while the GPU works: a fresh allocation's page
         // faults would otherwise land on the download
         let frames = t * PATCH_T - (PATCH_T - FIRST_T) * t.div_ceil(BLOCK);
@@ -349,10 +353,11 @@ impl Refiner {
         let e = DevBuf::alloc_async(src_rows * D * 2, st)?;
         k!(gpu_gemm(features.ptr(), self.width as i64, self.g("feature_expand.weight"), self.width as i64, e.ptr(), (4 * D) as i64, self.g("feature_expand.bias"),
             tokens as i64, (4 * D) as i64, self.width as i64, 1, DT_BF16, DT_BF16, 1.0, 0.0, s(st)))?;
+        drop(features);
         crate::cuda::memcpy_d2d(off(e.ptr(), tokens * 4 * D * 2), self.g("register_tokens"), REGISTERS * D * 2, st)?;
         e.upload((tokens * 4 + REGISTERS) * D * 2, &[0u8; D * 2], st)?;
         let tg = std::time::Instant::now();
-        let geo = geometry((t, h, w), st)?;
+        let geo = geometry((t, h, w), max_windows, st)?;
         self.prof.host("geometry", tg);
         let n = geo.rows.last().map_or(0, |r| r.1);
         let di = D as i64;
@@ -380,7 +385,7 @@ impl Refiner {
 
         let block_rows = geo.rows.iter().map(|r| r.1 - r.0).max().unwrap_or(0);
         // the row-wise work runs over every row at once, in chunks: only attention sees the native blocks
-        let chunk = n.clamp(1, CHUNK_ROWS);
+        let chunk = n.clamp(1, chunk_rows);
         let chunks: Vec<(usize, usize)> = (0..n).step_by(chunk).map(|r0| (r0, (r0 + chunk).min(n))).collect();
         let qkv = DevBuf::alloc_async(n * QKV * 2, st)?;
         let attn = DevBuf::alloc_async(n * D * 2, st)?;

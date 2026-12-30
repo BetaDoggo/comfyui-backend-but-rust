@@ -1,6 +1,7 @@
 //! Scratch benchmark of the pi-H3 DWD pixel head alone, without H3's DiT. Not part of the build.
-//! Usage: dwd_bench <width> <height> <frames> [iters] [out.bin]: decodes fixed smooth features of that clip's token grid
-//! through the 2-step adapter's head and writes the frames' bytes to out.bin if given, so builds compare byte for byte.
+//! Usage: dwd_bench <width> <height> <frames> [iters] [out.bin] [held MiB]: decodes fixed smooth features of that clip's token grid
+//! through the 2-step adapter's head and writes the frames' bytes to out.bin if given, so builds compare byte for byte. The held
+//! MiB stay allocated throughout, as the DiT's buffers would, to see that a clip fits a smaller card.
 use diffusion::cuda::{self, DevBuf, Stream};
 use diffusion::{h3, h3dwd, st};
 use half::bf16;
@@ -24,15 +25,18 @@ fn main() {
     let tokens = grid.0 * grid.1 * grid.2;
     // smooth, roughly unit-variance features, like a LayerNorm's output
     let v: Vec<f32> = (0..tokens * fw).map(|i| ((i % fw) as f32 * 0.37 + (i / fw) as f32 * 0.011).sin() * 1.3).collect();
-    let feat = DevBuf::alloc(tokens * fw * 2).unwrap();
-    feat.upload(0, &v.iter().flat_map(|x| bf16::from_f32(*x).to_le_bytes()).collect::<Vec<u8>>(), &s).unwrap();
+    let bytes: Vec<u8> = v.iter().flat_map(|x| bf16::from_f32(*x).to_le_bytes()).collect();
+    let _held = DevBuf::alloc(arg(6, 0) << 20).unwrap();
     head.place(cuda::device_free().unwrap().saturating_sub((3 << 30) + h3dwd::activation_bytes(grid))).unwrap();
     s.sync().unwrap();
     eprintln!("grid {grid:?}, {tokens} tokens; loaded and placed in {:.2}s", t0.elapsed().as_secs_f64());
     let mut out = None;
     for i in 0..iters {
+        let feat = DevBuf::alloc(bytes.len()).unwrap();
+        feat.upload(0, &bytes, &s).unwrap();
+        s.sync().unwrap();
         let t1 = Instant::now();
-        let clip = head.decode(&feat, grid, &s).unwrap();
+        let clip = head.decode(feat, grid, &s).unwrap();
         s.sync().unwrap();
         eprintln!("iter {i}: {} frames of {}x{} in {:.1} ms", clip.t, clip.w, clip.h, t1.elapsed().as_secs_f64() * 1e3);
         out = Some(clip);

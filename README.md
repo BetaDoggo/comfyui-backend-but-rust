@@ -5,6 +5,22 @@
 
 It mimics the comfyui api that SwarmUI uses so that it can be used as a drop-in replacement. It starts in ~4 seconds vs the 1 minute+ that comfy tends to take. Smaller models also initialize faster (larger ones are closer because you can't beat hardware limits). It will never have feature parity, it will only support the things I actually use.
 
+## 1.5 to 1.9 times as fast as ComfyUI
+
+| Model | ComfyUI | This backend | Speedup |
+|---|---:|---:|---:|
+| **Anima Turbo**, 1024×1024, 6 steps | 4.40 s | 2.90 s | **1.52×** |
+| **MOSS Image**, 768×768, 8 steps | 9.77 s | 5.20 s | **1.88×** |
+| **Ideogram 4.6**, 1024×1024, 12 steps | 33.39 s | 22.93 s | **1.46×** |
+
+Whole images on an RTX 2060 (6 GB) under Linux, with int8 models on both sides, ComfyUI's `--fast` and Comfy Kitchen
+attention on, and the median of ten warm images each. Other GPUs haven't been compared this way. The pictures are close
+but not identical: some of Anima's differ in composition, and Ideogram's are bluer and more saturated.
+**[Speed compared with ComfyUI](docs/SPEED.md)** has the settings, sampling speeds, picture differences and how to
+repeat it.
+
+## What it does
+
 It makes images, video with audio, and 3D models, and upscales pictures and video.
 **[Supported models](docs/per-gpu-support.md)** lists every model family and which GPUs it runs on, and
 [Models](docs/MODELS.md) has each one's speed, closeness to ComfyUI and limits.
@@ -234,6 +250,7 @@ For users:
 * [Supported models by GPU](docs/per-gpu-support.md): which families and features run on which NVIDIA generation
 * [Models](docs/MODELS.md): each family's timings, closeness to ComfyUI and limits
 * [SwarmUI backend](swarm%20backend/README.md): running the server and what SwarmUI can use
+* [Speed compared with ComfyUI](docs/SPEED.md): timings side by side, the settings used and how to repeat them
 * [Status](docs/STATUS.md): everything that works and everything left to do
 
 For contributors:

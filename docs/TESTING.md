@@ -140,6 +140,60 @@ after loading a test profile. The test favours one verified alternative to exerc
 wins on this GPU. It needs no models. For end-to-end comparisons use the same seed and warm model with and
 without the profile. Check tile selection alone for identical output before testing optional precision changes.
 
+## Comparing ComfyUI and the native server
+
+Build the release CLI and native server first. Use Python 3.12–3.14 with venv, pip and Git. From the repository root:
+
+```bash
+python3 tools/compare_backends.py setup
+python3 tools/compare_backends.py check --cases anima --profile prof/my-gpu.json
+python3 tools/compare_backends.py run --cases anima --profile prof/my-gpu.json --both-orders
+```
+
+Use `python` on Windows. Replace the profile with your [calibration file](USAGE.md#gpu-calibration) or omit
+`--profile` to calibrate locally before starting the servers. Set `CUDA_PATH` or `CUDA_HOME` if the native
+binaries need the CUDA libraries on Linux. Stop other GPU workloads first.
+
+`setup` fetches [upstream ComfyUI](https://github.com/Comfy-Org/ComfyUI/commit/b1236404b5548be324833da7504bf4152eface82)
+at a pinned revision and installs CUDA PyTorch and upstream requirements in a dedicated venv under
+`ref/compare`. An existing directory is never overwritten. To create another install, pass the same new
+`--install PATH` to all commands. Python packages can change over time. Inspect `packages.txt` in each result.
+No models are downloaded or copied. The model root follows the CLI benchmark's `--models`, `MODELS_ROOT`,
+`SWARM_DIR` and `data/bench-models.txt` settings. Each server gets the same three directories through
+`--extra-model-paths-config`. Logs and manifests contain local paths and the profile includes a device UUID.
+
+`check` starts the two servers separately on temporary loopback ports, verifies the CK and profile log messages
+and checks the workflow inputs against each node schema. It does not generate images. `run` does those checks
+and generates PNGs. Both commands default to the following cases. Use `--cases` to select a subset.
+
+| Case | Model |
+|---|---|
+| anima | Anima Turbo v1.2. ComfyUI runs it in fp16, Rust quantizes it to int8 |
+| anima-int8 | The same model, with an [int8 file](https://huggingface.co/Bedovyy/Anima-INT8) for ComfyUI |
+| krea | Krea 2 Turbo: `krea2_turbo_int8_convrot`, `qwen3vl_4b`, `qwen_image_vae`, 1024×1024, 8 steps, `euler`, `simple` |
+| ideogram | Ideogram 4.6 |
+| moss | MOSS Image Base |
+
+[Speed compared with ComfyUI](SPEED.md) has the results, the measured cases' files and settings, and how the times are
+taken.
+
+Each backend gets a separate process per case. The default excludes the first two images, then takes the median
+of five warm requests. Adjust with `--warmups` and `--runs` (at least one and three respectively, up to twelve
+combined). ComfyUI runs first unless `--first rust` is set. Order alternates across cases. For publication,
+`--both-orders` repeats each pair in reverse order with fresh processes and pools the warm observations before
+taking the median. All timed samples count, including slow runs. Ratios above one favour Rust.
+
+Each output must decode at the right size, have nonconstant pixels and differ from previous images in the same pass.
+Inspect the images before publishing.
+
+The script stops on errors or timeouts. On Linux it also stops below 1 GiB available RAM or above 2 GiB of
+system-wide swap writes since starting a server. Smaller swap activity is recorded per request.
+
+Under `prof/compare/`, each timestamped run keeps commands, per-request graphs, system info, logs, PNGs,
+timings, pixel hashes and GPU samples when nvidia-smi is available. `results.json` and `table.md` summarize
+completed pairs. A failed run records `failure.json` and exits unsuccessfully, saying which memory limit was
+hit if the guard stopped it. Run the host checks with `python3 tools/test_compare_backends.py`.
+
 ## Benchmarking the Rust CLI
 
 [bench.py](../tools/bench.py) runs the release CLI directly with Python 3.9+ and the standard library.

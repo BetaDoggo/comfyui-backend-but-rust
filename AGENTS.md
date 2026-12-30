@@ -172,6 +172,7 @@ never touched. [Testing](docs/TESTING.md#testing-in-swarmui) has the steps: the 
 | [docs/USAGE.md](docs/USAGE.md) | CLI, LoRAs, samplers | A flag or behaviour changes |
 | [docs/STEERING.md](docs/STEERING.md) | Anima's activation steering and style transfer | A steering flag or tool changes |
 | [docs/MODELS.md](docs/MODELS.md) | Timings, parity, limits per family | Anything is measured again |
+| [docs/SPEED.md](docs/SPEED.md) | Timings against ComfyUI from `tools/compare_backends.py`, with settings and method; the README repeats the headline table | The comparison is run again, or its cases or method change |
 | [docs/STATUS.md](docs/STATUS.md) | What works, by priority | A feature lands |
 | [docs/per-gpu-support.md](docs/per-gpu-support.md) | The support matrix: every model family and feature by GPU generation, and the gaps | A GPU-specific change is made, a feature or family is added, or one is tried on another GPU |
 | [docs/TECHNICAL_OVERVIEW.md](docs/TECHNICAL_OVERVIEW.md) | Design and dependencies | The design changes |

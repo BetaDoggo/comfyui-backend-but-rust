@@ -80,7 +80,8 @@ serves only the mock engine.
 
 The CLI parses flags and selects family defaults in [`src/cli`](../src/cli/mod.rs). Its [validation checks](../src/cli/validation.rs)
 run before generation opens model files. Checks that need checkpoint contents stay with the model handlers in
-[`src/main.rs`](../src/main.rs). File handling lives in [`src/cli_io.rs`](../src/cli_io.rs) and
+[`src/runners`](../src/runners/mod.rs). [The CLI entry point](../src/main.rs) selects a runner and prepares shared options.
+File handling lives in [`src/cli_io.rs`](../src/cli_io.rs) and
 [`src/cli/video.rs`](../src/cli/video.rs). The CPU tests compile the same parser, family defaults and validation code.
 
 ### Request lifetime

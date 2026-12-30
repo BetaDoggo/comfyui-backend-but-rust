@@ -4,6 +4,28 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub(super) fn parse_windows(value: &str) -> Result<diffusion::h3window::ContextWindows> {
+    use diffusion::h3window::{ContextWindows, Fuse};
+    let (length, overlap) = value.split_once(',').context("expected LENGTH,OVERLAP in frames")?;
+    ContextWindows::from_frames(length.trim().parse()?, overlap.trim().parse()?, Fuse::Pyramid, true)
+}
+
+impl super::Args {
+    pub(crate) fn video_frames(&self) -> Result<usize> {
+        let requested = self.frames.unwrap_or(5);
+        if requested == 0 {
+            bail!("--frames must be positive");
+        }
+        let frames = diffusion::h3::checked_align_frames(requested).context("--frames exceeds the H3 frame grid")?;
+        // The decoded clip must fit a single Vec of RGB floats.
+        let bytes = [self.width, self.height, frames, size_of::<[f32; 3]>()].into_iter().try_fold(1usize, usize::checked_mul);
+        if bytes.is_none_or(|n| n > isize::MAX as usize) {
+            bail!("--frames, --width and --height give a decoded video too large to address");
+        }
+        Ok(frames)
+    }
+}
+
 pub(crate) struct Frames {
     pub width: usize,
     pub height: usize,
@@ -68,8 +90,57 @@ impl Drop for Scratch {
     }
 }
 
+/// Borrow decoded H3 pixels in [channel, frame, height, width] order.
+pub(crate) struct PlanarFrames<'a> {
+    data: &'a [f32],
+    width: usize,
+    height: usize,
+}
+
+impl<'a> PlanarFrames<'a> {
+    pub fn new(data: &'a [f32], frames: usize, width: usize, height: usize) -> Result<Self> {
+        let size = [frames, width, height, 3].into_iter().try_fold(1usize, usize::checked_mul)
+            .context("decoded video size overflow")?;
+        if size == 0 || data.len() != size {
+            bail!("expected {frames} decoded RGB frames of {width}x{height}, got {} values", data.len());
+        }
+        Ok(Self { data, width, height })
+    }
+
+    fn pixels(&self) -> impl Iterator<Item = [f32; 3]> + '_ {
+        let n = self.data.len() / 3;
+        let (r, gb) = self.data.split_at(n);
+        let (g, b) = gb.split_at(n);
+        r.iter().zip(g).zip(b).map(|((&r, &g), &b)| [r, g, b])
+    }
+
+    /// Only the requested dump needs a second floating-point copy.
+    pub fn dump_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(std::mem::size_of_val(self.data));
+        for v in self.pixels().flatten() {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    /// Reuse one RGB24 frame as FFmpeg consumes the clip.
+    pub fn write_rgb(&self, mut writer: impl Write) -> Result<()> {
+        let bytes = self.width * self.height * 3;
+        let mut frame = Vec::with_capacity(bytes);
+        for pixel in self.pixels() {
+            frame.extend(pixel.map(|v| (v * 255.0).round() as u8));
+            if frame.len() == bytes {
+                writer.write_all(&frame)?;
+                frame.clear();
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Encode with ffmpeg, which reads the frames from a pipe and the audio from a WAV next to the output.
-pub(crate) fn write_video(out: &Path, rgb: &[u8], w: usize, h: usize, stereo: &[f32]) -> Result<()> {
+pub(crate) fn write_video(out: &Path, frames: &PlanarFrames<'_>, stereo: &[f32]) -> Result<()> {
+    let (w, h) = (frames.width, frames.height);
     if stereo.len() % 2 != 0 {
         bail!("incomplete stereo sample");
     }
@@ -100,7 +171,7 @@ pub(crate) fn write_video(out: &Path, rgb: &[u8], w: usize, h: usize, stereo: &[
         .stdin(std::process::Stdio::piped())
         .spawn()
         .context("running ffmpeg")?;
-    let written = child.stdin.take().unwrap().write_all(rgb);
+    let written = frames.write_rgb(child.stdin.take().context("missing ffmpeg input pipe")?);
     let status = child.wait()?;
     written.context("sending frames to ffmpeg")?;
     if !status.success() {
@@ -112,6 +183,23 @@ pub(crate) fn write_video(out: &Path, rgb: &[u8], w: usize, h: usize, stereo: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_frames_interleave_in_time_order_and_only_rgb8_clips() -> Result<()> {
+        let pixels = [1.2, 0.0, 0.5, 0.0, 0.0, 1.0, 0.0, 0.5, -0.1, 0.0, 0.0, 1.0];
+        let clip = PlanarFrames::new(&pixels, 2, 2, 1)?;
+        let mut rgb = Vec::new();
+        clip.write_rgb(&mut rgb)?;
+        assert_eq!(rgb, [255, 0, 0, 0, 255, 0, 128, 0, 0, 0, 128, 255]);
+        let values: Vec<_> = clip.dump_bytes().chunks_exact(4)
+            .map(|v| f32::from_le_bytes(v.try_into().unwrap())).collect();
+        assert_eq!(values, [1.2, 0.0, -0.1, 0.0, 1.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 1.0]);
+        assert!(PlanarFrames::new(&pixels, 3, 2, 1).is_err());
+        assert!(PlanarFrames::new(&pixels, usize::MAX, 2, 1).is_err());
+        assert!(PlanarFrames::new(&[], 0, 2, 1).is_err());
+        assert!(clip.write_rgb(&mut [0; 7][..]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn use_decoded_dimensions_and_require_whole_frames() {
@@ -148,7 +236,9 @@ mod tests {
         let neighbor = Scratch(path);
         file.write_all(b"keep")?;
         drop(file);
-        write_video(&original.0, &vec![100; 64 * 32 * 3 * 12], 64, 32, &vec![0.0; 32000])?;
+        let pixels = vec![0.4; 64 * 32 * 3 * 12];
+        let clip = PlanarFrames::new(&pixels, 12, 64, 32)?;
+        write_video(&original.0, &clip, &vec![0.0; 32000])?;
         assert_eq!(std::fs::read(&neighbor.0)?, b"keep");
         assert!(Command::new("ffmpeg").args(["-y", "-v", "error", "-display_rotation", "90", "-i"])
             .arg(&original.0).args(["-c", "copy"]).arg(&rotated.0).status()?.success());

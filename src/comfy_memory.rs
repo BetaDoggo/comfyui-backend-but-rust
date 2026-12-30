@@ -25,6 +25,8 @@
 //! those models too); one copy stream carries both cast buffers' copies; and CFG's two halves still run one after the
 //! other, where ComfyUI batches them when they fit.
 
+mod budget;
+use budget::{spread_order, Budget, FreeMemory};
 use crate::cuda::{self, DevBuf, Event, Stream, OOM};
 use anyhow::{bail, Context, Result};
 use std::ffi::c_void;
@@ -35,10 +37,6 @@ use std::time::Instant;
 const MB: usize = 1 << 20;
 /// aimdo's `VRAM_HEADROOM`, kept free when ComfyUI isn't given `--reserve-vram`.
 pub const DEFAULT_HEADROOM_MB: usize = 256;
-/// aimdo's headrooms on Windows: under the DXCore budget, under NVML's free memory, under CUDA's.
-const WDDM_BUDGET_HEADROOM: isize = 512 << 20;
-const NVML_BUDGET_HEADROOM: isize = 512 << 20;
-const CUDA_BUDGET_HEADROOM: isize = 96 << 20;
 /// Extra room asked for around a plain `cudaMalloc` (aimdo's `CUDA_MALLOC_HEADROOM`).
 const CUDA_MALLOC_HEADROOM: usize = 128 << 20;
 /// How often the driver is asked about memory; between polls the recorded usage carries the deficit.
@@ -58,19 +56,24 @@ pub fn enable(headroom: usize, cast_buffers: usize) -> Result<()> {
     if cast_buffers == 0 {
         bail!("comfy memory mode needs at least one cast buffer");
     }
-    if let Some(st) = lock().as_mut() {
-        // a second generator in this process keeps the models already registered
-        st.headroom = headroom;
+    // Serialize initialization so two generators cannot replace each other's registrations.
+    let mut state = lock();
+    if let Some(st) = state.as_mut() {
+        if st.casts.len() != cast_buffers {
+            bail!("comfy memory mode already initialized with {} cast buffers, requested {cast_buffers}", st.casts.len());
+        }
+        st.budget.headroom = headroom;
         return Ok(());
     }
     let (_, capacity) = cuda::mem_info()?;
-    let casts = (0..cast_buffers).map(|_| Ok(Cast { buf: None, free: Event::new()?, busy: false })).collect::<Result<Vec<_>>>()?;
-    *lock() = Some(State {
-        capacity,
-        headroom,
+    let mut casts = Vec::new();
+    casts.try_reserve_exact(cast_buffers).context("allocating cast buffer table")?;
+    for _ in 0..cast_buffers {
+        casts.push(Cast { buf: None, free: Event::new()?, busy: false });
+    }
+    *state = Some(State {
+        budget: Budget::new(capacity, headroom),
         last_poll: None,
-        usage_at_check: 0,
-        deficit_sync: 0,
         vbars: Vec::new(),
         active: None,
         next_id: 1,
@@ -132,25 +135,13 @@ impl Vbar {
     }
 
     /// Pay for the absent units below `target` out of `surplus` (aimdo's `spend_surplus_on_cursor`).
-    fn spend(&self, target: usize, mut c: usize, surplus: &mut isize) -> usize {
-        while c < target && c < self.watermark && *surplus >= self.units[c].size as isize {
-            *surplus -= self.units[c].size as isize;
+    fn spend(&self, target: usize, mut c: usize, surplus: &mut i128) -> usize {
+        while c < target && c < self.watermark && *surplus >= self.units[c].size as i128 {
+            *surplus -= self.units[c].size as i128;
             c = self.absent(c + 1);
         }
         c
     }
-}
-
-/// The order a model's units give up VRAM in, last first: run-order indices sorted by their reversed bits. Whatever
-/// the watermark, the units above it are then spread through the model instead of being its tail. A streamed unit's
-/// copy takes about as long whatever the image size, so when a block computes faster than it copies (small images,
-/// or a model with large blocks) a run of streamed blocks waits for every copy, while streamed blocks between
-/// resident ones copy during those blocks' compute.
-fn spread_order(n: usize) -> Vec<usize> {
-    let bits = usize::BITS - n.saturating_sub(1).leading_zeros();
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&u| if bits == 0 { 0 } else { u.reverse_bits() >> (usize::BITS - bits) });
-    order
 }
 
 /// A cast buffer: streamed units are copied into it before each use.
@@ -162,11 +153,8 @@ struct Cast {
 }
 
 struct State {
-    capacity: usize,
-    headroom: usize,
+    budget: Budget,
     last_poll: Option<Instant>,
-    usage_at_check: usize,
-    deficit_sync: isize,
     /// Lowest priority first.
     vbars: Vec<Vbar>,
     /// The model prioritized last.
@@ -189,26 +177,16 @@ impl State {
         }
         self.last_poll = Some(Instant::now());
         let usage = cuda::usage();
-        self.usage_at_check = usage;
-        let budget = cuda::wddm_budget().unwrap_or(self.capacity);
-        let mut d = usage as isize + WDDM_BUDGET_HEADROOM - budget as isize;
-        let device = match cuda::nvml_free() {
-            Some(free) => Some(NVML_BUDGET_HEADROOM - free as isize),
-            None => cuda::mem_info().ok().map(|(free, _)| CUDA_BUDGET_HEADROOM - free as isize),
-        };
-        if let Some(dc) = device {
-            d = d.max(dc);
-        }
-        self.deficit_sync = d;
+        let process = cuda::wddm_budget().unwrap_or(self.budget.capacity);
+        let free = cuda::nvml_free().map(FreeMemory::Nvml)
+            .or_else(|| cuda::mem_info().ok().map(|(free, _)| FreeMemory::Cuda(free)));
+        self.budget.update(usage, process, free);
     }
 
     /// Bytes to free before `size` more can be allocated (aimdo's `budget_deficit`).
-    fn deficit(&mut self, size: usize) -> isize {
+    fn deficit(&mut self, size: usize) -> usize {
         self.poll();
-        let usage = cuda::usage() as isize;
-        let simple = usage + size as isize + self.headroom as isize - self.capacity as isize;
-        let delta = self.deficit_sync + usage - self.usage_at_check as isize + size as isize;
-        simple.max(delta)
+        self.budget.deficit(cuda::usage(), size)
     }
 
     /// Free `vbars[i].units[u]` unless it is pinned; returns the bytes freed. The device must be idle.
@@ -227,11 +205,10 @@ impl State {
     }
 
     /// Free at least `size` bytes, lowering watermarks from the lowest-priority model up (aimdo's `vbars_free`).
-    fn free(&mut self, size: isize) -> Result<()> {
-        if size <= 0 {
+    fn free(&mut self, mut needed: usize) -> Result<()> {
+        if needed == 0 {
             return Ok(());
         }
-        let mut needed = size as usize;
         let mut synced = false;
         for i in 0..self.vbars.len() {
             while needed > 0 && self.vbars[i].watermark > 0 {
@@ -251,7 +228,7 @@ impl State {
     }
 
     /// Make room for `vbars[mv]`'s absent units below `target` (aimdo's `vbars_free_for_vbar`).
-    fn free_for_vbar(&mut self, mv: usize, target: usize, mut surplus: isize) -> Result<()> {
+    fn free_for_vbar(&mut self, mv: usize, target: usize, mut surplus: i128) -> Result<()> {
         let mut cursor = self.vbars[mv].absent(0);
         cursor = self.vbars[mv].spend(target, cursor, &mut surplus);
         let mut synced = false;
@@ -266,7 +243,7 @@ impl State {
                 let freed = self.evict(i, w);
                 self.vbars[i].watermark = w;
                 if freed > 0 {
-                    surplus += freed as isize;
+                    surplus += freed as i128;
                     cursor = self.vbars[mv].spend(target, cursor, &mut surplus);
                 }
             }
@@ -286,13 +263,13 @@ impl State {
         }
         if self.vbars[mv].units[u].buf.is_none() {
             let size = self.vbars[mv].units[u].size;
-            let surplus = self.capacity as isize - (cuda::usage() + size) as isize - self.headroom as isize;
+            let surplus = self.budget.surplus(cuda::usage(), size);
             self.free_for_vbar(mv, u + 1, surplus)?;
             if u >= self.vbars[mv].watermark {
                 return Ok(None);
             }
             let mut buf = None;
-            if self.deficit(size) <= 0 {
+            if self.deficit(size) == 0 {
                 match DevBuf::try_alloc_raw(size, None) {
                     Ok(b) => buf = Some(b),
                     Err(OOM) => {}
@@ -302,7 +279,7 @@ impl State {
             let buf = match buf {
                 Some(b) => b,
                 None => {
-                    self.free(size as isize)?;
+                    self.free(size)?;
                     if u >= self.vbars[mv].watermark {
                         return Ok(None);
                     }
@@ -321,12 +298,13 @@ impl State {
 
     /// A device allocation through aimdo's hook: free the deficit, and on failure free the size and retry.
     fn alloc(&mut self, size: usize, extra: usize, s: Option<&Stream>) -> Result<DevBuf> {
-        let d = self.deficit(size + extra);
+        let required = size.saturating_add(extra);
+        let d = self.deficit(required);
         self.free(d)?;
         match DevBuf::try_alloc_raw(size, s) {
             Ok(b) => Ok(b),
             Err(OOM) => {
-                self.free((size + extra) as isize)?;
+                self.free(required)?;
                 DevBuf::alloc_raw(size, s)
             }
             Err(e) => bail!("allocating {} MB: {}", size / MB, cuda::err_str(e)),
@@ -357,7 +335,7 @@ impl State {
         // out itself before it runs again: unless the models share VRAM with room left for activations and decoders,
         // it goes through the cast buffers
         let total: usize = self.vbars.iter().chain(std::iter::once(&v)).flat_map(|m| &m.units).map(|u| u.size).sum();
-        let crowded = v.transient && total > self.capacity / 4 * 3;
+        let crowded = v.transient && total > self.budget.capacity / 4 * 3;
         if crowded {
             for u in &mut v.units {
                 if u.pins == 0 {
@@ -586,27 +564,5 @@ pub fn release_all() -> Result<usize> {
 pub fn log_residency() {
     if let Some(st) = lock().as_ref() {
         st.vbars.iter().filter(|v| v.used).for_each(report);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::spread_order;
-
-    #[test]
-    fn streamed_units_are_spread_at_every_watermark() {
-        for n in [1usize, 2, 5, 28, 35, 50] {
-            let order = spread_order(n);
-            let mut seen = order.clone();
-            seen.sort();
-            assert_eq!(seen, (0..n).collect::<Vec<_>>());
-            // with up to half the units streamed, no two of them are neighbours in run order
-            for streamed in 1..=n / 2 {
-                let mut s = order[n - streamed..].to_vec();
-                s.sort();
-                assert!(s.windows(2).all(|w| w[1] - w[0] >= 2), "{n} units, {streamed} streamed: {s:?}");
-            }
-        }
-        assert_eq!(spread_order(8), [0, 4, 2, 6, 1, 5, 3, 7]);
     }
 }

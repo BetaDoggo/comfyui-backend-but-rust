@@ -9,20 +9,32 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{json, Map, Value as Json};
+use serde::Serialize;
+use serde_json::{json, Value as Json};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 /// Encodes `{"type": event, "data": data}` with `type` first.
 pub fn encode_json(event: &str, data: &Json) -> String {
-    let mut m = Map::new();
-    m.insert("type".into(), json!(event));
-    m.insert("data".into(), data.clone());
-    Json::Object(m).to_string()
+    // Struct field order keeps SwarmUI's required prefix independent of JSON map ordering.
+    #[derive(Serialize)]
+    struct Frame<'a> {
+        r#type: &'a str,
+        data: &'a Json,
+    }
+    serde_json::to_string(&Frame { r#type: event, data }).expect("JSON websocket frame")
 }
 
 pub fn encode_binary(event: u32, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 4);
+    encode_frame(event, None, payload)
+}
+
+fn encode_frame(event: u32, format: Option<u32>, payload: &[u8]) -> Vec<u8> {
+    let header = if format.is_some() { 8 } else { 4 };
+    let mut out = Vec::with_capacity(header + payload.len());
     out.extend_from_slice(&event.to_be_bytes());
+    if let Some(code) = format {
+        out.extend_from_slice(&code.to_be_bytes());
+    }
     out.extend_from_slice(payload);
     out
 }
@@ -71,20 +83,52 @@ impl Client {
 }
 
 #[derive(Default)]
+struct Registry {
+    clients: HashMap<String, Client>,
+    next_conn: u64,
+}
+
+#[derive(Default)]
 pub struct Hub {
-    clients: Mutex<HashMap<String, Client>>,
-    next_conn: Mutex<u64>,
+    registry: Arc<Mutex<Registry>>,
+}
+
+/// Owns the registration even before the upgrade callback runs. Dropping a failed
+/// upgrade or a cancelled connection removes only its own generation of the sid.
+pub(crate) struct Connection {
+    registry: Arc<Mutex<Registry>>,
+    sid: String,
+    conn_id: u64,
+    rx: mpsc::Receiver<Outbound>,
+    closed: oneshot::Receiver<()>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let mut reg = self.registry.lock().unwrap();
+        if reg.clients.get(&self.sid).is_some_and(|c| c.conn_id == self.conn_id) {
+            reg.clients.remove(&self.sid);
+        }
+    }
 }
 
 impl Hub {
     fn send_to(&self, sid: Option<&str>, msg: Message, preview: bool) {
-        self.clients.lock().unwrap().retain(|id, client| {
-            if sid.is_some_and(|s| s != id) || client.enqueue(&msg, preview) {
+        let mut reg = self.registry.lock().unwrap();
+        let deliver = |id: &str, client: &Client| {
+            if client.enqueue(&msg, preview) {
                 return true;
             }
             tracing::warn!("disconnecting stalled websocket {id}: delivery backlog exceeded");
             false
-        });
+        };
+        if let Some(id) = sid {
+            if reg.clients.get(id).is_some_and(|client| !deliver(id, client)) {
+                reg.clients.remove(id);
+            }
+        } else {
+            reg.clients.retain(|id, client| deliver(id, client));
+        }
     }
 
     pub fn send_preview(&self, event: u32, payload: &[u8], sid: Option<&str>) {
@@ -100,32 +144,49 @@ impl Hub {
         self.send_to(sid, Message::Binary(encode_binary(event, payload).into()), false);
     }
 
-    pub fn client_count(&self) -> usize {
-        self.clients.lock().unwrap().len()
+    /// Write both header words into the same allocation as the media.
+    pub(crate) fn send_media(&self, event: u32, format: u32, bytes: &[u8], sid: Option<&str>, preview: bool) {
+        if preview && bytes.len() > PREVIEW_BYTES - 8 {
+            return;
+        }
+        self.send_to(sid, Message::Binary(encode_frame(event, Some(format), bytes).into()), preview);
     }
 
-    /// Runs one websocket connection until it closes.
-    pub async fn serve(&self, socket: WebSocket, sid: String, queue_remaining: usize) {
-        let (mut sink, mut stream) = socket.split();
-        let (tx, mut rx) = mpsc::channel::<Outbound>(CLIENT_MESSAGES);
+    pub fn client_count(&self) -> usize {
+        self.registry.lock().unwrap().clients.len()
+    }
+
+    /// Register before sending the upgrade response. A client may submit its
+    /// prompt on another connection as soon as it receives the HTTP 101.
+    pub(crate) fn register(&self, sid: String, queue_remaining: usize) -> Connection {
+        let (tx, rx) = mpsc::channel::<Outbound>(CLIENT_MESSAGES);
         let (close, closed) = oneshot::channel();
-        let conn_id = {
-            let mut n = self.next_conn.lock().unwrap();
-            *n += 1;
-            *n
-        };
-        // Reusing a clientId replaces the old connection, like ComfyUI.
+        let status = json!({ "status": { "exec_info": { "queue_remaining": queue_remaining } }, "sid": sid });
+        let status = Message::Text(encode_json("status", &status).into());
+        let mut reg = self.registry.lock().unwrap();
+        reg.next_conn += 1;
+        let conn_id = reg.next_conn;
         let client = Client {
             conn_id, tx, _close: close,
             bytes: Arc::new(Semaphore::new(CLIENT_BYTES)),
             preview: Arc::new(Semaphore::new(1)),
         };
-        let status = json!({ "status": { "exec_info": { "queue_remaining": queue_remaining } }, "sid": sid });
-        client.enqueue(&Message::Text(encode_json("status", &status).into()), false);
-        self.clients.lock().unwrap().insert(sid.clone(), client);
+        client.enqueue(&status, false);
+        reg.clients.insert(sid.clone(), client);
+        Connection { registry: self.registry.clone(), sid, conn_id, rx, closed }
+    }
 
+    /// Runs one already upgraded websocket connection until it closes.
+    pub async fn serve(&self, socket: WebSocket, sid: String, queue_remaining: usize) {
+        self.register(sid, queue_remaining).serve(socket).await
+    }
+}
+
+impl Connection {
+    pub(crate) async fn serve(mut self, socket: WebSocket) {
+        let (mut sink, mut stream) = socket.split();
         let writer = async {
-            while let Some(frame) = rx.recv().await {
+            while let Some(frame) = self.rx.recv().await {
                 if sink.send(frame.message).await.is_err() {
                     break;
                 }
@@ -138,7 +199,12 @@ impl Hub {
                     Message::Text(text) if first => {
                         first = false;
                         if serde_json::from_str::<Json>(&text).is_ok_and(|v| v["type"] == "feature_flags") {
-                            self.send_json("feature_flags", server_feature_flags(), Some(&sid));
+                            let reply = Message::Text(encode_json("feature_flags", &server_feature_flags()).into());
+                            let reg = self.registry.lock().unwrap();
+                            let Some(client) = reg.clients.get(&self.sid) else { break };
+                            if client.conn_id != self.conn_id || !client.enqueue(&reply, false) {
+                                break;
+                            }
                         }
                     }
                     Message::Close(_) => break,
@@ -146,13 +212,7 @@ impl Hub {
                 }
             }
         };
-        tokio::select! { _ = writer => (), _ = reader => (), _ = closed => () }
-        {
-            let mut clients = self.clients.lock().unwrap();
-            if clients.get(&sid).is_some_and(|c| c.conn_id == conn_id) {
-                clients.remove(&sid);
-            }
-        }
+        tokio::select! { _ = writer => (), _ = reader => (), _ = &mut self.closed => () }
     }
 }
 
@@ -171,6 +231,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn swarm_framing_preserves_prefix_and_big_endian_headers() {
+        let data = json!({"node":"123", "details":"line\nbreak"});
+        let encoded = encode_json("progress", &data);
+        assert!(encoded.starts_with("{\"type\":"));
+        assert_eq!(serde_json::from_str::<Json>(&encoded).unwrap(), json!({"type":"progress","data":data}));
+        let bytes = [0, 255, 1];
+        assert_eq!(encode_frame(0x01020304, Some(0x05060708), &bytes), [1, 2, 3, 4, 5, 6, 7, 8, 0, 255, 1]);
+        assert_eq!(encode_binary(1, &bytes), [0, 0, 0, 1, 0, 255, 1]);
+    }
+
+    #[test]
+    fn prompt_events_wait_for_the_socket_and_cancelled_upgrades_clean_up() {
+        let hub = Hub::default();
+        let mut conn = hub.register("early".into(), 2);
+        hub.send_json("execution_start", json!({"prompt_id":"p"}), Some("early"));
+        hub.send_json("executing", json!({"node":null}), Some("early"));
+        for ty in ["status", "execution_start", "executing"] {
+            let Message::Text(text) = conn.rx.try_recv().unwrap().message else { panic!() };
+            assert_eq!(serde_json::from_str::<Json>(&text).unwrap()["type"], ty);
+        }
+        drop(conn);
+        assert_eq!(hub.client_count(), 0);
+    }
+
+    #[test]
+    fn replaced_connection_cannot_unregister_the_new_socket() {
+        let hub = Hub::default();
+        let mut old = hub.register("same".into(), 0);
+        let new = hub.register("same".into(), 0);
+        assert!(matches!(old.closed.try_recv(), Err(oneshot::error::TryRecvError::Closed)));
+        drop(old);
+        hub.send_json("progress", json!({}), Some("same"));
+        assert_eq!(new.rx.len(), 2);
+        drop(new);
+        assert_eq!(hub.client_count(), 0);
+    }
+
+    #[test]
     fn stalled_client_sheds_previews_then_disconnects_on_failed_delivery() {
         let hub = Hub::default();
         let (tx, mut rx) = mpsc::channel(2);
@@ -179,13 +277,13 @@ mod tests {
             conn_id: 1, tx, _close: close,
             bytes: Arc::new(Semaphore::new(16)), preview: Arc::new(Semaphore::new(1)),
         };
-        hub.clients.lock().unwrap().insert("test".into(), client);
+        hub.registry.lock().unwrap().clients.insert("test".into(), client);
         for _ in 0..20 {
-            hub.send_preview(1, &[0; 4], None);
+            hub.send_media(1, 1, &[0; 4], None, true);
         }
         assert_eq!(rx.len(), 1);
         // The final frame needs the whole delivery budget, even while a preview is outstanding.
-        hub.send_binary(1, &[1; 12], None);
+        hub.send_media(1, 5, &[1; 8], None, false);
         assert_eq!(rx.len(), 2);
         drop(rx.try_recv().unwrap());
         hub.send_binary(1, &[2; 5], None);

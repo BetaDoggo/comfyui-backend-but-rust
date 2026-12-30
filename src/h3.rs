@@ -18,9 +18,7 @@ const INNER: usize = H * HD; // 7168
 const QKV: usize = 3 * INNER;
 const FFN: usize = 14336;
 pub const TXT: usize = 5120;
-const VCH: usize = 24;
 const PATCH: usize = 4 * VCH;
-const ACH: usize = 32;
 const G: i32 = 32;
 const EPS: f32 = 1e-5;
 const ROPE_PAIRS: usize = 48;
@@ -34,7 +32,6 @@ const FRAME_RESCALE: f64 = 5.0 / 3.0;
 const COND_T: f32 = 0.999;
 /// `AUDIO_COND_TIMESTEP`: reference audio rows run at this time, with no noise
 const AUDIO_COND_T: f32 = 1.0;
-pub(crate) const FRAME_PER_TOKEN: [usize; 5] = [1, 4, 4, 4, 4];
 const MODULES: [(&str, &str); 4] = [("qkv", "attn.qkv_proj"), ("o", "attn.out_proj"), ("up", "mlp.fc1"), ("d", "mlp.fc2")];
 
 /// True if `has` finds the keys of a MiniMax H3 diffusion model.
@@ -125,55 +122,9 @@ pub fn is_h3_image(has: impl Fn(&str) -> bool) -> bool {
     has("video_patch_proj.weight") && has("condition_proj.weight") && !has("audio_patch_proj.weight")
 }
 
-/// Frames of a clip: the model's 17k + 5 grid, at or above `length`.
-pub fn align_frames(length: usize) -> usize {
-    let mut n = length.max(5);
-    while n % 17 != 5 {
-        n += 1;
-    }
-    n
-}
-
-pub fn video_latent_t(frames: usize) -> usize {
-    if frames <= 5 { 2 } else { (frames - 5) / 17 * 5 + 2 }
-}
-
-pub fn audio_latent_t(frames: usize) -> usize {
-    (frames as f64 / 24.0 * 40.0).round_ties_even() as usize
-}
-
-/// The shape of one generation.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Shape {
-    /// latent frames, height and width
-    pub t: usize,
-    pub h: usize,
-    pub w: usize,
-    pub audio_t: usize,
-}
-
-impl Shape {
-    pub fn new(width: usize, height: usize, frames: usize) -> Self {
-        Shape { t: video_latent_t(frames), h: height / 16, w: width / 16, audio_t: audio_latent_t(frames) }
-    }
-
-    /// One image for MiniMax-H3-Image: a single latent frame and no audio.
-    pub fn image(width: usize, height: usize) -> Self {
-        Shape { t: 1, h: height / 16, w: width / 16, audio_t: 0 }
-    }
-
-    pub fn video_len(&self) -> usize {
-        VCH * self.t * self.h * self.w
-    }
-
-    pub fn audio_len(&self) -> usize {
-        ACH * 2 * self.audio_t
-    }
-
-    fn video_rows(&self) -> usize {
-        self.t * self.h.div_ceil(2) * self.w.div_ceil(2)
-    }
-}
+mod shape;
+pub use shape::{align_frames, audio_latent_t, checked_align_frames, video_latent_t, Shape};
+pub(crate) use shape::{ACH, FRAME_PER_TOKEN, VCH};
 
 /// `time_shift_sigma` from the video schedule to the audio one.
 pub fn audio_sigma(sigma: f32, (from, to): (f32, f32)) -> f32 {
@@ -978,42 +929,8 @@ pub fn n_blocks(st: &SafeTensors) -> usize {
     (0..).take_while(|i| st.has(&format!("blocks.{i}.attn.qkv_proj.weight"))).count()
 }
 
-/// Rough activation footprint of one evaluation (bytes) for `l` tokens.
-/// ComfyUI's `BlockSparseAttention` on the blocks' self-attention, through comfy-kitchen's Sol-Attn kernels.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SparseAttn {
-    pub method: SparseMethod,
-    /// Sparse while the video sigma is in `sigma_end..=sigma_start`, dense outside.
-    pub sigma_start: f32,
-    pub sigma_end: f32,
-    /// Shorter sequences stay dense.
-    pub min_tokens: usize,
-    /// Blocks that always run dense, by their index in the checkpoint.
-    pub dense_blocks: Vec<usize>,
-    pub sinks: SparseSinks,
-    /// Unrouted tokens each query block attends exactly: 0, or a multiple of 64 up to 256.
-    pub extra_tokens: usize,
-    /// Log, once per sequence length, whether the attention ran sparse.
-    pub verbose: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SparseMethod {
-    /// The training-free adaptive threshold, in sigmas of each query block's score distribution.
-    Sol { tau: f32 },
-    /// SLA-style: keep this fraction of the key blocks of every query block.
-    TopK { ratio: f64 },
-    /// Sol³ (csrc/sol3_attn.cu), as MagoNodes' `MagoSol3Attention` runs it: dense for the first `dense_steps` steps of
-    /// the schedule and in the first `dense_first_blocks` blocks, by position. Every row before the video is its
-    /// protected prefix, so `sinks` and `extra_tokens` don't apply.
-    Sol3 { dense_steps: usize, dense_first_blocks: usize },
-    /// Spark-H3 (csrc/spark_attn.cu), as its ComfyUI node runs it on the "fidelity" preset: dense for the first `warmup`
-    /// share of the schedule's steps, rounded up; then each head's video rows reordered by Spark's landmark tree
-    /// (`reblock`) and the video's 64-row key blocks routed top-k, `keep` of them for each query block, each query
-    /// attending the rest through their summaries around the mean video query (`reweight`, else their plain means). Every
-    /// row before the video, and the video's last partial block, is exact, so `sinks` and `extra_tokens` don't apply.
-    Spark { keep: f64, warmup: f64, reblock: bool, reweight: bool },
-}
+mod sparse;
+pub use sparse::{SparseAttn, SparseMethod, SparseSinks};
 
 /// Spark-H3's ridge on the queries' second moment, its `rope_sol_key_ridge_epsilon`.
 const SPARK_RIDGE: f32 = 1e-3;
@@ -1116,16 +1033,6 @@ fn sol3_heads(l: usize, int8: bool) -> usize {
 /// Sol³'s workspace bytes for `l` tokens.
 fn sol3_bytes(l: usize, int8: bool) -> i64 {
     unsafe { crate::ffi::gpu_sol3_workspace(l as i32, H as i32, sol3_heads(l, int8) as i32, int8 as i32) }
-}
-
-/// What of the packed text and audio rows stays exact.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum SparseSinks {
-    Off,
-    /// Every query attends the text and audio rows exactly.
-    ExactKv,
-    /// That, and the audio query rows attend everything exactly.
-    ExactKvAndRows,
 }
 
 impl SparseAttn {
@@ -1314,8 +1221,7 @@ impl<'a> ReplacementSlot<'a> {
             // First use waits for cudaMallocAsync. Later uses wait for the previous GEMM.
             self.free.record(compute)?;
             copy.wait(&self.free)?;
-            // SAFETY: ReplacementCopies borrows both buffers and drains unfinished copies on error.
-            unsafe { crate::cuda::memcpy_h2d(self.dst.ptr(), w.ptr(), w.size(), copy)? };
+            self.dst.upload_pinned(0, w, 0, w.size(), copy)?;
             self.ready.record(copy)?;
         }
         Ok(())
@@ -2079,11 +1985,10 @@ impl Dit {
                         self.ref_kv.len() - 1
                     }
                 };
-                let e = &mut self.ref_kv[i].1;
+                let e = &self.ref_kv[i].1;
                 anyhow::ensure!(e.rows == nc, "{nc} conditioning rows for a cache of {}", e.rows);
                 let reuse = e.evals % self.ref_kv_refresh != 0;
-                e.evals += 1;
-                Some((e.buf.ptr(), reuse))
+                Some((i, reuse))
             }
         };
         // the conditioning rows a reusing evaluation leaves out: their keys and values follow the computed rows'
@@ -2292,8 +2197,7 @@ impl Dit {
                     if let Some(c) = &mut copies {
                         c.use_weight(m, &rp.w, st, gemm)?;
                     } else {
-                        // SAFETY: the largest replacement fits wdec and set_branches waits for st.
-                        unsafe { crate::cuda::memcpy_h2d(wdec.ptr(), rp.w.ptr(), n * k, st)? };
+                        wdec.upload_pinned(0, &rp.w, 0, n * k, st)?;
                         gemm(wdec.ptr())?;
                     }
                 } else {
@@ -2376,13 +2280,13 @@ impl Dit {
                     s(st)))?;
             }
             self.prof.mark("rope", st)?;
-            if let Some((cache, reuse)) = kv {
-                // SAFETY: the cache holds every block's `nc` rows, and only this stream reads or writes it
-                let block = unsafe { cache.add(b * nc * KV_ROW) };
+            if let Some((i, reuse)) = kv {
+                let host = &self.ref_kv[i].1.buf;
+                let at = b * nc * KV_ROW;
                 if reuse {
-                    unsafe { crate::cuda::memcpy_2d_h2d(off(q, (l * QKV + INNER) * 2), QKV * 2, block, KV_ROW, KV_ROW, nc, st)? };
+                    qkv.upload_rows((l * QKV + INNER) * 2, QKV * 2, host, at, KV_ROW, nc, st)?;
                 } else {
-                    unsafe { crate::cuda::memcpy_2d_d2h(block, KV_ROW, off(q, (text * QKV + INNER) * 2), QKV * 2, KV_ROW, nc, st)? };
+                    qkv.download_rows((text * QKV + INNER) * 2, QKV * 2, host, at, KV_ROW, nc, st)?;
                 }
                 self.prof.mark("ref kv", st)?;
             }
@@ -2520,6 +2424,10 @@ impl Dit {
         let t0 = std::time::Instant::now();
         let mut raw = vec![0u8; (vr * PATCH + ar * ACH) * 4];
         vout.download(0, &mut raw, st)?;
+        // A failed refresh must never make partially written blocks reusable.
+        if let Some((i, _)) = kv {
+            self.ref_kv[i].1.evals += 1;
+        }
         let out: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         // velocity of each stream is the negative head output; x0 = x - sigma * velocity
         let mut d = vec![0f32; vn + an];
@@ -2613,14 +2521,6 @@ mod tests {
         out.download(0, &mut actual, &st)?;
         assert!(actual == expected);
         Ok(())
-    }
-
-    #[test]
-    fn frames_snap_to_the_grid() {
-        assert_eq!((align_frames(1), align_frames(5), align_frames(12), align_frames(124)), (5, 5, 22, 124));
-        let sh = Shape::new(512, 512, 5);
-        assert_eq!((sh.t, sh.h, sh.w, sh.audio_t), (2, 32, 32, 8));
-        assert_eq!(video_latent_t(124), 37);
     }
 
     #[test]
@@ -3071,7 +2971,7 @@ mod tests {
         rope_rows(whole.ptr(), 0, l, 0);
         // the conditions' keys and values out to page-locked memory, as an evaluation that stores them does
         let cache = crate::cuda::PinnedBuf::alloc(nc * 2 * inner * 2).unwrap();
-        unsafe { crate::cuda::memcpy_2d_d2h(cache.ptr(), 2 * inner * 2, off(whole.ptr(), (text * qkv + inner) * 2), qkv * 2, 2 * inner * 2, nc, &st).unwrap() };
+        whole.download_rows((text * qkv + inner) * 2, qkv * 2, &cache, 0, 2 * inner * 2, nc, &st).unwrap();
         // without them: [text | rest | their keys and values]
         let part = DevBuf::alloc(l * qkv * 2).unwrap();
         let bytes = crate::st::bf16_bytes(&x);
@@ -3079,7 +2979,7 @@ mod tests {
         part.upload(text * qkv * 2, &bytes[(text + nc) * qkv * 2..], &st).unwrap();
         rope_rows(part.ptr(), 0, text, 0);
         rope_rows(part.ptr(), text, rest, text + nc);
-        unsafe { crate::cuda::memcpy_2d_h2d(off(part.ptr(), (lc * qkv + inner) * 2), qkv * 2, cache.ptr(), 2 * inner * 2, 2 * inner * 2, nc, &st).unwrap() };
+        part.upload_rows((lc * qkv + inner) * 2, qkv * 2, &cache, 0, 2 * inner * 2, nc, &st).unwrap();
         for int8 in [false, true] {
             let (a, b) = (attend(whole.ptr(), l, l, int8), attend(part.ptr(), lc, l, int8));
             let kept: Vec<f32> = a[..text * inner].iter().chain(&a[(text + nc) * inner..]).copied().collect();

@@ -21,10 +21,14 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeSet;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
+
+#[path = "build_support/cache.rs"]
+mod cache;
+use cache::{compiler_key, header_key, object_cache};
 
 /// The comfy-kitchen commit the kernels are built and tested against (README, Quick start), and the CUTLASS and
 /// flash-attention commits it pins as submodules.
@@ -70,59 +74,78 @@ fn gpu_archs(cuda: &Path, windows: bool) -> Vec<String> {
     first.map_or_else(|| vec![DEFAULT_ARCH.to_string()], |a| vec![a])
 }
 
-/// Adds the headers in `dirs` that `file` includes, and theirs in turn, to `found`. Includes under an `#if` count too,
-/// which at worst compiles a unit again for nothing. External header trees are fingerprinted once per build.
-fn local_includes(file: &Path, dirs: &[PathBuf], found: &mut BTreeSet<PathBuf>) {
-    let text = std::fs::read(file).unwrap();
-    for line in String::from_utf8_lossy(&text).lines() {
-        let Some(rest) = line.trim_start().strip_prefix('#') else { continue };
-        let Some(rest) = rest.trim_start().strip_prefix("include") else { continue };
-        let rest = rest.trim();
-        let close = match rest.chars().next() {
-            Some('"') => '"',
-            Some('<') => '>',
-            _ => continue,
-        };
-        let Some(name) = rest[1..].split(close).next() else { continue };
-        // nvcc looks next to the including file first for "", then in the -I folders
-        let here = (close == '"').then(|| file.parent().unwrap().to_path_buf());
-        let Some(path) = here.iter().chain(dirs).map(|d| d.join(name)).find(|p| p.is_file()) else { continue };
-        if found.insert(path.clone()) {
-            local_includes(&path, dirs, found);
-        }
-    }
+struct Unit {
+    src: &'static str,
+    fast_math: bool,
+    quiet: bool,
+    arch_specific: bool,
+    // One object per define. An empty slice builds the entire unit once.
+    parts: &'static [&'static str],
 }
 
-// Cargo uses both build/package-hash/out and build/package/hash/out.
-fn object_cache(out: &Path) -> PathBuf {
-    out.ancestors().find(|p| p.file_name().is_some_and(|s| s == "build"))
-        .and_then(|p| p.parent()?.parent()).unwrap_or(out).join("cuda-objs")
+const fn unit(src: &'static str) -> Unit {
+    Unit { src, fast_math: false, quiet: false, arch_specific: false, parts: &[] }
 }
 
-fn compiler_key(path: &Path, args: &[&str], hash: &mut DefaultHasher) {
-    println!("cargo:rerun-if-changed={}", path.display());
-    path.hash(hash);
-    let version = Command::new(path).args(args).output().unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    // MSVC writes its version to stderr.
-    version.stdout.hash(hash);
-    version.stderr.hash(hash);
-}
-
-fn header_key(dir: &Path, hash: &mut DefaultHasher, seen: &mut BTreeSet<PathBuf>) {
-    if !seen.insert(dir.canonicalize().unwrap()) {
-        return;
-    }
-    let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
-    paths.sort();
-    for path in paths {
-        path.hash(hash);
-        if path.is_dir() {
-            header_key(&path, hash, seen);
-        } else if path.is_file() {
-            std::fs::read(&path).unwrap().hash(hash);
-        }
-    }
-}
+const UNITS: &[Unit] = &[
+    unit("kernels.cu"),
+    Unit { quiet: true, ..unit("gemm.cu") },
+    unit("h3.cu"),
+    unit("trellis.cu"),
+    unit("triposplat.cu"),
+    unit("birefnet.cu"),
+    unit("qwen21.cu"),
+    unit("sensenova.cu"),
+    unit("nemotron.cu"),
+    unit("beers.cu"),
+    unit("wegen2.cu"),
+    unit("textgen.cu"),
+    unit("tipo.cu"),
+    unit("ming.cu"),
+    unit("seedvr.cu"),
+    unit("relayvsr.cu"),
+    unit("steppe.cu"),
+    unit("snapref_moss.cu"),
+    unit("refrain.cu"),
+    unit("isnetis.cu"),
+    Unit { quiet: true, ..unit("sd.cu") },
+    Unit { quiet: true, ..unit("vendor/w6a8_requant.cu") },
+    Unit { fast_math: true, quiet: true, ..unit("attn.cu") },
+    Unit {
+        quiet: true,
+        parts: &[
+            "CUTLASS_INT8_PART=0", "CUTLASS_INT8_PART=1", "CUTLASS_INT8_PART=2",
+            "CUTLASS_INT8_PART=3", "CUTLASS_INT8_PART=4", "CUTLASS_INT8_PART=5",
+        ],
+        ..unit("vendor/cutlass_gemm_int8.cu")
+    },
+    unit("attn_int8.cu"),
+    unit("wddm.cu"),
+    Unit {
+        fast_math: true,
+        quiet: true,
+        parts: &["SAGE_HEAD_DIM=64", "SAGE_HEAD_DIM=128", "SAGE_HEAD_DIM=256"],
+        ..unit("vendor/sage/sage_attn_launcher.cu")
+    },
+    Unit { fast_math: true, quiet: true, ..unit("vendor/sage/quant_qk_int8.cu") },
+    Unit { fast_math: true, quiet: true, ..unit("vendor/sage/quant_v_int8.cu") },
+    unit("sparse_attn.cu"),
+    unit("sol3_attn.cu"),
+    unit("spark_attn.cu"),
+    Unit { fast_math: true, arch_specific: true, ..unit("attn_fp4.cu") },
+    Unit { arch_specific: true, ..unit("gemm_fp4.cu") },
+    // Sol-Attn and Spark-H3 use the upstream fast math flags.
+    Unit { fast_math: true, quiet: true, ..unit("vendor/sage/sol_attn.cu") },
+    Unit { fast_math: true, quiet: true, ..unit("vendor/sage/sol_attn_exact.cu") },
+    Unit { fast_math: true, quiet: true, ..unit("vendor/sage/sol_attn_preprocess.cu") },
+    Unit { fast_math: true, quiet: true, ..unit("vendor/sage/sol_attn_producer.cu") },
+    Unit { fast_math: true, quiet: true, ..unit("vendor/sage/sol_attn_route.cu") },
+    Unit { fast_math: true, quiet: true, ..unit("vendor/sage/sol_attn_token.cu") },
+    Unit { fast_math: true, quiet: true, ..unit("vendor/sage/sol_attn_vtranspose.cu") },
+    Unit { fast_math: true, quiet: true, ..unit("vendor/sage/spark_block_tail.cu") },
+    Unit { fast_math: true, quiet: true, ..unit("vendor/sage/spark_carrier_reblock.cu") },
+    Unit { fast_math: true, quiet: true, ..unit("vendor/sage/spark_reweight.cu") },
+];
 
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -131,6 +154,7 @@ fn main() {
     std::fs::create_dir_all(&cache).unwrap();
     let csrc = root.join("csrc");
     println!("cargo:rerun-if-changed=csrc");
+    println!("cargo:rerun-if-changed=build_support");
 
     let windows = windows();
     let cuda = env_path("CUDA_PATH", if windows {
@@ -197,69 +221,6 @@ fn main() {
     // architectures that have one, and compile without their kernels for the others.
     let any_fp4_arch = archs.iter().any(|a| FP4_ARCHS.contains(&a.as_str()));
 
-    struct Unit {
-        src: PathBuf,
-        fast_math: bool,
-        quiet: bool,
-        /// Built for the arch-specific target (sm_120a), whose block-scaled FP4 MMA it needs, when one of the
-        /// architectures has it
-        arch_specific: bool,
-    }
-    let units = vec![
-        Unit { src: csrc.join("kernels.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("gemm.cu"), fast_math: false, quiet: true, arch_specific: false },
-        Unit { src: csrc.join("h3.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("trellis.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("triposplat.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("birefnet.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("qwen21.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("sensenova.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("nemotron.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("beers.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("wegen2.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("textgen.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("tipo.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("ming.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("seedvr.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("relayvsr.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("steppe.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("snapref_moss.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("refrain.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("isnetis.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("sd.cu"), fast_math: false, quiet: true, arch_specific: false },
-        Unit { src: csrc.join("vendor/w6a8_requant.cu"), fast_math: false, quiet: true, arch_specific: false },
-        Unit { src: csrc.join("attn.cu"), fast_math: true, quiet: true, arch_specific: false },
-        Unit { src: csrc.join("vendor/cutlass_gemm_int8.cu"), fast_math: false, quiet: true, arch_specific: false },
-        Unit { src: csrc.join("attn_int8.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("wddm.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("vendor/sage/sage_attn_launcher.cu"), fast_math: true, quiet: true, arch_specific: false },
-        Unit { src: csrc.join("vendor/sage/quant_qk_int8.cu"), fast_math: true, quiet: true, arch_specific: false },
-        Unit { src: csrc.join("vendor/sage/quant_v_int8.cu"), fast_math: true, quiet: true, arch_specific: false },
-        Unit { src: csrc.join("sparse_attn.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("sol3_attn.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("spark_attn.cu"), fast_math: false, quiet: false, arch_specific: false },
-        Unit { src: csrc.join("attn_fp4.cu"), fast_math: true, quiet: false, arch_specific: true },
-        Unit { src: csrc.join("gemm_fp4.cu"), fast_math: false, quiet: false, arch_specific: true },
-    ];
-    // comfy-kitchen's Sol-Attn kernels with Spark-H3's patch, built with its flags
-    let mut units = units;
-    for f in [
-        "sol_attn", "sol_attn_exact", "sol_attn_preprocess", "sol_attn_producer", "sol_attn_route", "sol_attn_token", "sol_attn_vtranspose",
-        "spark_block_tail", "spark_carrier_reblock", "spark_reweight",
-    ] {
-        units.push(Unit { src: csrc.join(format!("vendor/sage/{f}.cu")), fast_math: true, quiet: true, arch_specific: false });
-    }
-
-    // Units compiled as several objects, one per define, so their kernels compile in parallel. The source picks its share
-    // of the kernels by the define.
-    let parts: &[(&str, &[&str])] = &[
-        ("vendor/cutlass_gemm_int8.cu", &[
-            "CUTLASS_INT8_PART=0", "CUTLASS_INT8_PART=1", "CUTLASS_INT8_PART=2",
-            "CUTLASS_INT8_PART=3", "CUTLASS_INT8_PART=4", "CUTLASS_INT8_PART=5",
-        ]),
-        ("vendor/sage/sage_attn_launcher.cu", &["SAGE_HEAD_DIM=64", "SAGE_HEAD_DIM=128", "SAGE_HEAD_DIM=256"]),
-    ];
-
     let local_dirs = [csrc.clone(), csrc.join("compat"), csrc.join("vendor"), csrc.join("vendor/sage")];
     let mut includes = local_dirs.to_vec();
     includes.extend([cutlass.join("include"), cutlass.join("tools/util/include"), flash_src.clone()]);
@@ -274,17 +235,13 @@ fn main() {
     }
     let mut jobs = Vec::new();
     let mut objs = Vec::new();
-    for u in units {
-        let rel = u.src.strip_prefix(&csrc).unwrap().to_string_lossy().replace('\\', "/");
-        let defines: Vec<Option<&str>> = match parts.iter().find(|p| p.0 == rel) {
-            Some((_, d)) => d.iter().map(|d| Some(*d)).collect(),
-            None => vec![None],
-        };
-        let mut headers = BTreeSet::new();
-        local_includes(&u.src, &local_dirs, &mut headers);
-        let source = std::fs::read(&u.src).unwrap();
-        for (part, define) in defines.into_iter().enumerate() {
-            let mut args: Vec<String> = vec!["-c".into(), u.src.display().to_string()];
+    for u in UNITS {
+        let rel = u.src;
+        let src = csrc.join(rel);
+        let inputs = cache::Inputs::read(&src, &local_dirs);
+        for part in 0..u.parts.len().max(1) {
+            let define = u.parts.get(part);
+            let mut args: Vec<String> = vec!["-c".into(), src.display().to_string()];
             args.extend(["-O3", "-std=c++17", "--expt-relaxed-constexpr", "--expt-extended-lambda", "-DNDEBUG",
                 "-D_USE_MATH_DEFINES"].map(String::from));
             for a in &archs {
@@ -317,15 +274,8 @@ fn main() {
                 args.push(format!("-I{}", i.display()));
             }
 
-            let mut h = base_hash.clone();
-            args.hash(&mut h);
-            source.hash(&mut h);
-            for p in &headers {
-                p.hash(&mut h);
-                std::fs::read(p).unwrap().hash(&mut h);
-            }
-            let key = h.finish();
-            let mut stem = u.src.file_stem().unwrap().to_string_lossy().to_string();
+            let key = inputs.key(&base_hash, &args);
+            let mut stem = src.file_stem().unwrap().to_string_lossy().to_string();
             if define.is_some() {
                 stem = format!("{stem}.part{part}");
             }
@@ -360,7 +310,7 @@ fn main() {
             cmd.args(&args).arg("-o").arg(&tmp);
             let name = match define {
                 Some(d) => format!("{rel} ({d})"),
-                None => rel.clone(),
+                None => rel.to_owned(),
             };
             jobs.push(move || {
                 let t = std::time::Instant::now();
@@ -375,44 +325,8 @@ fn main() {
         }
     }
 
-    // Large template instantiations can consume several GiB each. Respect lower Cargo job limits.
-    let limit = std::env::var("NUM_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 4);
-    let workers = limit.min(jobs.len());
-    let jobs = std::sync::Mutex::new(jobs.into_iter());
-    let failed = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| loop {
-                let next = jobs.lock().unwrap().next();
-                let Some(job) = next else { break };
-                let (name, o, dt) = job();
-                if o.status.success() {
-                    println!("cargo:warning=compiled {name} in {:.0}s", dt.as_secs_f64());
-                } else {
-                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!("nvcc failed for {name}:\n{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-                }
-            });
-        }
-    });
-    if failed.into_inner() {
-        panic!("CUDA compilation failed (architectures {})", archs.join(", "));
-    }
-    // Drop objects, and leftovers of killed builds, that no build has used for a week
-    let current: std::collections::HashSet<_> = objs.iter().filter_map(|o| o.file_name()).map(|n| n.to_owned()).collect();
-    let week = Duration::from_secs(7 * 24 * 3600);
-    for e in std::fs::read_dir(&cache).unwrap().flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        let keyed = |n: &str| n.rsplit_once('-').is_some_and(|(_, k)| k.len() == 16 && k.chars().all(|c| c.is_ascii_hexdigit()));
-        let ours = name.strip_suffix(&format!(".{obj_ext}")).is_some_and(keyed)
-            || name.strip_suffix(".tmp").and_then(|n| n.rsplit_once('.')).is_some_and(|(stem, pid)| keyed(stem) && pid.parse::<u32>().is_ok());
-        let unused = e.metadata().and_then(|m| m.modified()).ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .is_some_and(|age| age > week);
-        if ours && unused && !current.contains(&e.file_name()) {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
+    assert!(compile(jobs), "CUDA compilation failed (architectures {})", archs.join(", "));
+    cache::prune(&cache, &objs, obj_ext);
 
     let lib = out.join(if windows { "gpu_kernels.lib" } else { "libgpu_kernels.a" });
     if windows {
@@ -427,6 +341,7 @@ fn main() {
     } else {
         // a fresh archive each time: members are named after their sources, and old ones would stay beside the new
         let _ = std::fs::remove_file(&lib);
+        println!("cargo:rerun-if-env-changed=AR");
         let ar = std::env::var_os("AR").unwrap_or_else(|| "ar".into());
         let st = Command::new(&ar).arg("crs").arg(&lib).args(&objs).status().unwrap_or_else(|e| panic!("{} failed to start: {e}", ar.to_string_lossy()));
         assert!(st.success(), "{} failed", ar.to_string_lossy());
@@ -446,46 +361,43 @@ fn main() {
     }
 }
 
+fn compile(jobs: Vec<impl FnOnce() -> (String, std::process::Output, std::time::Duration) + Send>) -> bool {
+    // Large template instantiations can consume several GiB each. Respect lower Cargo job limits.
+    let limit = std::env::var("NUM_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 4);
+    let workers = limit.min(jobs.len());
+    let jobs = std::sync::Mutex::new(jobs.into_iter());
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| while !failed.load(std::sync::atomic::Ordering::Relaxed) {
+                let next = jobs.lock().unwrap().next();
+                let Some(job) = next else { break };
+                let (name, o, dt) = job();
+                if o.status.success() {
+                    println!("cargo:warning=compiled {name} in {:.0}s", dt.as_secs_f64());
+                } else {
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    eprintln!("nvcc failed for {name}:\n{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                }
+            });
+        }
+    });
+    !failed.into_inner()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
-    fn compiler_update_at_the_same_path_changes_the_key() {
-        let key = |command: &str| {
-            let mut hash = DefaultHasher::new();
-            compiler_key(Path::new("/bin/sh"), &["-c", command], &mut hash);
-            hash.finish()
-        };
-        let before = key("echo version1");
-        assert_eq!(before, key("echo version1"));
-        assert_ne!(before, key("echo version2"));
-        assert_ne!(before, key("echo version1 >&2"));
-    }
-
-    #[test]
-    fn dirty_external_headers_change_the_key() {
-        let root = std::env::temp_dir().join(format!("cuda-header-key-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("nested")).unwrap();
-        let hash = || {
-            let mut hash = DefaultHasher::new();
-            header_key(&root, &mut hash, &mut BTreeSet::new());
-            hash.finish()
-        };
-        let file = root.join("nested/header.cuh");
-        std::fs::write(&file, "value1").unwrap();
-        let before = hash();
-        assert_eq!(before, hash());
-        std::fs::write(&file, "value2").unwrap();
-        assert_ne!(before, hash());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn shared_cache_for_both_layouts() {
-        for path in ["target/debug/build/diffusion-abc/out", "target/release/build/diffusion/abc/out"] {
-            assert_eq!(object_cache(Path::new(path)), Path::new("target/cuda-objs"));
+    fn kernel_sources_and_parts_are_unique() {
+        // This test target is declared in tests/host/Cargo.toml.
+        let csrc = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../csrc");
+        let mut paths = BTreeSet::new();
+        for u in UNITS {
+            assert!(csrc.join(u.src).is_file(), "missing {}", u.src);
+            assert!(paths.insert(u.src), "duplicate {}", u.src);
+            assert_eq!(u.parts.iter().collect::<BTreeSet<_>>().len(), u.parts.len(), "duplicate part in {}", u.src);
         }
     }
 }

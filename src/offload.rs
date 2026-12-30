@@ -610,28 +610,13 @@ impl Drop for WeightSet {
     }
 }
 
-pub struct Plan {
-    pub resident: usize,
-    pub slots: usize,
-}
+mod planning;
+pub use planning::Plan;
 
 /// Decide how many units (in order) stay resident within `budget` bytes of VRAM, reserving
 /// `slots` streaming slots if anything has to be streamed.
 pub fn plan(layouts: &[Layout], budget: usize, slots: usize) -> Plan {
-    let total: usize = layouts.iter().map(|l| l.size).sum();
-    if total <= budget {
-        return Plan { resident: layouts.len(), slots: 0 };
-    }
-    let slot_size = layouts.iter().map(|l| l.size).max().unwrap_or(0);
-    let mut avail = budget.saturating_sub(slots * slot_size);
-    let mut r = 0;
-    while r < layouts.len() && layouts[r].size <= avail {
-        avail -= layouts[r].size;
-        r += 1;
-    }
-    // too few streamed units for a ring: give their slots back as residency
-    let streamed = layouts.len() - r;
-    Plan { resident: r, slots: slots.min(streamed).max(1) }
+    planning::plan_sizes(layouts.iter().map(|l| l.size), budget, slots)
 }
 
 impl WeightSet {
@@ -711,8 +696,7 @@ impl WeightSet {
             for (i, r) in done_rx.iter() {
                 let buf = r?;
                 let d = dev[i].as_ref().unwrap();
-                // SAFETY: `buf` is kept until `copy` syncs below
-                unsafe { memcpy_h2d(d.ptr(), buf.ptr(), layouts[i].size, &copy) }?;
+                d.upload_pinned(0, &buf, 0, layouts[i].size, &copy)?;
                 copy.sync()?;
                 let _ = free_tx.send(buf);
             }
@@ -893,9 +877,8 @@ impl WeightSet {
         }
         self.slots.clear();
         // streamed units spread between resident ones, so each copy overlaps compute
-        let out = n - p.resident.min(n);
-        let streamed: Vec<usize> = (0..n).filter(|i| (i + 1) * out / n > i * out / n).collect();
-        for i in (0..n).filter(|i| !streamed.contains(i)) {
+        let streamed = p.streamed(self.layouts.iter().map(|l| l.size));
+        for i in (0..n).filter(|i| streamed.binary_search(i).is_err()) {
             self.stores[i].dev = Some(DevBuf::alloc(self.layouts[i].size)?);
         }
         let max_size = self.layouts.iter().map(|l| l.size).max().unwrap_or(0);
@@ -1188,8 +1171,7 @@ impl WeightSet {
             if self.stores[i].dev.is_none() {
                 let d = DevBuf::alloc(self.layouts[i].size)?;
                 let h = self.stores[i].host.as_ref().unwrap();
-                // SAFETY: the store's host copy lives as long as the store
-                unsafe { memcpy_h2d(d.ptr(), h.ptr(), h.size(), &self.copy) }?;
+                d.upload_pinned(0, h, 0, h.size(), &self.copy)?;
                 self.copied_bytes += h.size();
                 self.stores[i].dev = Some(d);
             }
@@ -1296,6 +1278,9 @@ impl WeightSet {
     /// slot has been released. Returns false when the ring is full.
     fn issue_next(&mut self) -> Result<bool> {
         let ns = self.slots.len();
+        if ns == 0 || self.streamed.is_empty() {
+            bail!("{}: streaming requires a running weight set with a slot and a streamed unit", self.name);
+        }
         let si = self.rr;
         if !self.slots[si].released {
             return Ok(false);
@@ -1309,8 +1294,7 @@ impl WeightSet {
             self.fill(unit, dst)?;
         } else {
             let h = self.stores[unit].host.as_ref().expect("streamed unit without host copy");
-            // SAFETY: the store's host copy lives as long as the store
-            unsafe { memcpy_h2d(self.slots[si].buf.ptr(), h.ptr(), h.size(), &self.copy) }?;
+            self.slots[si].buf.upload_pinned(0, h, 0, h.size(), &self.copy)?;
             self.copied_bytes += h.size();
         }
         let slot = &mut self.slots[si];

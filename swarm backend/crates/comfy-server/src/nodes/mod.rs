@@ -451,6 +451,17 @@ pub trait EventSink: Send {
     fn stage(&mut self, node: &str, name: &str, value: u32, max: u32);
     /// A binary websocket frame: 4-byte big-endian event id, then `payload`.
     fn binary(&mut self, event: u32, payload: Vec<u8>);
+    /// Media carries a format code before the file bytes. A socket sink can frame both in one pass.
+    fn media_frame(&mut self, event: u32, format: u32, bytes: &[u8], preview: bool) {
+        let mut payload = Vec::with_capacity(bytes.len() + 4);
+        payload.extend_from_slice(&format.to_be_bytes());
+        payload.extend_from_slice(bytes);
+        if preview {
+            self.preview_frame(event, payload);
+        } else {
+            self.binary(event, payload);
+        }
+    }
     fn preview_frame(&mut self, event: u32, payload: Vec<u8>) {
         self.binary(event, payload);
     }
@@ -483,12 +494,12 @@ impl ExecContext<'_> {
     /// Format codes SwarmUI understands: 1 jpg, 2 png, 3 webp, 4 gif, 5 mp4, 6 webm, 7 mov,
     /// 8 mp3, 9 wav, 10 flac, 11 ogg. For batches, `code | (index << 4)`.
     pub fn send_output(&mut self, special_id: u32, format_code: u32, bytes: &[u8]) {
-        let node = self.node_id.clone();
-        self.events.progress(&node, special_id, special_id);
-        let mut payload = Vec::with_capacity(bytes.len() + 4);
-        payload.extend_from_slice(&format_code.to_be_bytes());
-        payload.extend_from_slice(bytes);
-        self.events.binary(EVENT_PREVIEW_IMAGE, payload);
+        self.send_result(special_id, EVENT_PREVIEW_IMAGE, format_code, bytes);
+    }
+
+    fn send_result(&mut self, special_id: u32, event: u32, format_code: u32, bytes: &[u8]) {
+        self.events.progress(&self.node_id, special_id, special_id);
+        self.events.media_frame(event, format_code, bytes, false);
     }
 
     pub fn check_interrupt(&self) -> Result<(), NodeError> {
@@ -523,10 +534,7 @@ impl ProgressSink for ExecContext<'_> {
                 }
             },
         };
-        let mut payload = Vec::with_capacity(bytes.len() + 4);
-        payload.extend_from_slice(&code.to_be_bytes());
-        payload.extend_from_slice(&bytes);
-        self.events.preview_frame(EVENT_PREVIEW_IMAGE, payload);
+        self.events.media_frame(EVENT_PREVIEW_IMAGE, code, &bytes, true);
     }
 
     fn interrupted(&self) -> bool {

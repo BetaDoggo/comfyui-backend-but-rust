@@ -4,13 +4,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Multipart, Path, Query, State, WebSocketUpgrade};
+use axum::extract::{Path, Query, State, WebSocketUpgrade};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json as AxJson, Router};
 use serde_json::{json, Value as Json};
 use swarm_engine_api::{Engine, ModelFolder};
+
+mod media;
+use media::{upload_image, view};
 
 use crate::env::ServerEnv;
 use crate::graph;
@@ -88,23 +91,31 @@ async fn index() -> Html<&'static str> {
 
 async fn ws_handler(State(s): State<AppState>, Query(q): Query<HashMap<String, String>>, ws: WebSocketUpgrade) -> Response {
     let sid = q.get("clientId").filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-    let remaining = s.queue.remaining();
-    ws.max_message_size(512 * 1024 * 1024).on_upgrade(move |socket| async move { s.hub.serve(socket, sid, remaining).await })
+    let connection = s.hub.register(sid, s.queue.remaining());
+    ws.max_message_size(512 * 1024 * 1024).on_upgrade(move |socket| connection.serve(socket))
 }
 
-async fn object_info(State(s): State<AppState>) -> AxJson<Json> {
-    let env = s.env.clone();
-    let reg = s.registry.clone();
-    AxJson(tokio::task::spawn_blocking(move || reg.object_info(&env)).await.unwrap_or(Json::Null))
+/// Scanning folders and encoding a full schema both belong off the async runtime.
+async fn json_response<T: serde::Serialize>(make: impl FnOnce() -> T + Send + 'static) -> Response {
+    tokio::task::spawn_blocking(move || AxJson(make()).into_response()).await.unwrap_or_else(|e| {
+        tracing::error!("preparing JSON response failed: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
 }
 
-async fn object_info_one(State(s): State<AppState>, Path(class): Path<String>) -> AxJson<Json> {
-    AxJson(tokio::task::spawn_blocking(move || s.registry.object_info_for(&s.env, Some(&class))).await.unwrap_or(Json::Null))
+async fn object_info(State(s): State<AppState>) -> Response {
+    json_response(move || s.registry.object_info(&s.env)).await
 }
 
-async fn embeddings(State(s): State<AppState>) -> AxJson<Json> {
-    let names = tokio::task::spawn_blocking(move || s.env.models.list(ModelFolder::Embeddings)).await.unwrap_or_default();
-    AxJson(json!(names.into_iter().map(|n| n.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or(n)).collect::<Vec<_>>()))
+async fn object_info_one(State(s): State<AppState>, Path(class): Path<String>) -> Response {
+    json_response(move || s.registry.object_info_for(&s.env, Some(&class))).await
+}
+
+async fn embeddings(State(s): State<AppState>) -> Response {
+    json_response(move || {
+        s.env.models.list(ModelFolder::Embeddings).into_iter()
+            .map(|n| n.rsplit_once('.').map(|(a, _)| a.to_string()).unwrap_or(n)).collect::<Vec<_>>()
+    }).await
 }
 
 async fn model_types() -> AxJson<Json> {
@@ -113,10 +124,7 @@ async fn model_types() -> AxJson<Json> {
 
 async fn models_in_folder(State(s): State<AppState>, Path(folder): Path<String>) -> Response {
     match ModelFolder::from_comfy_key(&folder) {
-        Some(f) => match tokio::task::spawn_blocking(move || s.env.models.list(f)).await {
-            Ok(names) => AxJson(json!(names)).into_response(),
-            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        },
+        Some(f) => json_response(move || s.env.models.list(f)).await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -146,40 +154,51 @@ async fn get_prompt(State(s): State<AppState>) -> AxJson<Json> {
     AxJson(json!({ "exec_info": { "queue_remaining": s.queue.remaining() } }))
 }
 
-async fn post_prompt(State(s): State<AppState>, body: Bytes) -> Response {
-    // Prompts often contain base64 media. Transfer ownership through validation and into the queue.
-    let mut body = body_json(&body);
+struct ValidatedPrompt {
+    body: Json,
+    prompt_id: String,
+    prompt: Json,
+    outputs: Vec<String>,
+}
+
+fn validate_prompt(reg: &NodeRegistry, env: &ServerEnv, bytes: Bytes) -> Result<ValidatedPrompt, Json> {
+    // Release the raw body before building the graph. Both can contain large embedded media.
+    let mut body = body_json(&bytes);
+    drop(bytes);
     let Some(prompt) = body.get_mut("prompt").map(Json::take) else {
         let e = json!({ "error": { "type": "no_prompt", "message": "No prompt provided", "details": "No prompt provided", "extra_info": {} }, "node_errors": {} });
-        return (StatusCode::BAD_REQUEST, AxJson(e)).into_response();
+        return Err(e);
     };
-    let prompt_id = match body.get("prompt_id").and_then(Json::as_str) {
-        Some(id) => match uuid::Uuid::parse_str(id) {
-            Ok(u) => u.hyphenated().to_string(),
-            Err(_) => {
+    let prompt_id = match body.get("prompt_id") {
+        Some(id) if !id.is_null() => match id.as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) {
+            Some(u) => u.hyphenated().to_string(),
+            None => {
                 let e = json!({ "error": { "type": "invalid_prompt_id", "message": "prompt_id must be a valid UUID", "details": "", "extra_info": {} }, "node_errors": {} });
-                return (StatusCode::BAD_REQUEST, AxJson(e)).into_response();
+                return Err(e);
             }
         },
-        None => uuid::Uuid::new_v4().hyphenated().to_string(),
+        _ => uuid::Uuid::new_v4().hyphenated().to_string(),
     };
+    let resolved = graph::parse(&prompt).and_then(|g| {
+        let schemas = reg.schemas_for(env, &g);
+        graph::resolve(g, &schemas)
+    });
+    let (_, outputs) = resolved.map_err(|e| {
+        tracing::warn!("invalid prompt: {}", e.error);
+        e.to_json()
+    })?;
+    Ok(ValidatedPrompt { body, prompt_id, prompt, outputs })
+}
+
+async fn post_prompt(State(s): State<AppState>, body: Bytes) -> Response {
     let reg = s.registry.clone();
     let env = s.env.clone();
-    let validated = tokio::task::spawn_blocking(move || {
-        let g = graph::parse(&prompt)?;
-        let schemas = reg.schemas_for(&env, &g);
-        graph::resolve(g, &schemas).map(|(_, outputs)| (prompt, outputs))
-    })
-    .await;
-    let Ok(validated) = validated else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    };
-    let (prompt, outputs) = match validated {
-        Ok(o) => o,
-        Err(e) => {
-            tracing::warn!("invalid prompt: {}", e.error);
-            return (StatusCode::BAD_REQUEST, AxJson(e.to_json())).into_response();
-        }
+    // Keep parsing and validation off the async runtime. Only enqueue while the request is alive.
+    let validated = tokio::task::spawn_blocking(move || validate_prompt(&reg, &env, body)).await;
+    let ValidatedPrompt { mut body, prompt_id, prompt, outputs } = match validated {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return (StatusCode::BAD_REQUEST, AxJson(e)).into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let number = match body.get("number").and_then(Json::as_f64) {
         Some(n) => n as i64,
@@ -197,23 +216,41 @@ async fn post_prompt(State(s): State<AppState>, body: Bytes) -> Response {
     AxJson(json!({ "prompt_id": prompt_id, "number": number, "node_errors": {} })).into_response()
 }
 
-async fn get_queue(State(s): State<AppState>) -> AxJson<Json> {
-    AxJson(s.queue.queue_json())
+// A snapshot may contain hundreds of MiB of embedded media. Encode it off the async runtime.
+async fn snapshot_response(snapshot: impl serde::Serialize + Send + 'static) -> Response {
+    json_response(move || snapshot).await
 }
 
-fn id_list(v: &Json) -> Vec<String> {
-    v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
+async fn get_queue(State(s): State<AppState>) -> Response {
+    snapshot_response(s.queue.queue_snapshot()).await
 }
 
-async fn post_queue(State(s): State<AppState>, body: Bytes) -> StatusCode {
-    let body = body_json(&body);
-    if body.get("clear").and_then(Json::as_bool) == Some(true) {
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct QueueEdit {
+    clear: bool,
+    delete: Vec<String>,
+}
+
+// SwarmUI can omit Content-Type. Deserialize the entire request before changing
+// state, including every deletion ID. A struct alone would also accept arrays.
+async fn control<T: serde::de::DeserializeOwned + Send + 'static>(body: Bytes) -> Result<T, StatusCode> {
+    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    tokio::task::spawn_blocking(move || serde_json::from_slice(&body))
+        .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+async fn post_queue(State(s): State<AppState>, body: Bytes) -> Result<StatusCode, StatusCode> {
+    let edit: QueueEdit = control(body).await?;
+    if edit.clear {
         s.queue.clear_pending();
+    } else if !edit.delete.is_empty() {
+        s.queue.delete_pending(&edit.delete);
     }
-    if let Some(d) = body.get("delete") {
-        s.queue.delete_pending(&id_list(d));
-    }
-    StatusCode::OK
+    Ok(StatusCode::OK)
 }
 
 fn interrupt_id(body: &[u8]) -> Result<Option<String>, ()> {
@@ -237,142 +274,30 @@ async fn post_interrupt(State(s): State<AppState>, body: Bytes) -> StatusCode {
     StatusCode::OK
 }
 
-async fn post_free(State(s): State<AppState>, body: Bytes) -> StatusCode {
-    let body = body_json(&body);
-    s.queue.request_free(FreeRequest {
-        unload_models: body.get("unload_models").and_then(Json::as_bool).unwrap_or(false),
-        free_memory: body.get("free_memory").and_then(Json::as_bool).unwrap_or(false),
-    });
-    StatusCode::OK
+async fn post_free(State(s): State<AppState>, body: Bytes) -> Result<StatusCode, StatusCode> {
+    let req: FreeRequest = control(body).await?;
+    if req.free_memory || req.unload_models {
+        s.queue.request_free(req);
+    }
+    Ok(StatusCode::OK)
 }
 
-async fn get_history(State(s): State<AppState>, Query(q): Query<HashMap<String, String>>) -> AxJson<Json> {
+async fn get_history(State(s): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
     let max = q.get("max_items").and_then(|v| v.parse().ok());
     let offset = q.get("offset").and_then(|v| v.parse::<i64>().ok()).filter(|o| *o >= 0).map(|o| o as usize);
-    AxJson(s.queue.history_json(None, max, offset))
+    snapshot_response(s.queue.history_snapshot(None, max, offset)).await
 }
 
-async fn get_history_one(State(s): State<AppState>, Path(id): Path<String>) -> AxJson<Json> {
-    AxJson(s.queue.history_json(Some(&id), None, None))
+async fn get_history_one(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    snapshot_response(s.queue.history_snapshot(Some(&id), None, None)).await
 }
 
-async fn post_history(State(s): State<AppState>, body: Bytes) -> StatusCode {
-    let body = body_json(&body);
-    if body.get("clear").and_then(Json::as_bool) == Some(true) {
+async fn post_history(State(s): State<AppState>, body: Bytes) -> Result<StatusCode, StatusCode> {
+    let edit: QueueEdit = control(body).await?;
+    if edit.clear {
         s.queue.clear_history();
+    } else if !edit.delete.is_empty() {
+        s.queue.delete_history(&edit.delete);
     }
-    if let Some(d) = body.get("delete") {
-        s.queue.delete_history(&id_list(d));
-    }
-    StatusCode::OK
-}
-
-fn mime_for(name: &str) -> &'static str {
-    match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "bmp" => "image/bmp",
-        "mp4" => "video/mp4",
-        "webm" => "video/webm",
-        "mov" => "video/quicktime",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "flac" => "audio/flac",
-        "ogg" | "opus" => "audio/ogg",
-        "json" => "application/json",
-        "glb" => "model/gltf-binary",
-        _ => "application/octet-stream",
-    }
-}
-
-async fn view(State(s): State<AppState>, Query(q): Query<HashMap<String, String>>) -> Response {
-    let Some(filename) = q.get("filename") else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let ty = q.get("type").map(String::as_str).unwrap_or("output");
-    let Some(dir) = s.env.dir_for_type(ty) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(path) = ServerEnv::safe_join(dir, q.get("subfolder").map(String::as_str).unwrap_or(""), filename) else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    match tokio::fs::read(&path).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, mime_for(filename))], bytes).into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
-async fn upload_image(State(s): State<AppState>, mut form: Multipart) -> Response {
-    let mut file: Option<(String, Bytes)> = None;
-    let mut overwrite = false;
-    let mut subfolder = String::new();
-    let mut ty = "input".to_string();
-    loop {
-        let field = match form.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(e) => return e.into_response(),
-        };
-        let name = field.name().unwrap_or("").to_string();
-        match name.as_str() {
-            "image" => {
-                let fname = field.file_name().unwrap_or("upload.png").to_string();
-                match field.bytes().await {
-                    Ok(b) => file = Some((fname, b)),
-                    Err(e) => return e.into_response(),
-                }
-            }
-            "overwrite" | "subfolder" | "type" => {
-                let text = match field.text().await {
-                    Ok(text) => text,
-                    Err(e) => return e.into_response(),
-                };
-                match name.as_str() {
-                    "overwrite" => overwrite = matches!(text.as_str(), "true" | "1"),
-                    "subfolder" => subfolder = text,
-                    _ => ty = text,
-                }
-            }
-            _ => {}
-        }
-    }
-    let Some((mut fname, bytes)) = file else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(dir) = s.env.dir_for_type(&ty) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(mut path) = ServerEnv::safe_join(dir, &subfolder, &fname) else {
-        return StatusCode::FORBIDDEN.into_response();
-    };
-    use tokio::io::AsyncWriteExt;
-    if let Some(parent) = path.parent() {
-        if tokio::fs::create_dir_all(parent).await.is_err() {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    }
-    let (stem, ext) = fname.rsplit_once('.').map(|(a, b)| (a.to_string(), format!(".{b}"))).unwrap_or((fname.clone(), String::new()));
-    let mut i = 0u64;
-    let mut out = loop {
-        match tokio::fs::OpenOptions::new().write(true).create(overwrite).truncate(overwrite).create_new(!overwrite).open(&path).await {
-            Ok(f) => break f,
-            Err(e) if !overwrite && e.kind() == std::io::ErrorKind::AlreadyExists => {
-                i += 1;
-                fname = format!("{stem} ({i}){ext}");
-                let Some(next) = ServerEnv::safe_join(dir, &subfolder, &fname) else { return StatusCode::FORBIDDEN.into_response() };
-                path = next;
-            }
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
-    };
-    if out.write_all(&bytes).await.is_err() || out.flush().await.is_err() {
-        drop(out);
-        if !overwrite {
-            let _ = tokio::fs::remove_file(&path).await;
-        }
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-    }
-    AxJson(json!({ "name": fname, "subfolder": subfolder, "type": ty })).into_response()
+    Ok(StatusCode::OK)
 }

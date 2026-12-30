@@ -4,13 +4,10 @@
 //! Windows hold whole video latents; the audio rows that share their time span go with them.
 //! FreeNoise shuffles the initial noise so the windows start from related noise.
 
-use crate::h3::{self, Shape, FRAME_PER_TOKEN};
+use crate::h3::{self, Shape, ACH, FRAME_PER_TOKEN, VCH};
 use crate::sampling::{torch_randperm, Mt19937};
 use anyhow::{bail, Result};
 use std::ops::Range;
-
-const VCH: usize = 24;
-const ACH: usize = 32;
 
 /// `ContextFuseMethods`: how the windows' outputs are blended where they overlap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

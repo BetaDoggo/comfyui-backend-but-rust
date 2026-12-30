@@ -1,8 +1,7 @@
 //! File formats used by the command-line tools and generation commands.
 use anyhow::{bail, Context, Result};
 use diffusion::pipeline;
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// RGB f32 [height, width, 3], 0 to 1.
 pub(super) fn read_png(path: &Path) -> Result<diffusion::vision::PromptImage> {
@@ -78,37 +77,6 @@ pub(super) fn read_audio(path: &Path) -> Result<pipeline::H3Audio> {
     let split: Vec<Vec<f32>> = (0..channels).map(|c| all.iter().skip(c).step_by(channels).copied().collect()).collect();
     eprintln!("{}: {} samples at {rate} Hz, {channels} channels", path.display(), all.len() / channels.max(1));
     pipeline::H3Audio::new(&split.iter().map(Vec::as_slice).collect::<Vec<_>>(), rate).with_context(|| path.display().to_string())
-}
-
-/// Minimal safetensors writer for debug dumps.
-pub(super) fn write_safetensors(path: &Path, tensors: &BTreeMap<String, (String, Vec<usize>, Vec<u8>)>) -> Result<()> {
-    let mut header = serde_json::Map::new();
-    let mut offset = 0usize;
-    for (k, (dt, shape, data)) in tensors {
-        header.insert(k.clone(), serde_json::json!({"dtype": dt, "shape": shape, "data_offsets": [offset, offset + data.len()]}));
-        offset += data.len();
-    }
-    let mut h = serde_json::to_vec(&serde_json::Value::Object(header))?;
-    while h.len() % 8 != 0 {
-        h.push(b' ');
-    }
-    let mut out = Vec::with_capacity(8 + h.len() + offset);
-    out.extend_from_slice(&(h.len() as u64).to_le_bytes());
-    out.extend_from_slice(&h);
-    for (_, _, d) in tensors.values() {
-        out.extend_from_slice(d);
-    }
-    std::fs::write(path, out)?;
-    Ok(())
-}
-
-pub(super) fn out_path(base: &Path, i: usize, count: usize) -> PathBuf {
-    if count == 1 {
-        return base.to_path_buf();
-    }
-    let stem = base.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    let ext = base.extension().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "png".into());
-    base.with_file_name(format!("{stem}_{i}.{ext}"))
 }
 
 pub(super) fn read_rgba(path: &Path) -> Result<(Vec<u8>, usize, usize)> {

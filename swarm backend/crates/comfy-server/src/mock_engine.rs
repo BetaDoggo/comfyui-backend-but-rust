@@ -277,7 +277,7 @@ impl Engine for MockEngine {
                 PixelInfo::image(width, height, req.batch_size),
             ),
             EmptyLatentKind::MiniMaxH3AudioVideo { width, height, length } => {
-                let (frames, lt, at) = minimax_h3::temporal_shape(length);
+                let (frames, lt, at) = minimax_h3::try_temporal_shape(length)?;
                 Latent {
                     samples: LatentSamples::AudioVideo {
                         video: LatentTensor { format: LatentFormat::MiniMaxH3Video, shape: vec![1, 24, lt as usize, height as usize / 16, width as usize / 16], data: data.clone() },

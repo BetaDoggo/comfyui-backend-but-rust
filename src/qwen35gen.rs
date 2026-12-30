@@ -2,7 +2,7 @@
 //! Qwen3-VL ones. Its linear attention layers keep a recurrent state instead of the earlier tokens' keys and values. The
 //! model's draft head (MTP) isn't used.
 
-use crate::cuda::{memcpy_h2d, DevBuf, PinnedBuf, Stream};
+use crate::cuda::{DevBuf, PinnedBuf, Stream};
 use crate::ffi::{k, off, s, PM, PRO_RMS};
 use crate::offload::Layout;
 use crate::pipeline::Dump;
@@ -165,8 +165,7 @@ impl TextEncoder {
         let vocab = self.st.info("lm_head.weight")?.shape[0];
         let host = self.head.as_ref().unwrap();
         let head = DevBuf::alloc(host.size())?;
-        // SAFETY: the pinned copy lives in `self.head`, and the stream is synchronized before this returns
-        unsafe { memcpy_h2d(head.ptr(), host.ptr(), host.size(), st) }?;
+        head.upload_pinned(0, host, 0, host.size(), st)?;
         st.sync()?;
         let memory = self.memory(cap, st)?;
         let rope = rope_rows(0, cap, st)?;

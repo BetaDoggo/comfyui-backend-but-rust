@@ -202,7 +202,7 @@ impl Generator {
                         }
                         noise.extend_from_slice(v);
                     }
-                    _ => noise.extend(crate::sampling::torch_randn(r.seed + (first + i) as u64, n).into_iter().map(|v| v * scale)),
+                    _ => noise.extend(crate::sampling::torch_randn(r.seed.wrapping_add((first + i) as u64), n).into_iter().map(|v| v * scale)),
                 }
             }
             let x = DevBuf::alloc(b * n * 4)?;

@@ -11,15 +11,25 @@ The checks, cheapest first:
 | CLI parsing and validation, prompt tokens, samplers, latent operations, variation noise, Anima cache and LoRA state, file parsing and build-cache checks | Rust | `cargo test --locked -p diffusion-host-tests` |
 | Server on the mock engine | Rust | `cargo test -p comfy-server -p swarm-engine-api` |
 | CPU checks including synthetic video and animated WebP round trips | Rust and FFmpeg with `-display_rotation`, MPEG-4, libx264, AAC and `libwebp_anim` | `cargo test-cpu -- --include-ignored` |
+| Native request mapping and checkpoint detection without a GPU | CUDA build and runtime libraries | `cargo test --release --locked -p native-engine --lib -- --skip tests::a_panic_unloads_and_unpoisons_the_generator` |
 | Full engine tests including prompts and sparse attention against ComfyUI's recorded output, and the native engine's request mapping | The CUDA build and a GPU | `cargo test --release` |
 | One model against ComfyUI, tensor by tensor | Checkpoints and a ComfyUI to run | A `tools/*_ref.py` script, then `diffusion --dump`, then a `*_cmp.py` script |
 | SwarmUI end to end | A SwarmUI install | A separate SwarmUI instance pointed at `comfy-server` |
 
 Run `cargo test-cpu` inside the repository so Cargo finds the alias in [the workspace config](../.cargo/config.toml).
-The FFmpeg round trips are opt-in.
+The FFmpeg round trips are opt-in. On a build machine with the CUDA toolkit and no visible device, set `CUDA_ARCH`
+to the target GPU's compute capability before building the native tests. The skipped generator recovery test needs
+an actual CUDA device.
 
-The host target includes the engine source modules and the original golden tests directly. It skips the CUDA build
-script. The parser tests use synthetic files. Calls into the driver fail immediately on this target. The server tests bind temporary loopback ports.
+The host target includes the engine source modules and the original golden tests directly. It checks transfer bounds,
+pixel counts, legacy block placement and DynamicVRAM budgeting between driver polls. It runs the build script's cache
+and kernel inventory tests without invoking nvcc. The parser and header cache tests use synthetic files, including
+a same-size replacement with preserved modification time on Unix. The CLI tests exercise prompt ordering, seed
+rollover, numbered output paths, dump round trips, LoRA argument parsing, H3 sparse settings and the decoded
+frame layout. H3 tests compare the CLI and server video and audio dimensions across the node's video range.
+They also exercise context window placement, blending and FreeNoise. Native detector tests check reclassification after replacing a synthetic text encoder.
+Calls into the driver fail immediately on this target. The server tests bind temporary loopback ports.
+The CUDA suite also checks pitched copies between streams with pinned and pageable host buffers.
 
 Every test image must be safe: scenery or objects with no people. See [AGENTS.md](../AGENTS.md#rules).
 
@@ -238,7 +248,9 @@ target/release/diffusion.exe --sdxl --no-quant --attention flash --seed 1 --sche
 
 ```bash
 ref/venv/Scripts/python.exe tools/sd_ref.py refout/sd/comfy "$MODELS_ROOT/Stable-diffusion/sd_xl_base_1.0.safetensors" "no humans, scenery, a lighthouse on a rocky coast at sunset" --seed 1 --compare refout/sd/ours.safetensors refout/sd/ours.png
-``` [AGENTS.md](../AGENTS.md#comparing-with-comfyui) has the rules for judging the result: tokens and hidden
+```
+
+[AGENTS.md](../AGENTS.md#comparing-with-comfyui) covers how to judge the result. Compare tokens and hidden
 states before PSNR, warm runs against warm runs, and `int8` against `flash` attention first.
 
 ## Testing in SwarmUI
@@ -249,7 +261,7 @@ tests when asked.
 1. **Start `comfy-server`** with the native engine and the same models folder as SwarmUI:
 
    ```bash
-   cargo run --release -p comfy-server --features native -- --engine native --port 8188 --models-root "<models folder>"
+   cargo run --release -p comfy-server --features native --bin comfy-server -- --engine native --port 8188 --models-root "<models folder>"
    ```
 
 2. **Write the instance's configuration** to a temporary folder. Write the `.fds` files without a BOM: a BOM makes

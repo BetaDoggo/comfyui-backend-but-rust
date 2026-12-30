@@ -190,13 +190,15 @@ fn internal(e: anyhow::Error) -> EngineError {
 
 impl NativeEngine {
     pub fn new(o: &NativeOptions) -> anyhow::Result<Self> {
+        anyhow::ensure!(o.max_side > 0, "--max-side must be positive");
+        let max_pixels = o.max_side.checked_mul(o.max_side).ok_or_else(|| anyhow::anyhow!("--max-side is too large"))?;
         let load = LoadOptions {
             dit: PathBuf::new(),
             te: PathBuf::new(),
             vae: PathBuf::new(),
             max_width: 1024,
             max_height: 1024,
-            max_pixels: o.max_side * o.max_side,
+            max_pixels,
             reserve_vram_mb: o.reserve_vram_mb,
             resident_blocks: None,
             slots: 2,
@@ -440,7 +442,7 @@ impl Engine for NativeEngine {
 
     fn empty_latent(&self, req: &EmptyLatentRequest) -> EngineResult<Latent> {
         if let EmptyLatentKind::MiniMaxH3AudioVideo { width, height, length } = req.kind {
-            let (frames, t, audio_t) = requests::minimax_h3::temporal_shape(length);
+            let (frames, t, audio_t) = requests::minimax_h3::try_temporal_shape(length)?;
             let (h, w) = (height as usize / 16, width as usize / 16);
             let tensor = |format, shape| LatentTensor { format, shape, data: Opaque::none() };
             let samples = LatentSamples::AudioVideo {
@@ -884,6 +886,7 @@ impl Engine for NativeEngine {
         }
         let mut gen = self.gen();
         let r = if unload_models {
+            clear_header_cache();
             gen.unload()
         } else if free_memory {
             // weights leave VRAM for RAM; the models stay loaded
@@ -900,6 +903,18 @@ impl Engine for NativeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_limits_are_refused_before_cuda_initialization() {
+        for max_side in [0, usize::MAX] {
+            let options = NativeOptions { max_side, ..Default::default() };
+            let e = NativeEngine::new(&options).err().unwrap();
+            assert!(e.to_string().contains("--max-side"), "{e}");
+        }
+        let options = NativeOptions { reserve_vram_mb: usize::MAX, ..Default::default() };
+        let e = NativeEngine::new(&options).err().unwrap();
+        assert!(e.to_string().contains("--reserve-vram"), "{e}");
+    }
 
     /// Needs a CUDA GPU, but no checkpoint.
     #[test]

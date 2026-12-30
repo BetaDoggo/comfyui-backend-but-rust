@@ -11,24 +11,48 @@ impl Args {
         if self.width == 0 || self.height == 0 {
             bail!("--width and --height must be positive");
         }
+        if self.h3 || self.h3_image {
+            if self.batch > 1 {
+                bail!("--batch on MiniMax H3: use --count for several outputs, one after another");
+            }
+            if self.count > 1 && self.ref_noise.is_some() {
+                bail!("--ref-noise takes --count 1");
+            }
+        }
+        if self.h3 {
+            self.video_frames()?;
+        } else {
+            self.reject_video_options()?;
+        }
+        self.check_sparse()?;
+        if self.steps.is_some_and(|steps| steps == 0 || steps == usize::MAX) {
+            bail!("--steps must be a positive schedule length");
+        }
+        if self.cfg.is_some_and(|v| !v.is_finite()) {
+            bail!("--cfg must be finite");
+        }
+        if self.shift.is_some_and(|v| !v.is_finite()) {
+            bail!("--shift must be finite");
+        }
+        if self.slots == 0 {
+            bail!("--slots must be positive");
+        }
+        if self.resident_blocks.is_some() && !self.legacy_offload {
+            bail!("--resident-blocks needs --legacy-offload");
+        }
+        if self.ref_noise.is_some() && self.batch.min(self.count) > 1 {
+            bail!("--ref-noise takes --batch 1");
+        }
         self.check_sampler_flags()?;
         self.int8_attention()?;
         if self.skip_layers.is_some() && !self.moss {
             bail!("--skip-layers is for MOSS Image (--moss)");
         }
-        match self.prune_refs {
-            Some(_) if !self.h3 => bail!("--prune-refs is for MiniMax H3's reference videos (--h3)"),
-            Some(t) if !(t >= 0.0 && t.is_finite()) => bail!("--prune-refs takes a threshold of 0 or more, not {t}"),
-            _ => {}
-        }
-        if self.riflex.is_some() && !self.h3 {
-            bail!("--riflex is for MiniMax H3 clips (--h3)");
+        if self.prune_refs.is_some_and(|t| !(t >= 0.0 && t.is_finite())) {
+            bail!("--prune-refs takes a finite threshold of 0 or more");
         }
         if self.riflex.is_some_and(|k| k >= 16) {
             bail!("--riflex takes a frequency of H3's RoPE, 0 to 15");
-        }
-        if self.ref_kv_refresh.is_some() && !self.h3 {
-            bail!("--ref-kv-refresh is for MiniMax H3's keyframes and references (--h3)");
         }
         if !self.prompt_image.is_empty() && !self.ideogram {
             bail!("--prompt-image is for Ideogram 4.6 (--ideogram); other models take prompt pictures with --image");
@@ -43,12 +67,63 @@ impl Args {
         } else if self.wegen2 {
             self.check_wegen2()
         } else {
+            self.check_image_inputs()?;
             self.check_shift(self.family())?;
             if self.anima {
                 self.check_anima()?;
             }
             Ok(())
         }
+    }
+
+    /// Modes routed to the diffusion samplers. The pixel and text generators
+    /// have their own input checks below.
+    fn check_image_inputs(&self) -> Result<()> {
+        let krea = self.family().dit == families::KREA2.dit;
+        if self.ideogram && !self.lora.is_empty() {
+            bail!("Ideogram 4.6 doesn't take --lora");
+        }
+        if self.init_image.is_some() && !self.anima {
+            bail!("--init-image requires --anima");
+        }
+        if self.denoise != 1.0 && self.init_image.is_none() {
+            bail!("--denoise requires --init-image");
+        }
+        if self.init_image.is_some() && !(self.denoise > 0.0 && self.denoise <= 1.0) {
+            bail!("--denoise must be above 0 and at most 1");
+        }
+        if self.style_image.is_some() && !(self.anima || krea) {
+            bail!("--style-image requires Krea 2 or Anima");
+        }
+        if self.snapref.is_some() && !(self.anima || self.moss) {
+            bail!("--snapref requires Anima or MOSS Image");
+        }
+        if !self.ref_image.is_empty() && !(krea || self.qwen21) {
+            bail!("--ref-image requires Krea 2 or Qwen Image 2.1");
+        }
+        if !self.image.is_empty() {
+            if self.moss && self.snapref.is_none() {
+                bail!("--image on MOSS Image requires --snapref");
+            }
+            if self.sd || self.sdxl || self.ming {
+                bail!("{} doesn't take --image", self.family().name);
+            }
+        }
+        if self.snapref_weights.is_some() || self.snapref_background != "auto" {
+            if !self.moss || self.snapref.is_none() {
+                bail!("--snapref-weights and --snapref-background require --moss with --snapref");
+            }
+        }
+        if self.moss && self.snapref.is_some() && self.image.is_empty() {
+            bail!("--snapref needs at least one --image");
+        }
+        if !self.anima && (!self.steer.is_empty() || self.concept.is_some() || self.steer_record.is_some()) {
+            bail!("--steer, --concept and --steer-record require --anima");
+        }
+        if (self.sd || self.sdxl) && self.te.is_some() {
+            bail!("--te doesn't apply to an SD checkpoint with its own text encoder");
+        }
+        Ok(())
     }
 
     fn check_sampler_flags(&self) -> Result<()> {

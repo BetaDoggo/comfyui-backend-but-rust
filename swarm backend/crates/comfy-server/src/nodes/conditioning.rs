@@ -427,7 +427,7 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         |i, ctx| {
             let latent = i.latent("latent")?;
             let (w, h) = (latent.pixel.width, latent.pixel.height);
-            let (frame_count, _, _) = minimax_h3::temporal_shape(latent.pixel.frames);
+            let (frame_count, _, _) = minimax_h3::try_temporal_shape(latent.pixel.frames)?;
             let mut keyframes = Vec::new();
             for (name, index) in [("first_frame", 0), ("last_frame", frame_count.saturating_sub(1))] {
                 if let Some(img) = i.opt_image(name)? {

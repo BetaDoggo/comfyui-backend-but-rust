@@ -130,6 +130,7 @@ impl TensorInfo {
     }
 }
 
+#[derive(Default)]
 pub struct SafeTensors {
     mmaps: Vec<Arc<memmap2::Mmap>>,
     pub tensors: HashMap<String, TensorInfo>,
@@ -163,7 +164,10 @@ fn shard_name(name: &str) -> Option<(&str, usize, usize)> {
     if index.len() != count.len() || !index.bytes().all(|b| b.is_ascii_digit()) || !count.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    Some((stem, count.len(), count.parse().ok()?))
+    let width = count.len();
+    let count = count.parse().ok()?;
+    let index: usize = index.parse().ok()?;
+    (1..=count).contains(&index).then_some((stem, width, count))
 }
 
 /// The first shard of the model `path` is a shard of (`name-00001-of-00002.safetensors`), or `path` itself.
@@ -180,10 +184,41 @@ pub fn first_shard(path: &Path) -> PathBuf {
 pub fn header_len(first: [u8; 8], file_len: u64) -> Result<usize> {
     const MAX: u64 = 100_000_000;
     let n = u64::from_le_bytes(first);
-    if n > MAX || n > file_len.saturating_sub(8) {
+    if file_len < 8 || n > MAX || n > file_len - 8 {
         bail!("a header of {n} bytes in a file of {file_len}: damaged, or not a safetensors file");
     }
     Ok(n as usize)
+}
+
+/// The detector and the loader must see the same keys. Decoding straight to a
+/// JSON object silently replaces the first definition of a repeated tensor.
+pub fn parse_header(bytes: &[u8]) -> Result<serde_json::Map<String, serde_json::Value>> {
+    use serde::de::{Deserializer, Error, MapAccess, Visitor};
+
+    struct Header;
+    impl<'de> Visitor<'de> for Header {
+        type Value = serde_json::Map<String, serde_json::Value>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a safetensors header object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> std::result::Result<Self::Value, A::Error> {
+            let mut header = serde_json::Map::new();
+            while let Some(name) = entries.next_key::<String>()? {
+                if header.contains_key(&name) {
+                    return Err(A::Error::custom(format!("duplicate safetensors key {name}")));
+                }
+                header.insert(name, entries.next_value()?);
+            }
+            Ok(header)
+        }
+    }
+
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let header = decoder.deserialize_map(Header)?;
+    decoder.end()?;
+    Ok(header)
 }
 
 impl SafeTensors {
@@ -197,8 +232,15 @@ impl SafeTensors {
 
     /// One safetensors file.
     pub fn open(path: &Path) -> Result<Self> {
-        let mut st = SafeTensors { mmaps: Vec::new(), tensors: HashMap::new(), metadata: HashMap::new(), pinned: Default::default(), in_memory: HashSet::new() };
-        st.add_file(path).with_context(|| format!("reading {}", path.display()))?;
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Self::from_file(&file).with_context(|| format!("reading {}", path.display()))
+    }
+
+    /// Map the same open file whose metadata the caller checked, even if its
+    /// path has since been replaced. The file cursor does not move.
+    pub fn from_file(file: &File) -> Result<Self> {
+        let mut st = Self::default();
+        st.add_file(file)?;
         Ok(st)
     }
 
@@ -207,23 +249,23 @@ impl SafeTensors {
     pub fn open_shards(path: &Path) -> Result<Self> {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         let Some((stem, width, count)) = shard_name(name) else { return Self::open(path) };
-        let mut st = SafeTensors { mmaps: Vec::new(), tensors: HashMap::new(), metadata: HashMap::new(), pinned: Default::default(), in_memory: HashSet::new() };
+        let mut st = Self::default();
         for i in 1..=count {
             let p = path.with_file_name(format!("{stem}-{i:0width$}-of-{count:0width$}.safetensors"));
-            st.add_file(&p).with_context(|| format!("reading {}", p.display()))?;
+            let file = File::open(&p).with_context(|| format!("opening {}", p.display()))?;
+            st.add_file(&file).with_context(|| format!("reading {}", p.display()))?;
         }
         Ok(st)
     }
 
-    fn add_file(&mut self, path: &Path) -> Result<()> {
-        let file = File::open(path)?;
-        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+    fn add_file(&mut self, file: &File) -> Result<()> {
+        let mmap = unsafe { memmap2::Mmap::map(file)? };
         let fi = self.mmaps.len();
         let first = mmap.first_chunk::<8>().context("too short for a safetensors file")?;
         let n = header_len(*first, mmap.len() as u64)?;
-        let header: serde_json::Value = serde_json::from_slice(&mmap[8..8 + n])?;
+        let header = parse_header(&mmap[8..8 + n])?;
         let base = 8 + n;
-        for (k, v) in header.as_object().ok_or_else(|| anyhow!("bad header"))? {
+        for (k, v) in header {
             if k == "__metadata__" {
                 for (mk, mv) in v.as_object().into_iter().flatten() {
                     if let Some(s) = mv.as_str() {
@@ -256,7 +298,10 @@ impl SafeTensors {
             if b - a != expected {
                 bail!("{k}: {dtype:?} {shape:?} needs {expected} bytes, found {}", b - a);
             }
-            self.tensors.insert(k.clone(), TensorInfo { dtype, shape, file: fi, start: base + a, len: b - a });
+            if let Some(previous) = self.tensors.get(&k) {
+                bail!("duplicate tensor {k} in shards {} and {}", previous.file + 1, fi + 1);
+            }
+            self.tensors.insert(k, TensorInfo { dtype, shape, file: fi, start: base + a, len: b - a });
         }
         self.mmaps.push(Arc::new(mmap));
         Ok(())
@@ -458,6 +503,9 @@ mod tests {
         assert_eq!(first("m/x-003-of-120.safetensors"), "m/x-001-of-120.safetensors");
         assert_eq!(first("m/model.safetensors"), "m/model.safetensors");
         assert_eq!(first("m/v2-of-3.safetensors"), "m/v2-of-3.safetensors");
+        for invalid in ["m/x-00-of-03.safetensors", "m/x-03-of-02.safetensors", "m/x-00-of-00.safetensors"] {
+            assert_eq!(first(invalid), invalid);
+        }
     }
 
     /// The error of opening a file of these bytes.
@@ -473,6 +521,30 @@ mod tests {
     fn file(entry: &str, data: usize) -> Vec<u8> {
         let h = format!(r#"{{"x": {entry}}}"#);
         [(h.len() as u64).to_le_bytes().as_slice(), h.as_bytes(), &vec![0; data]].concat()
+    }
+
+    #[test]
+    fn duplicate_keys_and_trailing_data_are_errors() {
+        let err = parse_header(br#"{"x": {}, "\u0078": {}}"#).unwrap_err();
+        assert!(err.to_string().contains("duplicate safetensors key x"));
+        assert!(parse_header(br#"{"x": {}}{}"#).is_err());
+        assert!(parse_header(b"[]").is_err());
+        assert!(parse_header(b"{}   ").unwrap().is_empty());
+        assert!(header_len([0; 8], 7).is_err());
+    }
+
+    #[test]
+    fn shards_do_not_overwrite_each_others_tensors() {
+        let shard = |i| std::env::temp_dir().join(format!("test_st_{}-{i:02}-of-02.safetensors", std::process::id()));
+        let bytes = file(r#"{"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}"#, 1);
+        for i in [1, 2] {
+            std::fs::write(shard(i), &bytes).unwrap();
+        }
+        let result = SafeTensors::open_shards(&shard(2)).err().map(|e| format!("{e:#}"));
+        for i in [1, 2] {
+            std::fs::remove_file(shard(i)).unwrap();
+        }
+        assert!(result.unwrap().contains("duplicate tensor x in shards 1 and 2"));
     }
 
     #[test]

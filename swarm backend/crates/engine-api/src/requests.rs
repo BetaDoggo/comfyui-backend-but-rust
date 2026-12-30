@@ -411,26 +411,46 @@ pub mod minimax_h3 {
         (side(width), side(height))
     }
 
-    /// Rounds a frame count up to the `17k + 5` grid (1 and 2 frames are special-cased).
-    pub fn align_frames(n: u32) -> u32 {
-        let mut n = n.max(5);
-        while n % 17 != 5 {
-            n += 1;
-        }
-        n
+    fn grid_length(length: u32) -> u64 {
+        u64::from(length.saturating_sub(5)).div_ceil(17) * 17 + 5
     }
 
-    /// `(frame_count, video_latent_t, audio_latent_t)` for a requested length.
+    /// Rounds up to the `17k + 5` grid. Use [`try_temporal_shape`] for request input.
+    pub fn align_frames(n: u32) -> u32 {
+        grid_length(n).try_into().expect("H3 frame count exceeds u32")
+    }
+
+    /// `(frame_count, video_latent_t, audio_latent_t)` for a validated length.
     pub fn temporal_shape(length: u32) -> (u32, u32, u32) {
+        try_temporal_shape(length).expect("invalid H3 clip length")
+    }
+
+    /// Check both the aligned frame count and the longer 40 Hz audio stream
+    /// before narrowing to the dimensions stored in an engine request.
+    pub fn try_temporal_shape(length: u32) -> crate::EngineResult<(u32, u32, u32)> {
         match length {
-            1 => (1, 1, 2),
-            2 => (2, 2, 3),
+            0 => Err(crate::EngineError::InvalidInput("H3 requires at least one frame".into())),
+            1 => Ok((1, 1, 2)),
+            2 => Ok((2, 2, 3)),
             _ => {
-                let frames = align_frames(length);
-                let latent_t = if frames <= 5 { 2 } else { ((frames - 5) / 17) * 5 + 2 };
-                let audio_t = (frames as f64 / FPS as f64 * AUDIO_LATENT_FPS).round() as u32;
-                (frames, latent_t, audio_t)
+                let frames = grid_length(length);
+                let audio_t = (frames as f64 / FPS as f64 * AUDIO_LATENT_FPS).round();
+                if frames > u32::MAX as u64 || audio_t > u32::MAX as f64 {
+                    return Err(crate::EngineError::InvalidInput(format!("H3 clip length {length} overflows the video or audio dimensions")));
+                }
+                let frames = frames as u32;
+                Ok((frames, (frames - 5) / 17 * 5 + 2, audio_t as u32))
             }
+        }
+    }
+
+    #[test]
+    fn temporal_shape_checks_both_streams() {
+        assert_eq!(try_temporal_shape(1).unwrap(), (1, 1, 2));
+        assert_eq!(try_temporal_shape(2).unwrap(), (2, 2, 3));
+        assert_eq!(try_temporal_shape(6).unwrap(), (22, 7, 37));
+        for invalid in [0, 3_000_000_000, u32::MAX] {
+            assert!(matches!(try_temporal_shape(invalid), Err(crate::EngineError::InvalidInput(_))));
         }
     }
 }

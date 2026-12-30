@@ -85,10 +85,38 @@ run before generation opens model files. Checks that need checkpoint contents st
 
 The server keeps the submitted JSON for history. It resolves recognized inputs against the current schemas for
 validation, then repeats that check when the job reaches the worker. Scheduling and execution both use the resolved
-edges. Validation lists only the model folders requested by those schemas, once per folder key. Execution takes
-a fresh catalog and checks paths, sizes and modification times across all folders. On Unix it also checks device,
-inode and file status change time. A change clears cached loader outputs and requests a model unload. Replacing
-a file without changing any of the checked metadata requires an explicit unload.
+edges. An iterative depth-first walk checks for cycles, records execution order and counts consumers of each result.
+The worker resolves switches on demand and checks for interruption between list items. After the last counted use,
+it drops the result values and keeps a completion marker. When a switch skips a whole branch, the worker also
+releases that branch's input links. Independently scheduled outputs still keep their inputs until they run.
+
+Validation lists only the model folders requested by those schemas, once per folder key. Before executing a graph,
+chat completion or TIPO request, the worker takes a fresh catalog and checks paths, sizes and modification times
+across all folders. The catalog and the native header cache also check device, inode and file status change time
+on Unix, and creation time on Windows. A change clears cached loader outputs and requests a model unload.
+An explicit unload clears parsed headers even if all the file metadata stayed the same.
+
+The native detector keeps recently used headers up to 32 files and 32 MiB of source JSON. Parsed values can
+occupy more memory. Larger headers are read without caching. Both detection and loading reject duplicate
+top-level header keys. Loading a sharded checkpoint also rejects repeated tensor names across shards.
+
+The text encoder catalog shares the same invalidation rules. A single validated mapping supplies the chat,
+thinking and TIPO checks. The cache keeps only those three answers per file, along with the path and metadata.
+It releases the mapping after detection. Model unload clears both caches, including when a read is in progress.
+
+The server parses chat and TIPO requests and checks the selected encoder on a blocking thread.
+Disconnecting removes queued calls immediately and signals cancellation for a running call.
+The queue, worker and history share the original prompt by reference. The HTTP handlers snapshot those references
+under the queue lock, then encode the response on a blocking thread. A history entry can be evicted while a client
+reads it. WebSocket delivery writes the event ID, format code and encoded media into a single frame buffer.
+The `/view` handler streams files in bounded chunks. Once the entire upload form arrives, one blocking task
+opens the destination, writes the file and handles cleanup if the write fails. A client disconnect cannot
+interrupt these steps. New uploads claim a name by exclusive creation. Replacements finish writing to a
+sibling temporary file before renaming it into place.
+
+Video export feeds FFmpeg RGB24 frames individually. It borrows byte RGB frames and converts float or alpha
+frames as needed. When a video carries audio, the server interleaves PCM samples into a buffered WAV file,
+trimming or padding to the requested duration as it writes.
 
 The router owns the worker shutdown guard. Dropping the last router interrupts the current prompt, cancels queued
 work and wakes the worker. A separate thread joins it so waiting for GPU work does not block Tokio.
@@ -247,6 +275,14 @@ the prompts, the model's patches and the sampling, and each family has a file in
 Video Super Resolution, 3D, Nemotron-Labs-Image, Beers-CPT, WeGen2 and background removal are in
 [`tools/`](../swarm%20backend/crates/native-engine/src/tools/mod.rs).
 
+### CLI generation
+
+[The CLI batch iterator](../src/cli/jobs.rs) reads prompts once and yields each batch on demand. Image numbering
+continues across prompts, while each prompt starts at the requested seed. The CLI writes one diagnostic dump
+per batch. [The dump writer](../src/cli/dump.rs) streams the header and each existing tensor buffer in order.
+For H3, [the video writer](../src/cli/video.rs) borrows the decoder's planar output and converts one frame
+at a time to RGB24 for FFmpeg. The interleaved floating-point copy is only built for a diagnostic dump.
+
 ## Why it is faster than ComfyUI
 
 The gains come from running the same kernels with less around them, not from better kernels:
@@ -279,7 +315,9 @@ at some steps. [Models](MODELS.md) gives the measured PSNR for each one.
 ## System-memory offloading
 
 Copies from borrowed host slices synchronize before the caller can reuse the slice. Explicit host buffers start zeroed and keep
-a CUDA event for pending transfers, including when the pinned memory budget makes them pageable. A failed LoRA
+a CUDA event for pending transfers, including when the pinned memory budget makes them pageable. The H3 reference
+and text caches check the byte span of each pitched copy through the last row's payload. H3 advances its refresh
+counter after the output download succeeds. Nemotron records an expert's new slot after queuing its upload. A failed LoRA
 update unloads the generator so the next job starts with fresh weights.
 
 [`src/offload.rs`](../src/offload.rs) packs every block once into a contiguous image in the exact device layout the
@@ -292,6 +330,8 @@ default ([ComfyUI memory management](#comfyui-memory-management)), or by the old
 
 1. From free VRAM minus the activation peak (largest of DiT step / VAE decode) and `--reserve-vram` (512 MB by default),
    the planner keeps blocks `0..R` resident and leaves the rest in **page-locked RAM**.
+   When replanning a lazy set, the engine spreads streamed blocks through the model if the chosen resident
+   blocks fit in the same byte count. Otherwise it keeps the original prefix.
 2. Streamed blocks go through a ring of VRAM slots on a dedicated copy stream. A slot is refilled
    as soon as the compute stream releases it (CUDA events), so the PCIe copy of a block overlaps the
    compute of earlier ones; the compute stream only waits if a copy is genuinely late.
@@ -313,7 +353,8 @@ one of our streamed units (a block) in place of aimdo's 32 MB page:
 
 * Nothing is planned from estimates. Each streamed model registers its units in run order. A unit is faulted into VRAM
   on first use while the budget allows, and otherwise copied into one of two shared cast buffers before each use
-  (ComfyUI's two offload streams; `--slots` sets the count).
+  (ComfyUI's two offload streams). The first generator sets the process-wide buffer count with `--slots`.
+  Further generators must use the same count so that live buffers and registered models stay intact.
 * A model is prioritized when it starts running for a node, as `load_models_gpu` does: it moves to the top of the
   priority list and its watermark returns to the top. Units at or above the watermark stream, and the watermark only
   falls until the model is prioritized again, so a run settles instead of thrashing.
@@ -322,6 +363,8 @@ one of our streamed units (a block) in place of aimdo's 32 MB page:
   push weights out, and a text encoder that ran earlier goes before the diffusion model.
 * The budget is aimdo's: live device buffers plus the request plus the headroom (256 MB, or `--reserve-vram`) against
   capacity, and, polled every two seconds, the DXCore process budget less 512 MB and NVML's free memory less 512 MB.
+  When NVML is unavailable the engine uses CUDA free memory less 96 MB. Each poll sets a limit on the engine's
+  live bytes so allocations and releases between polls immediately affect the next budget check.
 * Weights stay in VRAM between prompts, and the cast buffers are released after each sampler run, as ComfyUI does
   after each node. A latent batch is never split.
 
@@ -689,6 +732,8 @@ diffusion blocks are demoted to make room and the encoder returns to streaming a
 The build runs at most four nvcc jobs at a time and respects a lower Cargo job limit. The shared object cache
 key includes compiler versions, external include trees, command flags, source and local includes. Changing an
 external header can rebuild every kernel. Changing a local header rebuilds the units that include it.
+[`build_support/cache.rs`](../build_support/cache.rs) reads local headers once per source unit and shares those
+bytes across its compilation parts. It also removes unused objects and temporary files after a week.
 
 ```
 build.rs            nvcc build of csrc/ (works around vcvars by passing a clean MSVC env), cached in target/cuda-objs;

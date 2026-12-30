@@ -14,7 +14,7 @@
 //! are constrained to it: a row's tokens are drawn from the visual tokens alone and the markers are put in, where the
 //! reference (vLLM's free sampling, then a parser that rejects a malformed grid) would fail.
 
-use crate::cuda::{memcpy_2d_d2d, memcpy_d2d, memcpy_h2d, DevBuf, PinnedBuf, Stream};
+use crate::cuda::{memcpy_2d_d2d, memcpy_d2d, DevBuf, PinnedBuf, Stream};
 use crate::ffi::{k, null, off, s, DT_F32, P, PM, PRO_RMS, PRO_SWIGLU};
 use crate::st::{Dt, SafeTensors};
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -289,14 +289,13 @@ impl Cache {
                     .filter(|&i| self.last[i] < self.tick)
                     .min_by_key(|&i| (self.owner[i].is_some(), self.last[i]))
                     .context("the expert cache is too small for one call's experts")?;
-                if let Some((m, x)) = self.owner[sl] {
+                if let Some((m, x)) = self.owner[sl].take() {
                     self.slot[m * E + x] = None;
                 }
+                // Publish the new mapping only after the copy is queued behind previous readers.
+                self.pool.upload_pinned(sl * EXPERT, &store.layers[moe], e * EXPERT, EXPERT, st)?;
                 self.owner[sl] = Some((moe, e));
                 self.slot[key] = Some(sl);
-                // the copy waits on the stream for earlier kernels that read the slot
-                // SAFETY: the layer's pinned experts hold expert `e`, and stay loaded with the model
-                unsafe { memcpy_h2d(self.pool.at(sl * EXPERT), store.layers[moe].ptr().add(e * EXPERT), EXPERT, st) }?;
                 sl
             }
         };

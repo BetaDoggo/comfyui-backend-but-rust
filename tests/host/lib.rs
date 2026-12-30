@@ -2,6 +2,14 @@
 #![cfg(test)]
 
 extern crate self as diffusion;
+#[path = "../../src/cuda/transfer.rs"]
+mod transfer;
+#[path = "../../src/offload/planning.rs"]
+mod planning;
+#[path = "../../src/comfy_memory/budget.rs"]
+mod budget;
+#[path = "../../src/pipeline/limits.rs"]
+mod limits;
 #[path = "../../src/latent_ops.rs"]
 pub mod latent_ops;
 #[path = "../../src/samplers.rs"]
@@ -35,6 +43,9 @@ mod cuda {
 #[path = "../../src/st.rs"]
 mod st;
 
+#[path = "../../swarm backend/crates/native-engine/src/detect/header.rs"]
+mod header;
+
 #[path = "../../src/lora/state.rs"]
 mod lora;
 
@@ -55,5 +66,28 @@ mod anima_cache;
 #[path = "../../src/families.rs"]
 pub mod families;
 #[allow(dead_code)]
+#[path = "../../src/h3/shape.rs"]
+mod h3_shape;
+#[path = "../../src/h3/sparse.rs"]
+mod h3_sparse;
+pub mod h3 {
+    pub use crate::h3_shape::*;
+    pub use crate::h3_sparse::*;
+}
+#[path = "../../src/h3window.rs"]
+pub mod h3window;
+#[allow(dead_code)]
 #[path = "../../src/cli/mod.rs"]
 mod cli;
+
+#[test]
+fn h3_video_layout_matches_the_server() {
+    use swarm_engine_api::minimax_h3;
+    // One and two frames are special still-image layouts in the server.
+    for length in 3..=3600 {
+        let (frames, t, audio_t) = minimax_h3::try_temporal_shape(length).unwrap();
+        let aligned = h3::align_frames(length as usize);
+        let shape = h3::Shape::new(512, 512, aligned);
+        assert_eq!((frames as usize, t as usize, audio_t as usize), (aligned, shape.t, shape.audio_t), "length {length}");
+    }
+}

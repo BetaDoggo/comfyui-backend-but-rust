@@ -11,7 +11,7 @@
 //! The layers are int8 ConvRot like the video VAE's, and run with its kernels: int8 attention in the windows, exact
 //! attention for the global rows, as ComfyUI does.
 
-use crate::cuda::{DevBuf, Event, PinnedBuf, Stream};
+use crate::cuda::{DevBuf, PinnedBuf, Stream};
 use crate::ffi::{k, null, off, s, DT_BF16, PM, PRO_LN_AFFINE, PRO_RMS, PRO_SWIGLU};
 use crate::h3vae::Clip;
 use crate::offload::{plan, Layout, Plan, WeightSet};
@@ -490,12 +490,9 @@ impl Refiner {
         let stage = self.stage.as_ref().unwrap();
         let per = STAGE_BYTES / 2;
         let chunks: Vec<(usize, usize)> = (0..out.len()).step_by(per).map(|a| (a, (a + per).min(out.len()))).collect();
-        let done = [Event::new()?, Event::new()?];
         let copy = |i: usize| -> Result<()> {
             let (a, b) = chunks[i];
-            // SAFETY: a stage buffer holds STAGE_BYTES of pinned memory, and is read only after `done` for its copy
-            unsafe { crate::cuda::memcpy_2d_d2h(stage[i % 2].ptr(), (b - a) * 2, off(pix.ptr(), a * 2), (b - a) * 2, (b - a) * 2, 1, st) }?;
-            done[i % 2].record(st)
+            pix.download_pinned(a * 2, &stage[i % 2], 0, (b - a) * 2, st)
         };
         if !chunks.is_empty() {
             copy(0)?;
@@ -505,14 +502,22 @@ impl Refiner {
             if i + 1 < chunks.len() {
                 copy(i + 1)?;
             }
-            done[i % 2].sync()?;
-            let src = unsafe { std::slice::from_raw_parts(stage[i % 2].ptr().cast::<f16>(), b - a) };
-            let part = (b - a).div_ceil(threads);
-            std::thread::scope(|sc| {
-                for (s, d) in src.chunks(part).zip(out[a..b].chunks_mut(part)) {
-                    sc.spawn(move || to_f32(s, d));
+            stage[i % 2].with_bytes(0, (b - a) * 2, |bytes| {
+                // SAFETY: every bit pattern is a valid f16. Pageable storage may be unaligned.
+                let (prefix, src, tail) = unsafe { bytes.align_to::<f16>() };
+                if !prefix.is_empty() || !tail.is_empty() {
+                    for (pixel, pair) in out[a..b].iter_mut().zip(bytes.chunks_exact(2)) {
+                        *pixel = f16::from_le_bytes([pair[0], pair[1]]).to_f32();
+                    }
+                    return;
                 }
-            });
+                let part = (b - a).div_ceil(threads);
+                std::thread::scope(|sc| {
+                    for (s, d) in src.chunks(part).zip(out[a..b].chunks_mut(part)) {
+                        sc.spawn(move || to_f32(s, d));
+                    }
+                });
+            })?;
         }
         Ok(())
     }

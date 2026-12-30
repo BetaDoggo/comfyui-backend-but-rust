@@ -13,6 +13,7 @@ mod h3;
 mod ideogram;
 mod input;
 mod krea;
+mod limits;
 mod ming;
 mod moss;
 mod nemotron;
@@ -568,13 +569,7 @@ impl Env {
 
     /// Sides positive multiples of `multiple`, within the pixel limit.
     fn check_size_of(&self, width: usize, height: usize, multiple: usize) -> Result<()> {
-        if width % multiple != 0 || height % multiple != 0 || width == 0 || height == 0 {
-            bail!("width and height must be positive multiples of {multiple}");
-        }
-        if width * height > self.max_pixels {
-            bail!("{width}x{height} exceeds the {} pixel limit", self.max_pixels);
-        }
-        Ok(())
+        limits::check_size(width, height, multiple, self.max_pixels)
     }
 
     /// Re-plan which DiT blocks live in VRAM from the memory free right now (other applications
@@ -586,7 +581,7 @@ impl Env {
         cuda::trim_pool()?;
         let free = cuda::device_free()?;
         let owned = blocks.vram_bytes();
-        let avail = (free + owned).saturating_sub(need + reserve);
+        let avail = free.saturating_add(owned).saturating_sub(need).saturating_sub(reserve);
         let mut p = offload::plan(&blocks.layouts, avail, self.slots);
         if std::env::var_os("DEBUG_VRAM").is_some() {
             let (cf, _) = cuda::mem_info()?;
@@ -595,7 +590,7 @@ impl Env {
         }
         let n = blocks.len();
         let block = blocks.layouts.iter().map(|l| l.size).max().unwrap_or(0);
-        if p.resident < n && avail < block * p.slots {
+        if p.resident < n && avail < block.saturating_mul(p.slots) {
             // Not even full streaming fits (other applications hold the memory). Keep going with the
             // smallest footprint like ComfyUI does; the driver pages to system memory and it gets slower.
             p = offload::Plan { resident: 0, slots: 1 };
@@ -627,9 +622,10 @@ impl Env {
         let free = cuda::device_free()?;
         let room = if self.dynamic {
             let block = blocks.layouts.iter().map(|l| l.size).max().unwrap_or(0);
-            (free + blocks.vram_bytes()).saturating_sub(self.reserve + fixed + block * self.slots)
+            free.saturating_add(blocks.vram_bytes()).saturating_sub(self.reserve)
+                .saturating_sub(fixed).saturating_sub(block.saturating_mul(self.slots))
         } else {
-            free.saturating_sub(self.reserve + fixed)
+            free.saturating_sub(self.reserve).saturating_sub(fixed)
         };
         let fit = (room / per_image.max(1)).clamp(1, batch);
         if fit < batch {
@@ -657,14 +653,14 @@ impl Env {
             eprintln!("VRAM pressure: free {} MB < {} MB", cuda::device_free()? / MB, self.reserve / 2 / MB);
             // NVML clamps free at 0 when oversubscribed, hiding the real shortfall: ask for an
             // extra reserve each time so blocks keep moving out until pressure clears
-            self.rebalance(blocks, dst, step + self.reserve, true)?;
+            self.rebalance(blocks, dst, step.saturating_add(self.reserve), true)?;
         }
         Ok(())
     }
 
     /// Before an encoder or decoder: demote blocks if `need` bytes don't fit next to the reserve.
     fn make_room(&self, blocks: &mut offload::WeightSet, dst: &st::SafeTensors, need: usize) -> Result<()> {
-        if self.dynamic && cuda::device_free()? < need + self.reserve {
+        if self.dynamic && cuda::device_free()? < need.saturating_add(self.reserve) {
             self.rebalance(blocks, dst, need, true)?;
         }
         Ok(())
@@ -880,24 +876,26 @@ pub struct Generator {
 impl Generator {
     /// Start the GPU runtime with no models loaded; the `ensure_*` methods load them.
     pub fn new(o: &LoadOptions) -> Result<Self> {
+        let reserve = limits::reserve_bytes(o.reserve_vram_mb)?;
+        let headroom = o.comfy_memory.map(limits::reserve_bytes).transpose()?;
+        if headroom.is_some() && o.resident_blocks.is_some() {
+            bail!("--resident-blocks needs --legacy-offload: the default ComfyUI memory management decides residency as it runs");
+        }
         cuda::init(0)?;
         ffi::ok(unsafe { ffi::gpu_blas_init(64 * MB) }, "cublasLt init")?;
         let fp16_shortcuts = cuda::configure_fp16_shortcuts(o.fp16_shortcuts)?;
         let st = Stream::new()?;
         let (_, total) = cuda::mem_info()?;
         eprintln!("GPU memory: {} MB free (device-wide) / {} MB total", cuda::device_free()? / MB, total / MB);
-        if let Some(headroom) = o.comfy_memory {
-            if o.resident_blocks.is_some() {
-                bail!("--resident-blocks needs --legacy-offload: the default ComfyUI memory management decides residency as it runs");
-            }
-            crate::comfy_memory::enable(headroom * MB, o.slots)?;
+        if let Some(bytes) = headroom {
+            crate::comfy_memory::enable(bytes, o.slots)?;
         }
         let env = Env {
             st,
             max_pixels: o.max_pixels,
             max_width: o.max_width,
             max_height: o.max_height,
-            reserve: o.reserve_vram_mb * MB,
+            reserve,
             resident_blocks: o.resident_blocks,
             slots: o.slots,
             threads: o.threads,

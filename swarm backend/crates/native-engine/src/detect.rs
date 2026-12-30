@@ -1,8 +1,7 @@
 //! What a model file is: its family, or which VAE or text encoder, told from its safetensors header.
 
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+mod header;
+pub(crate) use header::read_header;
 
 use diffusion::h3;
 use swarm_engine_api::*;
@@ -81,32 +80,6 @@ impl Family {
     pub(crate) fn references(self) -> bool {
         matches!(self, Family::Krea2 | Family::Qwen21 | Family::Ideogram)
     }
-}
-
-/// The safetensors header, as JSON. Family checks ask for the same files' headers on every request, so parsed headers
-/// are kept, each until its file's size or modification time changes.
-pub(crate) fn read_header(path: &Path) -> anyhow::Result<Arc<serde_json::Value>> {
-    type Key = (PathBuf, u64, Option<std::time::SystemTime>);
-    static CACHE: Mutex<Vec<(Key, Arc<serde_json::Value>)>> = Mutex::new(Vec::new());
-    const KEEP: usize = 32;
-    let mut f = std::fs::File::open(path)?;
-    let meta = f.metadata()?;
-    let key: Key = (path.to_path_buf(), meta.len(), meta.modified().ok());
-    if let Some((_, h)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(k, _)| *k == key) {
-        return Ok(h.clone());
-    }
-    let mut n = [0u8; 8];
-    f.read_exact(&mut n)?;
-    let mut h = vec![0u8; diffusion::st::header_len(n, meta.len())?];
-    f.read_exact(&mut h)?;
-    let h = Arc::new(serde_json::from_slice(&h)?);
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|(k, _)| k.0 != key.0);
-    if cache.len() >= KEEP {
-        cache.remove(0);
-    }
-    cache.push((key, Arc::clone(&h)));
-    Ok(h)
 }
 
 /// True for a MOSS Image or Anima file whose blocks are bf16, which are quantized as they load.
@@ -359,19 +332,44 @@ pub(crate) fn beers_file(path: &std::path::Path) -> bool {
     diffusion::st::SafeTensors::open_shards(path).is_ok_and(|s| diffusion::beers::is_beers(|k| s.has(k)))
 }
 
-/// True for the Qwen3-VL 4B and 8B and the Qwen3.5 9B text encoders, which are whole language models.
+// Text catalog requests ask several questions about each encoder. Validate
+// the mapped tensors once, then retain only the answers, never the mapping.
+#[derive(Clone, Copy, Default)]
+struct TextCapabilities {
+    writes: bool,
+    thinks: bool,
+    tipo: bool,
+}
+
+static TEXT: header::Cache<TextCapabilities> = header::Cache::new(256, 256 * std::mem::size_of::<TextCapabilities>());
+
+pub(crate) fn clear_header_cache() {
+    header::clear_header_cache();
+    TEXT.clear();
+}
+
+fn text_capabilities(file: &ModelFile) -> TextCapabilities {
+    TEXT.load(&file.path, |handle, _| {
+        let st = diffusion::st::SafeTensors::from_file(handle)?;
+        let caps = TextCapabilities {
+            writes: diffusion::textgen::writes_text(&st),
+            thinks: diffusion::qwen35gen::writes_text(&st),
+            tipo: diffusion::tipo::is_tipo(&st),
+        };
+        Ok((caps, std::mem::size_of::<TextCapabilities>()))
+    }).map(|caps| *caps).unwrap_or_default()
+}
+
 pub(crate) fn writes_text(file: &ModelFile) -> bool {
-    diffusion::st::SafeTensors::open(&file.path).is_ok_and(|s| diffusion::textgen::writes_text(&s))
+    text_capabilities(file).writes
 }
 
-/// True for TIPO v2.1's checkpoint.
 pub(crate) fn is_tipo(file: &ModelFile) -> bool {
-    diffusion::st::SafeTensors::open(&file.path).is_ok_and(|s| diffusion::tipo::is_tipo(&s))
+    text_capabilities(file).tipo
 }
 
-/// True for those of [`writes_text`]'s that can think first: Qwen3.5.
 pub(crate) fn thinks(file: &ModelFile) -> bool {
-    diffusion::st::SafeTensors::open(&file.path).is_ok_and(|s| diffusion::qwen35gen::writes_text(&s))
+    text_capabilities(file).thinks
 }
 
 /// True for MiniMax H3's video or audio VAE, which load when they decode.

@@ -1034,8 +1034,7 @@ pub fn decode_audio(dec: &AudioDecoder, latent: &[f32], t: usize, st: &Stream) -
     let mark = |stage: &'static str| prof.borrow_mut().mark(stage, st);
     mark("start")?;
     let w = DevBuf::alloc_async(gl.size, st)?;
-    // SAFETY: the decoder's pinned weights hold `gl.size` bytes and live as long as `dec`
-    unsafe { crate::cuda::memcpy_h2d(w.ptr(), dec.host.ptr(), gl.size, st) }?;
+    w.upload_pinned(0, &dec.host, 0, gl.size, st)?;
     mark("upload")?;
     let g = |n: &str| w.at(gl.off(n));
     let mut z = vec![0f32; 2 * 32 * t];
@@ -1151,8 +1150,7 @@ pub fn encode_audio(path: &std::path::Path, wave: &[f32], st: &Stream) -> Result
     let mut host = crate::cuda::PinnedBuf::alloc(gl.size)?;
     gl.pack(&f, host.as_mut_slice())?;
     let w = DevBuf::alloc_async(gl.size, st)?;
-    // SAFETY: both hold `gl.size` bytes, and `host` outlives the sync
-    unsafe { crate::cuda::memcpy_h2d(w.ptr(), host.ptr(), gl.size, st) }?;
+    w.upload_pinned(0, &host, 0, gl.size, st)?;
     st.sync()?;
     drop(host);
     let g = |n: &str| w.at(gl.off(n));

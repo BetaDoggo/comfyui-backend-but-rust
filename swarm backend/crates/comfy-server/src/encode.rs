@@ -29,7 +29,7 @@ fn image8(batch: &ImageBatch, index: u32) -> Result<DynamicImage> {
 /// JPEG has no alpha; it's dropped (SwarmUI previews never need it).
 pub fn jpeg(batch: &ImageBatch, index: u32, quality: u8) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    DynamicImage::ImageRgb8(image8(batch, index)?.to_rgb8()).write_with_encoder(JpegEncoder::new_with_quality(&mut out, quality))?;
+    DynamicImage::ImageRgb8(image8(batch, index)?.into_rgb8()).write_with_encoder(JpegEncoder::new_with_quality(&mut out, quality))?;
     Ok(out)
 }
 
@@ -65,7 +65,7 @@ pub fn gif_animated(batch: &ImageBatch, fps: f64) -> Result<Vec<u8>> {
         enc.set_repeat(Repeat::Infinite)?;
         let delay = Delay::from_numer_denom_ms((1000.0 / fps.max(0.01)).round() as u32, 1);
         for i in 0..batch.count {
-            let rgba: ImageBuffer<Rgba<u8>, Vec<u8>> = image8(batch, i)?.to_rgba8();
+            let rgba: ImageBuffer<Rgba<u8>, Vec<u8>> = image8(batch, i)?.into_rgba8();
             enc.encode_frame(Frame::from_parts(rgba, 0, 0, delay))?;
         }
     }
@@ -77,13 +77,17 @@ pub fn gif_animated(batch: &ImageBatch, fps: f64) -> Result<Vec<u8>> {
 pub fn decode_image(bytes: &[u8]) -> Result<(ImageBatch, Mask)> {
     let img = image::load_from_memory(bytes).context("decoding image")?;
     let (w, h) = (img.width(), img.height());
-    let has_alpha = img.color().has_alpha();
-    let rgba = img.to_rgba32f();
-    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-    let mut mask = Vec::with_capacity((w * h) as usize);
+    let pixels = w as usize * h as usize;
+    if !img.color().has_alpha() {
+        let rgb = ImageBatch::from_f32(1, h, w, 3, img.into_rgb32f().into_raw());
+        return Ok((rgb, Mask { count: 1, height: h, width: w, data: Arc::new(vec![0.0; pixels]) }));
+    }
+    let rgba = img.into_rgba32f();
+    let mut rgb = Vec::with_capacity(pixels * 3);
+    let mut mask = Vec::with_capacity(pixels);
     for p in rgba.pixels() {
         rgb.extend_from_slice(&[p[0], p[1], p[2]]);
-        mask.push(if has_alpha { 1.0 - p[3] } else { 0.0 });
+        mask.push(1.0 - p[3]);
     }
     Ok((ImageBatch::from_f32(1, h, w, 3, rgb), Mask { count: 1, height: h, width: w, data: Arc::new(mask) }))
 }
@@ -151,31 +155,68 @@ pub fn resize_mask(mask: &Mask, width: u32, height: u32) -> Result<Mask> {
 
 // ------------------------------------------------------------------- audio ---
 
-/// 16-bit PCM WAV.
-pub fn wav(audio: &AudioData) -> Vec<u8> {
-    let channels = audio.channels.len().max(1) as u16;
-    let n = audio.num_samples();
-    let data_len = (n * channels as usize * 2) as u32;
-    let mut out = Vec::with_capacity(44 + data_len as usize);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_len).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&channels.to_le_bytes());
-    out.extend_from_slice(&audio.sample_rate.to_le_bytes());
-    out.extend_from_slice(&(audio.sample_rate * channels as u32 * 2).to_le_bytes());
-    out.extend_from_slice(&(channels * 2).to_le_bytes());
-    out.extend_from_slice(&16u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&data_len.to_le_bytes());
-    for i in 0..n {
-        for c in &audio.channels {
-            let s = (c[i].clamp(-1.0, 1.0) * 32767.0) as i16;
-            out.extend_from_slice(&s.to_le_bytes());
+/// Write 16-bit PCM. For a video, trim or pad the channels as we interleave
+/// them. This avoids allocating a second planar clip.
+fn write_wav(out: &mut impl Write, audio: &AudioData, frames: usize) -> Result<()> {
+    let channels = u16::try_from(audio.channels.len()).context("too many WAV channels")?;
+    if channels == 0 || audio.sample_rate == 0 {
+        bail!("WAV needs at least one channel and a positive sample rate");
+    }
+    let available = audio.num_samples();
+    if audio.channels.iter().any(|c| c.len() != available) {
+        bail!("WAV channels have different lengths");
+    }
+    let alignment = channels.checked_mul(2).context("too many WAV channels")?;
+    let byte_rate = audio.sample_rate.checked_mul(u32::from(alignment)).context("WAV byte rate too high")?;
+    let data_len = u32::try_from(frames).ok().and_then(|n| n.checked_mul(u32::from(alignment))).context("WAV data too long")?;
+    let riff_len = data_len.checked_add(36).context("WAV file too long")?;
+    out.write_all(b"RIFF")?;
+    out.write_all(&riff_len.to_le_bytes())?;
+    out.write_all(b"WAVEfmt ")?;
+    out.write_all(&16u32.to_le_bytes())?;
+    out.write_all(&1u16.to_le_bytes())?;
+    out.write_all(&channels.to_le_bytes())?;
+    out.write_all(&audio.sample_rate.to_le_bytes())?;
+    out.write_all(&byte_rate.to_le_bytes())?;
+    out.write_all(&alignment.to_le_bytes())?;
+    out.write_all(&16u16.to_le_bytes())?;
+    out.write_all(b"data")?;
+    out.write_all(&data_len.to_le_bytes())?;
+    for i in 0..frames.min(available) {
+        for channel in &audio.channels {
+            let sample = (channel[i].clamp(-1.0, 1.0) * 32767.0) as i16;
+            out.write_all(&sample.to_le_bytes())?;
         }
     }
-    out
+    if frames > available {
+        let padding = (frames - available) * usize::from(alignment);
+        let zeros = [0u8; 8192];
+        for start in (0..padding).step_by(zeros.len()) {
+            out.write_all(&zeros[..zeros.len().min(padding - start)])?;
+        }
+    }
+    Ok(())
+}
+
+/// Encode well-formed audio as 16-bit PCM. For unvalidated inputs use [`try_wav`].
+///
+/// # Panics
+/// Panics if the sample layout or size cannot be represented by PCM WAV.
+pub fn wav(audio: &AudioData) -> Vec<u8> {
+    try_wav(audio).expect("invalid PCM WAV input")
+}
+
+pub fn try_wav(audio: &AudioData) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    write_wav(&mut out, audio, audio.num_samples())?;
+    Ok(out)
+}
+
+fn wav_file(path: &Path, audio: &AudioData, frames: usize) -> Result<()> {
+    let mut out = std::io::BufWriter::new(std::fs::File::create_new(path)?);
+    write_wav(&mut out, audio, frames)?;
+    out.flush()?;
+    Ok(())
 }
 
 /// Parses PCM (8/16/24/32-bit int) or IEEE float WAV.
@@ -280,8 +321,27 @@ fn path_str(p: &Path) -> Result<&str> {
     p.to_str().ok_or_else(|| anyhow!("non-UTF8 temp path"))
 }
 
-/// Runs ffmpeg, optionally feeding `stdin`, returning `(stdout, stderr)`.
-fn run_ffmpeg(ffmpeg: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<(Vec<u8>, String)> {
+/// Feed RGB24 one frame at a time. Byte RGB is borrowed, and conversion of
+/// floating point and alpha frames needs scratch space independent of clip length.
+fn write_rgb_frames(out: &mut impl Write, frames: &ImageBatch) -> std::io::Result<()> {
+    let mut rgb = Vec::new();
+    for i in 0..frames.count {
+        let bytes = frames.frame_u8(i);
+        match frames.channels {
+            3 => out.write_all(&bytes)?,
+            4 => {
+                rgb.clear();
+                rgb.extend(bytes.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
+                out.write_all(&rgb)?;
+            }
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "video needs RGB or RGBA frames")),
+        }
+    }
+    Ok(())
+}
+
+/// Runs ffmpeg, optionally feeding video frames and returning `(stdout, stderr)`.
+fn run_ffmpeg(ffmpeg: &str, args: &[&str], stdin: Option<&ImageBatch>) -> Result<(Vec<u8>, String)> {
     let mut child = Command::new(ffmpeg)
         .args(args)
         .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -292,10 +352,11 @@ fn run_ffmpeg(ffmpeg: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<(Vec<
     let (out, written) = std::thread::scope(|s| -> std::io::Result<_> {
         let writer = stdin.map(|data| {
             let mut pipe = child.stdin.take().unwrap();
-            s.spawn(move || pipe.write_all(data))
+            s.spawn(move || write_rgb_frames(&mut pipe, data))
         });
         let out = child.wait_with_output()?;
-        Ok((out, writer.map(|w| w.join().expect("ffmpeg writer panicked")).transpose()))
+        let written = writer.map(|w| w.join().map_err(|_| std::io::Error::other("ffmpeg writer panicked"))?).transpose();
+        Ok((out, written))
     })?;
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     if !out.status.success() {
@@ -377,33 +438,21 @@ pub fn encode_video(ffmpeg: &str, temp_dir: &Path, frames: &ImageBatch, options:
     if let (Some(a), false) = (audio, audio_args.is_empty()) {
         // Trim/pad to the video's duration, as the Swarm node does.
         let target = (frames.count as f64 / fps * a.sample_rate as f64) as usize;
-        let fitted = AudioData {
-            sample_rate: a.sample_rate,
-            channels: a
-                .channels
-                .iter()
-                .map(|c| {
-                    let mut v: Vec<f32> = c.iter().copied().take(target).collect();
-                    v.resize(target, 0.0);
-                    Arc::new(v)
-                })
-                .collect(),
-        };
         audio_path = tmp.path("audio.wav");
-        std::fs::write(&audio_path, wav(&fitted))?;
+        wav_file(&audio_path, a, target)?;
         args.extend_from_slice(&["-i", path_str(&audio_path)?]);
         video_args.extend_from_slice(&audio_args);
     }
     args.extend_from_slice(&video_args);
     args.push(path_str(&out)?);
-    run_ffmpeg(ffmpeg, &args, Some(&frames.to_rgb().all_u8()))?;
+    run_ffmpeg(ffmpeg, &args, Some(frames))?;
     Ok((code, std::fs::read(&out)?))
 }
 
 /// Encodes audio like `SwarmSaveAudioWS`. Returns `(format code, bytes)`.
 pub fn encode_audio(ffmpeg: &str, temp_dir: &Path, audio: &AudioData, format: &str) -> Result<(u32, Vec<u8>)> {
     let (ext, code, codec_args): (&str, u32, &[&str]) = match format {
-        "wav" => return Ok((9, wav(audio))),
+        "wav" => return Ok((9, try_wav(audio)?)),
         "mp3" => ("mp3", 8, &["-c:a", "libmp3lame", "-q:a", "1"]),
         "flac" => ("flac", 10, &["-c:a", "flac"]),
         "ogg" => ("ogg", 11, &["-c:a", "libopus", "-b:a", "128k", "-ar", "48000"]),
@@ -417,7 +466,7 @@ pub fn ffmpeg_audio(ffmpeg: &str, temp_dir: &Path, audio: &AudioData, ext: &str,
     let tmp = TempFiles::new(temp_dir);
     let input = tmp.path("in.wav");
     let out = tmp.path(&format!("out.{ext}"));
-    std::fs::write(&input, wav(audio))?;
+    wav_file(&input, audio, audio.num_samples())?;
     let mut args = vec!["-v", "error", "-y", "-i", path_str(&input)?];
     args.extend_from_slice(codec_args);
     args.push(path_str(&out)?);
@@ -496,6 +545,45 @@ mod tests {
             assert!(decode_wav(&bad).is_err());
         }
         assert!(decode_wav(&data[..data.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn streamed_rgb_matches_batch_conversion_and_stops_on_write_failure() {
+        let rgb = ImageBatch::from_u8(2, 1, 2, 3, (0..12).collect());
+        let rgba = ImageBatch::from_u8(2, 1, 2, 4, (0..16).collect());
+        let floats = ImageBatch::from_f32(2, 1, 1, 4, vec![-0.2, 0.5, 1.2, 0.0, 1.0, 0.0, 0.2, 1.0]);
+        for frames in [rgb, rgba, floats.to_rgb(), floats] {
+            let mut out = Vec::new();
+            write_rgb_frames(&mut out, &frames).unwrap();
+            assert_eq!(out, frames.to_rgb().all_u8().as_ref());
+            assert!(write_rgb_frames(&mut &mut out[..1], &frames).is_err());
+        }
+    }
+
+    #[test]
+    fn wav_checks_lengths_before_writing_and_fits_the_video() {
+        let mut audio = AudioData { sample_rate: 48000, channels: vec![Arc::new(vec![0.5, -0.5])] }.to_stereo();
+        let mut out = Vec::new();
+        for frames in [usize::MAX, u32::MAX as usize / 4] {
+            assert!(write_wav(&mut out, &audio, frames).is_err());
+            assert!(out.is_empty());
+        }
+        for frames in [1, 2, 3000] {
+            out.clear();
+            write_wav(&mut out, &audio, frames).unwrap();
+            let back = decode_wav(&out).unwrap();
+            assert_eq!(back.num_samples(), frames);
+            assert_eq!(back.channels[0], back.channels[1]);
+            assert!((back.channels[0][0] - 0.5).abs() < 0.001);
+            assert!(back.channels[0].iter().skip(2).all(|v| *v == 0.0));
+        }
+        audio.sample_rate = u32::MAX;
+        assert!(try_wav(&audio).is_err());
+        audio.sample_rate = 48000;
+        audio.channels[0] = Arc::new(vec![]);
+        assert!(try_wav(&audio).is_err());
+        audio.channels.clear();
+        assert!(try_wav(&audio).is_err());
     }
 
     #[test]

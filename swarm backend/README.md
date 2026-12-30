@@ -42,7 +42,8 @@ cargo run --release -p comfy-server --bin comfy-server-mock -- --models-root "C:
 ```
 
 Flags: `--engine mock --listen 127.0.0.1 --port 8188 --models-root <dir> (repeatable) --output-dir --input-dir --temp-dir --ffmpeg ffmpeg --mock-step-ms 40 --mock-native-only --advertise-todo-nodes --max-history 1000`. `--max-history` sets the maximum number of finished
-prompts `/history` keeps.
+prompts `/history` keeps. The server shares the submitted prompt between the queue and history, including any embedded
+media. A client already reading a response can finish even if the entry leaves history.
 Set `RUST_LOG=debug` for per-node logs. The mock engine logs every typed request it receives at `info`.
 
 Use relative model names from the catalog in prompts, chat and TIPO requests. Absolute paths and parent
@@ -52,20 +53,29 @@ both ComfyUI and SwarmUI folder names (`diffusion_models`/`unet`/`Stable-Diffusi
 
 ffmpeg (on PATH, or `--ffmpeg`) is needed for animated WebP, high-quality GIF, MP4, WebM, MOV,
 compressed audio and video inputs. PNG, JPEG, standard GIF and PCM WAV are handled natively.
+Video export converts one frame at a time. Audio export rejects inconsistent channel lengths and sizes that cannot
+fit a WAV header. The `/view` route streams saved files, including video, as the client reads them.
+
+Send one `image` field per `/upload/image` request. The server waits for the complete form before saving.
+If the client disconnects during the save, the write can still finish. A failed overwrite leaves the previous
+file intact. Without `overwrite`, concurrent uploads of the same name get distinct filenames.
 
 ## Run the native engine
 
-The native engine needs the parent repository's build requirements (CUDA 13, MSVC Build Tools, CUTLASS and
-flash-attention checkouts). The first build takes several minutes, so it's behind the `native` feature. The
+The native engine needs the parent repository's build requirements (CUDA 13, MSVC Build Tools on Windows or
+GCC and binutils on Linux, CUTLASS and flash-attention checkouts). The first build takes several minutes, so it's behind the `native` feature. The
 `comfy-server` binary needs that feature, so a test or a plain build never replaces the native
 `target/release/comfy-server.exe` with a mock-only one.
 
 ```bash
-cargo run --release -p comfy-server --features native -- --engine native --models-root "C:/path/to/SwarmUI/Models"
+cargo run --release -p comfy-server --features native --bin comfy-server -- --engine native --models-root "C:/path/to/SwarmUI/Models"
 ```
 
 On Windows, [`start-backend.bat`](start-backend.bat) does this for the folder in `MODELS_ROOT`, and prints what to enter
 in SwarmUI. Extra arguments go to the server, so `--models-root` can add a second folder.
+
+The square of `--max-side` sets the pixel budget. The side must be positive and its square must fit in a machine word.
+The VRAM reserve must fit a signed byte count. The server checks both limits before starting CUDA.
 
 Extra flags: `--reserve-vram MB` (left for the desktop and other apps), `--max-side 2048`, `--live-previews` (off by default), `--no-quant` (runs bf16 Anima and MOSS Image checkpoints in bf16 instead of quantizing them to int8 as they load, and keeps SD 1.x and SDXL's transformer linears in fp16), `--lossy` (faster Anima cross-attention and MOSS Image activation, WeGen2's attention and shared experts in int8, and the
 prompt pictures' vision tower in bf16 flash attention,
@@ -288,11 +298,17 @@ sizes repeat, and is freed when the server goes idle or is asked to free memory.
 * Upload requests have a 100 MiB limit including multipart headers. Other HTTP request bodies have a 512 MiB limit.
 * The shared queue accepts up to 256 waiting requests and an estimated 512 MiB of pending data. A full queue
   returns HTTP 429. After four consecutive chat or TIPO calls, a waiting generation gets a turn.
+  A disconnected chat or TIPO client releases its place and pending byte allowance immediately.
 * History also has a 256 MiB estimated data budget. A single larger latest result remains available if history
   is enabled. Payload estimates do not include all process memory.
+* The server queues the initial status and registers the client before completing the WebSocket handshake.
+  Events for a prompt submitted immediately after connection wait behind that status.
 * Each WebSocket holds at most one preview of up to 8 MiB in flight. Its send queue holds up to 512 messages with a separate 256 MiB
   media budget. One large final frame can use the entire budget. A client that cannot keep up with final output
   or control messages disconnects. Check `/history/{prompt_id}` for the job status.
+* `POST /queue` and `POST /history` accept `clear` (boolean) and `delete` (a list of prompt ID strings).
+  `POST /free` accepts the booleans `unload_models` and `free_memory`. Invalid or unknown fields return
+  HTTP 400 before any change, even if the same request also asks to clear the queue or history.
 * `POST /interrupt` accepts an empty body or `{}` for the current prompt. Send a UUID string in `prompt_id`
   to target a particular prompt. Malformed requests return HTTP 400.
 * Animated WebP needs FFmpeg with `libwebp_anim`. Encoding errors fail the job. GIF and WebP cannot carry
@@ -302,7 +318,10 @@ sizes repeat, and is freed when the server goes idle or is asked to free memory.
 
 The server answers the part of OpenAI's API that prompt-expanding clients use: `GET /v1/models` lists the text encoders
 that can write text (the Qwen3-VL 4B and 8B and the Qwen3.5 9B), and `POST /v1/chat/completions` replies with one
-([Models](../docs/MODELS.md#text-generation) has speeds and limits). A reply shares the queue described above and stops if the client disconnects.
+([Models](../docs/MODELS.md#text-generation) has speeds and limits). If the discovery task fails, `GET /v1/models`
+and `GET /tipo` return HTTP 500. A successful search with no matching encoders returns an empty list.
+
+A reply shares the queue described above and stops if the client disconnects.
 
 In SwarmUI, the [Expand Prompt extension](promptexpand-extension/README.md) adds a button that rewrites the prompt, an
 **Auto Expand Prompt** switch in the sidebar that has SwarmUI do the same for every image before it is made, and a Text
@@ -311,7 +330,8 @@ Chat tab. It finds the server by itself. Other OpenAI clients need this server's
 the encoder your image model uses, `qwen3vl_4b` for Krea 2 or the 8B for Qwen Image 2.1: switching between those two reads
 the other file again. The Qwen3.5 9B, MOSS Image's, is held beside either in RAM.
 
-What a request leaves out takes the defaults of ComfyUI's Generate Text node (`temperature` 0.7, `top_k` 64, `top_p` 0.95,
+For chat completions, `max_tokens` and `max_completion_tokens` set the same limit. If both are supplied,
+they must agree. What a request leaves out takes the defaults of ComfyUI's Generate Text node (`temperature` 0.7, `top_k` 64, `top_p` 0.95,
 `min_p` 0.05, `repetition_penalty` 1.05), a random seed and 1024 tokens. `"chat_template_kwargs": {"enable_thinking": true}`
 has the Qwen3.5 9B think first, with 6144 tokens unless the request says; `/v1/models` gives each model's `thinking`, and the
 others refuse it. The reply leaves the thinking out, so one cut off inside it is empty with `finish_reason` `length`. Refused, with an error naming it: `stream`,

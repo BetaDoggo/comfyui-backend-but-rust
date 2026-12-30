@@ -1,11 +1,13 @@
 //! The prompt queue and history (ComfyUI's `PromptQueue`).
 
-use std::collections::VecDeque;
+use std::borrow::Borrow;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Map, Value as Json};
+use serde::{Serialize, Serializer};
+use serde_json::{Map, Value as Json};
 use swarm_engine_api::Engine;
 
 #[derive(Clone, Debug)]
@@ -18,16 +20,23 @@ pub struct QueueItem {
     pub client_id: Option<String>,
 }
 
-impl QueueItem {
-    /// ComfyUI's tuple form: `[number, prompt_id, prompt, extra_data, outputs_to_execute]`.
-    pub fn to_json(&self) -> Json {
-        json!([self.number, self.prompt_id, self.prompt, self.extra_data, self.outputs])
+// ComfyUI's tuple form, also embedded as "prompt" in history.
+impl Serialize for QueueItem {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (self.number, &self.prompt_id, &self.prompt, &self.extra_data, &self.outputs).serialize(serializer)
     }
 }
 
+impl QueueItem {
+    pub fn to_json(&self) -> Json {
+        serde_json::to_value(self).expect("JSON prompt")
+    }
+}
+
+/// Library callers own their prompt. The background worker shares it with queue snapshots.
 #[derive(Clone, Debug)]
-pub struct HistoryEntry {
-    pub item: QueueItem,
+pub struct HistoryEntry<T = QueueItem> {
+    pub item: T,
     pub outputs: Map<String, Json>,
     pub status_str: String,
     pub completed: bool,
@@ -35,23 +44,71 @@ pub struct HistoryEntry {
     pub meta: Map<String, Json>,
 }
 
-impl HistoryEntry {
+impl<T: Borrow<QueueItem>> Serialize for HistoryEntry<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        #[derive(Serialize)]
+        struct Status<'a> {
+            status_str: &'a str,
+            completed: bool,
+            messages: &'a [(String, Json)],
+        }
+        let status = Status { status_str: &self.status_str, completed: self.completed, messages: &self.messages };
+        let mut entry = serializer.serialize_struct("HistoryEntry", 4)?;
+        entry.serialize_field("prompt", self.item.borrow())?;
+        entry.serialize_field("outputs", &self.outputs)?;
+        entry.serialize_field("status", &status)?;
+        entry.serialize_field("meta", &self.meta)?;
+        entry.end()
+    }
+}
+
+pub(crate) type SharedHistory = HistoryEntry<Arc<QueueItem>>;
+
+impl<T: Borrow<QueueItem>> HistoryEntry<T> {
+    pub(crate) fn map_item<U>(self, map: impl FnOnce(T) -> U) -> HistoryEntry<U> {
+        let Self { item, outputs, status_str, completed, messages, meta } = self;
+        HistoryEntry { item: map(item), outputs, status_str, completed, messages, meta }
+    }
+
     pub fn to_json(&self) -> Json {
-        json!({
-            "prompt": self.item.to_json(),
-            "outputs": self.outputs,
-            "status": {
-                "status_str": self.status_str,
-                "completed": self.completed,
-                "messages": self.messages.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
-            },
-            "meta": self.meta,
-        })
+        serde_json::to_value(self).expect("JSON history entry")
+    }
+}
+
+// Snapshot only the handles under the queue lock. Large media can then be
+// serialized directly into the HTTP response while the worker makes progress.
+pub(crate) struct QueueSnapshot {
+    running: Option<Arc<QueueItem>>,
+    pending: Vec<Arc<QueueItem>>,
+}
+
+impl Serialize for QueueSnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct View<'a> {
+            queue_running: Vec<&'a QueueItem>,
+            queue_pending: Vec<&'a QueueItem>,
+        }
+        View {
+            queue_running: self.running.iter().map(AsRef::as_ref).collect(),
+            queue_pending: self.pending.iter().map(AsRef::as_ref).collect(),
+        }.serialize(serializer)
+    }
+}
+
+pub(crate) struct HistorySnapshot(Vec<Arc<SharedHistory>>);
+
+impl Serialize for HistorySnapshot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|entry| (&entry.item.prompt_id, entry.as_ref())))
     }
 }
 
 /// Work the worker thread should do besides running prompts.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct FreeRequest {
     pub unload_models: bool,
     pub free_memory: bool,
@@ -60,9 +117,9 @@ pub struct FreeRequest {
 /// Work outside any prompt, such as a chat reply. It answers whoever asked for it itself.
 pub type Call = Box<dyn FnOnce(&dyn Engine) + Send>;
 
-pub enum Work {
+pub enum Work<T = QueueItem> {
     Shutdown,
-    Prompt(QueueItem),
+    Prompt(T),
     Call(Call),
     Free(FreeRequest),
 }
@@ -93,21 +150,45 @@ impl QueueItem {
     }
 }
 
+struct PendingCall {
+    bytes: usize,
+    cancelled: Option<Arc<AtomicBool>>,
+    call: Call,
+}
+
+/// Owned by the HTTP request. Cancellation immediately gives back queue space.
+/// A call already taken by the worker checks the same flag during generation.
+pub(crate) struct CallGuard<'a> {
+    queue: &'a PromptQueue,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for CallGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::SeqCst);
+        let mut inner = self.queue.inner.lock().unwrap();
+        let index = inner.calls.iter().position(|c| c.cancelled.as_ref().is_some_and(|f| Arc::ptr_eq(f, &self.flag)));
+        let removed = index.and_then(|i| inner.calls.remove(i));
+        drop(inner);
+        drop(removed);
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     stopped: bool,
     call_streak: usize,
-    pending: Vec<(usize, QueueItem)>,
-    calls: VecDeque<(usize, Call)>,
-    running: Option<QueueItem>,
-    history: VecDeque<(usize, HistoryEntry)>,
+    pending: Vec<(usize, Arc<QueueItem>)>,
+    calls: VecDeque<PendingCall>,
+    running: Option<Arc<QueueItem>>,
+    history: VecDeque<(usize, Arc<SharedHistory>)>,
     next_number: i64,
     free: Option<FreeRequest>,
 }
 
 impl Inner {
     fn accepts(&self, bytes: usize) -> bool {
-        let used = self.pending.iter().map(|p| p.0).chain(self.calls.iter().map(|c| c.0)).sum::<usize>();
+        let used = self.pending.iter().map(|p| p.0).chain(self.calls.iter().map(|c| c.bytes)).sum::<usize>();
         !self.stopped && self.pending.len() + self.calls.len() < MAX_PENDING && bytes <= PENDING_BYTES.saturating_sub(used)
     }
 }
@@ -147,17 +228,26 @@ impl PromptQueue {
             return false;
         }
         let pos = g.pending.partition_point(|(_, p)| p.number <= item.number);
-        g.pending.insert(pos, (size, item));
+        g.pending.insert(pos, (size, Arc::new(item)));
         self.cv.notify_one();
         true
     }
 
     pub fn call(&self, bytes: usize, call: Call) -> bool {
+        self.enqueue_call(PendingCall { bytes, call, cancelled: None })
+    }
+
+    pub(crate) fn call_until_drop(&self, bytes: usize, flag: Arc<AtomicBool>, call: Call) -> Option<CallGuard<'_>> {
+        self.enqueue_call(PendingCall { bytes, call, cancelled: Some(flag.clone()) })
+            .then(|| CallGuard { queue: self, flag })
+    }
+
+    fn enqueue_call(&self, pending: PendingCall) -> bool {
         let mut g = self.inner.lock().unwrap();
-        if !g.accepts(bytes) {
+        if !g.accepts(pending.bytes) {
             return false;
         }
-        g.calls.push_back((bytes, call));
+        g.calls.push_back(pending);
         self.cv.notify_one();
         true
     }
@@ -171,10 +261,19 @@ impl PromptQueue {
         self.cv.notify_all();
     }
 
-    /// Blocks until there is something to do.
-    /// The next work, waiting up to `wait` for it (for ever without one).
+    /// Return owned work, waiting up to `wait` or indefinitely if omitted.
     pub fn next_work(&self, wait: Option<Duration>) -> Option<Work> {
-        let deadline = wait.map(|w| Instant::now() + w);
+        self.next_shared_work(wait).map(|work| match work {
+            Work::Prompt(item) => Work::Prompt(Arc::unwrap_or_clone(item)),
+            Work::Call(call) => Work::Call(call),
+            Work::Free(free) => Work::Free(free),
+            Work::Shutdown => Work::Shutdown,
+        })
+    }
+
+    pub(crate) fn next_shared_work(&self, wait: Option<Duration>) -> Option<Work<Arc<QueueItem>>> {
+        // An idle timeout beyond the platform clock's range is effectively unbounded.
+        let deadline = wait.and_then(|w| Instant::now().checked_add(w));
         let mut g = self.inner.lock().unwrap();
         loop {
             if g.stopped {
@@ -184,9 +283,9 @@ impl PromptQueue {
                 return Some(Work::Free(f));
             }
             if g.pending.is_empty() || g.call_streak < CALL_BURST {
-                if let Some((_, c)) = g.calls.pop_front() {
+                if let Some(c) = g.calls.pop_front() {
                     g.call_streak = g.call_streak.saturating_add(1);
-                    return Some(Work::Call(c));
+                    return Some(Work::Call(c.call));
                 }
             }
             if !g.pending.is_empty() {
@@ -210,6 +309,10 @@ impl PromptQueue {
     }
 
     pub fn finish(&self, entry: HistoryEntry) {
+        self.finish_shared(entry.map_item(Arc::new));
+    }
+
+    pub(crate) fn finish_shared(&self, entry: SharedHistory) {
         let size = entry.item.size() + map_size(&entry.outputs) + map_size(&entry.meta)
             + entry.messages.iter().map(|(k, v)| k.len() + json_size(v)).sum::<usize>();
         let mut g = self.inner.lock().unwrap();
@@ -217,7 +320,7 @@ impl PromptQueue {
         if let Some(pos) = g.history.iter().position(|(_, h)| h.item.prompt_id == entry.item.prompt_id) {
             g.history.remove(pos);
         }
-        g.history.push_back((size, entry));
+        g.history.push_back((size, Arc::new(entry)));
         let mut bytes = g.history.iter().map(|h| h.0).sum::<usize>();
         // Always keep the latest accepted result available for the client's follow-up GET.
         while g.history.len() > self.max_history || (bytes > HISTORY_BYTES && g.history.len() > 1) {
@@ -247,11 +350,12 @@ impl PromptQueue {
     }
 
     pub fn delete_pending(&self, ids: &[String]) {
-        self.inner.lock().unwrap().pending.retain(|(_, p)| !ids.contains(&p.prompt_id));
+        let ids: HashSet<_> = ids.iter().map(String::as_str).collect();
+        self.inner.lock().unwrap().pending.retain(|(_, p)| !ids.contains(p.prompt_id.as_str()));
     }
 
     pub fn clear_pending(&self) {
-        self.inner.lock().unwrap().pending.clear();
+        let _removed = std::mem::take(&mut self.inner.lock().unwrap().pending);
     }
 
     pub fn remaining(&self) -> usize {
@@ -259,47 +363,125 @@ impl PromptQueue {
         g.pending.len() + g.running.is_some() as usize
     }
 
-    pub fn queue_json(&self) -> Json {
+    pub(crate) fn queue_snapshot(&self) -> QueueSnapshot {
         let g = self.inner.lock().unwrap();
-        json!({
-            "queue_running": g.running.iter().map(QueueItem::to_json).collect::<Vec<_>>(),
-            "queue_pending": g.pending.iter().map(|(_, p)| p.to_json()).collect::<Vec<_>>(),
-        })
+        QueueSnapshot {
+            running: g.running.clone(),
+            pending: g.pending.iter().map(|(_, item)| item.clone()).collect(),
+        }
     }
 
-    pub fn history_json(&self, prompt_id: Option<&str>, max_items: Option<usize>, offset: Option<usize>) -> Json {
+    pub fn queue_json(&self) -> Json {
+        serde_json::to_value(self.queue_snapshot()).expect("JSON queue")
+    }
+
+    pub(crate) fn history_snapshot(&self, prompt_id: Option<&str>, max_items: Option<usize>, offset: Option<usize>) -> HistorySnapshot {
         let g = self.inner.lock().unwrap();
-        let mut out = Map::new();
-        match prompt_id {
-            Some(id) => {
-                if let Some((_, h)) = g.history.iter().find(|(_, h)| h.item.prompt_id == id) {
-                    out.insert(id.to_string(), h.to_json());
-                }
-            }
+        let entries = match prompt_id {
+            Some(id) => g.history.iter().find(|(_, h)| h.item.prompt_id == id).map(|(_, h)| h.clone()).into_iter().collect(),
             None => {
                 let total = g.history.len();
                 let max = max_items.unwrap_or(total);
                 let start = offset.unwrap_or_else(|| total.saturating_sub(max));
-                for (_, h) in g.history.iter().skip(start).take(max) {
-                    out.insert(h.item.prompt_id.clone(), h.to_json());
-                }
+                g.history.iter().skip(start).take(max).map(|(_, h)| h.clone()).collect()
             }
-        }
-        Json::Object(out)
+        };
+        HistorySnapshot(entries)
+    }
+
+    pub fn history_json(&self, prompt_id: Option<&str>, max_items: Option<usize>, offset: Option<usize>) -> Json {
+        serde_json::to_value(self.history_snapshot(prompt_id, max_items, offset)).expect("JSON history")
     }
 
     pub fn delete_history(&self, ids: &[String]) {
-        self.inner.lock().unwrap().history.retain(|(_, h)| !ids.contains(&h.item.prompt_id));
+        let ids: HashSet<_> = ids.iter().map(String::as_str).collect();
+        self.inner.lock().unwrap().history.retain(|(_, h)| !ids.contains(h.item.prompt_id.as_str()));
     }
 
     pub fn clear_history(&self) {
-        self.inner.lock().unwrap().history.clear();
+        let _removed = std::mem::take(&mut self.inner.lock().unwrap().history);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn queued(id: &str, number: i64) -> QueueItem {
+        QueueItem {
+            number, prompt_id: id.into(), prompt: json!({"1":{"inputs":{"media":"payload"}}}),
+            outputs: vec!["1".into()], extra_data: json!({"client_id":"client"}), client_id: Some("client".into()),
+        }
+    }
+
+    fn completed<T>(item: T) -> HistoryEntry<T> {
+        HistoryEntry {
+            item, status_str: "success".into(), completed: true, outputs: Map::new(), meta: Map::new(),
+            messages: vec![("execution_success".into(), json!({"timestamp": 1}))],
+        }
+    }
+
+    #[test]
+    fn snapshots_share_media_and_preserve_comfy_wire_format_after_eviction() {
+        let queue = PromptQueue::new(1);
+        assert!(queue.push(queued("later", 2)));
+        assert!(queue.push(queued("first", 1)));
+        let Some(Work::Prompt(item)) = queue.next_shared_work(Some(Duration::ZERO)) else { panic!() };
+        let snapshot = queue.queue_snapshot();
+        assert!(Arc::ptr_eq(snapshot.running.as_ref().unwrap(), &item));
+        queue.finish_shared(completed(item.clone()));
+        let history = queue.history_snapshot(Some("first"), None, None);
+        assert!(Arc::ptr_eq(&history.0[0].item, &item));
+        let Some(Work::Prompt(next)) = queue.next_work(Some(Duration::ZERO)) else { panic!() };
+        queue.finish(completed(next));
+        assert_eq!(queue.history_json(Some("first"), None, None), json!({}));
+
+        let first = json!([1, "first", {"1":{"inputs":{"media":"payload"}}}, {"client_id":"client"}, ["1"]]);
+        let encoded = serde_json::to_vec(&snapshot).unwrap();
+        assert_eq!(serde_json::from_slice::<Json>(&encoded).unwrap(), json!({
+            "queue_running": [first], "queue_pending": [queued("later", 2)]
+        }));
+        let encoded = serde_json::to_vec(&history).unwrap();
+        assert_eq!(serde_json::from_slice::<Json>(&encoded).unwrap(), json!({"first":{
+            "prompt": first, "outputs": {}, "meta": {},
+            "status": {"status_str":"success","completed":true,"messages":[["execution_success",{"timestamp":1}]]}
+        }}));
+        assert_eq!(queue.queue_json(), json!({"queue_running": [], "queue_pending": []}));
+    }
+
+    #[test]
+    fn history_offsets_and_replacement_keep_completion_order() {
+        let queue = PromptQueue::new(3);
+        for (n, id) in ["a", "b", "c", "b"].into_iter().enumerate() {
+            queue.finish(completed(queued(id, n as i64)));
+        }
+        let latest = queue.history_json(None, Some(2), None);
+        assert_eq!(latest.as_object().unwrap().keys().collect::<Vec<_>>(), ["c", "b"]);
+        assert_eq!(latest["b"]["prompt"][0], 3);
+        assert_eq!(queue.history_json(None, Some(1), Some(1)), json!({"c":latest["c"]}));
+        assert_eq!(queue.history_json(None, None, Some(4)), json!({}));
+        assert_eq!(queue.history_json(None, Some(0), None), json!({}));
+    }
+
+    #[test]
+    fn disconnected_calls_release_pending_space_and_interrupt_active_work() {
+        let queue = PromptQueue::new(2);
+        let flag = Arc::new(AtomicBool::new(false));
+        let guard = queue.call_until_drop(PENDING_BYTES, flag.clone(), Box::new(|_| unreachable!())).unwrap();
+        assert!(!queue.push(queued("waiting", 0)));
+        drop(guard);
+        assert!(queue.push(queued("waiting", 0)));
+        assert!(matches!(queue.next_work(Some(Duration::ZERO)), Some(Work::Prompt(_))));
+        assert!(flag.load(Ordering::SeqCst));
+
+        let active = Arc::new(AtomicBool::new(false));
+        let guard = queue.call_until_drop(1, active.clone(), Box::new(|_| {})).unwrap();
+        assert!(matches!(queue.next_work(Some(Duration::ZERO)), Some(Work::Call(_))));
+        assert!(!active.load(Ordering::SeqCst));
+        drop(guard);
+        assert!(active.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn prompts_get_a_turn_and_shutdown_wakes_worker() {
@@ -319,7 +501,7 @@ mod tests {
         assert!(!queue.is_interrupted());
         queue.shutdown();
         assert!(queue.is_interrupted());
-        assert!(matches!(queue.next_work(None), Some(Work::Shutdown)));
+        assert!(matches!(queue.next_work(Some(Duration::MAX)), Some(Work::Shutdown)));
         assert!(!queue.call(1, Box::new(|_| {})));
     }
 }

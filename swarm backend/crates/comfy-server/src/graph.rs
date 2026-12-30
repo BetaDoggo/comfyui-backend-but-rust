@@ -215,8 +215,22 @@ pub fn validate(graph: &PromptGraph, schemas: &HashMap<String, NodeSchema>) -> R
     resolve(graph.clone(), schemas).map(|(_, outputs)| outputs)
 }
 
-/// Ignore obsolete inputs exactly once before any dependency traversal. Keep the original JSON for history.
-pub fn resolve(mut graph: PromptGraph, schemas: &HashMap<String, NodeSchema>) -> Result<(PromptGraph, Vec<String>), PromptError> {
+pub fn resolve(graph: PromptGraph, schemas: &HashMap<String, NodeSchema>) -> Result<(PromptGraph, Vec<String>), PromptError> {
+    plan(graph, schemas).map(|p| (p.graph, p.outputs))
+}
+
+/// Validation and the worker walk exactly the same edges. Lazy switches can
+/// skip part of this order, but never add a dependency that wasn't checked.
+#[derive(Debug)]
+pub(crate) struct Plan {
+    pub graph: PromptGraph,
+    pub outputs: Vec<String>,
+    pub order: Vec<String>,
+    pub uses: HashMap<String, usize>,
+}
+
+/// Ignore obsolete inputs before traversing dependencies. Keep the original JSON for history.
+pub(crate) fn plan(mut graph: PromptGraph, schemas: &HashMap<String, NodeSchema>) -> Result<Plan, PromptError> {
     for node in graph.nodes.values_mut() {
         if let Some(schema) = schemas.get(&node.class_type) {
             let obsolete: Vec<_> = node.inputs.keys()
@@ -227,11 +241,6 @@ pub fn resolve(mut graph: PromptGraph, schemas: &HashMap<String, NodeSchema>) ->
             }
         }
     }
-    let outputs = validate_resolved(&graph, schemas)?;
-    Ok((graph, outputs))
-}
-
-fn validate_resolved(graph: &PromptGraph, schemas: &HashMap<String, NodeSchema>) -> Result<Vec<String>, PromptError> {
     let missing: Vec<(&String, &GraphNode)> = graph.nodes.iter().filter(|(_, n)| !schemas.contains_key(&n.class_type)).collect();
     if let Some(&(id, node)) = missing.first() {
         let message = TodoCatalog::get()
@@ -249,25 +258,29 @@ fn validate_resolved(graph: &PromptGraph, schemas: &HashMap<String, NodeSchema>)
     }
 
     let mut node_errors: Map<String, Json> = Map::new();
-    let mut checked: HashMap<String, bool> = HashMap::new();
-    let mut good_outputs = Vec::new();
-    for out in &outputs {
-        let mut visiting = HashSet::new();
-        if validate_node(graph, schemas, out, &mut checked, &mut node_errors, &mut visiting) {
-            good_outputs.push(out.clone());
-        } else {
-            // Record which outputs depend on each failing node, as ComfyUI does.
-            for id in execution_order(graph, std::slice::from_ref(out)) {
-                let Some(entry) = node_errors.get_mut(&id) else { continue };
-                if let Some(list) = entry.get_mut("dependent_outputs").and_then(Json::as_array_mut) {
-                    if !list.iter().any(|v| v == out) {
-                        list.push(json!(out));
-                    }
+    let mut uses = HashMap::new();
+    let (order, cycles) = traverse(&outputs, |id| {
+        let sources = validate_inputs(&graph, schemas, id, &mut node_errors);
+        for src in &sources {
+            *uses.entry(src.clone()).or_default() += 1;
+        }
+        sources
+    });
+    for id in cycles {
+        let error = err_item("dependency_cycle_detected", "Dependency cycle detected", &id, json!({}));
+        let entry = node_errors.entry(id.clone()).or_insert_with(|| json!({
+            "errors": [], "dependent_outputs": [], "class_type": graph.nodes[&id].class_type
+        }));
+        entry["errors"].as_array_mut().unwrap().push(error);
+    }
+    if !node_errors.is_empty() {
+        for out in &outputs {
+            for id in execution_order(&graph, std::slice::from_ref(out)) {
+                if let Some(entry) = node_errors.get_mut(&id) {
+                    entry["dependent_outputs"].as_array_mut().unwrap().push(json!(out));
                 }
             }
         }
-    }
-    if good_outputs.len() != outputs.len() || !node_errors.is_empty() {
         let details: Vec<String> = node_errors
             .iter()
             .flat_map(|(id, e)| {
@@ -279,28 +292,19 @@ fn validate_resolved(graph: &PromptGraph, schemas: &HashMap<String, NodeSchema>)
             node_errors: Json::Object(node_errors),
         });
     }
-    Ok(outputs)
+    Ok(Plan { graph, outputs, order, uses })
 }
 
-fn validate_node(
+fn validate_inputs(
     graph: &PromptGraph,
     schemas: &HashMap<String, NodeSchema>,
     id: &str,
-    checked: &mut HashMap<String, bool>,
     node_errors: &mut Map<String, Json>,
-    visiting: &mut HashSet<String>,
-) -> bool {
-    if let Some(ok) = checked.get(id) {
-        return *ok;
-    }
-    if !visiting.insert(id.to_string()) {
-        node_errors.insert(id.to_string(), json!({ "errors": [err_item("dependency_cycle_detected", "Dependency cycle detected", id, json!({}))], "dependent_outputs": [], "class_type": "" }));
-        return false;
-    }
+) -> Vec<String> {
     let node = &graph.nodes[id];
     let schema = &schemas[&node.class_type];
     let mut errors = Vec::new();
-    let mut ok = true;
+    let mut sources = Vec::new();
 
     for spec in &schema.inputs {
         // Autogrow groups arrive as `"{name}.{prefix}{i}"` members; required means at least `min` of them.
@@ -346,19 +350,14 @@ fn validate_node(
                     ));
                     continue;
                 }
-                if !validate_node(graph, schemas, &src, checked, node_errors, visiting) {
-                    ok = false;
-                }
+                sources.push(src);
             }
         }
     }
-    visiting.remove(id);
     if !errors.is_empty() {
-        ok = false;
         node_errors.insert(id.to_string(), json!({ "errors": errors, "dependent_outputs": [], "class_type": node.class_type }));
     }
-    checked.insert(id.to_string(), ok);
-    ok
+    sources
 }
 
 /// The nodes that `node` still waits for, and, once there are none, the node as it runs. A switch (ComfyUI's lazy
@@ -411,32 +410,51 @@ pub fn ready_inputs<'a>(node: &'a GraphNode, results: &HashMap<String, Vec<Vec<V
         let at = |b: &Json| names.iter().find_map(|n| n.as_array()?.iter().position(|n| n == b));
         values("branch").iter().filter_map(at).map(|i| format!("autogrow.branch{i}")).collect()
     };
-    let mut node = node.clone();
-    node.inputs.retain(|k, _| !k.starts_with(lazy) || chosen.contains(k));
-    (missing(&node, None), Cow::Owned(node))
+    // Omitted branches can hold large literal inputs. Clone only the chosen inputs.
+    let inputs = node.inputs.iter()
+        .filter(|(key, _)| !key.starts_with(lazy) || chosen.contains(key))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let selected = GraphNode { class_type: node.class_type.clone(), inputs };
+    (missing(&selected, None), Cow::Owned(selected))
+}
+
+/// Depth-first postorder without a Rust call frame per graph node. Only
+/// encountering a node on the active path indicates a cycle, not a shared input.
+fn traverse(outputs: &[String], mut sources: impl FnMut(&str) -> Vec<String>) -> (Vec<String>, Vec<String>) {
+    enum Visit { Enter(String), Leave(String) }
+    let mut work: Vec<_> = outputs.iter().rev().cloned().map(Visit::Enter).collect();
+    let mut active = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut order = Vec::new();
+    let mut cycles = Vec::new();
+    while let Some(step) = work.pop() {
+        match step {
+            Visit::Enter(id) if active.contains(&id) => cycles.push(id),
+            Visit::Enter(id) if seen.insert(id.clone()) => {
+                active.insert(id.clone());
+                let deps = sources(&id);
+                work.push(Visit::Leave(id));
+                work.extend(deps.into_iter().rev().map(Visit::Enter));
+            }
+            Visit::Enter(_) => {}
+            Visit::Leave(id) => {
+                active.remove(&id);
+                order.push(id);
+            }
+        }
+    }
+    (order, cycles)
 }
 
 /// Topological execution order covering everything the given outputs depend on.
 pub fn execution_order(graph: &PromptGraph, outputs: &[String]) -> Vec<String> {
-    fn visit(graph: &PromptGraph, id: &str, seen: &mut HashSet<String>, order: &mut Vec<String>) {
-        if !seen.insert(id.to_string()) {
-            return;
-        }
-        if let Some(node) = graph.nodes.get(id) {
-            for v in node.inputs.values() {
-                if let Some(InputRef::Link { node: src, .. }) = classify(v) {
-                    visit(graph, &src, seen, order);
-                }
-            }
-        }
-        order.push(id.to_string());
-    }
-    let mut seen = HashSet::new();
-    let mut order = Vec::new();
-    for out in outputs {
-        visit(graph, out, &mut seen, &mut order);
-    }
-    order
+    traverse(outputs, |id| {
+        graph.nodes.get(id).into_iter().flat_map(|node| node.inputs.values()).filter_map(|raw| match classify(raw) {
+            Some(InputRef::Link { node, .. }) => Some(node),
+            _ => None,
+        }).collect()
+    }).0
 }
 
 #[cfg(test)]
@@ -454,6 +472,32 @@ mod tests {
             assert!(convert_literal(&seed, &value).is_err(), "{value}");
         }
         assert!(convert_literal(&float("value", 0., 0., 1., 0.01), &json!("NaN")).is_err());
+    }
+
+    #[test]
+    fn deep_graph_has_a_stable_order_and_reports_cycles_without_recursing() {
+        let schemas = HashMap::from([
+            ("Out".into(), NodeSchema::new("Out", "Out", "").input(link("x", "IMAGE")).output_node()),
+            ("Step".into(), NodeSchema::new("Step", "Step", "").input(link("x", "IMAGE")).output("IMAGE", "image")),
+            ("Src".into(), NodeSchema::new("Src", "Src", "").output("IMAGE", "image")),
+        ]);
+        let mut nodes = BTreeMap::new();
+        nodes.insert("0".into(), GraphNode { class_type: "Src".into(), inputs: Map::new() });
+        for i in 1..=12_000 {
+            let class_type = if i == 12_000 { "Out" } else { "Step" };
+            nodes.insert(i.to_string(), GraphNode {
+                class_type: class_type.into(),
+                inputs: Map::from_iter([("x".into(), json!([(i - 1).to_string(), 0]))]),
+            });
+        }
+        let plan_ok = plan(PromptGraph { nodes }, &schemas).unwrap();
+        assert!(plan_ok.order.iter().enumerate().all(|(i, id)| *id == i.to_string()));
+        assert_eq!(plan_ok.order.len(), 12_001);
+        let mut graph = plan_ok.graph;
+        graph.nodes.get_mut("1").unwrap().inputs.insert("x".into(), json!(["11999", 0]));
+        let error = plan(graph, &schemas).unwrap_err();
+        assert_eq!(error.node_errors["11999"]["errors"][0]["type"], "dependency_cycle_detected");
+        assert_eq!(error.node_errors["11999"]["dependent_outputs"], json!(["12000"]));
     }
 
     #[test]

@@ -7,7 +7,18 @@ RTX 5070 12 GB with PCIe 5.0 and 64 GB of RAM, unless said otherwise. To set up,
 ## Command line flags
 
 `target/release/diffusion.exe` runs Krea 2 unless you pick another family.
-Generation requires positive `--width`, `--height`, `--count` and `--batch` values. TIPO refuses `--ref-noise`.
+Generation requires positive `--width`, `--height`, `--count`, `--batch` and `--slots` values.
+When provided, `--steps` must be positive and `--cfg` and `--shift` must be finite.
+TIPO refuses `--ref-noise`. A reference noise tensor supplies one image at a time.
+For MOSS Image, `--image` requires `--snapref`. Only Anima takes `--init-image`, with `--denoise` above 0 and at most 1.
+SD, SDXL and Ming-Image refuse `--image`. SD and SDXL take their text encoder from the checkpoint and refuse `--te`.
+
+Sparse attention applies to H3 video. Select a method with `--sparse` before setting its options.
+`--sparse-tau` applies to `sol`. `--sparse-keep` applies to `sla` and `spark` and takes a percentage above 0
+through 100. Only `sol` and `sla` take `--sparse-start` (0 to 1) and `--sparse-extra-tokens` (0 to 256 in
+steps of 64). The image checkpoint refuses video-only settings, even when selected using `--h3`.
+When a run writes more than one diagnostic dump, the CLI adds a zero-based batch number before the extension,
+such as `step_0.safetensors`. A single batch keeps the exact `--dump` path, even when it has several images.
 Anima SnapRef strengths must be finite and positive, and fidelity must be in the range 0 to 1.
 With `--dump`, Anima re-encodes the first prompt so the dump includes intermediate tensors even after a cache hit.
 
@@ -18,7 +29,7 @@ With `--dump`, Anima re-encodes the first prompt so the dump includes intermedia
 | `--sampler`, `--scheduler`, `--cfg`, `--negative` | ComfyUI samplers and schedulers where the model exposes these controls. `--scheduler` defaults to `simple` (`ideogram46` on Ideogram 4.6), `--cfg` to 1 |
 | `--image`, `--ref-image`, `--ref-method` | Krea 2 reference images, see [Krea 2 reference images](MODELS.md#reference-images) |
 | `--image a.png`, `--prompt-image b.png` | Ideogram 4.6 edits: `--image` gives the pictures to edit, as reference latents, the first being the one edited, and `--prompt-image` pictures for the text encoder's vision tower, before the prompt (both repeatable), as ComfyUI takes them. Ideogram's own pipeline uses `--image` alone: `--prompt-image` stops many edits from taking. See [Ideogram 4.6](MODELS.md#ideogram-46) |
-| `--prompt-file f.txt`, `-n N` | many prompts / seeds with the models loaded once. `--prompt-file` is read by Krea 2, Anima, MOSS Image, Ming-Image, MiniMax H3 (with HyperFlow and pi-H3) and MiniMax-H3-Image; H3 makes its clips one after another |
+| `--prompt-file f.txt`, `-n N` | Run each non-empty line with the models loaded once, including on Qwen Image 2.1. An empty file is an error. Each prompt starts at `--seed` and advances once per output, wrapping to zero after the largest 64-bit seed. Both MiniMax H3 modes run one output at a time. |
 | `--batch N` | sample up to N of a prompt's `-n` images together, through the model at once. Each image keeps its own seed's noise, and the sampler's own noise is one tensor for the batch, as in ComfyUI, so stochastic samplers give other images than with `--batch 1`. Refused on MiniMax H3 |
 | `--attention flash` | bf16 FlashAttention-2 like ComfyUI's default (closest numerics, ~15% slower per step); the default is `int8`, comfy-kitchen's SageAttention-style INT8 attention, except on WeGen2, which takes `flash` unless `--attention int8` is given. On SD 1.x and SDXL, `flash` is exact fp16 attention as a GEMM and a softmax, about twice as slow as `int8` |
 | `--attention fp4` | Anima only, a test: NVFP4 attention on RTX 50-series FP4 tensor cores, a little faster than `int8` and further from exact attention. Needs a build for CUDA_ARCH 120 or 121 (the default); other models refuse it. See [FP4 attention](MODELS.md#fp4-attention-test) |
@@ -27,7 +38,7 @@ On a GPU below sm_80 (RTX 20-series) there is no FlashAttention-2: `flash` is ti
 cores of sm_75, and exact fp32 attention on older GPUs. On an RTX 2060 it takes 0.76 s a step against 0.46 s for
 `int8` (Anima turbo, 1024x1024).
 | `--override-attention` | Ming-Image and Ideogram 4.6: int8 attention on every block, rather than on those its checkpoint marks for it; the others use flash. The other families are int8 throughout already. Not with `--attention`. See [Ming-Image](MODELS.md#ming-image) |
-| `--reserve-vram MB` | VRAM left untouched for the desktop (default 256, as ComfyUI's `--reserve-vram`; 512 with `--legacy-offload`) |
+| `--reserve-vram MB` | VRAM left untouched for the desktop (256 MiB by default, 512 with `--legacy-offload`). The reserve must fit a signed byte count |
 | `--max-pinned-ram MiB` | Limit page-locked host memory across the process. `4096` allows 4 GiB, `0` disables backend pinning, and omitting the flag keeps automatic behaviour. Uncached weights may need another read from disk. The CLI reports peak pinned allocations. Ordinary RAM, the OS file cache and VRAM are outside this limit, so swapping is still possible. |
 | `--slots N` | cast buffers for streamed blocks (default 2, ComfyUI's offload streams); the streaming ring's slots with `--legacy-offload` |
 | `--legacy-offload` | plan VRAM residency from estimates, the older offloading, instead of the default [ComfyUI memory management](TECHNICAL_OVERVIEW.md#comfyui-memory-management) |
@@ -63,13 +74,13 @@ cores of sm_75, and exact fp32 attention on older GPUs. On an RTX 2060 it takes 
 | `--fp16-shortcuts` (alias `--fp16-shortcut`) | On by default on Turing (sm_75), off elsewhere. Runs large bf16 products in scaled fp16 with f32 sums. Also speeds up H3-Image edits and fuses pi-H3 NVFP4 corrections. Rounding can change pixels even on int8 checkpoints with bf16 layers. Explicit enablement requires sm_70 through sm_79. See [measurements](MODELS.md#fp16-shortcuts-on-an-rtx-20-series). |
 | `--no-fp16-shortcuts` | Disable these shortcuts to reproduce the previous Turing precision setting. Choose at most one of the two flags. This leaves other fp16 operations, including H3's tiled NVFP4 fallback, in place. |
 | `--flux2-vae-check ref.safetensors` | MOSS Image: compare the Flux 2 VAE encoder with `tools/flux2_vae_ref.py` |
-| `--frames N` | H3 video length, snapped up to the 17k + 5 grid (default 5) |
+| `--frames N` | Positive H3 video length, snapped up to the 17k + 5 grid (default 5) |
 | `--sparse sol` or `--sparse sla` | H3 block-sparse attention, as ComfyUI's Model Sparse Attention node: Sol-Attn's adaptive threshold (`--sparse-tau`, default 1.3) or SLA-style top-k (`--sparse-keep` percent, default 10). `--sparse-start` (default 0.2), `--sparse-min-tokens` (default 12288) and `--sparse-extra-tokens` (default 256) are the node's start_percent, min_tokens and extra_tokens; see [sparse attention](MODELS.md#sparse-attention) |
 | `--prune-refs TAU` | MiniMax H3: leave out a reference video's tokens that change by less than TAU standard deviations of its latent from their last kept copy (the first latent frame stays whole), so still parts are read once. Not byte-identical; untested on real clips. See [MiniMax H3](MODELS.md#minimax-h3) |
 | `--ref-kv-refresh N` | MiniMax H3: compute the keyframes' and references' rows every N evaluations of each prompt side and reuse their keys and values, kept in page-locked RAM, in between. Not byte-identical; refused with sparse attention; untested on real clips. 0 or 1 is off. See [MiniMax H3](MODELS.md#minimax-h3) |
 | `--sparse sol3` | H3 Sol³ sparse attention, as MagoNodes' Sol³ Sparse Attention node. `--sol3-dense-steps` (default 1) and `--sol3-dense-blocks` (default 1) are its dense_steps and dense_first_blocks, and `--sparse-min-tokens` defaults to 4096. Sol-Attn's `--sparse-tau`, `--sparse-keep`, `--sparse-start` and `--sparse-extra-tokens` are refused with it. Its exact tokens use int8 unless `--attention flash` makes the whole call bf16; see [Sol³](MODELS.md#sol³) |
 | `--sparse spark` | H3 Spark-H3 sparse attention, as its MiniMax H3 Spark Attention node on the fidelity preset. `--sparse-keep` (default 20) is the percent of the video's key blocks each query block attends exactly, `--spark-warmup` (default 20) the percent of the schedule's steps, rounded up, that stay dense first, and `--sparse-min-tokens` keeps its default of 12288. `--spark-no-reblock` and `--spark-no-reweight` are its ablations. Sol-Attn's `--sparse-tau`, `--sparse-start` and `--sparse-extra-tokens` are refused with it. Works in SwarmUI with the server's `--spark`; see [Spark](MODELS.md#spark) |
-| `--context-windows 124,39` | H3: sample in context windows of LENGTH,OVERLAP frames, as SwarmUI's Video Context Window: pyramid blending and FreeNoise; see [context windows](MODELS.md#context-windows) |
+| `--context-windows 124,39` | H3: sample in context windows of LENGTH,OVERLAP frames (length at least 22), as SwarmUI's Video Context Window: pyramid blending and FreeNoise; see [context windows](MODELS.md#context-windows) |
 | `--riflex [K]` | H3 text-to-video: RIFLEx on the time axis's RoPE frequency K (default 8), slowed so that its period covers the clip over 0.9. Changes nothing below about 339 frames. In SwarmUI it is the comfy-rust extension's RIFLEx Frequency; see [RIFLEx](MODELS.md#riflex) |
 | `--lora path[:strength[:clip_strength]]` | repeatable, see [LoRAs](#loras) |
 | `--models`, `--dit`, `--te`, `--vae` | model folder, or individual files |
@@ -95,7 +106,10 @@ stream, so the run keeps its overlap and its output.
 
 ## LoRAs
 
-Every model takes LoRAs, from SwarmUI or with `--lora path[:strength[:clip_strength]]` (repeatable, applied in order; the clip strength defaults to the strength):
+For models that support LoRAs, use SwarmUI or repeat `--lora path[:strength[:clip_strength]]` on the CLI.
+Adapters apply in the order given. Both strengths must be finite. The model strength defaults to 1 and
+the text encoder strength defaults to the model strength. H3 uses the model strength. `--generate-text`
+uses the text encoder strength. The CLI checks that the files exist before loading the model.
 
 ```bash
 target/release/diffusion.exe --moss --lora moss-dmdv1.safetensors --steps 8 --cfg 1 -p "a stone lighthouse on a sea cliff at dawn, no people" -o lighthouse.png

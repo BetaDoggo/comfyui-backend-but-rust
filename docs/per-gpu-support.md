@@ -62,9 +62,12 @@ Ideogram 4.6 has no SwarmUI run recorded on either card.
 
 ## Features
 
-Recent changes to host buffer initialization and transfer synchronization, offload recovery, CUDA workspace allocation errors, LoRA recovery,
-Anima prompt and reference caching, SnapRef switching and CUDA build caching are **Untried** on every GPU. Earlier output records below apply to
-the configurations originally tested. The native sampler refuses a separate Negative Model on every GPU.
+Recent changes to host buffer initialization, transfer synchronization, H3 cache and decoder transfers, Nemotron expert
+uploads, text generation weight uploads, offload recovery, legacy block placement, VRAM budget arithmetic,
+CLI prompt batching, H3 sparse option checks and H3 image seeds, CUDA workspace allocation errors, LoRA recovery, Anima
+prompt and reference caching, SnapRef switching and the CUDA build and object cache are **Untried** on every GPU.
+Earlier output records below apply to the configurations originally tested. The native sampler refuses a separate
+Negative Model on every GPU.
 
 | Feature | RTX 20-series | RTX 30 and 40-series | RTX 50-series |
 |---|---|---|---|

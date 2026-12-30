@@ -23,7 +23,7 @@ use swarm_engine_api::Engine;
 use crate::env::ServerEnv;
 use crate::graph::{self, classify, InputRef};
 use crate::nodes::{EventSink, ExecContext, NodeError, NodeInputs, NodeRegistry};
-use crate::queue::{FreeRequest, HistoryEntry, PromptQueue, QueueItem, Work};
+use crate::queue::{FreeRequest, HistoryEntry, PromptQueue, QueueItem, SharedHistory, Work};
 use crate::schema::{InputKind, NodeSchema};
 use crate::value::Value;
 use crate::ws::Hub;
@@ -60,6 +60,41 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+type Results = HashMap<String, Vec<Vec<Value>>>;
+
+/// Release values after the last possible use. A lazy branch can be skipped
+/// entirely, in which case its own input links no longer count as consumers.
+/// Output nodes still run independently, even when a switch skips their link.
+fn release_inputs(
+    id: &str,
+    graph: &graph::PromptGraph,
+    schemas: &HashMap<String, NodeSchema>,
+    uses: &mut HashMap<String, usize>,
+    results: &mut Results,
+) {
+    let mut pending = vec![&graph.nodes[id]];
+    while let Some(node) = pending.pop() {
+        for raw in node.inputs.values() {
+            let Some(InputRef::Link { node: src, .. }) = classify(raw) else { continue };
+            let Some(remaining) = uses.get_mut(&src) else { continue };
+            *remaining -= 1;
+            if *remaining != 0 {
+                continue;
+            }
+            uses.remove(&src);
+            if let Some(slots) = results.get_mut(&src) {
+                // Keep a completion marker for repeated edges and independently scheduled outputs.
+                slots.clear();
+            } else {
+                let skipped = &graph.nodes[&src];
+                if !schemas[&skipped.class_type].output_node {
+                    pending.push(skipped);
+                }
+            }
+        }
+    }
+}
+
 pub struct Executor {
     pub registry: Arc<NodeRegistry>,
     pub engine: Arc<dyn Engine>,
@@ -92,6 +127,10 @@ impl EventSink for PromptEvents<'_> {
         self.hub.send_binary(event, &payload, self.sid.as_deref());
     }
 
+    fn media_frame(&mut self, event: u32, format: u32, bytes: &[u8], preview: bool) {
+        self.hub.send_media(event, format, bytes, self.sid.as_deref(), preview);
+    }
+
     fn preview_frame(&mut self, event: u32, payload: Vec<u8>) {
         self.hub.send_preview(event, &payload, self.sid.as_deref());
     }
@@ -113,11 +152,25 @@ impl Executor {
         }
     }
 
+    // Text calls and graph jobs share the same resident encoders. Both must
+    // observe file replacements before using a model cached by its path.
+    fn execution_env(&self) -> ServerEnv {
+        let env = self.env.snapshot();
+        let generation = env.models.generation();
+        let previous = *self.catalog_generation.lock().unwrap();
+        if previous.is_some() && previous != generation {
+            self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            self.engine.free_memory(true, true);
+        }
+        *self.catalog_generation.lock().unwrap() = generation;
+        env
+    }
+
     /// Runs on the dedicated worker until the router shuts down.
     pub fn run_forever(&self) {
         let mut wait = None;
         loop {
-            match self.queue.next_work(wait) {
+            match self.queue.next_shared_work(wait) {
                 None => {
                     self.recover(|| self.engine.idle());
                     wait = None;
@@ -130,11 +183,14 @@ impl Executor {
                     self.recover(|| self.engine.free_memory(unload_models, free_memory));
                 }
                 Some(Work::Call(call)) => {
-                    self.recover(|| call(self.engine.as_ref()));
+                    self.recover(|| {
+                        self.execution_env();
+                        call(self.engine.as_ref());
+                    });
                     wait = idle_after();
                 }
                 Some(Work::Prompt(item)) => {
-                    let entry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_prompt(&item))).unwrap_or_else(|p| {
+                    let entry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_shared_prompt(&item))).unwrap_or_else(|p| {
                         self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
                         let reason = panic_message(&p);
                         tracing::error!("prompt {} failed: {reason}", item.prompt_id);
@@ -149,7 +205,7 @@ impl Executor {
                     // the client sees the end marker, since SwarmUI fetches `/history` right away.
                     let sid = item.client_id.clone();
                     let pid = item.prompt_id.clone();
-                    self.queue.finish(entry);
+                    self.queue.finish_shared(entry);
                     self.hub.send_json("executing", json!({ "node": null, "prompt_id": pid }), sid.as_deref());
                     self.broadcast_status();
                     wait = idle_after();
@@ -172,7 +228,7 @@ impl Executor {
 
     /// How many times a node runs: once for an `INPUT_IS_LIST` node, else once per item of its
     /// longest linked list (0 when one is empty, as ComfyUI skips the node then).
-    fn runs(node: &graph::GraphNode, schema: &NodeSchema, results: &HashMap<String, Vec<Vec<Value>>>) -> usize {
+    fn runs(node: &graph::GraphNode, schema: &NodeSchema, results: &Results) -> usize {
         if schema.is_input_list {
             return 1;
         }
@@ -198,7 +254,7 @@ impl Executor {
         id: &str,
         node: &graph::GraphNode,
         schema: &NodeSchema,
-        results: &HashMap<String, Vec<Vec<Value>>>,
+        results: &Results,
         run: usize,
     ) -> Result<NodeInputs, NodeError> {
         let mut values = HashMap::new();
@@ -236,7 +292,10 @@ impl Executor {
                             (InputKind::Int { .. } | InputKind::Float { .. }, Value::Float(f)) => json!(f),
                             _ => return Ok(()),
                         };
-                        graph::convert_literal(&spec, &literal).map(|_| ()).map_err(|e| NodeError::Input(format!("{name}: {}", e["message"])))
+                        graph::convert_literal(&spec, &literal).map(|_| ()).map_err(|e| {
+                            let message = e["message"].as_str().unwrap_or("bad input");
+                            NodeError::Input(format!("{name}: {message}"))
+                        })
                     };
                     if schema.is_input_list {
                         list.iter().try_for_each(check)?;
@@ -273,9 +332,65 @@ impl Executor {
         Ok(NodeInputs { node_id: id.to_string(), class_type: node.class_type.clone(), values, lists })
     }
 
+    /// Map the node over its inputs, collecting each output slot and merging UI updates.
+    fn execute_node(
+        &self,
+        node: &graph::GraphNode,
+        schema: &NodeSchema,
+        results: &Results,
+        ctx: &mut ExecContext<'_>,
+    ) -> Result<(Vec<Vec<Value>>, Option<Json>), NodeError> {
+        let def = self.registry.get(&node.class_type).expect("validated");
+        let runs = Self::runs(node, schema, results);
+        let mut slots = vec![Vec::new(); schema.outputs.len()];
+        let mut ui = None;
+        for run in 0..runs {
+            ctx.check_interrupt()?;
+            let id = &ctx.node_id;
+            let inputs = self.resolve_inputs(id, node, schema, results, run)?;
+            tracing::debug!("executing {id} ({}){}", node.class_type, if runs > 1 { format!(", item {} of {runs}", run + 1) } else { String::new() });
+            // A panicking node must fail this prompt without killing the worker.
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (def.exec)(&inputs, ctx)))
+                .map_err(|p| NodeError::Other(anyhow::anyhow!("internal error in {}: {}", node.class_type, panic_message(&p))))??;
+            if runs == 1 && def.cacheable && out.lists.is_empty() {
+                if let Some(key) = Self::cache_key(node) {
+                    let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if cache.len() >= 256 {
+                        cache.clear();
+                    }
+                    cache.insert(key, out.values.clone());
+                }
+            }
+            if slots.len() < out.values.len() {
+                slots.resize(out.values.len(), Vec::new());
+            }
+            for (i, v) in out.values.into_iter().enumerate() {
+                if !out.lists.contains_key(&i) {
+                    slots[i].push(v);
+                }
+            }
+            for (i, items) in out.lists {
+                if let Some(slot) = slots.get_mut(i) {
+                    slot.extend(items);
+                }
+            }
+            if let Some(next) = out.ui {
+                ui = Some(match ui.take() {
+                    Some(prev) => merge_ui(prev, next),
+                    None => next,
+                });
+            }
+        }
+        Ok((slots, ui))
+    }
+
     /// Executes one prompt and returns its history entry. The caller stores it and then
     /// sends the closing `executing {node: null}`.
     pub fn run_prompt(&self, item: &QueueItem) -> HistoryEntry {
+        self.run_shared_prompt(&Arc::new(item.clone())).map_item(Arc::unwrap_or_clone)
+    }
+
+    fn run_shared_prompt(&self, item: &Arc<QueueItem>) -> SharedHistory {
         let sid = item.client_id.clone();
         let pid = item.prompt_id.clone();
         let mut messages: Vec<(String, Json)> = Vec::new();
@@ -295,19 +410,12 @@ impl Executor {
         };
 
         // Re-resolve against the current catalog in case a model changed while queued.
-        let env = self.env.snapshot();
-        let generation = env.models.generation();
-        let previous = *self.catalog_generation.lock().unwrap();
-        if previous.is_some() && previous != generation {
-            self.cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            self.engine.free_memory(true, true);
-        }
-        *self.catalog_generation.lock().unwrap() = generation;
+        let env = self.execution_env();
         let resolved = graph::parse(&item.prompt).and_then(|g| {
             let schemas = self.registry.schemas_for(&env, &g);
-            graph::resolve(g, &schemas).map(|(graph, outputs)| (graph, outputs, schemas))
+            graph::plan(g, &schemas).map(|plan| (plan, schemas))
         });
-        let (graph, outputs, schemas) = match resolved {
+        let (graph::Plan { graph, outputs, order, mut uses }, schemas) = match resolved {
             Ok(g) => g,
             Err(e) => {
                 let data = json!({ "prompt_id": pid, "node_id": "", "node_type": "", "executed": [], "exception_message": e.error["message"], "exception_type": "ValueError", "traceback": [], "current_inputs": {}, "current_outputs": {}, "timestamp": now_ms() });
@@ -315,10 +423,9 @@ impl Executor {
                 return finish("error", false, messages, outputs_ui, meta);
             }
         };
-        let order = graph::execution_order(&graph, &outputs);
 
         // Loader nodes with unchanged literal inputs are reused, and reported as cached.
-        let mut results: HashMap<String, Vec<Vec<Value>>> = HashMap::new();
+        let mut results: Results = HashMap::new();
         let mut cached_ids = Vec::new();
         {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -352,7 +459,6 @@ impl Executor {
             }
             waiting.pop();
             let node = node.as_ref();
-            let def = self.registry.get(&node.class_type).expect("validated");
             let schema = &schemas[&node.class_type];
 
             if self.queue.is_interrupted() {
@@ -364,63 +470,17 @@ impl Executor {
             self.hub.send_json("executing", json!({ "node": id, "display_node": id, "prompt_id": pid, "class_type": node.class_type }), sid.as_deref());
             meta.insert(id.clone(), json!({ "node_id": id, "display_node": id, "parent_node": null, "real_node_id": id }));
 
-            let runs = Self::runs(node, schema, &results);
-            let mut result: Result<(Vec<Vec<Value>>, Option<Json>), NodeError> = Ok((vec![Vec::new(); schema.outputs.len()], None));
-            for run in 0..runs {
-                let out = self.resolve_inputs(id, node, schema, &results, run).and_then(|inputs| {
-                    let mut ctx = ExecContext { engine: self.engine.as_ref(), env: &env, prompt_id: &pid, node_id: id.clone(), events: &mut events };
-                    tracing::debug!("executing {id} ({}){}", node.class_type, if runs > 1 { format!(", item {} of {runs}", run + 1) } else { String::new() });
-                    // A panicking node (or engine) fails this prompt like any other error; letting it
-                    // unwind would kill the worker thread and leave every later prompt queued forever.
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (def.exec)(&inputs, &mut ctx)))
-                        .unwrap_or_else(|p| Err(NodeError::Other(anyhow::anyhow!("internal error in {}: {}", node.class_type, panic_message(&p)))))
-                });
-                let (slots, ui) = match (&mut result, out) {
-                    (Ok(acc), Ok(out)) => (acc, out),
-                    (_, Err(e)) => {
-                        result = Err(e);
-                        break;
-                    }
-                    (Err(_), _) => break,
-                };
-                let out = ui;
-                if runs == 1 && def.cacheable && out.lists.is_empty() {
-                    if let Some(key) = Self::cache_key(node) {
-                        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-                        if cache.len() >= 256 {
-                            cache.clear();
-                        }
-                        cache.insert(key, out.values.clone());
-                    }
-                }
-                if slots.0.len() < out.values.len() {
-                    slots.0.resize(out.values.len(), Vec::new());
-                }
-                for (i, v) in out.values.into_iter().enumerate() {
-                    if !out.lists.contains_key(&i) {
-                        slots.0[i].push(v);
-                    }
-                }
-                for (i, items) in out.lists {
-                    if let Some(slot) = slots.0.get_mut(i) {
-                        slot.extend(items);
-                    }
-                }
-                if let Some(ui) = out.ui {
-                    slots.1 = Some(match slots.1.take() {
-                        Some(prev) => merge_ui(prev, ui),
-                        None => ui,
-                    });
-                }
-            }
-
-            match result {
+            let mut ctx = ExecContext { engine: self.engine.as_ref(), env: &env, prompt_id: &pid, node_id: id.clone(), events: &mut events };
+            match self.execute_node(node, schema, &results, &mut ctx) {
                 Ok((slots, ui)) => {
                     if let Some(ui) = ui {
                         self.hub.send_json("executed", json!({ "node": id, "display_node": id, "output": ui, "prompt_id": pid }), sid.as_deref());
                         outputs_ui.insert(id.clone(), ui);
                     }
-                    results.insert(id.clone(), slots);
+                    // Count all validated links, including both sides of a switch. At
+                    // completion the unchosen side can no longer be requested either.
+                    release_inputs(id, &graph, &schemas, &mut uses, &mut results);
+                    results.insert(id.clone(), if uses.contains_key(id) { slots } else { Vec::new() });
                     executed.push(id.clone());
                 }
                 Err(e) if e.is_interrupt() => {
@@ -465,6 +525,38 @@ mod tests {
         QueueItem {
             number: 0, prompt_id: id.into(), prompt, outputs: vec!["4".into()], extra_data: Json::Null, client_id: None,
         }
+    }
+
+    #[test]
+    fn queued_text_calls_invalidate_loaders_on_file_changes() {
+        let root = std::env::temp_dir().join(format!("call-cache-{}", uuid::Uuid::new_v4()));
+        let env = Arc::new(ServerEnv::from_config(&Config::for_tests(&root)).unwrap());
+        let folder = root.join("models/text_encoders");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("test.bin");
+        std::fs::write(&file, b"first").unwrap();
+        let queue = Arc::new(PromptQueue::new(1));
+        let ex = Arc::new(Executor::new(Arc::new(NodeRegistry::default()), Arc::new(MockEngine::new(0)),
+            env, queue.clone(), Arc::new(Hub::default())));
+        let worker = std::thread::spawn({
+            let ex = ex.clone();
+            move || ex.run_forever()
+        });
+        let call = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(queue.call(1, Box::new(move |_| tx.send(()).unwrap())));
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        };
+        call();
+        ex.cache.lock().unwrap().insert("loader".into(), vec![Value::Int(1)]);
+        call();
+        assert!(ex.cache.lock().unwrap().contains_key("loader"));
+        std::fs::write(file, b"updated").unwrap();
+        call();
+        queue.shutdown();
+        worker.join().unwrap();
+        assert!(ex.cache.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -526,6 +618,71 @@ mod tests {
             assert!(resolve(&float, vec![Value::Float(x)]).is_err());
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_results_survive_until_the_last_consumer() {
+        let graph = graph::parse(&json!({
+            "src":{"class_type":"Source","inputs":{}},
+            "a":{"class_type":"Pair","inputs":{"x":["src",0],"y":["src",0]}},
+            "b":{"class_type":"Out","inputs":{"x":["src",0]}}
+        })).unwrap();
+        let schemas = [
+            NodeSchema::new("Source", "Source", "").output("INT", "x"),
+            NodeSchema::new("Pair", "Pair", "").input(link("x", "INT")).input(link("y", "INT")).output_node(),
+            NodeSchema::new("Out", "Out", "").input(link("x", "INT")).output_node(),
+        ].into_iter().map(|s| (s.class.clone(), s)).collect();
+        let graph::Plan { graph, mut uses, .. } = graph::plan(graph, &schemas).unwrap();
+        let mut results = Results::from([("src".into(), vec![vec![Value::Int(7)]])]);
+        assert_eq!(uses["src"], 3);
+        release_inputs("a", &graph, &schemas, &mut uses, &mut results);
+        assert_eq!(uses["src"], 1);
+        assert!(matches!(results["src"][0][0], Value::Int(7)));
+        release_inputs("b", &graph, &schemas, &mut uses, &mut results);
+        assert!(uses.is_empty());
+        assert!(results["src"].is_empty());
+    }
+
+    #[test]
+    fn skipped_branches_release_upstream_values_but_keep_independent_outputs_live() {
+        let g = graph::parse(&json!({
+            "src":{"class_type":"Source","inputs":{}},
+            "branch":{"class_type":"Step","inputs":{"x":["src",0]}},
+            "deep":{"class_type":"Step","inputs":{"x":["branch",0]}},
+            "other":{"class_type":"Source","inputs":{}},
+            "save":{"class_type":"Save","inputs":{"x":["other",0]}},
+            "switch":{"class_type":"ComfySwitchNode","inputs":{
+                "switch":true,"on_true":["src",0],"on_false":["deep",0]
+            }},
+            "second":{"class_type":"ComfySwitchNode","inputs":{
+                "switch":true,"on_true":["switch",0],"on_false":["save",0]
+            }}
+        })).unwrap();
+        let schemas = [
+            NodeSchema::new("Source", "Source", "").output("INT", "x"),
+            NodeSchema::new("Step", "Step", "").input(link("x", "INT")).output("INT", "x"),
+            NodeSchema::new("Save", "Save", "").input(link("x", "INT")).output("INT", "x").output_node(),
+            NodeSchema::new("ComfySwitchNode", "Switch", "")
+                .input(crate::schema::boolean("switch", false))
+                .input(link("on_true", "INT")).input(link("on_false", "INT")).output("INT", "x").output_node(),
+        ].into_iter().map(|s| (s.class.clone(), s)).collect();
+        let graph::Plan { graph, mut uses, .. } = graph::plan(g, &schemas).unwrap();
+        let mut results = Results::from([
+            ("src".into(), vec![vec![Value::Int(7)]]),
+            ("other".into(), vec![vec![Value::Int(8)]]),
+        ]);
+        let (missing, chosen) = graph::ready_inputs(&graph.nodes["switch"], &results);
+        assert!(missing.is_empty());
+        assert!(!chosen.inputs.contains_key("on_false"));
+        release_inputs("switch", &graph, &schemas, &mut uses, &mut results);
+        assert!(results["src"].is_empty());
+        assert!(!uses.contains_key("branch"));
+        results.insert("switch".into(), vec![vec![Value::Int(7)]]);
+        release_inputs("second", &graph, &schemas, &mut uses, &mut results);
+        assert_eq!(uses["other"], 1);
+        assert!(!results["other"].is_empty());
+        release_inputs("save", &graph, &schemas, &mut uses, &mut results);
+        assert!(results["other"].is_empty() && uses.is_empty());
     }
 
     #[test]

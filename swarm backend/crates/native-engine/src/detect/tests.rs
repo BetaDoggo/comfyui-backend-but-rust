@@ -1,10 +1,11 @@
-//! Family detection on header-only safetensors files: a header names and shapes a checkpoint's tensors, and detection
-//! reads nothing else, so no model is needed.
+//! Family detection on synthetic safetensors files. Most detectors read only the header.
+//! Those that map the whole file also validate tensor lengths, so their fixtures include a small payload.
 
 use super::*;
 use serde_json::json;
+use std::path::PathBuf;
 
-/// A folder of header-only files, gone when the test ends.
+/// A folder of synthetic files, gone when the test ends.
 struct Files(PathBuf);
 
 impl Files {
@@ -18,6 +19,28 @@ impl Files {
         self.with_metadata(name, tensors, None)
     }
 
+    /// Text generation opens a full mapping. Give even negative cases valid tensor storage
+    /// so an invalid file cannot masquerade as a correct refusal of a trimmed encoder.
+    fn mapped(&self, name: &str, tensors: &[(&str, &str, &[usize])]) -> ModelFile {
+        let mut header = serde_json::Map::new();
+        let mut offset = 0;
+        for (key, dtype, shape) in tensors {
+            let width = match *dtype {
+                "BF16" => 2,
+                "I8" | "F8_E4M3" => 1,
+                "F32" => 4,
+                _ => panic!("unhandled fixture dtype {dtype}"),
+            };
+            let end = offset + width * shape.iter().product::<usize>();
+            header.insert(key.to_string(), json!({"dtype":dtype, "shape":shape, "data_offsets":[offset, end]}));
+            offset = end;
+        }
+        assert!(offset <= 1 << 20, "keep fixtures small");
+        let file = self.write(name, header, offset);
+        diffusion::st::SafeTensors::open(&file.path).unwrap();
+        file
+    }
+
     /// A file of `tensors`, each a key, dtype and shape.
     fn with_metadata(&self, name: &str, tensors: &[(&str, &str, &[usize])], metadata: Option<serde_json::Value>) -> ModelFile {
         let mut h = serde_json::Map::new();
@@ -27,9 +50,14 @@ impl Files {
         for (key, dtype, shape) in tensors {
             h.insert(key.to_string(), json!({ "dtype": dtype, "shape": shape, "data_offsets": [0, 0] }));
         }
-        let h = serde_json::to_vec(&h).unwrap();
+        self.write(name, h, 0)
+    }
+
+    fn write(&self, name: &str, header: serde_json::Map<String, serde_json::Value>, payload: usize) -> ModelFile {
+        let h = serde_json::to_vec(&header).unwrap();
         let mut bytes = (h.len() as u64).to_le_bytes().to_vec();
         bytes.extend_from_slice(&h);
+        bytes.resize(bytes.len() + payload, 0);
         let path = self.0.join(format!("{name}.safetensors"));
         std::fs::write(&path, bytes).unwrap();
         model_file(name, path)
@@ -469,59 +497,65 @@ fn the_int8_and_fp8_qwen3vl_8b_load() {
 #[test]
 fn only_whole_language_models_write_text() {
     let files = Files::new("writers");
+    // Keep the architecture-defining widths. One row suffices for the projection and vocabulary checks.
     let whole: Vec<(&str, &str, &[usize])> = vec![
         ("model.language_model.layers.0.input_layernorm.weight", "BF16", &[2560]),
         ("model.language_model.layers.0.self_attn.q_norm.weight", "BF16", &[128]),
         ("model.language_model.layers.35.self_attn.q_proj.weight_scale", "F32", &[4096, 1]),
-        ("model.language_model.embed_tokens.weight_scale", "F32", &[151936, 1]),
+        ("model.language_model.embed_tokens.weight_scale", "F32", &[1, 1]),
         ("model.language_model.norm.weight", "BF16", &[2560]),
     ];
-    let file = files.file("whole", &whole);
-    assert!(writes_text(&file) && !thinks(&file));
+    let file = files.mapped("whole", &whole);
+    assert!(writes_text(&file) && !thinks(&file) && !is_tipo(&file));
+    // Detection must not keep a mapping open or reuse a replaced header.
+    files.mapped("whole", &whole[..2]);
+    assert!(!writes_text(&file));
+    files.mapped("whole", &whole);
+    assert!(writes_text(&file));
     // without any one of them, as an encoder cut to the layers it conditions on
     for i in 0..whole.len() {
         let mut part = whole.clone();
         part.remove(i);
-        assert!(!writes_text(&files.file(&format!("without-{i}"), &part)), "without {}", whole[i].0);
+        assert!(!writes_text(&files.mapped(&format!("without-{i}"), &part)), "without {}", whole[i].0);
     }
     // Comfy-Org's fp8 Qwen3-VL 4B, quantized as it loads; without its vision tower it is a Qwen3 4B
     let whole: Vec<(&str, &str, &[usize])> = vec![
         ("model.layers.0.input_layernorm.weight", "BF16", &[2560]),
         ("model.layers.0.self_attn.q_norm.weight", "BF16", &[128]),
-        ("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[4096, 2560]),
+        ("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[1, 2560]),
         ("model.layers.0.self_attn.q_proj.weight_scale", "F32", &[]),
         ("model.layers.35.self_attn.q_proj.weight_scale", "F32", &[]),
-        ("model.embed_tokens.weight", "BF16", &[151936, 2560]),
+        ("model.embed_tokens.weight", "BF16", &[1, 2560]),
         ("model.norm.weight", "BF16", &[2560]),
-        ("model.visual.deepstack_merger_list.0.linear_fc1.weight", "BF16", &[4096, 4096]),
+        ("model.visual.deepstack_merger_list.0.linear_fc1.weight", "BF16", &[1, 4096]),
     ];
-    let file = files.file("whole-fp8", &whole);
+    let file = files.mapped("whole-fp8", &whole);
     assert!(writes_text(&file) && !thinks(&file) && !is_qwen3vl_8b(&file));
     for i in 0..whole.len() {
         let mut part = whole.clone();
         part.remove(i);
-        assert!(!writes_text(&files.file(&format!("without-fp8-{i}"), &part)), "without {}", whole[i].0);
+        assert!(!writes_text(&files.mapped(&format!("without-fp8-{i}"), &part)), "without {}", whole[i].0);
     }
     // Qwen3.5 9B
     let whole: Vec<(&str, &str, &[usize])> = vec![
         ("model.language_model.norm.weight", "BF16", &[4096]),
         ("model.language_model.layers.0.linear_attn.A_log", "F32", &[32]),
         ("model.language_model.layers.31.self_attn.q_norm.weight", "BF16", &[256]),
-        ("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", "I8", &[8192, 4096]),
-        ("model.language_model.layers.0.linear_attn.in_proj_qkv.weight_scale", "F32", &[8192, 1]),
-        ("model.language_model.layers.31.self_attn.q_proj.weight", "I8", &[8192, 4096]),
-        ("model.language_model.layers.31.self_attn.q_proj.weight_scale", "F32", &[8192, 1]),
+        ("model.language_model.layers.0.linear_attn.in_proj_qkv.weight", "I8", &[1, 4096]),
+        ("model.language_model.layers.0.linear_attn.in_proj_qkv.weight_scale", "F32", &[1, 1]),
+        ("model.language_model.layers.31.self_attn.q_proj.weight", "I8", &[1, 4096]),
+        ("model.language_model.layers.31.self_attn.q_proj.weight_scale", "F32", &[1, 1]),
         ("model.language_model.embed_tokens.weight", "I8", &[16, 4096]),
         ("model.language_model.embed_tokens.weight_scale", "F32", &[16, 1]),
         ("lm_head.weight", "I8", &[16, 4096]),
         ("lm_head.weight_scale", "F32", &[16, 1]),
     ];
-    let file = files.file("whole35", &whole);
+    let file = files.mapped("whole35", &whole);
     assert!(writes_text(&file) && thinks(&file));
     for i in 0..whole.len() {
         let mut part = whole.clone();
         part.remove(i);
-        assert!(!writes_text(&files.file(&format!("without35-{i}"), &part)), "without {}", whole[i].0);
+        assert!(!writes_text(&files.mapped(&format!("without35-{i}"), &part)), "without {}", whole[i].0);
     }
 }
 

@@ -2271,6 +2271,7 @@ async fn chat_completions_answer_between_prompts() {
     for (extra, status) in [
         (think, 400),
         (json!({ "stream": true }), 400),
+        (json!({ "max_completion_tokens": 20 }), 400),
         (json!({ "model": "qwen_3_600m.safetensors" }), 404),
         (json!({ "model": "../x" }), 404),
         (json!({ "model": "TIPO-v2.1-1B-A200M/model.safetensors" }), 400),
@@ -2654,6 +2655,29 @@ fn shown(r: &RunResult, id: &str) -> Value {
     r.history_entry()["outputs"][id]["text"].clone()
 }
 
+#[tokio::test]
+async fn linked_h3_lengths_obey_the_same_limits_as_literals() {
+    let s = TestServer::start(0).await;
+    for length in [0, 1, 3600, 3601] {
+        let wf = json!({
+            "1": { "class_type": "PrimitiveInt", "inputs": { "value": length } },
+            "2": { "class_type": "SwarmEmptyMiniMaxH3LatentAV", "inputs": { "width": 64, "height": 64, "length": ["1", 0] } },
+            "3": { "class_type": "PreviewAny", "inputs": { "source": ["2", 0] } },
+        });
+        let r = run_like_swarm(&s, wf, |_| {}).await;
+        if (1..=3600).contains(&length) {
+            assert_eq!(r.status(), "success", "{:#}", r.history);
+        } else {
+            assert_eq!(r.status(), "error");
+            let messages = r.history_entry()["status"]["messages"].as_array().unwrap();
+            let err = messages.iter().find(|m| m[0] == "execution_error").unwrap();
+            let bound = if length == 0 { "smaller than min of 1" } else { "bigger than max of 3600" };
+            assert_eq!(err[1]["node_id"], "2");
+            assert_eq!(err[1]["exception_message"], format!("length: Value {length} {bound}"));
+        }
+    }
+}
+
 /// Only the chosen side of a switch runs, with the condition a widget or another node's output.
 #[tokio::test(flavor = "multi_thread")]
 async fn switches_run_only_what_they_choose() {
@@ -2770,6 +2794,44 @@ async fn stale_links_and_large_counters_survive_two_jobs() {
 }
 
 #[tokio::test]
+async fn view_streams_empty_and_multi_chunk_files_with_their_exact_lengths() {
+    let server = TestServer::start(0).await;
+    for size in [0, 128 * 1024, 512 * 1024 + 13] {
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        std::fs::write(server.root.join("output/chunked.webm"), &data).unwrap();
+        let response = server.http.get(server.url("view?filename=chunked.webm")).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "video/webm");
+        assert_eq!(response.content_length(), Some(data.len() as u64));
+        assert_eq!(response.bytes().await.unwrap().as_ref(), data);
+    }
+}
+
+#[tokio::test]
+async fn truncated_upload_never_publishes_the_first_complete_field() {
+    let s = TestServer::start(0).await;
+    let body = concat!(
+        "--boundary\r\nContent-Disposition: form-data; name=\"image\"; filename=\"incomplete.png\"\r\n\r\npixels\r\n",
+        "--boundary\r\nContent-Disposition: form-data; name=\"overwrite\"\r\n\r\ntrue"
+    );
+    let response = s.http.post(s.url("upload/image"))
+        .header("Content-Type", "multipart/form-data; boundary=boundary")
+        .body(body).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(!s.root.join("input/incomplete.png").exists());
+}
+
+#[tokio::test]
+async fn ambiguous_uploads_are_rejected_before_writing() {
+    let s = TestServer::start(0).await;
+    let part = || reqwest::multipart::Part::bytes(vec![1]).file_name("same.png");
+    let form = reqwest::multipart::Form::new().part("image", part()).part("image", part());
+    let response = s.http.post(s.url("upload/image")).multipart(form).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert!(!s.root.join("input/same.png").exists());
+}
+
+#[tokio::test]
 async fn concurrent_uploads_keep_both_files() {
     let s = TestServer::start(0).await;
     let s = &s;
@@ -2784,6 +2846,29 @@ async fn concurrent_uploads_keep_both_files() {
     for (name, byte) in [(a, 1), (b, 2)] {
         assert_eq!(std::fs::read(s.root.join("input").join(name)).unwrap(), [byte]);
     }
+}
+
+#[tokio::test]
+async fn malformed_controls_do_not_partially_clear_or_delete_jobs() {
+    let s = TestServer::start(0).await;
+    let r = run_like_swarm(&s, fixture("krea2_t2i.json"), |_| {}).await;
+    for route in ["queue", "history", "free"] {
+        for body in ["{", "null", "[]", r#"{"clear":1}"#, r#"{"delete":"id"}"#] {
+            let response = s.http.post(s.url(route)).body(body).send().await.unwrap();
+            assert_eq!(response.status(), 400, "{route} {body}");
+        }
+    }
+    for clear in [false, true] {
+        let body = json!({"clear": clear, "delete": [r.prompt_id, 7]});
+        assert_eq!(s.post("history", body).await.status(), 400);
+        assert_eq!(s.get(&format!("history/{}", r.prompt_id)).await, r.history);
+    }
+    assert_eq!(s.post("free", json!({"free_memory":true,"unload_models":"yes"})).await.status(), 400);
+    assert_eq!(s.post("history", json!({"delete":[r.prompt_id]})).await.status(), 200);
+    assert_eq!(s.get(&format!("history/{}", r.prompt_id)).await, json!({}));
+    let response = s.post("prompt", json!({"prompt_id":false, "prompt":{}})).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(response.json::<Value>().await.unwrap()["error"]["type"], "invalid_prompt_id");
 }
 
 #[tokio::test]

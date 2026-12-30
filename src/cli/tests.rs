@@ -36,7 +36,8 @@ fn model_defaults_and_overrides() {
     assert_eq!((args.steps(), args.cfg()), (7, 2.5));
     assert_eq!(args.te_of(args.family()), PathBuf::from("custom"));
     assert_eq!(args.vae_of(args.family()), PathBuf::from("root").join(families::ANIMA.vae.unwrap()));
-    assert_eq!(parse(&["--batch", "3", "-n", "7"]).batches(), [(0, 3), (3, 3), (6, 1)]);
+    let jobs = Jobs::new(&parse(&["--batch", "3", "-n", "7"])).unwrap();
+    assert_eq!(jobs.iter().map(|b| (b.index, b.len)).collect::<Vec<_>>(), [(0, 3), (3, 3), (6, 1)]);
 }
 
 #[test]
@@ -66,6 +67,8 @@ fn invalid_combinations_fail_before_loading() {
         (&["--beers", "--vae", "missing"], "--vae"),
         (&["--wegen2", "--negative", "fog"], "--negative"),
         (&["--h3", "--riflex", "16"], "--riflex"),
+        (&["--h3-image", "--batch", "2"], "--batch"),
+        (&["--h3", "-n", "2", "--ref-noise", "x"], "--count"),
         (&["--sd", "--shift", "4"], "--shift"),
         (&["--anima", "--snapref", "adapter"], "--image"),
         (&["--anima", "--refrain-divider", "0.4"], "--refrain-layout"),
@@ -79,4 +82,118 @@ fn invalid_combinations_fail_before_loading() {
         let error = parse(flags).validate_generation().unwrap_err();
         assert!(error.to_string().contains(message), "{flags:?}: {error}");
     }
+}
+
+#[test]
+fn prompts_restart_seeds_and_number_outputs_and_dumps_separately() {
+    let file = std::env::temp_dir().join(format!("cli_prompts_{}.txt", std::process::id()));
+    std::fs::write(&file, "  no humans, scenery, lake \r\n\nno humans, scenery, forest\n").unwrap();
+    let mut args = parse(&["--qwen21", "-n", "3", "--batch", "2", "--seed", "18446744073709551615"]);
+    args.prompt_file = Some(file.clone());
+    let jobs = Jobs::new(&args).unwrap();
+    std::fs::remove_file(file).unwrap();
+    let groups: Vec<Batch<'_>> = jobs.iter().collect();
+    assert_eq!(groups.len(), 4);
+    assert_eq!(groups[0].prompt, "no humans, scenery, lake");
+    assert_eq!(groups[2].prompt, "no humans, scenery, forest");
+    assert_eq!(groups[0].seed_at(1), 0);
+    assert_eq!(groups.iter().map(|b| (b.index, b.len, b.seed)).collect::<Vec<_>>(),
+        [(0, 2, u64::MAX), (2, 1, 1), (3, 2, u64::MAX), (5, 1, 1)]);
+    assert_eq!(jobs.output(&args.out, groups[3].index), PathBuf::from("output_5.png"));
+    let dump = PathBuf::from("step.safetensors");
+    assert_eq!(jobs.dump(&dump, groups[3]), PathBuf::from("step_3.safetensors"));
+    let single = Jobs::new(&parse(&["-n", "2", "--batch", "2"])).unwrap();
+    assert_eq!(single.dump(&dump, single.iter().next().unwrap()), dump);
+}
+
+#[test]
+fn job_planning_is_lazy_and_rejects_empty_or_overflowing_prompt_files() {
+    let mut args = parse(&[]);
+    args.count = usize::MAX;
+    assert_eq!(Jobs::new(&args).unwrap().iter().take(2).count(), 2);
+    let file = std::env::temp_dir().join(format!("empty_cli_prompts_{}.txt", std::process::id()));
+    args.prompt_file = Some(file.clone());
+    std::fs::write(&file, " \n\t\n").unwrap();
+    assert!(Jobs::new(&args).err().unwrap().to_string().contains("--prompt-file"));
+    std::fs::write(&file, "no humans, scenery, lake\nno humans, scenery, forest\n").unwrap();
+    assert!(Jobs::new(&args).err().unwrap().to_string().contains("--count"));
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
+fn sparse_methods_keep_their_own_schedules_and_prefixes() {
+    use diffusion::h3::SparseMethod;
+    let sparse = |flags: &[&str]| {
+        let args = parse(flags);
+        args.validate_generation().unwrap();
+        args.sparse_attention(args.model_sampling(&families::H3).unwrap()).unwrap().unwrap()
+    };
+    let sol = sparse(&["--h3", "--sparse", "sol"]);
+    assert_eq!(sol.method, SparseMethod::Sol { tau: 1.3 });
+    assert_eq!((sol.extra_tokens, sol.min_tokens), (256, 12288));
+    let sla = sparse(&["--h3", "--sparse", "sla", "--sparse-keep", "25", "--sparse-extra-tokens", "64"]);
+    assert_eq!(sla.method, SparseMethod::TopK { ratio: 0.25 });
+    assert_eq!(sla.extra_tokens, 64);
+    let sol3 = sparse(&["--h3", "--sparse", "sol3", "--sol3-dense-blocks", "2"]);
+    assert_eq!(sol3.method, SparseMethod::Sol3 { dense_steps: 1, dense_first_blocks: 2 });
+    assert_eq!((sol3.extra_tokens, sol3.min_tokens), (0, 4096));
+    let spark = sparse(&["--h3", "--sparse", "spark", "--spark-warmup", "0", "--spark-no-reblock"]);
+    assert_eq!(spark.method, SparseMethod::Spark { keep: 0.2, warmup: 0.0, reblock: false, reweight: true });
+    assert_eq!((spark.extra_tokens, spark.min_tokens), (0, 12288));
+}
+
+#[test]
+fn incompatible_inputs_are_refused_before_accessing_a_file() {
+    for (flags, bad) in [
+        (&["--moss", "--image", "lake.png"][..], "--snapref"),
+        (&["--ming", "--image", "lake.png"], "--image"),
+        (&["--qwen21", "--init-image", "lake.png"], "--init-image"),
+        (&["--ideogram", "--lora", "abc"], "--lora"),
+        (&["--sdxl", "--te", "other"], "--te"),
+        (&["--h3-image", "--frames", "5"], "--frames"),
+        (&["--h3-image", "--ref-video", "sea.mp4"], "--ref-video"),
+        (&["--h3", "--sparse-min-tokens", "32"], "--sparse-min-tokens"),
+        (&["--h3", "--sparse", "sol", "--sparse-keep", "5"], "--sparse-keep"),
+        (&["--h3", "--sparse", "sla", "--sparse-tau", "1.2"], "--sparse-tau"),
+        (&["--h3", "--sparse", "sla", "--sparse-keep", "NaN"], "--sparse-keep"),
+        (&["--h3", "--sparse", "sol3", "--sparse-start", "0.5"], "--sparse-start"),
+        (&["--h3", "--sparse", "sol", "--sparse-extra-tokens", "65"], "--sparse-extra-tokens"),
+        (&["--h3", "--sparse", "spark", "--spark-warmup", "101"], "--spark-warmup"),
+        (&["--anima", "--sparse", "spark"], "--sparse"),
+        (&["--slots", "0"], "--slots"),
+        (&["--steps", "0"], "--steps"),
+        (&["--cfg", "NaN"], "--cfg"),
+        (&["--shift", "inf"], "--shift"),
+        (&["--resident-blocks", "0"], "--legacy-offload"),
+    ] {
+        let err = parse(flags).validate_generation().unwrap_err().to_string();
+        assert!(err.contains(bad), "{flags:?}: {err}");
+    }
+    for flags in [
+        &["--moss", "--snapref", "adapter", "--image", "lake.png"][..],
+        &["--anima", "--init-image", "lake.png", "--denoise", "0.5"],
+        &["--h3-image", "--image", "lake.png"],
+        &["--ref-image", "lake.png", "--style-image", "forest.png"],
+        &["--legacy-offload", "--resident-blocks", "0"],
+    ] {
+        parse(flags).validate_generation().unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+    }
+}
+
+#[test]
+fn video_geometry_is_checked_before_loading_h3() {
+    let parse = |value| Args::try_parse_from(["test", "--h3", "--context-windows", value]);
+    for invalid in ["124", "21,5", "124,3,9", "oops,39"] {
+        assert!(parse(invalid).unwrap_err().to_string().contains("--context-windows"));
+    }
+    let args = parse("124, 39").unwrap();
+    assert_eq!(args.video_frames().unwrap(), 5);
+    let w = args.context_windows.unwrap();
+    assert_eq!((w.length, w.overlap, w.freenoise), (37, 12, true));
+    for value in [0, usize::MAX, usize::MAX / 32] {
+        let args = Args::try_parse_from(["test", "--h3", "--frames", &value.to_string()]).unwrap();
+        assert!(args.validate_generation().unwrap_err().to_string().contains("--frames"));
+    }
+    let args = Args::try_parse_from(["test", "--h3", "--frames", "6"]).unwrap();
+    assert_eq!(args.video_frames().unwrap(), 22);
 }

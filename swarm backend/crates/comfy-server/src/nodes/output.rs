@@ -89,11 +89,7 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         |i, ctx| {
             // SwarmUI's own node: a text progress, then a TEXT frame of a 4-byte zero and "key:value"
             let text = format!("{}:{}", i.string("key")?, i.string("value")?);
-            let node = ctx.node_id.clone();
-            ctx.events.progress(&node, SWARM_OUTPUT_TEXT, SWARM_OUTPUT_TEXT);
-            let mut payload = 0u32.to_be_bytes().to_vec();
-            payload.extend_from_slice(text.as_bytes());
-            ctx.events.binary(EVENT_TEXT, payload);
+            ctx.send_result(SWARM_OUTPUT_TEXT, EVENT_TEXT, 0, text.as_bytes());
             Ok(NodeOutput::empty())
         },
     );
@@ -115,11 +111,7 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 match depth {
                     "raw" => {
                         let bytes = encode::bmp(images, idx)?;
-                        let node = ctx.node_id.clone();
-                        ctx.events.progress(&node, SWARM_OUTPUT_IMAGE, SWARM_OUTPUT_IMAGE);
-                        let mut payload = 1u32.to_be_bytes().to_vec();
-                        payload.extend_from_slice(&bytes);
-                        ctx.events.binary(EVENT_RAW_BMP, payload);
+                        ctx.send_result(SWARM_OUTPUT_IMAGE, EVENT_RAW_BMP, 1, &bytes);
                     }
                     "16bit" => ctx.send_output(SWARM_OUTPUT_IMAGE, 2, &encode::png16(images, idx)?),
                     _ => ctx.send_output(SWARM_OUTPUT_IMAGE, 2, &encode::png8(images, idx)?),

@@ -41,19 +41,25 @@ pub struct ImageBatch {
     pub data: PixelData,
 }
 
+// Video batches can contain more than u32::MAX channel values on 64-bit machines.
+fn image_len(count: u32, height: u32, width: u32, channels: u32) -> usize {
+    [count, height, width, channels].into_iter().try_fold(1usize, |n, d| n.checked_mul(d as usize))
+        .expect("image batch dimensions overflow")
+}
+
 impl ImageBatch {
     pub fn from_f32(count: u32, height: u32, width: u32, channels: u32, data: Vec<f32>) -> Self {
-        assert_eq!(data.len(), (count * height * width * channels) as usize, "ImageBatch data length mismatch");
+        assert_eq!(data.len(), image_len(count, height, width, channels), "ImageBatch data length mismatch");
         Self { count, height, width, channels, data: PixelData::F32(Arc::new(data)) }
     }
 
     pub fn from_u8(count: u32, height: u32, width: u32, channels: u32, data: Vec<u8>) -> Self {
-        assert_eq!(data.len(), (count * height * width * channels) as usize, "ImageBatch data length mismatch");
+        assert_eq!(data.len(), image_len(count, height, width, channels), "ImageBatch data length mismatch");
         Self { count, height, width, channels, data: PixelData::U8(Arc::new(data)) }
     }
 
     pub fn frame_len(&self) -> usize {
-        (self.height * self.width * self.channels) as usize
+        image_len(1, self.height, self.width, self.channels)
     }
 
     fn range(&self, index: u32) -> std::ops::Range<usize> {
@@ -97,7 +103,10 @@ impl ImageBatch {
 
     /// Selects `length` frames starting at `start` (ComfyUI `ImageFromBatch`, clamped the same way).
     pub fn slice(&self, start: u32, length: u32) -> Self {
-        let start = start.min(self.count.saturating_sub(1));
+        if self.count == 0 || (start == 0 && length >= self.count) {
+            return self.clone();
+        }
+        let start = start.min(self.count - 1);
         let length = length.min(self.count - start).max(1);
         let len = self.frame_len();
         let r = start as usize * len..(start + length) as usize * len;
@@ -124,7 +133,7 @@ impl ImageBatch {
     /// The alpha channel per pixel, `[B, H, W]` (all 1.0 for RGB).
     pub fn alpha(&self) -> Vec<f32> {
         let c = self.channels as usize;
-        let mut out = Vec::with_capacity((self.count * self.height * self.width) as usize);
+        let mut out = Vec::with_capacity(image_len(self.count, self.height, self.width, 1));
         for i in 0..self.count {
             let f = self.frame_f32(i);
             if c == 4 {
@@ -141,7 +150,7 @@ impl ImageBatch {
             return self.clone();
         }
         let c = self.channels as usize;
-        let mut out = Vec::with_capacity((self.count * self.height * self.width * to) as usize);
+        let mut out = Vec::with_capacity(image_len(self.count, self.height, self.width, to));
         for i in 0..self.count {
             for px in self.frame_f32(i).chunks_exact(c) {
                 f(px, &mut out);
@@ -159,7 +168,7 @@ impl ImageBatch {
             PixelData::U8(v) => PixelData::U8(Arc::new(indices.iter().flat_map(|&i| &v[i as usize * len..(i as usize + 1) * len]).copied().collect())),
             PixelData::F32(v) => PixelData::F32(Arc::new(indices.iter().flat_map(|&i| &v[i as usize * len..(i as usize + 1) * len]).copied().collect())),
         };
-        Self { count: indices.len() as u32, height: self.height, width: self.width, channels: self.channels, data }
+        Self { count: u32::try_from(indices.len()).expect("too many frames"), height: self.height, width: self.width, channels: self.channels, data }
     }
 
     /// Concatenates two batches of identical frame size. (ComfyUI's `ImageBatch` node resizes
@@ -179,7 +188,7 @@ impl ImageBatch {
                 PixelData::F32(Arc::new(v))
             }
         };
-        Self { count: self.count + other.count, height: self.height, width: self.width, channels: self.channels, data }
+        Self { count: self.count.checked_add(other.count).expect("too many frames"), height: self.height, width: self.width, channels: self.channels, data }
     }
 }
 
@@ -321,6 +330,23 @@ mod tests {
         let half = ImageBatch::from_f32(1, 1, 1, 4, vec![0.2, 0.4, 0.6, 0.5]);
         assert_eq!(half.alpha(), vec![0.5]);
         assert_eq!(half.to_rgb().frame_f32(0).as_ref(), &[0.2, 0.4, 0.6]);
+    }
+
+    #[test]
+    fn full_and_empty_slices_share_their_storage() {
+        for count in [0, 2] {
+            let b = ImageBatch::from_u8(count, 1, 1, 3, vec![1; count as usize * 3]);
+            let entire = b.slice(0, u32::MAX);
+            assert_eq!(entire.count, count);
+            let (PixelData::U8(a), PixelData::U8(b)) = (&b.data, &entire.data) else { panic!() };
+            assert!(Arc::ptr_eq(a, b));
+        }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn long_video_lengths_do_not_wrap_at_four_gib() {
+        assert_eq!(image_len(512, 2048, 2048, 3), 6_442_450_944);
     }
 
     #[test]

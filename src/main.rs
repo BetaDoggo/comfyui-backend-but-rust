@@ -12,38 +12,14 @@ use std::time::Instant;
 
 mod cli;
 mod cli_io;
-use cli::{video::write_video, Args};
-use cli_io::{out_path, read_audio, read_png, read_png_alpha, read_rgba, read_video, write_rgba_png, write_safetensors};
-
-/// `path`, `path:strength` or `path:strength:clip_strength`, as in `--lora`: the LoRAs for the
-/// diffusion model and for the text encoder.
-fn parse_loras(args: &Args) -> Result<(Vec<diffusion::lora::Lora>, Vec<diffusion::lora::Lora>)> {
-    let (mut model, mut clip) = (Vec::new(), Vec::new());
-    for l in &args.lora {
-        let (mut path, mut values) = (l.as_str(), Vec::new());
-        while values.len() < 2 {
-            match path.rsplit_once(':').map(|(p, v)| (p, v.parse::<f32>())) {
-                Some((p, Ok(v))) => {
-                    values.insert(0, v);
-                    path = p;
-                }
-                _ => break,
-            }
-        }
-        if !std::path::Path::new(path).exists() {
-            bail!("no LoRA at {path}");
-        }
-        let strength = values.first().copied().unwrap_or(1.0);
-        model.push(diffusion::lora::Lora { path: PathBuf::from(path), strength });
-        clip.push(diffusion::lora::Lora { path: PathBuf::from(path), strength: values.get(1).copied().unwrap_or(strength) });
-    }
-    Ok((model, clip))
-}
+use cli::dump::write_safetensors;
+use cli::video::{write_video, PlanarFrames};
+use cli::{Args, Batch, Jobs};
+use cli_io::{read_audio, read_png, read_png_alpha, read_rgba, read_video, write_rgba_png};
 
 fn apply_loras(gen: &mut pipeline::Generator, args: &Args) -> Result<()> {
-    let (model, clip) = parse_loras(args)?;
-    gen.set_loras(&model)?;
-    gen.set_text_encoder_loras(&clip)
+    gen.set_loras(&args.model_loras())?;
+    gen.set_text_encoder_loras(&args.encoder_loras())
 }
 
 impl Args {
@@ -57,19 +33,19 @@ impl Args {
         pipeline::Sampling::new(self.sampler.as_deref().unwrap_or(default), self.scheduler(), ms, self.steps(), self.cfg(), seed, latent)
     }
 
-    /// The sampling of images `first..first + k` of a prompt, sampled together.
-    fn batch_sampling(&self, default: &str, ms: ModelSampling, (first, k): (usize, usize), latent: (usize, usize)) -> Result<pipeline::Sampling> {
-        let mut s = self.sampling(default, ms, self.seed + first as u64, latent)?;
-        (s.batch_size, s.images) = (k, k);
+    /// Sampling uses the first seed of the group for the sampler noise.
+    fn batch_sampling(&self, default: &str, ms: ModelSampling, batch: Batch<'_>, latent: (usize, usize)) -> Result<pipeline::Sampling> {
+        let mut s = self.sampling(default, ms, batch.seed, latent)?;
+        (s.batch_size, s.images) = (batch.len, batch.len);
         Ok(s)
     }
 
-    /// The noise of images `first..first + k`, `n` values each: each its seed's, or the reference dump's.
-    fn noise(&self, (first, k): (usize, usize), n: usize) -> Result<Vec<f32>> {
+    /// Initial noise for the batch, each its seed's, or the reference dump's.
+    fn noise(&self, batch: Batch<'_>, n: usize) -> Result<Vec<f32>> {
         match &self.ref_noise {
-            Some(p) if k == 1 => st::SafeTensors::open(p)?.f32_vec("noise", false),
+            Some(p) if batch.len == 1 => st::SafeTensors::open(p)?.f32_vec("noise", false),
             Some(_) => bail!("--ref-noise takes --batch 1"),
-            None => Ok((first..first + k).flat_map(|i| diffusion::sampling::torch_randn(self.seed + i as u64, n)).collect()),
+            None => Ok((0..batch.len).flat_map(|i| diffusion::sampling::torch_randn(batch.seed_at(i), n)).collect()),
         }
     }
 }
@@ -118,7 +94,7 @@ fn refrain_request(args: &Args, gen: &mut pipeline::Generator) -> Result<Option<
     Ok(Some(pipeline::RefrainRequest { passes: args.refrain_passes.unwrap_or(diffusion::refrain::DEFAULT_PASSES), pictures }))
 }
 
-fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_anima(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     let fam = &families::ANIMA;
     let (dit, te) = (args.model(&args.dit, fam.dit), args.te_of(fam));
     let ms = args.model_sampling(fam)?;
@@ -246,27 +222,24 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         }
         None => None,
     };
-    let prompts = args.prompts()?;
-    let total = prompts.len() * args.count;
-    for (pi, prompt) in prompts.iter().enumerate() {
-    for group in args.batches() {
+    for batch in jobs.iter() {
         let r = pipeline::AnimaRequest {
-            positive: vec![pipeline::Cond::plain(Prompt::new(diffusion::tokenizer::token_weights(prompt, 1.0)))],
+            positive: vec![pipeline::Cond::plain(Prompt::new(diffusion::tokenizer::token_weights(batch.prompt, 1.0)))],
             negative: vec![pipeline::Cond::plain(Prompt::new(diffusion::tokenizer::token_weights(&args.negative, 1.0)))],
             width: args.width,
             height: args.height,
             sampling: {
-                let mut s = args.batch_sampling(fam.sampler, ms, group, (args.width / 8, args.height / 8))?;
+                let mut s = args.batch_sampling(fam.sampler, ms, batch, (args.width / 8, args.height / 8))?;
                 if let Some(l) = &init {
                     let (sampler, sched, lat) = (s.sampler.clone(), args.scheduler().to_string(), (args.width / 8, args.height / 8));
                     let schedule = |k| diffusion::samplers::sigmas(ms, &sampler, &sched, k, lat, None);
                     s.sigmas = diffusion::samplers::ksampler_sigmas(args.steps(), args.denoise, 0, args.steps(), false, schedule)?
                         .context("--denoise leaves no step")?;
-                    s.latent = Some(l.repeat(group.1));
+                    s.latent = Some(l.repeat(batch.len));
                 }
                 s
             },
-            noise: args.noise(group, n)?,
+            noise: args.noise(batch, n)?,
             snapref: snapref.clone(),
             style: None,
             refrain: refrain.clone(),
@@ -275,18 +248,17 @@ fn run_anima(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         let t0 = Instant::now();
         let (latents, _) = gen.sample_anima(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
         for (j, latent) in latents.chunks_exact(n).enumerate() {
-            let i = group.0 + j;
+            let i = batch.index + j;
             let rgb = gen.decode_latent(latent, args.width, args.height, None)?;
-            let path = out_path(&args.out, pi * args.count + i, total);
+            let path = jobs.output(&args.out, i);
             std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
                 .with_context(|| format!("writing {}", path.display()))?;
-            eprintln!("[{}] saved {} (seed {})", pi * args.count + i, path.display(), args.seed + i as u64);
+            eprintln!("[{i}] saved {} (seed {})", path.display(), batch.seed_at(j));
         }
-        eprintln!("{} image(s) done in {:.2}s", group.1, t0.elapsed().as_secs_f64());
+        eprintln!("{} image(s) done in {:.2}s", batch.len, t0.elapsed().as_secs_f64());
         if let Some(d) = &args.dump {
-            write_safetensors(d, &dump)?;
+            write_safetensors(&jobs.dump(d, batch), &dump)?;
         }
-    }
     }
     if let Some(p) = &args.steer_record {
         gen.save_anima_record(p)?;
@@ -379,7 +351,7 @@ fn moss_snapref(gen: &mut pipeline::Generator, args: &Args, adapter: &Path) -> R
     Ok(Some(pipeline::SnapRefMossRequest { adapter: adapter.to_path_buf(), references, reads, uncond_share: 1.0 - args.snapref_fidelity }))
 }
 
-fn run_moss(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_moss(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     let fam = &families::MOSS;
     let (dit, te, vae) = (args.model(&args.dit, fam.dit), args.te_of(fam), args.vae_of(fam));
     let ms = args.model_sampling(fam)?;
@@ -401,7 +373,6 @@ fn run_moss(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         Some(adapter) => {
             moss_snapref(&mut gen, args, adapter)?
         }
-        None if args.snapref_weights.is_some() || args.snapref_background != "auto" => bail!("--snapref-weights and --snapref-background need --snapref"),
         None => None,
     };
     let skip_layers = match &args.skip_layers {
@@ -413,43 +384,40 @@ fn run_moss(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         None => None,
     };
     let n = 128 * (args.height / 16) * (args.width / 16);
-    let prompts = args.prompts()?;
-    for (p, prompt) in prompts.iter().enumerate() {
-        for group in args.batches() {
-            let r = pipeline::MossRequest {
-                positive: vec![pipeline::Cond::plain(Prompt::text(prompt.trim()))],
-                negative: vec![pipeline::Cond::plain(Prompt::text(args.negative.trim()))],
-                width: args.width,
-                height: args.height,
-                sampling: args.batch_sampling(fam.sampler, ms, group, (args.width / 16, args.height / 16))?,
-                noise: args.noise(group, n)?,
-                snapref: snapref.clone(),
-                skip_layers: skip_layers.clone(),
-                tard: tard.clone(),
-            };
-            let mut dump = pipeline::Dump::new();
-            let t0 = Instant::now();
-            let (latents, _) = gen.sample_moss(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
-            for (j, latent) in latents.chunks_exact(n).enumerate() {
-                let i = p * args.count + group.0 + j;
-                let t1 = Instant::now();
-                let rgb = gen.decode_moss(latent, args.width, args.height, None)?;
-                eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
-                let path = out_path(&args.out, i, prompts.len() * args.count);
-                std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
-                    .with_context(|| format!("writing {}", path.display()))?;
-                eprintln!("[{i}] saved {} (seed {})", path.display(), args.seed + (group.0 + j) as u64);
-            }
-            eprintln!("{} image(s) done in {:.2}s", group.1, t0.elapsed().as_secs_f64());
-            if let Some(d) = &args.dump {
-                write_safetensors(d, &dump)?;
-            }
+    for batch in jobs.iter() {
+        let r = pipeline::MossRequest {
+            positive: vec![pipeline::Cond::plain(Prompt::text(batch.prompt.trim()))],
+            negative: vec![pipeline::Cond::plain(Prompt::text(args.negative.trim()))],
+            width: args.width,
+            height: args.height,
+            sampling: args.batch_sampling(fam.sampler, ms, batch, (args.width / 16, args.height / 16))?,
+            noise: args.noise(batch, n)?,
+            snapref: snapref.clone(),
+            skip_layers: skip_layers.clone(),
+            tard: tard.clone(),
+        };
+        let mut dump = pipeline::Dump::new();
+        let t0 = Instant::now();
+        let (latents, _) = gen.sample_moss(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
+        for (j, latent) in latents.chunks_exact(n).enumerate() {
+            let i = batch.index + j;
+            let t1 = Instant::now();
+            let rgb = gen.decode_moss(latent, args.width, args.height, None)?;
+            eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
+            let path = jobs.output(&args.out, i);
+            std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+            eprintln!("[{i}] saved {} (seed {})", path.display(), batch.seed_at(j));
+        }
+        eprintln!("{} image(s) done in {:.2}s", batch.len, t0.elapsed().as_secs_f64());
+        if let Some(d) = &args.dump {
+            write_safetensors(&jobs.dump(d, batch), &dump)?;
         }
     }
     Ok(())
 }
 
-fn run_sd(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_sd(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     let fam = args.family();
     let dit = args.model(&args.dit, fam.dit);
     let ms = args.model_sampling(fam)?;
@@ -464,45 +432,42 @@ fn run_sd(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     apply_loras(&mut gen, args)?;
     let (lw, lh) = (args.width / 8, args.height / 8);
     let n = 4 * lh * lw;
-    let prompts = args.prompts()?;
-    for (p, prompt) in prompts.iter().enumerate() {
-        for group in args.batches() {
-            let size = pipeline::SizeCond::of(args.width, args.height);
-            let r = pipeline::SdRequest {
-                positive: vec![pipeline::Cond::plain(Prompt::new(diffusion::tokenizer::token_weights(prompt.trim(), 1.0)))],
-                negative: vec![pipeline::Cond::plain(Prompt::new(diffusion::tokenizer::token_weights(args.negative.trim(), 1.0)))],
-                width: args.width,
-                height: args.height,
-                positive_size: vec![size],
-                negative_size: vec![size],
-                clip_layer: args.clip_layer,
-                v_pred: None,
-                sampling: args.batch_sampling(fam.sampler, ms, group, (lw, lh))?,
-                noise: args.noise(group, n)?,
-            };
-            let mut dump = pipeline::Dump::new();
-            let t0 = Instant::now();
-            let (latents, _) = gen.sample_sd(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
-            for (j, latent) in latents.chunks_exact(n).enumerate() {
-                let i = p * args.count + group.0 + j;
-                let t1 = Instant::now();
-                let rgb = gen.decode_sd(latent, args.width, args.height, None)?;
-                eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
-                let path = out_path(&args.out, i, prompts.len() * args.count);
-                std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
-                    .with_context(|| format!("writing {}", path.display()))?;
-                eprintln!("[{i}] saved {} (seed {})", path.display(), args.seed + (group.0 + j) as u64);
-            }
-            eprintln!("{} image(s) done in {:.2}s", group.1, t0.elapsed().as_secs_f64());
-            if let Some(d) = &args.dump {
-                write_safetensors(d, &dump)?;
-            }
+    for batch in jobs.iter() {
+        let size = pipeline::SizeCond::of(args.width, args.height);
+        let r = pipeline::SdRequest {
+            positive: vec![pipeline::Cond::plain(Prompt::new(diffusion::tokenizer::token_weights(batch.prompt.trim(), 1.0)))],
+            negative: vec![pipeline::Cond::plain(Prompt::new(diffusion::tokenizer::token_weights(args.negative.trim(), 1.0)))],
+            width: args.width,
+            height: args.height,
+            positive_size: vec![size],
+            negative_size: vec![size],
+            clip_layer: args.clip_layer,
+            v_pred: None,
+            sampling: args.batch_sampling(fam.sampler, ms, batch, (lw, lh))?,
+            noise: args.noise(batch, n)?,
+        };
+        let mut dump = pipeline::Dump::new();
+        let t0 = Instant::now();
+        let (latents, _) = gen.sample_sd(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
+        for (j, latent) in latents.chunks_exact(n).enumerate() {
+            let i = batch.index + j;
+            let t1 = Instant::now();
+            let rgb = gen.decode_sd(latent, args.width, args.height, None)?;
+            eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
+            let path = jobs.output(&args.out, i);
+            std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+            eprintln!("[{i}] saved {} (seed {})", path.display(), batch.seed_at(j));
+        }
+        eprintln!("{} image(s) done in {:.2}s", batch.len, t0.elapsed().as_secs_f64());
+        if let Some(d) = &args.dump {
+            write_safetensors(&jobs.dump(d, batch), &dump)?;
         }
     }
     Ok(())
 }
 
-fn run_qwen21(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_qwen21(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     let fam = &families::QWEN21;
     let (dit, te, vae) = (args.model(&args.dit, fam.dit), args.te_of(fam), args.vae_of(fam));
     // ComfyUI's value for 1024x1024, whatever the size
@@ -526,14 +491,14 @@ fn run_qwen21(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         references.push(gen.encode_image21(&f, w, h, None)?);
     }
     let n = 64 * (args.height / 16) * (args.width / 16);
-    for group in args.batches() {
+    for batch in jobs.iter() {
         let r = pipeline::Qwen21Request {
-            positive: vec![pipeline::Cond::plain(Prompt::text(args.prompt.trim()))],
+            positive: vec![pipeline::Cond::plain(Prompt::text(batch.prompt.trim()))],
             negative: vec![pipeline::Cond::plain(Prompt::text(args.negative.trim()))],
             width: args.width,
             height: args.height,
-            sampling: args.batch_sampling(fam.sampler, ms, group, (args.width / 16, args.height / 16))?,
-            noise: args.noise(group, n)?,
+            sampling: args.batch_sampling(fam.sampler, ms, batch, (args.width / 16, args.height / 16))?,
+            noise: args.noise(batch, n)?,
             images: [vec![images.clone()], vec![images.clone()]],
             references: [vec![references.clone()], vec![references.clone()]],
             attn_token_weights: None,
@@ -542,23 +507,23 @@ fn run_qwen21(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         let t0 = Instant::now();
         let (latents, _) = gen.sample_qwen21(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
         for (j, latent) in latents.chunks_exact(n).enumerate() {
-            let i = group.0 + j;
+            let i = batch.index + j;
             let t1 = Instant::now();
             let rgba = gen.decode_qwen21(latent, args.width, args.height, None)?;
             eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
-            let path = out_path(&args.out, i, args.count);
+            let path = jobs.output(&args.out, i);
             write_rgba_png(&path, &rgba, args.width, args.height)?;
-            eprintln!("[{i}] saved {} (seed {})", path.display(), args.seed + i as u64);
+            eprintln!("[{i}] saved {} (seed {})", path.display(), batch.seed_at(j));
         }
-        eprintln!("{} image(s) done in {:.2}s", group.1, t0.elapsed().as_secs_f64());
+        eprintln!("{} image(s) done in {:.2}s", batch.len, t0.elapsed().as_secs_f64());
         if let Some(d) = &args.dump {
-            write_safetensors(d, &dump)?;
+            write_safetensors(&jobs.dump(d, batch), &dump)?;
         }
     }
     Ok(())
 }
 
-fn run_ming(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_ming(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     let fam = &families::MING;
     let (dit, te, vae) = (args.model(&args.dit, fam.dit), args.te_of(fam), args.vae_of(fam));
     let ms = args.model_sampling(fam)?;
@@ -569,48 +534,37 @@ fn run_ming(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     apply_loras(&mut gen, args)?;
     let (lw, lh) = (args.width / 8, args.height / 8);
     let n = diffusion::ming::CH * lh * lw;
-    let prompts = args.prompts()?;
-    for (p, prompt) in prompts.iter().enumerate() {
-        for group in args.batches() {
-            let r = pipeline::MingRequest {
-                positive: vec![pipeline::Cond::plain(Prompt::text(prompt.trim()))],
-                negative: vec![pipeline::Cond::plain(Prompt::text(args.negative.trim()))],
-                width: args.width,
-                height: args.height,
-                sampling: args.batch_sampling(fam.sampler, ms, group, (lw, lh))?,
-                noise: args.noise(group, n)?,
-            };
-            let mut dump = pipeline::Dump::new();
-            let t0 = Instant::now();
-            let (latents, _) = gen.sample_ming(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
-            for (j, latent) in latents.chunks_exact(n).enumerate() {
-                let i = p * args.count + group.0 + j;
-                let t1 = Instant::now();
-                let rgba = gen.decode_ming(latent, args.width, args.height, None)?;
-                eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
-                let path = out_path(&args.out, i, prompts.len() * args.count);
-                write_rgba_png(&path, &rgba, args.width, args.height)?;
-                eprintln!("[{i}] saved {} (seed {})", path.display(), args.seed + (group.0 + j) as u64);
-            }
-            eprintln!("{} image(s) done in {:.2}s", group.1, t0.elapsed().as_secs_f64());
-            if let Some(d) = &args.dump {
-                write_safetensors(d, &dump)?;
-            }
+    for batch in jobs.iter() {
+        let r = pipeline::MingRequest {
+            positive: vec![pipeline::Cond::plain(Prompt::text(batch.prompt.trim()))],
+            negative: vec![pipeline::Cond::plain(Prompt::text(args.negative.trim()))],
+            width: args.width,
+            height: args.height,
+            sampling: args.batch_sampling(fam.sampler, ms, batch, (lw, lh))?,
+            noise: args.noise(batch, n)?,
+        };
+        let mut dump = pipeline::Dump::new();
+        let t0 = Instant::now();
+        let (latents, _) = gen.sample_ming(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
+        for (j, latent) in latents.chunks_exact(n).enumerate() {
+            let i = batch.index + j;
+            let t1 = Instant::now();
+            let rgba = gen.decode_ming(latent, args.width, args.height, None)?;
+            eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
+            let path = jobs.output(&args.out, i);
+            write_rgba_png(&path, &rgba, args.width, args.height)?;
+            eprintln!("[{i}] saved {} (seed {})", path.display(), batch.seed_at(j));
+        }
+        eprintln!("{} image(s) done in {:.2}s", batch.len, t0.elapsed().as_secs_f64());
+        if let Some(d) = &args.dump {
+            write_safetensors(&jobs.dump(d, batch), &dump)?;
         }
     }
     Ok(())
 }
 
-fn run_ideogram(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_ideogram(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     let fam = &families::IDEOGRAM;
-    let unused = [
-        (!args.lora.is_empty(), "--lora"),
-        (!args.ref_image.is_empty() || args.init_image.is_some(), "--ref-image / --init-image (give pictures to edit with --image)"),
-        (args.style_image.is_some() || args.snapref.is_some(), "--style-image / --snapref"),
-    ];
-    if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
-        bail!("Ideogram 4.6 doesn't take {flag}");
-    }
     let (dit, te, vae) = (args.model(&args.dit, fam.dit), args.te_of(fam), args.vae_of(fam));
     let ms = args.model_sampling(fam)?;
     let mut gen = pipeline::Generator::new(&load)?;
@@ -626,43 +580,40 @@ fn run_ideogram(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     let pictures = args.prompt_image.iter().map(|p| read_png(p)).collect::<Result<Vec<_>>>()?;
     let (lw, lh) = (args.width / 16, args.height / 16);
     let n = diffusion::ideogram::CH * lh * lw;
-    let prompts = args.prompts()?;
-    for (p, prompt) in prompts.iter().enumerate() {
-        for group in args.batches() {
-            let r = pipeline::IdeogramRequest {
-                positive: vec![pipeline::Cond::plain(Prompt::text(prompt.trim()))],
-                negative: vec![pipeline::Cond::plain(Prompt::text(args.negative.trim()))],
-                width: args.width,
-                height: args.height,
-                sampling: args.batch_sampling(fam.sampler, ms, group, (lw, lh))?,
-                noise: args.noise(group, n)?,
-                references: [vec![references.clone()], vec![references.clone()]],
-                pictures: [vec![pictures.clone()], vec![pictures.clone()]],
-            };
-            let mut dump = pipeline::Dump::new();
-            let t0 = Instant::now();
-            let (latents, _) = gen.sample_ideogram(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
-            for (j, latent) in latents.chunks_exact(n).enumerate() {
-                let i = p * args.count + group.0 + j;
-                let t1 = Instant::now();
-                let rgb = gen.decode_ideogram(latent, args.width, args.height, None)?;
-                eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
-                let path = out_path(&args.out, i, prompts.len() * args.count);
-                std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
-                    .with_context(|| format!("writing {}", path.display()))?;
-                eprintln!("[{i}] saved {} (seed {})", path.display(), args.seed + (group.0 + j) as u64);
-            }
-            eprintln!("{} image(s) done in {:.2}s", group.1, t0.elapsed().as_secs_f64());
-            if let Some(d) = &args.dump {
-                write_safetensors(d, &dump)?;
-            }
+    for batch in jobs.iter() {
+        let r = pipeline::IdeogramRequest {
+            positive: vec![pipeline::Cond::plain(Prompt::text(batch.prompt.trim()))],
+            negative: vec![pipeline::Cond::plain(Prompt::text(args.negative.trim()))],
+            width: args.width,
+            height: args.height,
+            sampling: args.batch_sampling(fam.sampler, ms, batch, (lw, lh))?,
+            noise: args.noise(batch, n)?,
+            references: [vec![references.clone()], vec![references.clone()]],
+            pictures: [vec![pictures.clone()], vec![pictures.clone()]],
+        };
+        let mut dump = pipeline::Dump::new();
+        let t0 = Instant::now();
+        let (latents, _) = gen.sample_ideogram(&r, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
+        for (j, latent) in latents.chunks_exact(n).enumerate() {
+            let i = batch.index + j;
+            let t1 = Instant::now();
+            let rgb = gen.decode_ideogram(latent, args.width, args.height, None)?;
+            eprintln!("VAE decode {:.0} ms", t1.elapsed().as_secs_f64() * 1e3);
+            let path = jobs.output(&args.out, i);
+            std::fs::write(&path, pipeline::encode_png(args.width, args.height, &rgb)?)
+                .with_context(|| format!("writing {}", path.display()))?;
+            eprintln!("[{i}] saved {} (seed {})", path.display(), batch.seed_at(j));
+        }
+        eprintln!("{} image(s) done in {:.2}s", batch.len, t0.elapsed().as_secs_f64());
+        if let Some(d) = &args.dump {
+            write_safetensors(&jobs.dump(d, batch), &dump)?;
         }
     }
     Ok(())
 }
 
 /// MiniMax-H3-Image: one image from H3's transformer without its audio, on the sigma grid its heads were distilled on.
-fn run_h3_image(args: &Args, load: pipeline::LoadOptions, dit: PathBuf, te: PathBuf) -> Result<()> {
+fn run_h3_image(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions, dit: PathBuf, te: PathBuf) -> Result<()> {
     use diffusion::h3;
     let t_all = Instant::now();
     if args.width % 32 != 0 || args.height % 32 != 0 {
@@ -676,108 +627,94 @@ fn run_h3_image(args: &Args, load: pipeline::LoadOptions, dit: PathBuf, te: Path
     gen.ensure_h3(&dit)?;
     gen.ensure_h3_te(&te)?;
     eprintln!("MiniMax-H3-Image ready in {:.1}s", t0.elapsed().as_secs_f64());
-    let (model, _) = parse_loras(args)?;
-    gen.set_loras(&model)?;
-    let noise = match &args.ref_noise {
-        Some(p) => st::SafeTensors::open(p)?.f32_vec("noise", false)?,
-        None => diffusion::sampling::torch_randn(args.seed, shape.video_len()),
+    gen.set_loras(&args.model_loras())?;
+    let reference_noise = match &args.ref_noise {
+        Some(p) => Some(st::SafeTensors::open(p)?.f32_vec("noise", false)?),
+        None => None,
     };
     // the heads are distilled for their grid's steps: --steps left at its default takes them
     let steps = args.steps.unwrap_or(grid.len() - 1);
-    let sampling = pipeline::Sampling::new(args.sampler.as_deref().unwrap_or(families::H3_IMAGE.sampler), args.scheduler(), ms, steps, args.cfg(), args.seed, (args.width / 16, args.height / 16))?;
+    let mut sampling = pipeline::Sampling::new(args.sampler.as_deref().unwrap_or(families::H3_IMAGE.sampler), args.scheduler(), ms, steps, args.cfg(), args.seed, (args.width / 16, args.height / 16))?;
     // MiniMaxH3ImageConditioning's edit pictures, through the image VAE
     let images = args.image.iter().map(|p| read_png(p)).collect::<Result<Vec<_>>>()?;
-    if !args.ref_video.is_empty() || !args.ref_audio.is_empty() {
-        bail!("--ref-video and --ref-audio on MiniMax-H3-Image");
-    }
     let conds = pipeline::H3Conds {
         label: "Picture {}: ".into(),
         pictures: pipeline::image_pictures(&images, true),
         vae: Some(args.vae_of(&families::H3_IMAGE)),
         ..pipeline::H3Conds::default()
     };
-    let prompts = args.prompts()?;
-    for (i, prompt) in prompts.iter().enumerate() {
+    for batch in jobs.iter() {
+        sampling.seed = batch.seed;
         let r = pipeline::H3Request {
-            positive: vec![pipeline::Cond::plain(Prompt::text(prompt))],
+            positive: vec![pipeline::Cond::plain(Prompt::text(batch.prompt))],
             negative: vec![pipeline::Cond::plain(Prompt::text(&args.negative))],
             shape,
             sampling: sampling.clone(),
             shifts: (h3::SHIFT_VIDEO, h3::SHIFT_AUDIO),
-            noise: noise.clone(),
+            noise: reference_noise.clone().unwrap_or_else(|| diffusion::sampling::torch_randn(batch.seed, shape.video_len())),
             sparse: None,
             windows: None,
             riflex: None,
             conds: vec![conds.clone()],
-            seed: args.seed,
+            seed: batch.seed,
         };
         let mut dump = pipeline::Dump::new();
         let t0 = Instant::now();
         let (latent, _) = gen.sample_h3(&r, |_| true, &mut |_, _, _| {}, args.dump.as_ref().map(|_| &mut dump))?;
         eprintln!("sampled in {:.2}s", t0.elapsed().as_secs_f64());
-        dump.insert("samples".into(), ("F32".into(), vec![latent.len()], st::f32_bytes(&latent).to_vec()));
         let t1 = Instant::now();
         let img = gen.decode_h3(&args.vae_of(&families::H3_IMAGE), &latent, shape, 1, &mut |_, _| {})?;
         eprintln!("decoded in {:.2}s", t1.elapsed().as_secs_f64());
         let (h, w) = (img.h, img.w);
-        let mut rgb = vec![0u8; h * w * 3];
-        let mut hwc = vec![0f32; h * w * 3];
-        for c in 0..3 {
-            for i in 0..h * w {
-                let v = img.data[c * h * w + i];
-                hwc[i * 3 + c] = v;
-                rgb[i * 3 + c] = (v * 255.0).round() as u8;
-            }
-        }
-        dump.insert("image".into(), ("F32".into(), vec![1, h, w, 3], st::f32_bytes(&hwc).to_vec()));
+        let pixels = PlanarFrames::new(&img.data, 1, w, h)?;
+        let mut rgb = Vec::with_capacity(img.data.len());
+        pixels.write_rgb(&mut rgb)?;
         if let Some(d) = &args.dump {
-            write_safetensors(&out_path(d, i, prompts.len()), &dump)?;
+            dump.insert("samples".into(), ("F32".into(), vec![latent.len()], st::f32_bytes(&latent).to_vec()));
+            dump.insert("image".into(), ("F32".into(), vec![1, h, w, 3], pixels.dump_bytes()));
+            write_safetensors(&jobs.dump(d, batch), &dump)?;
         }
-        let out = out_path(&args.out, i, prompts.len());
+        let out = jobs.output(&args.out, batch.index);
         std::fs::write(&out, pipeline::encode_png(w, h, &rgb)?)?;
-        eprintln!("saved {} (seed {}), {:.1}s in all", out.display(), args.seed, t_all.elapsed().as_secs_f64());
+        eprintln!("saved {} (seed {}), {:.1}s in all", out.display(), batch.seed, t_all.elapsed().as_secs_f64());
     }
     Ok(())
 }
 
-fn run_nemotron(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_nemotron(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     let t_start = Instant::now();
     let mut gen = pipeline::Generator::new(&load)?;
     gen.ensure_nemotron(&args.model(&args.dit, families::NEMOTRON))?;
-    let prompts = args.prompts()?;
-    let n_jobs = prompts.len() * args.count;
-    for (p, prompt) in prompts.iter().enumerate() {
-        for (first, k) in args.batches() {
-            let req = pipeline::NemotronRequest {
-                prompt: prompt.clone(),
-                width: args.width,
-                height: args.height,
-                seed: args.seed + first as u64,
-                images: k,
-                temperature: args.temperature.unwrap_or(0.9),
-            };
-            let t0 = Instant::now();
-            let mut last = Instant::now();
-            let images = gen.generate_nemotron(&req, |done, of| {
-                if last.elapsed().as_secs_f64() >= 5.0 || done == of {
-                    eprintln!("  {done} / {of} tokens");
-                    last = Instant::now();
-                }
-                true
-            })?;
-            for (j, rgb) in images.iter().enumerate() {
-                let img_i = p * args.count + first + j;
-                let path = out_path(&args.out, img_i, n_jobs);
-                std::fs::write(&path, pipeline::encode_png(args.width, args.height, rgb)?).with_context(|| format!("writing {}", path.display()))?;
-                eprintln!("[{img_i}] saved {} (seed {}) after {:.1}s", path.display(), req.seed + j as u64, t0.elapsed().as_secs_f64());
+    for batch in jobs.iter() {
+        let req = pipeline::NemotronRequest {
+            prompt: batch.prompt.to_owned(),
+            width: args.width,
+            height: args.height,
+            seed: batch.seed,
+            images: batch.len,
+            temperature: args.temperature.unwrap_or(0.9),
+        };
+        let t0 = Instant::now();
+        let mut last = Instant::now();
+        let images = gen.generate_nemotron(&req, |done, of| {
+            if last.elapsed().as_secs_f64() >= 5.0 || done == of {
+                eprintln!("  {done} / {of} tokens");
+                last = Instant::now();
             }
+            true
+        })?;
+        for (j, rgb) in images.iter().enumerate() {
+            let img_i = batch.index + j;
+            let path = jobs.output(&args.out, img_i);
+            std::fs::write(&path, pipeline::encode_png(args.width, args.height, rgb)?).with_context(|| format!("writing {}", path.display()))?;
+            eprintln!("[{img_i}] saved {} (seed {}) after {:.1}s", path.display(), batch.seed_at(j), t0.elapsed().as_secs_f64());
         }
     }
     eprintln!("total {:.1}s", t_start.elapsed().as_secs_f64());
     Ok(())
 }
 
-fn run_beers(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_beers(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::beers;
     let pictures = args.image.iter().map(|p| {
         let img = read_png(p)?;
@@ -796,100 +733,96 @@ fn run_beers(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     };
     let mut gen = pipeline::Generator::new(&load)?;
     gen.ensure_beers(&args.model(&args.dit, families::BEERS))?;
-    let prompts = args.prompts()?;
-    let n_jobs = prompts.len() * args.count;
     let t_start = Instant::now();
-    for (p, prompt) in prompts.iter().enumerate() {
-        for (first, k) in args.batches() {
-            let mut req = pipeline::BeersRequest {
-                prompt: prompt.clone(),
-                negative: args.negative.clone(),
-                width,
-                height,
-                seed: args.seed + first as u64,
-                images: k,
-                steps: args.steps.unwrap_or(beers::STEPS),
-                shift: args.shift.unwrap_or(defaults.shift),
-                cfg: args.cfg.map_or(defaults.cfg, |c| c as f32),
-                image_cfg: args.image_cfg.unwrap_or(beers::IMAGE_CFG),
-                kappa: args.kappa.unwrap_or(beers::KAPPA),
-                pictures: pictures.clone(),
-                noise: None,
+    for batch in jobs.iter() {
+        let mut req = pipeline::BeersRequest {
+            prompt: batch.prompt.to_owned(),
+            negative: args.negative.clone(),
+            width,
+            height,
+            seed: batch.seed,
+            images: batch.len,
+            steps: args.steps.unwrap_or(beers::STEPS),
+            shift: args.shift.unwrap_or(defaults.shift),
+            cfg: args.cfg.map_or(defaults.cfg, |c| c as f32),
+            image_cfg: args.image_cfg.unwrap_or(beers::IMAGE_CFG),
+            kappa: args.kappa.unwrap_or(beers::KAPPA),
+            pictures: pictures.clone(),
+            noise: None,
+        };
+        if let Some(r) = &reference {
+            req.steps = settings[2] as usize;
+            req.shift = settings[3] as f64;
+            req.cfg = settings[4];
+            req.kappa = settings[5] as f64;
+            req.image_cfg = settings[6];
+            req.noise = Some(r.f32_vec("noise", false)?);
+        }
+        let stream = diffusion::cuda::Stream::new()?;
+        let mut probe = |name: &str, buf: &diffusion::cuda::DevBuf, n: usize, bf: bool| {
+            let Some(r) = &reference else { return };
+            let Ok(want) = r.f32_vec(name, false) else {
+                eprintln!("  {name:>12}: not in the dump");
+                return;
             };
-            if let Some(r) = &reference {
-                req.steps = settings[2] as usize;
-                req.shift = settings[3] as f64;
-                req.cfg = settings[4];
-                req.kappa = settings[5] as f64;
-                req.image_cfg = settings[6];
-                req.noise = Some(r.f32_vec("noise", false)?);
+            let mut raw = vec![0u8; n * if bf { 2 } else { 4 }];
+            if diffusion::cuda::device_sync().and_then(|_| buf.download(0, &mut raw, &stream)).and_then(|_| stream.sync()).is_err() {
+                eprintln!("  {name:>12}: download failed");
+                return;
             }
-            let stream = diffusion::cuda::Stream::new()?;
-            let mut probe = |name: &str, buf: &diffusion::cuda::DevBuf, n: usize, bf: bool| {
-                let Some(r) = &reference else { return };
-                let Ok(want) = r.f32_vec(name, false) else {
-                    eprintln!("  {name:>12}: not in the dump");
-                    return;
-                };
-                let mut raw = vec![0u8; n * if bf { 2 } else { 4 }];
-                if diffusion::cuda::device_sync().and_then(|_| buf.download(0, &mut raw, &stream)).and_then(|_| stream.sync()).is_err() {
-                    eprintln!("  {name:>12}: download failed");
-                    return;
-                }
-                let got: Vec<f32> = if bf {
-                    raw.chunks_exact(2).map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect()
-                } else {
-                    raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
-                };
-                if want.len() < n {
-                    eprintln!("  {name:>12}: {} values in the dump, {n} here", want.len());
-                }
-                let (mut num, mut den, mut max) = (0f64, 0f64, 0f64);
-                for (a, b) in got.iter().zip(&want) {
-                    num += ((a - b) as f64).powi(2);
-                    den += (*b as f64).powi(2);
-                    max = max.max((a - b).abs() as f64);
-                }
-                eprintln!("  {name:>12}: relative error {:.3e}, largest difference {max:.3e}", (num / den.max(1e-30)).sqrt());
+            let got: Vec<f32> = if bf {
+                raw.chunks_exact(2).map(|c| half::bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect()
+            } else {
+                raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
             };
-            let t0 = Instant::now();
-            let mut last = Instant::now();
-            let images = gen.generate_beers(&req, |done, of| {
-                if last.elapsed().as_secs_f64() >= 5.0 || done == of {
-                    eprintln!("  step {done} / {of}, {:.1}s", t0.elapsed().as_secs_f64());
-                    last = Instant::now();
-                }
-                true
-            }, reference.as_ref().map(|_| &mut probe as pipeline::BeersProbe))?;
-            if let Some(r) = &reference {
-                // the dump's picture as save_image writes it
-                let want = r.f32_vec("image", false)?;
-                let (w, h) = (width, height);
-                let mut se = 0f64;
-                for y in 0..h {
-                    for x in 0..w {
-                        for c in 0..3 {
-                            let a = images[0][(y * w + x) * 3 + c] as f64;
-                            let b = (want[(c * h + y) * w + x] as f64 * 255.0 + 0.5).floor().clamp(0.0, 255.0);
-                            se += ((a - b) / 255.0).powi(2);
-                        }
+            if want.len() < n {
+                eprintln!("  {name:>12}: {} values in the dump, {n} here", want.len());
+            }
+            let (mut num, mut den, mut max) = (0f64, 0f64, 0f64);
+            for (a, b) in got.iter().zip(&want) {
+                num += ((a - b) as f64).powi(2);
+                den += (*b as f64).powi(2);
+                max = max.max((a - b).abs() as f64);
+            }
+            eprintln!("  {name:>12}: relative error {:.3e}, largest difference {max:.3e}", (num / den.max(1e-30)).sqrt());
+        };
+        let t0 = Instant::now();
+        let mut last = Instant::now();
+        let images = gen.generate_beers(&req, |done, of| {
+            if last.elapsed().as_secs_f64() >= 5.0 || done == of {
+                eprintln!("  step {done} / {of}, {:.1}s", t0.elapsed().as_secs_f64());
+                last = Instant::now();
+            }
+            true
+        }, reference.as_ref().map(|_| &mut probe as pipeline::BeersProbe))?;
+        if let Some(r) = &reference {
+            // the dump's picture as save_image writes it
+            let want = r.f32_vec("image", false)?;
+            let (w, h) = (width, height);
+            let mut se = 0f64;
+            for y in 0..h {
+                for x in 0..w {
+                    for c in 0..3 {
+                        let a = images[0][(y * w + x) * 3 + c] as f64;
+                        let b = (want[(c * h + y) * w + x] as f64 * 255.0 + 0.5).floor().clamp(0.0, 255.0);
+                        se += ((a - b) / 255.0).powi(2);
                     }
                 }
-                eprintln!("image: {:.2} dB PSNR against the model's own code", 10.0 * (1.0 / (se / (w * h * 3) as f64)).log10());
             }
-            for (j, rgb) in images.iter().enumerate() {
-                let img_i = p * args.count + first + j;
-                let path = out_path(&args.out, img_i, n_jobs);
-                std::fs::write(&path, pipeline::encode_png(width, height, rgb)?).with_context(|| format!("writing {}", path.display()))?;
-                eprintln!("[{img_i}] saved {} (seed {}) after {:.1}s", path.display(), req.seed + j as u64, t0.elapsed().as_secs_f64());
-            }
+            eprintln!("image: {:.2} dB PSNR against the model's own code", 10.0 * (1.0 / (se / (w * h * 3) as f64)).log10());
+        }
+        for (j, rgb) in images.iter().enumerate() {
+            let img_i = batch.index + j;
+            let path = jobs.output(&args.out, img_i);
+            std::fs::write(&path, pipeline::encode_png(width, height, rgb)?).with_context(|| format!("writing {}", path.display()))?;
+            eprintln!("[{img_i}] saved {} (seed {}) after {:.1}s", path.display(), batch.seed_at(j), t0.elapsed().as_secs_f64());
         }
     }
     eprintln!("total {:.1}s", t_start.elapsed().as_secs_f64());
     Ok(())
 }
 
-fn run_wegen2(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_wegen2(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::wegen2;
     let pictures = args.image.iter().map(|p| {
         let img = read_png(p)?;
@@ -898,47 +831,43 @@ fn run_wegen2(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     }).collect::<Result<Vec<_>>>()?;
     let mut gen = pipeline::Generator::new(&load)?;
     gen.ensure_wegen2(&args.model(&args.dit, families::WEGEN2))?;
-    let prompts = args.prompts()?;
-    let n_jobs = prompts.len() * args.count;
     let t_start = Instant::now();
-    for (p, prompt) in prompts.iter().enumerate() {
-        for (first, k) in args.batches() {
-            let req = pipeline::WegenRequest {
-                prompt: prompt.clone(),
-                width: args.width,
-                height: args.height,
-                seed: args.seed + first as u64,
-                images: k,
-                steps: args.steps.unwrap_or(wegen2::STEPS),
-                text_guidance: args.cfg.map_or(wegen2::TEXT_GUIDANCE, |c| c as f32),
-                image_guidance: args.image_cfg.unwrap_or(wegen2::IMAGE_GUIDANCE),
-                rescale: None,
-                pictures: pictures.clone(),
-                // flash unless int8 is asked for by name
-                int8_attention: args.attention.is_some() && args.int8_attention()?,
-            };
-            let t0 = Instant::now();
-            let mut last = Instant::now();
-            let images = gen.generate_wegen2(&req, |done, of| {
-                if last.elapsed().as_secs_f64() >= 5.0 || done == of {
-                    eprintln!("  step {done} / {of}, {:.1}s", t0.elapsed().as_secs_f64());
-                    last = Instant::now();
-                }
-                true
-            })?;
-            for (j, rgb) in images.iter().enumerate() {
-                let img_i = p * args.count + first + j;
-                let path = out_path(&args.out, img_i, n_jobs);
-                std::fs::write(&path, pipeline::encode_png(args.width, args.height, rgb)?).with_context(|| format!("writing {}", path.display()))?;
-                eprintln!("[{img_i}] saved {} (seed {}) after {:.1}s", path.display(), req.seed + j as u64, t0.elapsed().as_secs_f64());
+    for batch in jobs.iter() {
+        let req = pipeline::WegenRequest {
+            prompt: batch.prompt.to_owned(),
+            width: args.width,
+            height: args.height,
+            seed: batch.seed,
+            images: batch.len,
+            steps: args.steps.unwrap_or(wegen2::STEPS),
+            text_guidance: args.cfg.map_or(wegen2::TEXT_GUIDANCE, |c| c as f32),
+            image_guidance: args.image_cfg.unwrap_or(wegen2::IMAGE_GUIDANCE),
+            rescale: None,
+            pictures: pictures.clone(),
+            // flash unless int8 is asked for by name
+            int8_attention: args.attention.is_some() && args.int8_attention()?,
+        };
+        let t0 = Instant::now();
+        let mut last = Instant::now();
+        let images = gen.generate_wegen2(&req, |done, of| {
+            if last.elapsed().as_secs_f64() >= 5.0 || done == of {
+                eprintln!("  step {done} / {of}, {:.1}s", t0.elapsed().as_secs_f64());
+                last = Instant::now();
             }
+            true
+        })?;
+        for (j, rgb) in images.iter().enumerate() {
+            let img_i = batch.index + j;
+            let path = jobs.output(&args.out, img_i);
+            std::fs::write(&path, pipeline::encode_png(args.width, args.height, rgb)?).with_context(|| format!("writing {}", path.display()))?;
+            eprintln!("[{img_i}] saved {} (seed {}) after {:.1}s", path.display(), batch.seed_at(j), t0.elapsed().as_secs_f64());
         }
     }
     eprintln!("total {:.1}s", t_start.elapsed().as_secs_f64());
     Ok(())
 }
 
-fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_generate_text(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::textgen::{Role, Sampling, EXPAND};
     let d = Sampling::default();
     let sampling = Sampling {
@@ -952,41 +881,39 @@ fn run_generate_text(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     };
     let system = args.system.as_deref().unwrap_or(EXPAND);
     // a LoRA's clip strength, on the encoder that writes
-    let loras = parse_loras(args)?.1;
+    let loras = args.encoder_loras();
     let mut gen = pipeline::Generator::new(&load)?;
-    for prompt in args.prompts()? {
-        for i in 0..args.count {
-            let mut turns = Vec::new();
-            if !system.is_empty() {
-                turns.push((Role::System, system.to_string()));
-            }
-            turns.push((Role::User, prompt.clone()));
-            let req = pipeline::TextRequest {
-                text_encoder: load.te.clone(),
-                turns,
-                max_tokens: args.max_tokens.unwrap_or(if args.thinking { 6144 } else { 512 }),
-                thinking: args.thinking,
-                sampling: Sampling { seed: args.seed.wrapping_add(i as u64), ..sampling },
-                loras: loras.clone(),
-                images: Vec::new(),
-                drafts: args.drafts,
-            };
-            let mut dump = pipeline::Dump::new();
-            let r = gen.generate_text(&req, args.dump.as_ref().map(|_| &mut dump), |_, _| true)?;
-            println!("{}", r.text.trim());
-            if !r.ended {
-                eprintln!("cut short{} at {} tokens (--max-tokens)", if args.thinking && r.text.is_empty() { " while thinking" } else { "" }, r.tokens);
-            }
-            if let Some(p) = &args.dump {
-                write_safetensors(p, &dump)?;
-                eprintln!("dump written to {}", p.display());
-            }
+    for batch in jobs.iter() {
+        let mut turns = Vec::new();
+        if !system.is_empty() {
+            turns.push((Role::System, system.to_string()));
+        }
+        turns.push((Role::User, batch.prompt.to_owned()));
+        let req = pipeline::TextRequest {
+            text_encoder: load.te.clone(),
+            turns,
+            max_tokens: args.max_tokens.unwrap_or(if args.thinking { 6144 } else { 512 }),
+            thinking: args.thinking,
+            sampling: Sampling { seed: batch.seed, ..sampling },
+            loras: loras.clone(),
+            images: Vec::new(),
+            drafts: args.drafts,
+        };
+        let mut dump = pipeline::Dump::new();
+        let r = gen.generate_text(&req, args.dump.as_ref().map(|_| &mut dump), |_, _| true)?;
+        println!("{}", r.text.trim());
+        if !r.ended {
+            eprintln!("cut short{} at {} tokens (--max-tokens)", if args.thinking && r.text.is_empty() { " while thinking" } else { "" }, r.tokens);
+        }
+        if let Some(p) = args.dump.as_ref().map(|d| jobs.dump(d, batch)) {
+            write_safetensors(&p, &dump)?;
+            eprintln!("dump written to {}", p.display());
         }
     }
     Ok(())
 }
 
-fn run_tipo(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_tipo(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::tipo;
     let length = tipo::Length::parse(&args.tipo_length).with_context(|| format!("--tipo-length is one of {}", tipo::Length::NAMES.join(", ")))?;
     let d = tipo::sampling(args.seed);
@@ -1000,55 +927,50 @@ fn run_tipo(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         seed: args.seed,
     };
     let mut gen = pipeline::Generator::new(&load)?;
-    for prompt in args.prompts()? {
-        for i in 0..args.count {
-            let req = tipo::Request {
-                prompt: prompt.clone(),
-                caption: args.tipo_caption,
-                length,
-                aspect_ratio: Some(args.width as f64 / args.height as f64),
-                sampling: diffusion::textgen::Sampling { seed: args.seed.wrapping_add(i as u64), ..sampling },
-                max_tokens: args.max_tokens.unwrap_or(tipo::MAX_TOKENS),
-            };
-            if let Some(p) = &args.dump {
-                let (text, ids, scores) = gen.tipo_scores(&load.te, &req)?;
-                let mut dump = pipeline::Dump::new();
-                dump.insert("prompt".into(), ("U8".into(), vec![text.len()], text.into_bytes()));
-                dump.insert("ids".into(), ("I32".into(), vec![ids.len()], ids.iter().flat_map(|t| (*t as i32).to_le_bytes()).collect()));
-                let flat: Vec<u8> = scores.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
-                dump.insert("logits".into(), ("F32".into(), vec![scores.len(), scores[0].len()], flat));
-                write_safetensors(p, &dump)?;
-                eprintln!("{} prompt tokens' scores written to {}", ids.len(), p.display());
-                return Ok(());
-            }
-            let r = gen.tipo(&load.te, &req, |_| true)?;
-            eprintln!("--- written:{}", r.raw);
-            println!("{}", r.text);
-            if !r.ended {
-                eprintln!("cut short at {} tokens (--max-tokens)", r.tokens);
-            }
+    for batch in jobs.iter() {
+        let req = tipo::Request {
+            prompt: batch.prompt.to_owned(),
+            caption: args.tipo_caption,
+            length,
+            aspect_ratio: Some(args.width as f64 / args.height as f64),
+            sampling: diffusion::textgen::Sampling { seed: batch.seed, ..sampling },
+            max_tokens: args.max_tokens.unwrap_or(tipo::MAX_TOKENS),
+        };
+        if let Some(p) = args.dump.as_ref().map(|d| jobs.dump(d, batch)) {
+            let (text, ids, scores) = gen.tipo_scores(&load.te, &req)?;
+            let mut dump = pipeline::Dump::new();
+            dump.insert("prompt".into(), ("U8".into(), vec![text.len()], text.into_bytes()));
+            dump.insert("ids".into(), ("I32".into(), vec![ids.len()], ids.iter().flat_map(|t| (*t as i32).to_le_bytes()).collect()));
+            let flat: Vec<u8> = scores.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            dump.insert("logits".into(), ("F32".into(), vec![scores.len(), scores[0].len()], flat));
+            write_safetensors(&p, &dump)?;
+            eprintln!("{} prompt tokens' scores written to {}", ids.len(), p.display());
+            continue;
+        }
+        let r = gen.tipo(&load.te, &req, |_| true)?;
+        eprintln!("--- written:{}", r.raw);
+        println!("{}", r.text);
+        if !r.ended {
+            eprintln!("cut short at {} tokens (--max-tokens)", r.tokens);
         }
     }
     Ok(())
 }
 
-fn run_h3(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_h3(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::h3;
     let t_all = Instant::now();
     let fam = &families::H3;
     let (dit, te) = (args.model(&args.dit, fam.dit), args.te_of(fam));
     args.check_shift(fam)?;
     if args.h3_image || h3::is_h3_image(|k| st::SafeTensors::open(&dit).is_ok_and(|f| f.has(k))) {
+        args.reject_video_options()?;
         let dit = if args.h3_image { args.model(&args.dit, families::H3_IMAGE.dit) } else { dit };
-        return run_h3_image(args, load, dit, te);
+        return run_h3_image(args, jobs, load, dit, te);
     }
-    if args.batch > 1 {
-        bail!("--batch on MiniMax H3: use --count for several clips, one after another");
-    }
-    if args.count > 1 && args.ref_noise.is_some() {
-        bail!("--ref-noise takes --count 1");
-    }
-    let frames = h3::align_frames(args.frames);
+    let ms = args.model_sampling(fam)?;
+    let sparse = args.sparse_attention(ms)?;
+    let frames = args.video_frames()?;
     if args.width % 32 != 0 || args.height % 32 != 0 {
         bail!("MiniMax H3 needs a width and height in multiples of 32");
     }
@@ -1058,63 +980,9 @@ fn run_h3(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
     gen.ensure_h3(&dit)?;
     gen.ensure_h3_te(&te)?;
     eprintln!("MiniMax H3 ready in {:.1}s", t0.elapsed().as_secs_f64());
-    let (model, _) = parse_loras(args)?;
-    gen.set_loras(&model)?;
-    let windows = match args.context_windows.as_deref() {
-        None => None,
-        Some(s) => {
-            let (l, o) = s.split_once(',').context("--context-windows takes LENGTH,OVERLAP in frames")?;
-            Some(diffusion::h3window::ContextWindows::from_frames(l.trim().parse()?, o.trim().parse()?, diffusion::h3window::Fuse::Pyramid, true)?)
-        }
-    };
+    gen.set_loras(&args.model_loras())?;
     // HyperFlow H3 Flash was distilled with euler; res_multistep also runs on it
     let default = if h3::hyperflow_config(&dit).is_some() { "euler" } else { fam.sampler };
-    let ms = args.model_sampling(fam)?;
-    let method = match args.sparse.as_deref() {
-        None => None,
-        Some("sol") => Some(h3::SparseMethod::Sol { tau: args.sparse_tau.unwrap_or(1.3) }),
-        Some("sla") => Some(h3::SparseMethod::TopK { ratio: args.sparse_keep.unwrap_or(10.0) / 100.0 }),
-        Some("sol3") => {
-            let sol_only = [("--sparse-tau", args.sparse_tau.is_some()), ("--sparse-keep", args.sparse_keep.is_some()),
-                ("--sparse-start", args.sparse_start.is_some()), ("--sparse-extra-tokens", args.sparse_extra_tokens.is_some())];
-            if let Some((flag, _)) = sol_only.iter().find(|(_, set)| *set) {
-                bail!("{flag} doesn't apply to --sparse sol3; its window is --sol3-dense-steps");
-            }
-            Some(h3::SparseMethod::Sol3 { dense_steps: args.sol3_dense_steps.unwrap_or(1), dense_first_blocks: args.sol3_dense_blocks.unwrap_or(1) })
-        }
-        Some("spark") => {
-            let sol_only = [("--sparse-tau", args.sparse_tau.is_some()), ("--sparse-start", args.sparse_start.is_some()),
-                ("--sparse-extra-tokens", args.sparse_extra_tokens.is_some())];
-            if let Some((flag, _)) = sol_only.iter().find(|(_, set)| *set) {
-                bail!("{flag} doesn't apply to --sparse spark; its window is --spark-warmup");
-            }
-            let keep = args.sparse_keep.unwrap_or(20.0);
-            let warmup = args.spark_warmup.unwrap_or(20.0);
-            if !(keep > 0.0 && keep <= 100.0) || !(0.0..=100.0).contains(&warmup) {
-                bail!("--sparse-keep takes a percent above 0 up to 100, and --spark-warmup one from 0 to 100");
-            }
-            Some(h3::SparseMethod::Spark { keep: keep / 100.0, warmup: warmup / 100.0, reblock: !args.spark_no_reblock, reweight: !args.spark_no_reweight })
-        }
-        Some(m) => bail!("--sparse takes sol, sla, sol3 or spark, not {m}"),
-    };
-    if !matches!(method, Some(h3::SparseMethod::Sol3 { .. })) && (args.sol3_dense_steps.is_some() || args.sol3_dense_blocks.is_some()) {
-        bail!("--sol3-dense-steps and --sol3-dense-blocks need --sparse sol3");
-    }
-    if !matches!(method, Some(h3::SparseMethod::Spark { .. })) && (args.spark_warmup.is_some() || args.spark_no_reblock || args.spark_no_reweight) {
-        bail!("--spark-warmup, --spark-no-reblock and --spark-no-reweight need --sparse spark");
-    }
-    let sol3 = matches!(method, Some(h3::SparseMethod::Sol3 { .. }));
-    let own_prefix = matches!(method, Some(h3::SparseMethod::Sol3 { .. } | h3::SparseMethod::Spark { .. }));
-    let sparse = method.map(|method| h3::SparseAttn {
-        method,
-        sigma_start: ms.percent_to_sigma(args.sparse_start.unwrap_or(0.2)),
-        sigma_end: ms.percent_to_sigma(1.0),
-        min_tokens: args.sparse_min_tokens.unwrap_or(if sol3 { 4096 } else { 12288 }),
-        dense_blocks: Vec::new(),
-        sinks: h3::SparseSinks::ExactKvAndRows,
-        extra_tokens: if own_prefix { 0 } else { args.sparse_extra_tokens.unwrap_or(256) },
-        verbose: true,
-    });
     // reference pictures as MiniMaxH3ReferenceToVideo's "match" sizes them, and keyframes as SwarmUI's node stretches
     // them, all through the video VAE
     let vae = args.vae_of(fam);
@@ -1145,84 +1013,71 @@ fn run_h3(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         keyframes,
     };
     // clips one after another, each prompt with seed, seed + 1, ..., with the models loaded once
-    let prompts = args.prompts()?;
-    let total = prompts.len() * args.count;
-    for (pi, prompt) in prompts.iter().enumerate() {
-        for i in 0..args.count {
-            let seed = args.seed + i as u64;
-            let out = out_path(&args.out, pi * args.count + i, total);
-            let mut noise = match &args.ref_noise {
-                Some(p) => {
-                    let st = st::SafeTensors::open(p)?;
-                    let mut v = st.f32_vec("noise0", false)?;
-                    v.extend(st.f32_vec("noise1", false)?);
-                    v
-                }
-                None => diffusion::sampling::torch_randn_streams(seed, &[shape.video_len(), shape.audio_len()]).concat(),
-            };
-            if let Some(w) = &windows {
-                w.freenoise(&mut noise, &shape, seed);
+    for batch in jobs.iter() {
+        let seed = batch.seed;
+        let out = jobs.output(&args.out, batch.index);
+        let mut noise = match &args.ref_noise {
+            Some(p) => {
+                let st = st::SafeTensors::open(p)?;
+                let mut v = st.f32_vec("noise0", false)?;
+                v.extend(st.f32_vec("noise1", false)?);
+                v
             }
-            let sampling = args.sampling(default, ms, seed, (args.width / 16, args.height / 16))?;
-            let r = pipeline::H3Request {
-                positive: vec![pipeline::Cond::plain(Prompt::text(prompt))],
-                negative: vec![pipeline::Cond::plain(Prompt::text(&args.negative))],
-                shape,
-                sampling,
-                shifts: (h3::SHIFT_VIDEO, h3::SHIFT_AUDIO),
-                noise,
-                sparse: sparse.clone(),
-                windows: windows.clone(),
-                riflex: args.riflex,
-                conds: vec![conds.clone()],
-                seed,
-            };
-            let mut dump = pipeline::Dump::new();
-            let t0 = Instant::now();
-            let (latent, _) = gen.sample_h3(&r, |_| true, &mut |_, _, _| {}, args.dump.as_ref().map(|_| &mut dump))?;
-            eprintln!("sampled in {:.2}s", t0.elapsed().as_secs_f64());
-            dump.insert("samples".into(), ("F32".into(), vec![latent.len()], st::f32_bytes(&latent).to_vec()));
-            if let Some(d) = &args.dump {
-                write_safetensors(d, &dump)?;
-            }
-            let t1 = Instant::now();
-            // a DWD adapter's pixel head already decoded the frames, in place of the VAE
-            let clip = match gen.take_h3_dwd_pixels() {
-                Some(c) => {
-                    eprintln!("video from the DWD adapter's pixel head (no VAE decode)");
-                    c
-                }
-                None => {
-                    let c = gen.decode_h3(&args.vae_of(fam), &latent, shape, frames, &mut |_, _| {})?;
-                    eprintln!("video decoded in {:.2}s", t1.elapsed().as_secs_f64());
-                    c
-                }
-            };
-            let t1 = Instant::now();
-            let wave = gen.decode_h3_audio(&args.model(&None, families::H3_AUDIO_VAE), &latent[shape.video_len()..], shape.audio_t)?;
-            eprintln!("audio decoded in {:.2}s", t1.elapsed().as_secs_f64());
-            let (h, w) = (clip.h, clip.w);
-            let mut frames_hwc = vec![0f32; frames * h * w * 3];
-            let mut rgb = vec![0u8; frames * h * w * 3];
-            for c in 0..3 {
-                for f in 0..frames {
-                    for i in 0..h * w {
-                        let v = clip.data[((c * frames + f) * h) * w + i];
-                        frames_hwc[(f * h * w + i) * 3 + c] = v;
-                        rgb[(f * h * w + i) * 3 + c] = (v * 255.0).round() as u8;
-                    }
-                }
-            }
-            let samples = wave.len() / 2;
-            let stereo: Vec<f32> = (0..samples).flat_map(|i| [wave[i], wave[samples + i]]).collect();
-            dump.insert("frames".into(), ("F32".into(), vec![1, frames, h, w, 3], st::f32_bytes(&frames_hwc).to_vec()));
-            dump.insert("wave".into(), ("F32".into(), vec![1, samples, 2], st::f32_bytes(&stereo).to_vec()));
-            if let Some(d) = &args.dump {
-                write_safetensors(d, &dump)?;
-            }
-            write_video(&out, &rgb, w, h, &stereo)?;
-            eprintln!("saved {} ({frames} frames at 24 fps, seed {seed}), {:.1}s in all", out.display(), t_all.elapsed().as_secs_f64());
+            None => diffusion::sampling::torch_randn_streams(seed, &[shape.video_len(), shape.audio_len()]).concat(),
+        };
+        if let Some(w) = &args.context_windows {
+            w.freenoise(&mut noise, &shape, seed);
         }
+        let sampling = args.sampling(default, ms, seed, (args.width / 16, args.height / 16))?;
+        let r = pipeline::H3Request {
+            positive: vec![pipeline::Cond::plain(Prompt::text(batch.prompt))],
+            negative: vec![pipeline::Cond::plain(Prompt::text(&args.negative))],
+            shape,
+            sampling,
+            shifts: (h3::SHIFT_VIDEO, h3::SHIFT_AUDIO),
+            noise,
+            sparse: sparse.clone(),
+            windows: args.context_windows.clone(),
+            riflex: args.riflex,
+            conds: vec![conds.clone()],
+            seed,
+        };
+        let mut dump = pipeline::Dump::new();
+        let t0 = Instant::now();
+        let (latent, _) = gen.sample_h3(&r, |_| true, &mut |_, _, _| {}, args.dump.as_ref().map(|_| &mut dump))?;
+        eprintln!("sampled in {:.2}s", t0.elapsed().as_secs_f64());
+        if let Some(d) = &args.dump {
+            dump.insert("samples".into(), ("F32".into(), vec![latent.len()], st::f32_bytes(&latent).to_vec()));
+            write_safetensors(&jobs.dump(d, batch), &dump)?;
+        }
+        let t1 = Instant::now();
+        // a DWD adapter's pixel head already decoded the frames, in place of the VAE
+        let clip = match gen.take_h3_dwd_pixels() {
+            Some(c) => {
+                eprintln!("video from the DWD adapter's pixel head (no VAE decode)");
+                c
+            }
+            None => {
+                let c = gen.decode_h3(&args.vae_of(fam), &latent, shape, frames, &mut |_, _| {})?;
+                eprintln!("video decoded in {:.2}s", t1.elapsed().as_secs_f64());
+                c
+            }
+        };
+        let t1 = Instant::now();
+        let wave = gen.decode_h3_audio(&args.model(&None, families::H3_AUDIO_VAE), &latent[shape.video_len()..], shape.audio_t)?;
+        eprintln!("audio decoded in {:.2}s", t1.elapsed().as_secs_f64());
+        let (h, w) = (clip.h, clip.w);
+        let pixels = PlanarFrames::new(&clip.data, frames, w, h)?;
+        let samples = wave.len() / 2;
+        let stereo: Vec<f32> = (0..samples).flat_map(|i| [wave[i], wave[samples + i]]).collect();
+        if let Some(d) = &args.dump {
+            dump.insert("frames".into(), ("F32".into(), vec![1, frames, h, w, 3], pixels.dump_bytes()));
+            dump.insert("wave".into(), ("F32".into(), vec![1, samples, 2], st::f32_bytes(&stereo).to_vec()));
+            write_safetensors(&jobs.dump(d, batch), &dump)?;
+        }
+        drop(dump);
+        write_video(&out, &pixels, &stereo)?;
+        eprintln!("saved {} ({frames} frames at 24 fps, seed {seed}), {:.1}s in all", out.display(), t_all.elapsed().as_secs_f64());
     }
     Ok(())
 }
@@ -1411,6 +1266,8 @@ fn run(args: Args) -> Result<()> {
         return args.standalone(|| diffusion::birefnet::check(&args.model(&args.birefnet, families::BIREFNET), args.birefnet_check.as_ref().unwrap()));
     }
     args.validate_generation()?;
+    args.check_lora_files()?;
+    let jobs = Jobs::new(&args)?;
     let load = pipeline::LoadOptions {
         dit: args.model(&args.dit, families::KREA2.dit),
         te: args.te_of(&families::KREA2),
@@ -1434,51 +1291,48 @@ fn run(args: Args) -> Result<()> {
         comfy_memory: (!args.legacy_offload).then(|| args.reserve_vram.unwrap_or(diffusion::comfy_memory::DEFAULT_HEADROOM_MB)),
     };
     if args.h3 || args.h3_image {
-        return run_h3(&args, load);
+        return run_h3(&args, &jobs, load);
     }
     if args.generate_text {
-        return run_generate_text(&args, load);
+        return run_generate_text(&args, &jobs, load);
     }
     if args.tipo {
-        return run_tipo(&args, load);
+        return run_tipo(&args, &jobs, load);
     }
     if args.nemotron {
-        return run_nemotron(&args, load);
+        return run_nemotron(&args, &jobs, load);
     }
     if args.beers {
-        return run_beers(&args, load);
+        return run_beers(&args, &jobs, load);
     }
     if args.wegen2 {
-        return run_wegen2(&args, load);
+        return run_wegen2(&args, &jobs, load);
     }
     if args.anima {
-        return run_anima(&args, load);
+        return run_anima(&args, &jobs, load);
     }
     if args.moss {
-        return run_moss(&args, load);
+        return run_moss(&args, &jobs, load);
     }
     if args.qwen21 {
-        return run_qwen21(&args, load);
+        return run_qwen21(&args, &jobs, load);
     }
     if args.ming {
-        return run_ming(&args, load);
+        return run_ming(&args, &jobs, load);
     }
     if args.ideogram {
-        return run_ideogram(&args, load);
+        return run_ideogram(&args, &jobs, load);
     }
     if args.sd || args.sdxl {
-        return run_sd(&args, load);
+        return run_sd(&args, &jobs, load);
     }
-    run_krea(&args, load)
+    run_krea(&args, &jobs, load)
 }
 
-fn run_krea(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
+fn run_krea(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     let t_start = Instant::now();
     let mut gen = pipeline::Generator::load_krea(&load)?;
     apply_loras(&mut gen, args)?;
-    let prompts = args.prompts()?;
-    let jobs: Vec<(usize, &String, (usize, usize))> = prompts.iter().enumerate().flat_map(|(p, prompt)| args.batches().into_iter().map(move |g| (p, prompt, g))).collect();
-    let n_jobs = prompts.len() * args.count;
     let n = 16 * (args.height / 8) * (args.width / 8);
     let timestep_zero = match args.ref_method.as_str() {
         "index" => false,
@@ -1506,34 +1360,34 @@ fn run_krea(args: &Args, load: pipeline::LoadOptions) -> Result<()> {
         }
         None => None,
     };
-    for (p, prompt, group) in jobs {
-        let mut positive = pipeline::KreaEntry::new(Prompt::text(prompt), images.clone());
+    for batch in jobs.iter() {
+        let mut positive = pipeline::KreaEntry::new(Prompt::text(batch.prompt), images.clone());
         (positive.references, positive.timestep_zero) = (references.clone(), timestep_zero);
         let req = pipeline::KreaRequest {
             positive: vec![positive],
             negative: vec![pipeline::KreaEntry::new(Prompt::text(&args.negative), images.clone())],
-            seed: args.seed + group.0 as u64,
+            seed: batch.seed,
             width: args.width,
             height: args.height,
-            sampling: args.batch_sampling(families::KREA2.sampler, args.model_sampling(&families::KREA2)?, group, (args.width / 8, args.height / 8))?,
-            noise: Some(args.noise(group, n)?),
+            sampling: args.batch_sampling(families::KREA2.sampler, args.model_sampling(&families::KREA2)?, batch, (args.width / 8, args.height / 8))?,
+            noise: Some(args.noise(batch, n)?),
             attn_token_weights: None,
             style: style.clone(),
         };
         let mut dump = pipeline::Dump::new();
-        if let Some(r) = references.first() {
+        if let Some(r) = references.first().filter(|_| args.dump.is_some()) {
             dump.insert("ref0".into(), ("F32".into(), vec![16, r.height, r.width], st::f32_bytes(&r.latent).to_vec()));
         }
         let (rgb, _) = gen.generate_krea(&req, |_| true, args.dump.as_ref().map(|_| &mut dump))?;
         for (j, rgb) in rgb.chunks_exact(args.width * args.height * 3).enumerate() {
-            let img_i = p * args.count + group.0 + j;
-            let path = out_path(&args.out, img_i, n_jobs);
+            let img_i = batch.index + j;
+            let path = jobs.output(&args.out, img_i);
             std::fs::write(&path, pipeline::encode_png(args.width, args.height, rgb)?)
                 .with_context(|| format!("writing {}", path.display()))?;
-            eprintln!("[{img_i}] saved {} (seed {})", path.display(), args.seed + (group.0 + j) as u64);
+            eprintln!("[{img_i}] saved {} (seed {})", path.display(), batch.seed_at(j));
         }
-        if let Some(d) = &args.dump {
-            write_safetensors(d, &dump)?;
+        if let Some(d) = args.dump.as_ref().map(|d| jobs.dump(d, batch)) {
+            write_safetensors(&d, &dump)?;
             eprintln!("dump written to {}", d.display());
         }
     }

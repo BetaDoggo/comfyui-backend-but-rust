@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json as AxJson;
 use serde_json::{json, Value as Json};
 use swarm_engine_api::{
-    ChatRole, ChatTurn, EngineError, ModelFile, ModelFolder, PreviewImage, ProgressSink, TextGenerateRequest, TextSampling, TipoLength, TipoRequest,
+    ChatRole, ChatTurn, Engine, EngineError, EngineResult, ModelFile, ModelFolder, PreviewImage, ProgressSink, TextGenerateRequest, TextSampling, TipoLength, TipoRequest,
 };
 
 use crate::env::ServerEnv;
@@ -45,24 +45,33 @@ fn text_models(env: &ServerEnv, keep: impl Fn(&ModelFile) -> bool) -> Vec<ModelF
     names.iter().filter_map(|n| env.models.resolve(ModelFolder::TextEncoders, n)).filter(|f| keep(f)).collect()
 }
 
+// Keep file discovery and JSON encoding off the async runtime. An empty list
+// is a successful answer, so it must be distinguishable from a failed task.
+async fn model_response(list: impl FnOnce() -> Json + Send + 'static) -> Response {
+    tokio::task::spawn_blocking(move || AxJson(list()).into_response()).await.unwrap_or_else(|e| {
+        tracing::error!("text model discovery failed: {e}");
+        error(StatusCode::INTERNAL_SERVER_ERROR, "text model discovery failed")
+    })
+}
+
 /// `GET /v1/models`: the text encoders that can write text. TIPO's files aren't among them: see [`tipo_models`].
-pub async fn models(State(s): State<AppState>) -> AxJson<Json> {
-    let found = tokio::task::spawn_blocking(move || -> Vec<(ModelFile, bool)> {
+pub async fn models(State(s): State<AppState>) -> Response {
+    model_response(move || {
         let engine = s.engine.as_ref();
-        text_models(&s.env, |f| engine.writes_text(f)).into_iter().map(|f| { let thinks = engine.thinks(&f); (f, thinks) }).collect()
-    });
-    let found = found.await.unwrap_or_default();
-    // "thinking" isn't OpenAI's: whether the model takes enable_thinking
-    let list: Vec<Json> =
-        found.iter().map(|(f, thinks)| json!({ "id": f.name, "object": "model", "created": 0, "owned_by": "comfy-rust", "thinking": thinks })).collect();
-    AxJson(json!({ "object": "list", "data": list }))
+        let list: Vec<Json> = text_models(&s.env, |f| engine.writes_text(f)).into_iter().map(|f| {
+            // "thinking" isn't OpenAI's: whether the model takes enable_thinking
+            json!({ "id": f.name, "object": "model", "created": 0, "owned_by": "comfy-rust", "thinking": engine.thinks(&f) })
+        }).collect();
+        json!({ "object": "list", "data": list })
+    }).await
 }
 
 /// `GET /tipo`: TIPO's model files, for `POST /tipo`.
-pub async fn tipo_models(State(s): State<AppState>) -> AxJson<Json> {
-    let found = tokio::task::spawn_blocking(move || text_models(&s.env, |f| s.engine.is_tipo(f)));
-    let names: Vec<String> = found.await.unwrap_or_default().into_iter().map(|f| f.name).collect();
-    AxJson(json!({ "models": names }))
+pub async fn tipo_models(State(s): State<AppState>) -> Response {
+    model_response(move || {
+        let names: Vec<String> = text_models(&s.env, |f| s.engine.is_tipo(f)).into_iter().map(|f| f.name).collect();
+        json!({ "models": names })
+    }).await
 }
 
 /// A message's text. Pictures and other parts are refused: the engine would answer without them.
@@ -109,7 +118,13 @@ fn parse(body: &Json, seed: u64) -> Result<(String, TextGenerateRequest), String
                     turns.push(ChatTurn { role, text: message_text(&m["content"])? });
                 }
             }
-            "max_tokens" | "max_completion_tokens" => max_tokens = Some(whole()?),
+            "max_tokens" | "max_completion_tokens" => {
+                let limit = whole()?;
+                if max_tokens.is_some_and(|previous| previous != limit) {
+                    return Err("max_tokens and max_completion_tokens disagree".into());
+                }
+                max_tokens = Some(limit);
+            }
             "seed" => sampling.seed = v.as_i64().map(|s| s as u64).or(v.as_u64()).ok_or("seed must be a whole number")?,
             "temperature" => sampling.temperature = number()?,
             "top_p" => sampling.top_p = number()?,
@@ -159,60 +174,94 @@ impl ProgressSink for CallSink {
     }
 }
 
-/// Dropped with the request's future, which happens early when the client disconnects.
-struct Gone(Arc<AtomicBool>);
+/// Parse the body and check the model together, off the async runtime. The raw
+/// bytes and the JSON tree can both contain long conversations.
+async fn prepare<T: Send + 'static>(
+    state: &AppState,
+    body: Bytes,
+    seed: u64,
+    parse: fn(&Json, u64) -> Result<(String, T), String>,
+    check: fn(&dyn Engine, &ModelFile) -> Result<bool, String>,
+    missing: &'static str,
+) -> Result<(String, T, ModelFile), Response> {
+    let (env, engine) = (state.env.clone(), state.engine.clone());
+    let task = tokio::task::spawn_blocking(move || {
+        let json = serde_json::from_slice(&body)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("the body isn't JSON: {e}")))?;
+        drop(body);
+        let (model, req) = parse(&json, seed).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        drop(json);
+        let not_found = || (StatusCode::NOT_FOUND, format!("'{model}' {missing}"));
+        let file = env.models.resolve(ModelFolder::TextEncoders, &model).ok_or_else(not_found)?;
+        if !check(engine.as_ref(), &file).map_err(|e| (StatusCode::BAD_REQUEST, e))? {
+            return Err(not_found());
+        }
+        Ok((model, req, file))
+    });
+    match task.await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err((status, message))) => Err(error(status, message)),
+        Err(e) => {
+            tracing::error!("text request preparation failed: {e}");
+            Err(error(StatusCode::INTERNAL_SERVER_ERROR, "text request preparation failed"))
+        }
+    }
+}
 
-impl Drop for Gone {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+/// Run a text request on the generator thread. Cancellation covers both queue time and generation.
+async fn run_text<T: Send + 'static>(
+    state: &AppState,
+    size: usize,
+    operation: &'static str,
+    model: ModelFile,
+    generate: impl FnOnce(&dyn Engine, &mut dyn ProgressSink) -> EngineResult<T> + Send + 'static,
+) -> Result<T, Response> {
+    let flag = Arc::new(AtomicBool::new(false));
+    let env = state.env.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let Some(_request) = state.queue.call_until_drop(size, flag.clone(), Box::new(move |engine| {
+        let result = if flag.load(Ordering::SeqCst) {
+            Err(EngineError::Interrupted)
+        } else if env.models.resolve(model.folder, &model.name).is_none_or(|f| f.path != model.path) {
+            Err(EngineError::InvalidInput(format!("'{}' changed while queued, please retry", model.name)))
+        } else {
+            generate(engine, &mut CallSink(flag))
+        };
+        let _ = tx.send(result);
+    })) else {
+        return Err(error(StatusCode::TOO_MANY_REQUESTS, "engine queue full"));
+    };
+    match rx.await {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(EngineError::Interrupted)) => Err(error(StatusCode::SERVICE_UNAVAILABLE, "interrupted")),
+        Ok(Err(e @ (EngineError::Unsupported(_) | EngineError::InvalidInput(_)))) => Err(error(StatusCode::BAD_REQUEST, e.to_string())),
+        Ok(Err(e)) => {
+            tracing::error!("{operation} failed: {e:?}");
+            Err(error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+        }
+        Err(_) => Err(error(StatusCode::INTERNAL_SERVER_ERROR, format!("{operation} stopped without a reply"))),
     }
 }
 
 pub async fn chat_completions(State(s): State<AppState>, body: Bytes) -> Response {
     let size = body.len();
-    let body: Json = match serde_json::from_slice(&body) {
-        Ok(b) => b,
-        Err(e) => return error(StatusCode::BAD_REQUEST, format!("the body isn't JSON: {e}")),
-    };
     let id = uuid::Uuid::new_v4();
-    let (model, mut req) = match parse(&body, id.as_u64_pair().0) {
-        Ok(r) => r,
-        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+    const MISSING: &str = "isn't a text encoder this server can write text with (GET /v1/models lists them)";
+    let check = |engine: &dyn Engine, file: &ModelFile| {
+        let writes = engine.writes_text(file);
+        if !writes && engine.is_tipo(file) {
+            return Err(format!("'{}' is TIPO. Use POST /tipo to expand a prompt, or update the Expand Prompt extension.", file.name));
+        }
+        Ok(writes)
     };
-    let (env, engine) = (s.env.clone(), s.engine.clone());
-    let name = model.clone();
-    let file = tokio::task::spawn_blocking(move || {
-        let f = env.models.resolve(ModelFolder::TextEncoders, &name);
-        f.map(|f| (engine.writes_text(&f), engine.is_tipo(&f), f))
-    });
-    match file.await {
-        Ok(Some((true, _, f))) => req.model = f,
-        Ok(Some((false, true, _))) => {
-            let why = "TIPO isn't a chat model: it only adds tags (and a caption) to a prompt, through POST /tipo, as the Expand Prompt button sends it \
-                (an Expand Prompt extension from before TIPO sends it here instead: update it)";
-            return error(StatusCode::BAD_REQUEST, format!("'{model}' is {why}"));
-        }
-        _ => return error(StatusCode::NOT_FOUND, format!("'{model}' isn't a text encoder this server can write text with (GET /v1/models lists them)")),
-    }
-    let gone = Gone(Arc::new(AtomicBool::new(false)));
-    let flag = gone.0.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    if !s.queue.call(size, Box::new(move |engine| {
-        // the client may have left while other work ran
-        let r = if flag.load(Ordering::SeqCst) { Err(EngineError::Interrupted) } else { engine.generate_text(&req, &mut CallSink(flag)) };
-        let _ = tx.send(r);
-    })) {
-        return error(StatusCode::TOO_MANY_REQUESTS, "engine queue full");
-    }
-    let reply = match rx.await {
-        Ok(Ok(r)) => r,
-        Ok(Err(EngineError::Interrupted)) => return error(StatusCode::SERVICE_UNAVAILABLE, "interrupted"),
-        Ok(Err(e @ (EngineError::Unsupported(_) | EngineError::InvalidInput(_)))) => return error(StatusCode::BAD_REQUEST, e.to_string()),
-        Ok(Err(e)) => {
-            tracing::error!("text generation failed: {e:?}");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"));
-        }
-        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "text generation stopped without a reply"),
+    let (model, mut req, file) = match prepare(&s, body, id.as_u64_pair().0, parse, check, MISSING).await {
+        Ok(r) => r,
+        Err(response) => return response,
+    };
+    req.model = file;
+    let reply = match run_text(&s, size, "text generation", req.model.clone(), move |engine, sink| engine.generate_text(&req, sink)).await {
+        Ok(reply) => reply,
+        Err(response) => return response,
     };
     AxJson(json!({
         "id": format!("chatcmpl-{}", id.simple()),
@@ -228,7 +277,7 @@ pub async fn chat_completions(State(s): State<AppState>, body: Bytes) -> Respons
         "usage": {
             "prompt_tokens": reply.prompt_tokens,
             "completion_tokens": reply.tokens,
-            "total_tokens": reply.prompt_tokens + reply.tokens,
+            "total_tokens": u64::from(reply.prompt_tokens) + u64::from(reply.tokens),
         },
     }))
     .into_response()
@@ -294,39 +343,17 @@ fn parse_tipo(body: &Json, seed: u64) -> Result<(String, TipoRequest), String> {
 /// `length`, `aspect_ratio`, `max_tokens`, `seed`, `temperature`, `top_k`, `top_p`, `min_p` and `repetition_penalty`.
 pub async fn tipo(State(s): State<AppState>, body: Bytes) -> Response {
     let size = body.len();
-    let body: Json = match serde_json::from_slice(&body) {
-        Ok(b) => b,
-        Err(e) => return error(StatusCode::BAD_REQUEST, format!("the body isn't JSON: {e}")),
-    };
-    let (model, mut req) = match parse_tipo(&body, uuid::Uuid::new_v4().as_u64_pair().0) {
+    const MISSING: &str = "isn't a TIPO model file (GET /tipo lists them)";
+    let check = |engine: &dyn Engine, file: &ModelFile| Ok(engine.is_tipo(file));
+    let seed = uuid::Uuid::new_v4().as_u64_pair().0;
+    let (model, mut req, file) = match prepare(&s, body, seed, parse_tipo, check, MISSING).await {
         Ok(r) => r,
-        Err(e) => return error(StatusCode::BAD_REQUEST, e),
+        Err(response) => return response,
     };
-    let (env, engine) = (s.env.clone(), s.engine.clone());
-    let name = model.clone();
-    let file = tokio::task::spawn_blocking(move || env.models.resolve(ModelFolder::TextEncoders, &name).filter(|f| engine.is_tipo(f)));
-    match file.await {
-        Ok(Some(f)) => req.model = f,
-        _ => return error(StatusCode::NOT_FOUND, format!("'{model}' isn't a TIPO model file (GET /tipo lists them)")),
-    }
-    let gone = Gone(Arc::new(AtomicBool::new(false)));
-    let flag = gone.0.clone();
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    if !s.queue.call(size, Box::new(move |engine| {
-        let r = if flag.load(Ordering::SeqCst) { Err(EngineError::Interrupted) } else { engine.tipo(&req, &mut CallSink(flag)) };
-        let _ = tx.send(r);
-    })) {
-        return error(StatusCode::TOO_MANY_REQUESTS, "engine queue full");
-    }
-    let reply = match rx.await {
-        Ok(Ok(r)) => r,
-        Ok(Err(EngineError::Interrupted)) => return error(StatusCode::SERVICE_UNAVAILABLE, "interrupted"),
-        Ok(Err(e @ (EngineError::Unsupported(_) | EngineError::InvalidInput(_)))) => return error(StatusCode::BAD_REQUEST, e.to_string()),
-        Ok(Err(e)) => {
-            tracing::error!("TIPO failed: {e:?}");
-            return error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}"));
-        }
-        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "TIPO stopped without a reply"),
+    req.model = file;
+    let reply = match run_text(&s, size, "TIPO", req.model.clone(), move |engine, sink| engine.tipo(&req, sink)).await {
+        Ok(reply) => reply,
+        Err(response) => return response,
     };
     AxJson(json!({
         "model": model,
@@ -342,6 +369,18 @@ pub async fn tipo(State(s): State<AppState>, body: Bytes) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discovery_failure_is_distinct_from_an_empty_list() {
+        let empty = model_response(|| json!({ "models": [] })).await;
+        assert_eq!(empty.status(), StatusCode::OK);
+        let failed = model_response(|| panic!("private failure details")).await;
+        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(failed.into_body(), 1024).await.unwrap();
+        let body: Json = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "server_error");
+        assert_eq!(body["error"]["message"], "text model discovery failed");
+    }
 
     fn with(extra: Json) -> Result<(String, TextGenerateRequest), String> {
         let mut b = json!({ "model": "qwen3vl_4b.safetensors", "messages": [{ "role": "user", "content": "a lake" }] });
@@ -398,6 +437,15 @@ mod tests {
         let (_, r) = with(json!({ "chat_template_kwargs": { "enable_thinking": true }, "max_tokens": 50 })).unwrap();
         assert_eq!((r.thinking, r.max_tokens), (true, 50));
         assert!(!with(json!({ "chat_template_kwargs": { "enable_thinking": false } })).unwrap().1.thinking);
+    }
+
+    #[test]
+    fn token_limit_aliases_must_agree() {
+        for other in [json!(null), json!(64)] {
+            let (_, req) = with(json!({"max_tokens":64, "max_completion_tokens":other})).unwrap();
+            assert_eq!(req.max_tokens, 64);
+        }
+        assert!(with(json!({"max_tokens":64, "max_completion_tokens":128})).unwrap_err().contains("disagree"));
     }
 
     #[test]

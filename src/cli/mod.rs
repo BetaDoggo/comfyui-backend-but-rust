@@ -5,6 +5,11 @@ use diffusion::families::{self, Defaults};
 use diffusion::samplers::ModelSampling;
 use std::path::PathBuf;
 
+mod adapters;
+pub(crate) mod dump;
+mod jobs;
+pub(crate) use jobs::{Batch, Jobs};
+mod sparse;
 mod validation;
 pub(crate) mod video;
 #[cfg(test)]
@@ -329,7 +334,7 @@ pub(super) struct Args {
     /// MiniMax H3: block-sparse attention, "sol" (Sol-Attn's adaptive threshold) or "sla" (top-k), as ComfyUI's
     /// BlockSparseAttention node, "sol3" (Sol³, as MagoNodes' Sol³ Sparse Attention node) or "spark" (Spark-H3, as its
     /// MiniMax H3 Spark Attention node on the fidelity preset)
-    #[arg(long)]
+    #[arg(long, value_parser = ["sol", "sla", "sol3", "spark"])]
     pub(super) sparse: Option<String>,
     /// Sol-Attn's threshold: higher is sparser [default: 1.3]
     #[arg(long)]
@@ -363,11 +368,11 @@ pub(super) struct Args {
     pub(super) spark_no_reweight: bool,
     /// MiniMax H3: sample in context windows of LENGTH,OVERLAP frames (pyramid blend, FreeNoise),
     /// as SwarmUI's Video Context Window, e.g. 124,39
+    #[arg(long, value_parser = video::parse_windows, value_name = "LENGTH,OVERLAP")]
+    pub(super) context_windows: Option<diffusion::h3window::ContextWindows>,
+    /// MiniMax H3: frames at 24 fps, snapped up to the model's 17k + 5 grid [default: 5]
     #[arg(long)]
-    pub(super) context_windows: Option<String>,
-    /// MiniMax H3: frames at 24 fps, snapped up to the model's 17k + 5 grid
-    #[arg(long, default_value_t = 5)]
-    pub(super) frames: usize,
+    pub(super) frames: Option<usize>,
     /// Negative prompt (used when --cfg isn't 1, and by the cfg_pp samplers)
     #[arg(long, default_value = "")]
     pub(super) negative: String,
@@ -382,7 +387,7 @@ pub(super) struct Args {
     pub(super) scheduler: Option<String>,
     /// LoRA file, `path`, `path:strength` or `path:strength:clip_strength`, in order (repeatable)
     #[arg(long)]
-    pub(super) lora: Vec<String>,
+    pub(super) lora: Vec<adapters::Adapter>,
     /// Krea 2: PNG for the text encoder, at its own size; SwarmUI scales these to about 384x384. Anima with
     /// --snapref: a picture of the character. MiniMax-H3-Image: a picture to edit or refer to, <Picture n> in the
     /// prompt. MiniMax H3: a reference picture, <Picture n>, scaled to the clip's area (repeatable)
@@ -696,12 +701,6 @@ impl Args {
     /// `--vae`, else `fam`'s VAE in the models folder.
     pub(super) fn vae_of(&self, fam: &Defaults) -> PathBuf {
         self.model(&self.vae, fam.vae.expect("a family with its own VAE file"))
-    }
-
-    /// A prompt's images in the groups `--batch` samples together: (first, count).
-    pub(super) fn batches(&self) -> Vec<(usize, usize)> {
-        let b = self.batch.max(1);
-        (0..self.count).step_by(b).map(|i| (i, b.min(self.count - i))).collect()
     }
 
     /// `path`, or `default` inside the models folder.

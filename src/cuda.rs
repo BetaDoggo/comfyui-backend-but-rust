@@ -1,6 +1,8 @@
 //! Thin CUDA runtime bindings (statically linked cudart) and RAII wrappers.
 #![allow(non_camel_case_types)]
 
+mod transfer;
+use transfer::{check_range, check_rows};
 use anyhow::Result;
 use std::ffi::{c_void, CStr};
 use std::os::raw::{c_char, c_int};
@@ -394,11 +396,6 @@ pub struct DevBuf {
 }
 unsafe impl Send for DevBuf {}
 
-fn check_range(offset: usize, len: usize, size: usize) -> Result<()> {
-    anyhow::ensure!(offset <= size && len <= size - offset, "copy of {len} bytes at {offset} exceeds {size} bytes");
-    Ok(())
-}
-
 impl DevBuf {
     pub fn alloc(size: usize) -> Result<Self> {
         if crate::comfy_memory::enabled() {
@@ -467,6 +464,28 @@ impl DevBuf {
             ck!(cudaMemcpyAsync(p as *mut c_void, self.at(off), len, D2H, s.0))
         })
     }
+    /// Copy packed host rows into pitched device storage. All strides and offsets are bytes.
+    pub(crate) fn upload_rows(&self, off: usize, pitch: usize, src: &PinnedBuf, at: usize, width: usize, rows: usize, s: &Stream) -> Result<()> {
+        check_rows(off, pitch, width, rows, self.size)?;
+        check_rows(at, width, width, rows, src.size)?;
+        if width == 0 || rows == 0 {
+            return Ok(());
+        }
+        // SAFETY: both spans are checked and transfer fences host access until the copy finishes.
+        src.transfer(s, || unsafe { memcpy_2d_h2d(self.at(off), pitch, src.ptr().add(at), width, width, rows, s) })
+    }
+
+    /// Pack pitched device rows into contiguous host storage.
+    pub(crate) fn download_rows(&self, off: usize, pitch: usize, dst: &PinnedBuf, at: usize, width: usize, rows: usize, s: &Stream) -> Result<()> {
+        check_rows(off, pitch, width, rows, self.size)?;
+        check_rows(at, width, width, rows, dst.size)?;
+        if width == 0 || rows == 0 {
+            return Ok(());
+        }
+        // SAFETY: both spans are checked and transfer fences host access until the copy finishes.
+        dst.transfer(s, || unsafe { memcpy_2d_d2h(dst.ptr().add(at), width, self.at(off), pitch, width, rows, s) })
+    }
+
     pub fn download(&self, off: usize, dst: &mut [u8], s: &Stream) -> Result<()> {
         check_range(off, dst.len(), self.size)?;
         ck!(cudaMemcpyAsync(dst.as_mut_ptr() as *mut c_void, self.at(off), dst.len(), D2H, s.0))?;
@@ -654,10 +673,14 @@ impl PinnedBuf {
     }
 
     pub(crate) fn copy_to(&self, off: usize, dst: &mut [u8]) -> Result<()> {
-        check_range(off, dst.len(), self.size)?;
+        self.with_bytes(off, dst.len(), |bytes| dst.copy_from_slice(bytes))
+    }
+
+    pub(crate) fn with_bytes(&self, off: usize, len: usize, read: impl FnOnce(&[u8])) -> Result<()> {
+        check_range(off, len, self.size)?;
         // Keep the lock across the read so another stream cannot begin a download.
         let _guard = self.wait_for_transfers()?;
-        dst.copy_from_slice(unsafe { std::slice::from_raw_parts(self.ptr.add(off), dst.len()) });
+        read(unsafe { std::slice::from_raw_parts(self.ptr.add(off), len) });
         Ok(())
     }
 
@@ -764,10 +787,23 @@ mod transfer_tests {
     use super::*;
 
     #[test]
-    fn checked_ranges_allow_empty_tail_and_reject_wraparound() {
-        check_range(4, 0, 4).unwrap();
-        assert!(check_range(usize::MAX, 2, 4).is_err());
-        assert!(check_range(1, usize::MAX, 4).is_err());
+    fn packed_rows_cross_streams_without_touching_padding() -> Result<()> {
+        init(0)?;
+        let (write, read) = (Stream::new()?, Stream::new()?);
+        let dev = DevBuf::alloc(12)?;
+        for mut host in [PinnedBuf::alloc(7)?, PinnedBuf::pageable(7)?] {
+            dev.upload(0, &[0; 12], &write)?;
+            host.as_mut_slice().copy_from_slice(&[99, 1, 2, 3, 4, 5, 6]);
+            assert!(dev.upload_rows(3, 4, &host, 1, 2, 3, &write).is_err());
+            assert!(dev.download_rows(2, 4, &host, 2, 2, 3, &read).is_err());
+            dev.upload_rows(2, 4, &host, 1, 2, 3, &write)?;
+            dev.download_rows(2, 4, &host, 0, 2, 3, &read)?;
+            assert_eq!(host.as_mut_slice(), &[1, 2, 3, 4, 5, 6, 6]);
+            let mut bytes = [0; 12];
+            dev.download(0, &mut bytes, &read)?;
+            assert_eq!(bytes, [0, 0, 1, 2, 0, 0, 3, 4, 0, 0, 5, 6]);
+        }
+        Ok(())
     }
 
     #[test]

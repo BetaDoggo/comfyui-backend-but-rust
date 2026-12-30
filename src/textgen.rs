@@ -571,8 +571,7 @@ impl TextEncoder {
         let extra = self.gen.as_ref().unwrap();
         let up = |host: &PinnedBuf| -> Result<DevBuf> {
             let b = DevBuf::alloc(host.size())?;
-            // SAFETY: the pinned copy lives in `self.gen`, and the stream is synchronized below before this returns
-            unsafe { crate::cuda::memcpy_h2d(b.ptr(), host.ptr(), host.size(), st) }?;
+            b.upload_pinned(0, host, 0, host.size(), st)?;
             Ok(b)
         };
         let tail = extra.tail.iter().enumerate().map(|(i, h)| Ok((up(h)?, self.spec.layer(&self.st, self.ws.len() + i)?))).collect::<Result<Vec<_>>>()?;

@@ -11,6 +11,7 @@ doctest = false
 
 [dev-dependencies]
 anyhow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 swarm-engine-api.workspace = true
 half = "2"

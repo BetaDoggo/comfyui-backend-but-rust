@@ -252,7 +252,7 @@ SwarmKSampler ─▶ LTXVSeparateAVLatent ─┬─[0]▶ VAEDecodeTiled(video V
 
 | SwarmUI param | Arrives as | Engine sees |
 |---|---|---|
-| Width/Height | `SwarmEmptyMiniMaxH3LatentAV` | `EmptyLatentKind::MiniMaxH3AudioVideo{w,h,length}` → joint latent: video `[1,24,T,H/16,W/16]` with `T = 2` if ≤5 frames else `((f−5)/17)·5+2`; audio `[1,32,2,round(f/24·40)]`. Helpers: `requests::minimax_h3::temporal_shape` |
+| Width/Height | `SwarmEmptyMiniMaxH3LatentAV` | `EmptyLatentKind::MiniMaxH3AudioVideo{w,h,length}` → joint latent: video `[1,24,T,H/16,W/16]` with `T = 2` if ≤5 frames else `((f−5)/17)·5+2`; audio `[1,32,2,round(f/24·40)]`. `requests::minimax_h3::try_temporal_shape` checks the dimensions. Literal and linked lengths must both be within 1 to 3600 frames. |
 | Text2Video Frames | `length` (pre-aligned by SwarmUI) | `Latent.pixel.frames` |
 | Video FPS | `SwarmSaveAnimationWS.fps` (24) | server-side encode only |
 | Sigma Shift | `MiniMaxH3SigmaShift.shift_video` (default **12**), `shift_audio = 3` | `ModelPatch::MiniMaxH3Shift`, **always** present |
@@ -413,9 +413,9 @@ when `progress.interrupted()` turns true (SwarmUI's cancel button → `POST /int
 | `GET /features` | idle health check | ✔ |
 | `GET /ws?clientId=` + `feature_flags` | per generation (socket reused) | ✔ |
 | `POST /prompt` `{prompt, client_id}` | generate | ✔ Comfy-shaped validation errors (HTTP 400) |
-| `GET /history/{id}`, `POST /history {delete}` | after each job | ✔ |
-| `POST /queue {delete}`, `POST /interrupt {prompt_id}` | cancel | ✔ |
-| `POST /free {unload_models, free_memory}` | "Free VRAM" | ✔ → `Engine::free_memory`. `unload_models` drops the models and the loader cache; `free_memory` alone moves the weights from VRAM to RAM and keeps the models loaded |
+| `GET /history/{id}`, `POST /history {delete}` | after each job | ✔ Invalid edits return HTTP 400 and leave history unchanged |
+| `POST /queue {delete}`, `POST /interrupt {prompt_id}` | cancel | ✔ Invalid edits return HTTP 400 and leave the queue unchanged |
+| `POST /free {unload_models, free_memory}` | "Free VRAM" | ✔ → `Engine::free_memory`. `unload_models` drops the models, loader outputs and parsed checkpoint headers; `free_memory` alone moves the weights from VRAM to RAM and keeps the models loaded |
 | `POST /upload/image`, `GET /view` | fallback when Swarm nodes are missing / `SaveImage` | ✔ |
 | `GET /v1/models`, `POST /v1/chat/completions` | not SwarmUI's: the [Expand Prompt extension](../promptexpand-extension/README.md), or any OpenAI client | ✔ → `Engine::writes_text`, `Engine::generate_text`. Run on the worker between prompts; see [Text generation](../README.md#text-generation) |
 | `GET /tipo`, `POST /tipo` | not SwarmUI's: the Expand Prompt extension's TIPO mode | ✔ → `Engine::is_tipo`, `Engine::tipo`. Run on the worker between prompts; see [TIPO](../README.md#tipo) |

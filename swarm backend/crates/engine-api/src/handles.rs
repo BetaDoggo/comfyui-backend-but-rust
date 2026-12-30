@@ -128,6 +128,33 @@ impl ModelFolder {
     }
 }
 
+/// File metadata shared by catalog invalidation and the native header cache.
+/// On Unix a replacement may preserve both the file size and modification time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ModelFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    created: Option<std::time::SystemTime>,
+}
+
+impl From<&std::fs::Metadata> for ModelFileStamp {
+    fn from(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(windows)]
+            created: meta.created().ok(),
+        }
+    }
+}
+
 /// A model file as requested by SwarmUI and resolved by the server.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ModelFile {

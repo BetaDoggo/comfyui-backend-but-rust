@@ -133,13 +133,7 @@ impl ModelPaths {
                     for file in &files {
                         file.hash(&mut generation);
                         if let Ok(meta) = dir.join(file).metadata() {
-                            meta.len().hash(&mut generation);
-                            meta.modified().ok().hash(&mut generation);
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::MetadataExt;
-                                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()).hash(&mut generation);
-                            }
+                            swarm_engine_api::handles::ModelFileStamp::from(&meta).hash(&mut generation);
                         }
                     }
                     files

@@ -97,10 +97,11 @@ extern "C" {
     /// H3 block-scaled FP4 product via tiled fp16 inputs and f32 accumulation.
     pub fn gpu_h3_fp4_f16(a: P, sfa: P, xs: P, w: P, sfw: P, ws: P, d: PM, ldd: i32, m: i32, n: i32, k: i32,
         scratch: PM, bytes: usize, s: PM) -> i32;
-    /// The same product on sm_75 with rotated int8 rows, the weight converted to rotated int8 in `scratch`, plus the
-    /// corrections, laid out as below. -402 on other GPUs.
-    pub fn gpu_h3_fp4_int8(a: P, xs: P, w: P, sfw: P, ws: P, d: PM, m: i32, n: i32, k: i32, scratch: PM, bytes: usize,
-        mid: P, up: P, adapter: P, s: PM) -> i32;
+    /// The same product on sm_75 with rotated int8 rows, the weight and its bf16 low-rank pairs (up [n, 32] and down
+    /// [32, k], and unless null rank 64 likewise, both for unsmoothed inputs) converted together to rotated int8 in
+    /// `scratch`. Finds the int8 rows' scales [n] first unless `known`. -402 on other GPUs.
+    pub fn gpu_h3_fp4_int8(a: P, xs: P, w: P, sfw: P, ws: P, smooth: P, up: P, down: P, adapter: P, adapter_down: P, scales: PM,
+        known: i32, d: PM, m: i32, n: i32, k: i32, scratch: PM, bytes: usize, s: PM) -> i32;
     /// FP4 GEMM with bf16 corrections. mid holds [m,32] followed by [m,64] when adapter is non-null.
     /// up and adapter hold [n,32] and [n,64] respectively. Output is contiguous [m,n].
     pub fn gpu_h3_fp4_gemm(a: P, sfa: P, xs: P, w: P, sfw: P, ws: P, mid: P, up: P, adapter: P, d: PM,

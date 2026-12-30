@@ -482,6 +482,9 @@ enum Lin {
 
 /// Where each linear's low-rank pairs start among a block's six (q, k, v, o, up, d).
 const RANK_SLOT: [usize; 4] = [0, 3, 4, 5];
+/// The first output row of each of [`MODULES`] among a block's, and how many there are.
+const INT8_ROW: [usize; 4] = [0, QKV, QKV + F, QKV + F + 2 * FFN];
+const INT8_ROWS: usize = QKV + 2 * F + 2 * FFN;
 /// Low-rank ranks are zero-padded to this, so every stride is 16-byte aligned.
 const RANK_ALIGN: usize = 8;
 
@@ -1191,6 +1194,9 @@ pub struct Dit {
     branches: Vec<[Option<Branch>; 4]>,
     /// a LakonLab adapter's int8 ConvRot replacements of NVFP4 linears, run in their place: per block, per linear
     replaced: Vec<[Option<Replaced>; 4]>,
+    /// the int8 row scales of the NVFP4 linears with their pairs, as gpu_h3_fp4_int8 finds them: [`INT8_ROWS`] a block, and
+    /// which linears have theirs. Dropped with the branches they were found for
+    int8_scales: Option<(DevBuf, Vec<[bool; 4]>)>,
     pub prof: crate::prof::Prof,
 }
 
@@ -1399,7 +1405,7 @@ impl Dit {
         }
         Ok(Dit { globals, gl, blocks, units, refiner, table, inv_freq, tdim, hyper, mid_width, int8_attn: true, attn_variant: 0,
             sparse: None, sparse_logged: Vec::new(), spark_plan: None, block_ids, shifts: (SHIFT_VIDEO as f32, SHIFT_AUDIO as f32), float_video_head, pdd, dense_refiner,
-            dwd: None, dwd_features: None, ref_kv_refresh: 0, ref_kv: Vec::new(), nvfp4, tiled_fp4, branches: Vec::new(), replaced: Vec::new(), prof: crate::prof::Prof::new() })
+            dwd: None, dwd_features: None, ref_kv_refresh: 0, ref_kv: Vec::new(), nvfp4, tiled_fp4, branches: Vec::new(), replaced: Vec::new(), int8_scales: None, prof: crate::prof::Prof::new() })
     }
 
     /// Apply a LakonLab adapter's small tensors (`ad`) over the w6a8 checkpoint `st`, or take them back out (`None`). Its
@@ -1770,6 +1776,7 @@ impl Dit {
         }
         self.replaced = replacements;
         self.branches = branches;
+        self.int8_scales = None;
         Ok(changed)
     }
 
@@ -2123,6 +2130,11 @@ impl Dit {
         // Turing's tensor cores multiply int8 at twice fp16's rate: pi-H3's NVFP4 linears run there as rotated int8.
         let turing_int8 = self.tiled_fp4 && self.dwd.is_some() && unsafe { crate::ffi::gpu_fp16_shortcuts_enabled() } == 1
             && crate::cuda::device_cc()? == 75;
+        // taken for the evaluation: one that fails finds them again
+        let mut int8_scales = match self.int8_scales.take() {
+            None if turing_int8 => Some((DevBuf::alloc(self.blocks.len() * INT8_ROWS * 4)?, vec![[false; 4]; self.blocks.len()])),
+            kept => kept,
+        };
         if self.prof.on() && !self.replaced.is_empty() {
             eprintln!("[prof] H3 replacement copies: {}", if copies.is_some() { "overlapped" } else { "serial" });
             if self.tiled_fp4 {
@@ -2212,11 +2224,22 @@ impl Dit {
                     if !pi_fp4(m) || m == 1 {
                         k!(gpu_quant_rows_fp4_smooth(x, k as i64, wp(&format!("sm_{key}")), a8.ptr(), block_scales(m, 0), asc.ptr(), l as i32, k as i32, lpad as i32, s(st)))?;
                     }
-                    // the product adds the rank-32 pair, and a rank-64 branch such as pi-H3's; int8 leaves other branches to the end
+                    // the product takes in the rank-32 pair, and a rank-64 branch such as pi-H3's; int8 leaves other branches to the end
                     let fused = adapter.filter(|br| br.rank == 64);
-                    let fuse = if self.tiled_fp4 { as_int8(m) } else { pi_fp4(m) && r[slot] == 32 && ldo == n && (adapter.is_none() || fused.is_some()) };
-                    if fuse {
-                        anyhow::ensure!(ldo == n, "a fused linear into a strided output");
+                    if as_int8(m) {
+                        anyhow::ensure!(ldo == n, "an int8 linear into a strided output");
+                        let (scales, known) = int8_scales.as_mut().context("no int8 row scales")?;
+                        k!(gpu_h3_fp4_int8(a8.ptr(), asc.ptr(), wp(&format!("w_{key}")), wp(&format!("sf_{key}")), wp(&format!("ws_{key}")),
+                            wp(&format!("sm_{key}")), up(slot), dn(slot), fused.map_or(null(), |br| br.up.ptr()), fused.map_or(null(), |br| br.down.ptr()),
+                            scales.at((b * INT8_ROWS + INT8_ROW[m]) * 4), known[b][m] as i32, out, l as i32, n as i32, k as i32,
+                            wdec.ptr(), wdec.size(), s(st)))?;
+                        known[b][m] = true;
+                        if let Some(br) = adapter.filter(|br| br.rank != 64) {
+                            low_rank(x, k, k, br.down.ptr(), br.rank, &[Up { col: 0, rank: br.rank, w: br.up.ptr(), first: 0, rows: n, out, ldo, acc: true }], mid, l, st)?;
+                        }
+                        return Ok(());
+                    }
+                    if !self.tiled_fp4 && pi_fp4(m) && r[slot] == 32 && ldo == n && (adapter.is_none() || fused.is_some()) {
                         // Preserve cuBLAS's original down-projection shapes. A single 96-wide
                         // product changes the reduction order. Both up projections share the FP4 tile.
                         let down = |w: PM, rank: i64, dst: PM| {
@@ -2227,18 +2250,9 @@ impl Dit {
                         if let Some(br) = fused {
                             down(br.down.ptr(), 64, off(mid, l * 32 * 2))?;
                         }
-                        let fused_up = fused.map_or(null(), |br| br.up.ptr());
-                        if self.tiled_fp4 {
-                            k!(gpu_h3_fp4_int8(a8.ptr(), asc.ptr(), wp(&format!("w_{key}")), wp(&format!("sf_{key}")), wp(&format!("ws_{key}")), out,
-                                l as i32, n as i32, k as i32, wdec.ptr(), wdec.size(), mid, up(slot), fused_up, s(st)))?;
-                            if let Some(br) = adapter.filter(|br| br.rank != 64) {
-                                low_rank(x, k, k, br.down.ptr(), br.rank, &[Up { col: 0, rank: br.rank, w: br.up.ptr(), first: 0, rows: n, out, ldo, acc: true }], mid, l, st)?;
-                            }
-                            return Ok(());
-                        }
                         return k!(gpu_h3_fp4_gemm(a8.ptr(), sfa.ptr(), asc.ptr(), wp(&format!("w_{key}")),
                             wp(&format!("sf_{key}")), wp(&format!("ws_{key}")), mid, up(slot),
-                            fused_up, out, l as i32, n as i32, k as i32, s(st)));
+                            fused.map_or(null(), |br| br.up.ptr()), out, l as i32, n as i32, k as i32, s(st)));
                     }
                     let (w, sf, ws) = (wp(&format!("w_{key}")), wp(&format!("sf_{key}")), wp(&format!("ws_{key}")));
                     if self.tiled_fp4 {
@@ -2385,6 +2399,7 @@ impl Dit {
                 }
             }
         }
+        self.int8_scales = int8_scales;
 
         // a DWD adapter's head reads the final hidden states of the video rows through its own affine-free LayerNorm,
         // modulated by `linear(silu(t_emb))` at the video's time

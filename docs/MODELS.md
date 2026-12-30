@@ -1542,6 +1542,21 @@ activations, some from a real run and some synthetic. Int8 came within 1.2 to 1.
 The maintainer confirmed that this build works in SwarmUI. No clip was compared with ComfyUI or with an unquantized
 model, and the timings above are from the CLI.
 
+A later build uses wider tiles for the int8 product and adds the low-rank pairs into the int8 weight instead of
+correcting the output. Same settings, both builds run again, single runs:
+
+| Clip | Second evaluation | Its projections | Both evaluations | PSNR between builds |
+|---|---:|---:|---:|---:|
+| 448x320, 39 frames | 1.94 → 1.84 s | 1.70 → 1.56 s | 9.21 → 9.28 s | 33.0 dB |
+| 448x320, 39 frames, next prompt | 1.95 → 1.81 s | 1.70 → 1.56 s | 5.71 → 5.43 s | 34.8 dB |
+| 576x384, 56 frames | 4.19 → 3.58 s | 3.46 → 2.81 s | 11.67 → 10.72 s | 30.6 dB |
+
+The first evaluation after loading the adapter also finds the weights' scales, about 0.3 s. With the wider tiles
+alone, clips were byte-identical. On the real inputs of blocks 0, 12, 24, 35 and 45, about 200 rows each in both
+evaluations, a prototype of the merged weight came as close to the unquantized product with its pairs as separate
+corrections did: 0.72% against 0.71% for QKV and within 0.01 points for the others (0.98 to 1.35%). The
+maintainer confirmed that this build works in SwarmUI. The wider tiles haven't been timed in other models.
+
 W4A8 isn't built for native FP4. On an RTX 5070 (12 GB), one CLI run of NVFP4 with pi-H3 1.5's 2-step DWD adapter,
 `euler`, `piflow_1_5`, CFG 1, seed 42 and `PROFILE=1` made a 512x384 clip of 22 frames at 24 fps with stereo
 audio. The lighthouse and shoreline stayed consistent across the frames. The first job took 136.4 s including

@@ -406,26 +406,28 @@ __device__ __forceinline__ Out int8_epilogue(int32_t acc, float x, float w, cons
 
 #ifdef FUSED_INT8_SM75
 namespace {
-// Four 64x64 warps, with the accumulator in registers through both bf16 roundings.
-using TuringMma = cutlass::gemm::threadblock::DefaultMma<
+// Warps of 64x64 in tiles of 128 rows by `Cols`, with the accumulator in registers through both bf16 roundings.
+template <int Cols>
+using TuringMma = typename cutlass::gemm::threadblock::DefaultMma<
     int8_t, cutlass::layout::RowMajor, 16, int8_t, cutlass::layout::ColumnMajor, 16,
     int32_t, cutlass::layout::RowMajor, cutlass::arch::OpClassTensorOp, cutlass::arch::Sm75,
-    cutlass::gemm::GemmShape<128, 128, 64>, cutlass::gemm::GemmShape<64, 64, 64>,
+    cutlass::gemm::GemmShape<128, Cols, 64>, cutlass::gemm::GemmShape<64, 64, 64>,
     cutlass::gemm::GemmShape<8, 8, 16>, 2, cutlass::arch::OpMultiplyAddSaturate>::ThreadblockMma;
 
-template <bool Residual>
+template <int Cols, bool Residual>
 __global__ void turing_int8(const int8_t* a, const int8_t* w, const float* xs, const float* ws, const bf16* gate,
                             const bf16* resid, bf16* out, int m, int n, int k, int ldd, int group,
-                            TuringMma::IteratorA::Params pa, TuringMma::IteratorB::Params pb) {
+                            typename TuringMma<Cols>::IteratorA::Params pa, typename TuringMma<Cols>::IteratorB::Params pb) {
 #if __CUDA_ARCH__ == 750
-    __shared__ TuringMma::SharedStorage storage;
+    using Mma = TuringMma<Cols>;
+    __shared__ typename Mma::SharedStorage storage;
     // Visit `group` adjacent column tiles before advancing the row, for L2 reuse of both inputs.
-    const int row = (blockIdx.x / group) * 128, col = (blockIdx.y * group + blockIdx.x % group) * 128;
+    const int row = (blockIdx.x / group) * 128, col = (blockIdx.y * group + blockIdx.x % group) * Cols;
     const int tid = threadIdx.x, warp = cutlass::canonical_warp_idx_sync(), lane = tid % 32;
-    TuringMma::IteratorA ia(pa, const_cast<int8_t*>(a), {m, k}, tid, {row, 0});
-    TuringMma::IteratorB ib(pb, const_cast<int8_t*>(w), {k, n}, tid, {0, col});
-    TuringMma mma(storage, tid, warp, lane);
-    TuringMma::FragmentC acc;
+    typename Mma::IteratorA ia(pa, const_cast<int8_t*>(a), {m, k}, tid, {row, 0});
+    typename Mma::IteratorB ib(pb, const_cast<int8_t*>(w), {k, n}, tid, {0, col});
+    Mma mma(storage, tid, warp, lane);
+    typename Mma::FragmentC acc;
     acc.clear();
     mma(k / 64, acc, ia, ib, acc);
 
@@ -452,7 +454,7 @@ __global__ void turing_int8(const int8_t* a, const int8_t* w, const float* xs, c
 #endif
 }
 
-// Measured projection shapes only. N must fill groups of four 128-column tiles.
+// Measured projection shapes only. N must fill groups of 512 columns.
 // Long reductions and short prompts stay on cuBLASLt. K <= 6144 keeps every partial sum in int32.
 static bool turing_projection(int64_t m, int64_t n, int64_t k) {
     if (m < 256 || m > 65536) return false;
@@ -464,13 +466,22 @@ static bool turing_projection(int64_t m, int64_t n, int64_t k) {
            (k == 6144 && (n == 15360 || n == 32768));   // Krea 2
 }
 
+template <int Cols, bool Residual>
+static int turing_tiles(const int8_t* a, const int8_t* w, const float* xs, const float* ws, const void* gate,
+                        const void* resid, void* out, int m, int n, int k, int ldd, int group, cudaStream_t st) {
+    const dim3 grid(group * ((m + 127) / 128), n / (Cols * group));
+    turing_int8<Cols, Residual><<<grid, Cols, 0, st>>>(a, w, xs, ws, (const bf16*)gate, (const bf16*)resid,
+        (bf16*)out, m, n, k, ldd, group, cutlass::layout::RowMajor(k), cutlass::layout::ColumnMajor(k));
+    return (int)cudaGetLastError();
+}
+
+// Both widths sum the same integers. As timed on an RTX 2060, 256 columns read less and win on wide projections,
+// but leave SMs idle on narrow ones and short inputs.
 template <bool Residual>
 static int turing_launch(const int8_t* a, const int8_t* w, const float* xs, const float* ws, const void* gate,
                          const void* resid, void* out, int m, int n, int k, cudaStream_t st) {
-    const dim3 grid(4 * ((m + 127) / 128), n / 512);
-    turing_int8<Residual><<<grid, 128, 0, st>>>(a, w, xs, ws, (const bf16*)gate, (const bf16*)resid,
-        (bf16*)out, m, n, k, n, 4, cutlass::layout::RowMajor(k), cutlass::layout::ColumnMajor(k));
-    return (int)cudaGetLastError();
+    if (n >= 12288 && m >= 512) return turing_tiles<256, Residual>(a, w, xs, ws, gate, resid, out, m, n, k, n, 2, st);
+    return turing_tiles<128, Residual>(a, w, xs, ws, gate, resid, out, m, n, k, n, 4, st);
 }
 } // namespace
 #endif
@@ -479,10 +490,7 @@ static int turing_launch(const int8_t* a, const int8_t* w, const float* xs, cons
 int turing_int8_rows(const int8_t* a, const int8_t* w, const float* xs, const float* ws, bf16* out, int m, int n, int k, int ldd, cudaStream_t st) {
 #ifdef FUSED_INT8_SM75
     if (n % 256 || m > 65536) return -1;
-    const int group = n % 512 ? 2 : 4;
-    turing_int8<false><<<dim3(group * ((m + 127) / 128), n / (128 * group)), 128, 0, st>>>(a, w, xs, ws, nullptr, nullptr, out, m, n, k, ldd, group,
-        cutlass::layout::RowMajor(k), cutlass::layout::ColumnMajor(k));
-    return (int)cudaGetLastError();
+    return turing_tiles<256, false>(a, w, xs, ws, nullptr, nullptr, out, m, n, k, ldd, n % 512 ? 1 : 2, st);
 #else
     return -402;
 #endif

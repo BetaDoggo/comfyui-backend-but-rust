@@ -55,7 +55,7 @@ fn fused_projections_match_separate_epilogue() -> anyhow::Result<()> {
         let reference = run(bias.ptr(), false)?;
         let fused = run(null(), false)?;
         assert!(reference == fused, "plain {m}x{n}x{k}");
-        if n == k {
+        if n == k || n == 12288 {  // both tile widths
             let reference_residual = run(bias.ptr(), true)?;
             out.upload(0, &reference, &st)?;
             assert!(reference_residual == run(null(), true)?, "residual {m}x{n}x{k}");

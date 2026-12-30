@@ -123,76 +123,29 @@ __global__ void h3_scale_kernel(const float* acc, const float* xs, const float* 
 GPU_API int gpu_gemm(const void*, int64_t, const void*, int64_t, void*, int64_t, const void*, int64_t, int64_t, int64_t,
                      int, int, int, float, float, void*);
 
-// Pack the two low-rank operands in 8-column panels for mma.m16n8k8.
-// A warp scales each row by an independent power of two for each rank. Without a `b` its columns are zero.
+// The rank-32 and rank-64 factors of the low-rank pairs in 8-column panels for mma.m16n8k8. A warp packs one row and
+// scales it by an independent power of two for each rank. Without a `b` its columns are zero.
 struct H3Pairs {
     unsigned* data;
     float2* inv;
     int stride;
 };
-__global__ void h3_pairs_kernel(const bf16* a, const bf16* b, H3Pairs pack, int rows) {
-    int row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
-    // Fill the last warp tile too, so every lane can participate in the MMA.
-    const int src = min(row, rows - 1);
-    float x = float(a[src * 32 + lane]), y = b ? float(b[src * 64 + lane]) : 0.f, z = b ? float(b[src * 64 + lane + 32]) : 0.f;
+// `Down` factors are [rank, rows], for plain inputs: times `smooth` they take the smoothed ones.
+template <bool Down>
+__global__ void h3_pairs_kernel(const bf16* a, const bf16* b, const bf16* smooth, H3Pairs pack) {
+    const int rows = pack.stride, row = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    const float s = Down ? float(smooth[row]) : 1.f;
+    auto at = [&](const bf16* p, int rank, int i) { return p ? float(Down ? p[i * rows + row] : p[row * rank + i]) * s : 0.f; };
+    const float x = at(a, 32, lane), y = at(b, 64, lane), z = at(b, 64, lane + 32);
     auto exponent = [](float mx) {
         return mx > 0.f && !isinf(mx) ? max(-110, min(126, ilogbf(mx))) - 14 : 0;
     };
     int p = exponent(warp_max(fabsf(x))), q = exponent(warp_max(fmaxf(fabsf(y), fabsf(z))));
     if (!lane) pack.inv[row] = make_float2(ldexpf(1.f, p), ldexpf(1.f, q));
-    half* dst = reinterpret_cast<half*>(pack.data) + (lane / 8 * pack.stride + row) * 8 + lane % 8;
+    half* dst = reinterpret_cast<half*>(pack.data) + (lane / 8 * rows + row) * 8 + lane % 8;
     dst[0] = __float2half_rn(ldexpf(x, -p));
-    dst[32 * pack.stride] = __float2half_rn(ldexpf(y, -q));
-    dst[64 * pack.stride] = __float2half_rn(ldexpf(z, -q));
-}
-
-// Adds the rank-32 correction, and with `Adapter` the rank-64 one, to the base product already in `out`. A warp computes 32 x 32 outputs, keeps the
-// corrections in registers and rounds after each one, like separate bf16 writes.
-template <bool Adapter>
-__global__ void h3_correct_kernel(bf16* out, int rows, int ldd, H3Pairs a, H3Pairs w) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    const int row = blockIdx.y * 64 + (warp / 2) * 32 + lane / 4;
-    const int col = blockIdx.x * 64 + (warp % 2) * 32;
-    float d[Adapter ? 2 : 1][2][4][4] = {};
-#pragma unroll
-    for (int k = 0; k < (Adapter ? 12 : 4); ++k) {
-        unsigned x[4], y[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            x[i] = a.data[(k * a.stride + row + i * 8) * 4 + lane % 4];
-            y[i] = w.data[(k * w.stride + col + lane / 4 + i * 8) * 4 + lane % 4];
-        }
-#pragma unroll
-        for (int i = 0; i < 2; ++i)
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float* f = d[k >= 4][i][j];
-                asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-                    : "+f"(f[0]), "+f"(f[1]), "+f"(f[2]), "+f"(f[3]) : "r"(x[2 * i]), "r"(x[2 * i + 1]), "r"(y[j]));
-            }
-    }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int r = row + 8 * i;
-        if (r >= rows) continue;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            int c = col + 8 * j + lane % 4 * 2;
-            auto* at = reinterpret_cast<__nv_bfloat162*>(out + (int64_t)r * ldd + c);
-            const __nv_bfloat162 base = *at;
-            bf16 v[2];
-#pragma unroll
-            for (int t = 0; t < 2; ++t) {
-                int e = (i % 2) * 2 + t;
-                float val = rnd<bf16>(__bfloat162float(t ? base.y : base.x) + d[0][i / 2][j][e] * a.inv[r].x * w.inv[c + t].x);
-                if constexpr (Adapter) val += d[1][i / 2][j][e] * a.inv[r].y * w.inv[c + t].y;
-                v[t] = __float2bfloat16_rn(val);
-            }
-            *at = __halves2bfloat162(v[0], v[1]);
-        }
-    }
-#endif
+    dst[32 * rows] = __float2half_rn(ldexpf(y, -q));
+    dst[64 * rows] = __float2half_rn(ldexpf(z, -q));
 }
 
 // H4 x H4 of fht256_rows_smem over 16 values, 4 digits of the index at a time. Row d of 0.5 * H4 is half the sum
@@ -208,75 +161,118 @@ __device__ __forceinline__ void h16(float* v) {
     for (int i = 0; i < 4; ++i) h4(v[i], v[4 + i], v[8 + i], v[12 + i]);
 }
 
-// tela's NVFP4 rows to ConvRot int8, each scaled by its own largest rotated value. A block converts one row; 16 lanes
-// rotate a group of 256, in two rounds. Lane i holds elements 16 i to 16 i + 15 at both ends, and i's column between.
-constexpr int kH3RotPad = 16 * 17;  // 17 floats per lane keep 16 lanes on different banks both ways
-__global__ void h3_int8_kernel(const uint8_t* q, const uint8_t* sf, const float* ws, int8_t* out, float* scales, int first, int n, int k) {
-    extern __shared__ float wbuf[];
-    __shared__ float red[33];
-    const int r = first + blockIdx.x, i = threadIdx.x % 16;
-    float* wb = wbuf + threadIdx.x / 16 * kH3RotPad;
-    float v[2][16], mx = 0.f;
+// tela's NVFP4 rows plus their low-rank pairs to ConvRot int8. A block makes 16 rows by 256 columns: four warps
+// multiply the pairs, then a thread adds and rotates 16 values of two rows, in two rounds. `scales` are the rows'
+// largest rotated values over 127. With `Max` the blocks of a row find them, otherwise they are read. The half
+// precision in between is behind the scales, where int8 rounds far coarser.
+template <bool Adapter, bool Max>
+__global__ void h3_int8_kernel(const uint8_t* q, const uint8_t* sf, const float* ws, H3Pairs u, H3Pairs d, float* scales, int8_t* out,
+                               int first, int n, int k) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
+    using T = std::conditional_t<Max, float, half>;
+    constexpr int kRow = 16 * 17 + 4;  // 16 groups of 16 values, padded to keep the threads on different banks both ways
+    __shared__ T wb[16 * kRow];
+    const int row0 = blockIdx.x * 16, col0 = blockIdx.y * 256;
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    auto unit = [&](int r) { return Max ? 1.f : 1.f / scales[first + row0 + r]; };
+    {
+        // 16 rows by 64 columns of up . down
+        const int r0 = lane / 4, c0 = warp * 64 + lane % 4 * 2;
+        const float inv[2] = {unit(r0), unit(r0 + 8)};
+        float sum[8][4], f[8][4] = {};
+#pragma unroll
+        for (int t = 0; t < (Adapter ? 12 : 4); ++t) {
+            const unsigned x0 = u.data[(t * u.stride + row0 + r0) * 4 + lane % 4], x1 = u.data[(t * u.stride + row0 + r0 + 8) * 4 + lane % 4];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const unsigned y = d.data[(t * d.stride + col0 + warp * 64 + j * 8 + lane / 4) * 4 + lane % 4];
+                asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                    : "+f"(f[j][0]), "+f"(f[j][1]), "+f"(f[j][2]), "+f"(f[j][3]) : "r"(x0), "r"(x1), "r"(y));
+            }
+            if (t != 3 && t != 11) continue;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float2 er = u.inv[row0 + r0 + e / 2 * 8], ec = d.inv[col0 + c0 + j * 8 + e % 2];
+                    const float v = f[j][e] * (t == 3 ? er.x * ec.x : er.y * ec.y) * inv[e / 2];
+                    sum[j][e] = t == 3 ? v : sum[j][e] + v;
+                    f[j][e] = 0.f;
+                }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int c = c0 + j * 8 + e % 2;
+                wb[(r0 + e / 2 * 8) * kRow + c / 16 * 17 + c % 16] = T(sum[j][e]);
+            }
+    }
+    __syncthreads();
+    const int i = threadIdx.x % 16, b = col0 / 16 + i;  // block of 16 columns, with one scale
+    float v[2][16];
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
-        const int g = (threadIdx.x + t * blockDim.x) / 16;  // group of 256
-        const int b = g * 16 + i;                           // block of 16, with one scale
-        if (g < k / 256) {
-            const uint64_t bits = reinterpret_cast<const uint64_t*>(q)[(int64_t)r * (k / 16) + b];
-            const float s = e4m3(sf[((int64_t)(b / 8) * n + r) * 8 + b % 8]);
+        const int r = threadIdx.x / 16 + t * 8, row = first + row0 + r;
+        const uint64_t bits = reinterpret_cast<const uint64_t*>(q)[(int64_t)row * (k / 16) + b];
+        const float s = e4m3(sf[((int64_t)(b / 8) * n + row) * 8 + b % 8]) * ws[row] * unit(r);
 #pragma unroll
-            for (int j = 0; j < 16; ++j) wb[i * 17 + j] = image_e2m1((unsigned)(bits >> (4 * j)) & 15) * s;
-        }
-        __syncwarp();
-        if (g < k / 256) {
+        for (int j = 0; j < 16; ++j) v[t][j] = float(wb[r * kRow + i * 17 + j]) + image_e2m1((unsigned)(bits >> (4 * j)) & 15) * s;
+        h16(v[t]);
 #pragma unroll
-            for (int j = 0; j < 16; ++j) v[t][j] = wb[j * 17 + i];
-            h16(v[t]);
-        }
-        __syncwarp();
-        if (g < k / 256) {
+        for (int j = 0; j < 16; ++j) wb[r * kRow + i * 17 + j] = T(v[t][j]);
+    }
+    __syncthreads();
 #pragma unroll
-            for (int j = 0; j < 16; ++j) wb[j * 17 + i] = v[t][j];
-        }
-        __syncwarp();
-        if (g < k / 256) {
+    for (int t = 0; t < 2; ++t) {
+        const int r = threadIdx.x / 16 + t * 8;
 #pragma unroll
-            for (int j = 0; j < 16; ++j) v[t][j] = wb[i * 17 + j];
-            h16(v[t]);
+        for (int j = 0; j < 16; ++j) v[t][j] = float(wb[r * kRow + j * 17 + i]);
+        h16(v[t]);
+        if constexpr (Max) {
+            float mx = 0.f;
 #pragma unroll
             for (int j = 0; j < 16; ++j) mx = fmaxf(mx, fabsf(v[t][j]));
+#pragma unroll
+            for (int o = 8; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            // positive floats order as ints
+            if (!i) atomicMax(reinterpret_cast<int*>(scales + first + row0 + r), __float_as_int(mx / 127.f));
         }
-        __syncwarp();
     }
-    mx = fmaxf(block_max(mx, red), 1e-30f);
-    if (!threadIdx.x) scales[blockIdx.x] = mx / 127.f * ws[r];
-    const float inv = 127.f / mx;
+    if constexpr (!Max) {
+        __syncthreads();
+        auto* o8 = reinterpret_cast<int8_t*>(wb);
 #pragma unroll
-    for (int t = 0; t < 2; ++t) {
-        const int g = (threadIdx.x + t * blockDim.x) / 16;
-        if (g >= k / 256) break;
-        alignas(16) int8_t o[16];
+        for (int t = 0; t < 2; ++t)
 #pragma unroll
-        for (int j = 0; j < 16; ++j) o[j] = (int8_t)max(-127, min(127, __float2int_rn(v[t][j] * inv)));
-        reinterpret_cast<uint4*>(out + (int64_t)blockIdx.x * k)[g * 16 + i] = *reinterpret_cast<const uint4*>(o);
+            for (int j = 0; j < 16; ++j)
+                o8[(threadIdx.x / 16 + t * 8) * 256 + j * 16 + i] = (int8_t)max(-127, min(127, __float2int_rn(v[t][j])));
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const int r = threadIdx.x / 16 + t * 8;
+            *reinterpret_cast<uint4*>(out + (int64_t)(row0 + r) * k + col0 + i * 16) = *reinterpret_cast<uint4*>(o8 + r * 256 + i * 16);
+        }
     }
+#endif
 }
 
 int turing_int8_rows(const int8_t* a, const int8_t* w, const float* xs, const float* ws, bf16* out, int m, int n, int k, int ldd, cudaStream_t st);
 
-// pi-H3's NVFP4 linears on sm_75: out [m, n] = a . rot(w) + mid32 . up + mid64 . adapter, the last only with an
-// `adapter`. The rows are int8 behind the rotation (gpu_h3_quant without `sf`). The weight becomes int8 the same way in `scratch`, since these tensor cores
-// multiply int8 at twice fp16's rate, and activations in int8 lose less than the file's FP4.
-GPU_API int gpu_h3_fp4_int8(const int8_t* a, const float* xs, const uint8_t* w, const uint8_t* sfw, const float* ws, bf16* out,
-                            int m, int n, int k, char* scratch, size_t bytes, const bf16* mid, const bf16* up, const bf16* adapter,
-                            void* stream) {
-    // 127 * 127 * k must fit the int32 sums, and a row's groups the block's threads
-    if (m <= 0 || n <= 0 || n % 256 || k <= 0 || k % 256 || k > 16384 || !mid || !up) return -1;
+// pi-H3's NVFP4 linears on sm_75: out [m, n] = a . rot(w + (up . down + adapter . adapter_down) * smooth), the adapter
+// only where there is one. The rows are int8 behind the rotation (gpu_h3_quant without `sf`). The weight with its pairs
+// becomes int8 the same way in `scratch`, since these tensor cores multiply int8 at twice fp16's rate, activations in
+// int8 lose less than the file's FP4, and the pairs then cost nothing per row. `scales` [n] stay the same for a weight
+// and its pairs: found first unless `known`.
+GPU_API int gpu_h3_fp4_int8(const int8_t* a, const float* xs, const uint8_t* w, const uint8_t* sfw, const float* ws, const bf16* smooth,
+                            const bf16* up, const bf16* down, const bf16* adapter, const bf16* adapter_down, float* scales, int known,
+                            bf16* out, int m, int n, int k, char* scratch, size_t bytes, void* stream) {
+    // 127 * 127 * k must fit the int32 sums
+    if (m <= 0 || n <= 0 || n % 256 || k <= 0 || k % 256 || k > 16384 || !smooth || !up || !down || !adapter != !adapter_down || !scales) return -1;
     if (device_cc() != 75) return -402;
     constexpr int kRows = 4096;
     constexpr size_t pair_bytes = 96 * sizeof(half) + sizeof(float2);
-    const int rows = std::min(m, kRows), padded = (rows + 63) / 64 * 64;
-    auto need = [&](int cols) { return (size_t)cols * (k + sizeof(float) + pair_bytes) + padded * pair_bytes; };
+    auto need = [&](int cols) { return cols * (k + pair_bytes) + k * pair_bytes; };
     int cols = n;
     // 512 columns fill the product's groups of tiles
     for (int parts = 2; need(cols) > bytes; ++parts) {
@@ -284,31 +280,34 @@ GPU_API int gpu_h3_fp4_int8(const int8_t* a, const float* xs, const uint8_t* w, 
         if (next >= cols && cols <= 512) return -2;
         cols = next;
     }
-    auto* w8 = reinterpret_cast<int8_t*>(scratch);
-    auto* s8 = reinterpret_cast<float*>(scratch + (size_t)cols * k);
-    auto pairs = [&](int offset, int stride) {
-        char* data = reinterpret_cast<char*>(s8 + cols) + offset * pair_bytes;
+    auto pairs = [](char* data, int stride) {
         return H3Pairs{reinterpret_cast<unsigned*>(data), reinterpret_cast<float2*>(data + stride * 96 * sizeof(half)), stride};
     };
-    const int threads = (k / 32 + 31) / 32 * 32;
+    const auto d = pairs(scratch, k);
+    char* ups = scratch + k * pair_bytes;
+    auto* w8 = reinterpret_cast<int8_t*>(ups + cols * pair_bytes);
     auto st = (cudaStream_t)stream;
+    h3_pairs_kernel<true><<<k / 4, 128, 0, st>>>(down, adapter_down, smooth, d);
+    KCHECK();
+    // a tiny positive float in every row, so that one of zeros divides too
+    if (!known && cudaMemsetAsync(scales, 0x0d, n * sizeof(float), st) != cudaSuccess) return -3;
     for (int c = 0; c < n; c += cols) {
         const int width = std::min(cols, n - c);
-        h3_int8_kernel<<<width, threads, threads / 16 * kH3RotPad * sizeof(float), st>>>(w, sfw, ws, w8, s8, c, n, k);
+        const auto u = pairs(ups, width);
+        h3_pairs_kernel<false><<<width / 4, 128, 0, st>>>(up + (int64_t)c * 32, adapter ? adapter + (int64_t)c * 64 : nullptr, nullptr, u);
         KCHECK();
-        h3_pairs_kernel<<<width / 4, 128, 0, st>>>(up + (int64_t)c * 32, adapter ? adapter + (int64_t)c * 64 : nullptr, pairs(padded, cols), width);
+        const dim3 grid(width / 16, k / 256);
+        if (!known) {
+            auto find = adapter ? h3_int8_kernel<true, true> : h3_int8_kernel<false, true>;
+            find<<<grid, 128, 0, st>>>(w, sfw, ws, u, d, scales, nullptr, c, n, k);
+            KCHECK();
+        }
+        auto convert = adapter ? h3_int8_kernel<true, false> : h3_int8_kernel<false, false>;
+        convert<<<grid, 128, 0, st>>>(w, sfw, ws, u, d, scales, w8, c, n, k);
         KCHECK();
-        for (int r = 0; r < m; r += rows) {
-            const int h = std::min(rows, m - r);
-            bf16* o = out + (int64_t)r * n + c;
-            const int err = turing_int8_rows(a + (int64_t)r * k, w8, xs + r, s8, o, h, width, k, n, st);
+        for (int r = 0; r < m; r += kRows) {
+            const int err = turing_int8_rows(a + (int64_t)r * k, w8, xs + r, scales + c, out + (int64_t)r * n + c, std::min(kRows, m - r), width, k, n, st);
             if (err) return err;
-            h3_pairs_kernel<<<(h + 63) / 64 * 16, 128, 0, st>>>(mid + (int64_t)r * 32, adapter ? mid + (int64_t)m * 32 + (int64_t)r * 64 : nullptr, pairs(0, padded), h);
-            KCHECK();
-            const dim3 grid(width / 64, (h + 63) / 64);
-            if (adapter) h3_correct_kernel<true><<<grid, 128, 0, st>>>(o, h, n, pairs(0, padded), pairs(padded, cols));
-            else h3_correct_kernel<false><<<grid, 128, 0, st>>>(o, h, n, pairs(0, padded), pairs(padded, cols));
-            KCHECK();
         }
     }
     return 0;

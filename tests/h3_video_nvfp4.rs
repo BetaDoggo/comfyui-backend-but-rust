@@ -57,9 +57,9 @@ fn tiled_fp4_matches_scalar_product() {
     }
 }
 
-/// pi-H3's product on sm_75. Its rows and weight are int8 behind the same rotation, so the base product is close to
-/// the unrotated one and both corrections are exact. Covers the split of rows (4,096) and of a weight too wide for
-/// the scratch, and widths of whole and half groups of tiles.
+/// pi-H3's product on sm_75. Its rows, and its weight with the low-rank pairs added, are int8 behind the same rotation, so
+/// the product is close to the unrotated one plus its pairs. Covers the split of rows (4,096) and of a weight too wide for
+/// the scratch, widths of whole and half groups of tiles, and row scales found and reused.
 #[test]
 fn int8_product_follows_the_unquantized_one() {
     cuda::init(0).unwrap();
@@ -100,54 +100,56 @@ fn int8_product_follows_the_unquantized_one() {
             let v = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0][(code & 7) as usize];
             (if code < 8 { v } else { -v }) * (1.0 + ((r * 5 + j / 16 * 3) % 8) as f32 / 8.0) * row_scale[r]
         };
-        // the pairs, from no correction to one as large as the base product
-        let factor = |row: usize, t: usize, rank: usize| ((row * 11 + t * 13 + rank) % 17) as f32 - 8.0;
-        let pair = |rows: usize, rank: usize| (0..rows * rank).map(|i| factor(i / rank, i % rank, rank)).collect::<Vec<f32>>();
+        // pairs larger than the base product, as in the real model, their downs for the unsmoothed rows
+        let small = |len: usize, seed: usize, scale: f32| (0..len).map(|i| bf16::from_f32(noise(i + seed) * scale).to_f32()).collect::<Vec<f32>>();
+        let unsmooth = |v: Vec<f32>| v.iter().enumerate().map(|(i, v)| bf16::from_f32(v / smooth[i % k]).to_f32()).collect::<Vec<f32>>();
+        let pairs = [32usize, 64].map(|rank| (rank, small(n * rank, rank << 32, 3.0), unsmooth(small(rank * k, rank << 40, 0.4))));
         let (xd, sm) = (upload(&bf(&x)), upload(&bf(&smooth)));
         let (wd, sf, ws) = (upload(&codes), upload(&scales), upload(&f32s(&row_scale)));
+        let [(up, down), (adapter, adapter_down)] = pairs.each_ref().map(|(_, u, d)| (upload(&bf(u)), upload(&bf(d))));
         let (q, xs) = (DevBuf::alloc(m * k).unwrap(), DevBuf::alloc(m * 4).unwrap());
         let scratch = upload(&vec![0x55; bytes + 256]);
         let guard = upload(&vec![0x55; m * n * 2 + 256]);
-        let run = |mid: &[f32], both: bool| {
-            let (mid, up, adapter) = (upload(&bf(mid)), upload(&bf(&pair(n, 32))), upload(&bf(&pair(n, 64))));
+        let found = upload(&vec![0x55; n * 4 + 256]);
+        let read = |b: &DevBuf, len: usize| {
+            let mut v = vec![0u8; len + 256];
+            b.download(0, &mut v, &st).unwrap();
+            assert!(v[len..].iter().all(|&v| v == 0x55), "{m}x{n}x{k}: wrote past a buffer");
+            v.truncate(len);
+            v
+        };
+        let run = |both: bool, known: bool| {
+            let second = |b: &DevBuf| if both { b.ptr().cast_const() } else { std::ptr::null() };
             unsafe {
                 assert_eq!(gpu_quant_rows_fp4_smooth(xd.ptr(), k as i64, sm.ptr(), q.ptr(), std::ptr::null_mut(), xs.ptr(), m as i32, k as i32, 0, st.raw()), 0);
-                assert_eq!(gpu_h3_fp4_int8(q.ptr(), xs.ptr(), wd.ptr(), sf.ptr(), ws.ptr(), guard.ptr(), m as i32, n as i32, k as i32,
-                    scratch.ptr(), bytes, mid.ptr(), up.ptr(), if both { adapter.ptr().cast_const() } else { std::ptr::null() }, st.raw()), 0);
+                assert_eq!(gpu_h3_fp4_int8(q.ptr(), xs.ptr(), wd.ptr(), sf.ptr(), ws.ptr(), sm.ptr(), up.ptr(), down.ptr(), second(&adapter), second(&adapter_down),
+                    found.ptr(), i32::from(known), guard.ptr(), m as i32, n as i32, k as i32, scratch.ptr(), bytes, st.raw()), 0);
             }
-            let mut out = vec![0u8; m * n * 2 + 256];
-            guard.download(0, &mut out, &st).unwrap();
-            assert!(out[m * n * 2..].iter().all(|&v| v == 0x55), "wrote past the output");
-            let mut end = vec![0u8; 256];
-            scratch.download(bytes, &mut end, &st).unwrap();
-            assert!(end.iter().all(|&v| v == 0x55), "wrote past the scratch");
-            out[..m * n * 2].chunks_exact(2).map(|v| bf16::from_le_bytes([v[0], v[1]]).to_f32()).collect::<Vec<f32>>()
+            read(&scratch, bytes);
+            (read(&guard, m * n * 2), read(&found, n * 4))
         };
-        let base = run(&vec![0.0; m * 96], true);
-        let (mut err, mut all) = (0f64, 0f64);
         let picks = |len: usize| (0..len).step_by((len / 23).max(1)).chain([63, 64, 127, 128, 255, 4095, 4096, len - 1]).filter(|&i| i < len).collect::<Vec<_>>();
-        for i in picks(m) {
-            for j in picks(n) {
-                let want: f64 = (0..k).map(|t| f64::from(x[i * k + t] / smooth[t]) * f64::from(w(j, t))).sum();
-                err += (f64::from(base[i * n + j]) - want).powi(2);
-                all += want * want;
+        for both in [false, true] {
+            let (out, scales) = run(both, false);
+            assert!(run(both, true) == (out.clone(), scales), "{m}x{n}x{k}: another result with the scales known");
+            let pairs = &pairs[..1 + usize::from(both)];
+            // x . down, by row and rank
+            let mids: Vec<Vec<Vec<f64>>> = pairs.iter().map(|(rank, _, down)| picks(m).iter().map(|&i| (0..*rank).map(|t|
+                (0..k).map(|c| f64::from(x[i * k + c]) * f64::from(down[t * k + c])).sum()).collect()).collect()).collect();
+            let (mut err, mut all, mut low) = (0f64, 0f64, 0f64);
+            for (at, i) in picks(m).into_iter().enumerate() {
+                for j in picks(n) {
+                    let base: f64 = (0..k).map(|t| f64::from(x[i * k + t] / smooth[t]) * f64::from(w(j, t))).sum();
+                    let pair: f64 = pairs.iter().zip(&mids).map(|((rank, up, _), mid)| (0..*rank).map(|t| mid[at][t] * f64::from(up[j * rank + t])).sum::<f64>()).sum();
+                    let p = (i * n + j) * 2;
+                    err += (f64::from(bf16::from_le_bytes([out[p], out[p + 1]]).to_f32()) - base - pair).powi(2);
+                    all += (base + pair).powi(2);
+                    low += pair * pair;
+                }
             }
-        }
-        let rel = (err / all).sqrt();
-        eprintln!("{m}x{n}x{k}: {:.2}% from the unquantized product", rel * 100.0);
-        assert!(rel < 0.02, "{m}x{n}x{k}: {rel} from the unquantized product");
-
-        // every output, against its own base: rank 32 first, then rank 64, rounded after each
-        let mid = [pair(m, 32), pair(m, 64)].concat();
-        let (full, alone) = (run(&mid, true), run(&mid[..m * 32], false));
-        // the factors repeat every 17 rows and columns
-        let delta = |rank: usize| (0..17 * 17).map(|p| (0..rank).map(|t| factor(p / 17, t, rank) * factor(p % 17, t, rank)).sum::<f32>()).collect::<Vec<f32>>();
-        let (d32, d64) = (delta(32), delta(64));
-        for (at, ((&f, &a), &b)) in full.iter().zip(&alone).zip(&base).enumerate() {
-            let p = at / n % 17 * 17 + at % n % 17;
-            let first = bf16::from_f32(b + d32[p]).to_f32();
-            let both = bf16::from_f32(first + d64[p]).to_f32();
-            assert_eq!((a, f), (first, both), "{m}x{n}x{k}: corrections at {}, {}", at / n, at % n);
+            let rel = (err / all).sqrt();
+            eprintln!("{m}x{n}x{k}: {:.2}% from the unquantized product, pairs {:.0}% of it", rel * 100.0, (low / all).sqrt() * 100.0);
+            assert!(rel < 0.02, "{m}x{n}x{k}: {rel} from the unquantized product");
         }
     }
 }

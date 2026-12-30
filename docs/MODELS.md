@@ -1442,8 +1442,11 @@ It is refused with sparse attention (and on the server with `--sol3`). Each run 
 does (0.3% of the output's range with flash attention, 2% with int8). No clip has been made with it, so there is no
 measured speed, no quality comparison and no recommended N yet.
 
-tela's NVFP4 release (`minimax-h3-fl2va-nvfp4.safetensors` from `sfumato-ai/MiniMax-H3-NVFP4`) loads as well, from the
-CLI and the server. Its block linears use SVDQuant NVFP4 (W4A4). The engine divides the input by
+**Which NVFP4 file to use:** `dit/minimax-h3-fl2va-nvfp4.safetensors` from
+[sfumato-ai/MiniMax-H3-NVFP4](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4), tela's release. It is the only NVFP4 video
+file run here, and other NVFP4 layouts are refused.
+
+That file loads from the CLI and the server. Its block linears use SVDQuant NVFP4 (W4A4). The engine divides the input by
 `smooth_scale`, quantizes it to NVFP4 and multiplies it by the packed weight. It then adds the rank-32
 bf16 correction, with `1/smooth_scale` folded into `lora_down` when the file loads.
 
@@ -1865,7 +1868,8 @@ own checkpoint. The int8 ConvRot DWD adapters, `pi_h3_2step_dwd_adapter_int8_con
 refused. pi-H3 1.5's, `pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` and
 `pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors`, have the same tensors (names, shapes and types) and metadata as
 1.0's and load the same way, but take their own schedule, `piflow_1_5`. Only the 2-step 1.5 adapter has been run here. Put one in
-`Lora/` and load it like a LoRA on `minimax_h3_fl2va_pruned_w6a8` or `minimax-h3-fl2va-nvfp4`: `--lora` on the CLI, a LoRA in SwarmUI, or
+`Lora/` and load it like a LoRA on `minimax_h3_fl2va_pruned_w6a8` or `minimax-h3-fl2va-nvfp4` (from
+[sfumato-ai/MiniMax-H3-NVFP4](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4)): `--lora` on the CLI, a LoRA in SwarmUI, or
 `LoraLoaderModelOnly` or ComfyUI-piFlow's `Load LakonLab Adapter` in a workflow. A file is read as a LakonLab adapter by
 its `policy_config` metadata or its `dwd_` tensors, and the whole file applies, as `Load LakonLab Adapter` applies it:
 

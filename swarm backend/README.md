@@ -118,7 +118,8 @@ and restart the backend. This example allows 4 GiB across the entire server proc
 pinning or omit the flag for the normal policy. Smaller limits can mean more disk reads and slower
 transfers. The OS may still swap ordinary RAM. Each backend process has its own limit.
 
-For [pi-H3 1.5](../docs/MODELS.md#pi-h3) on the RTX 2060, put `minimax-h3-fl2va-nvfp4.safetensors` in
+For [pi-H3 1.5](../docs/MODELS.md#pi-h3) on the RTX 2060, put `minimax-h3-fl2va-nvfp4.safetensors`
+(from [sfumato-ai/MiniMax-H3-NVFP4](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4)) in
 `diffusion_models/` and `pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` in `Lora/`. Use the
 MiniMax H3 text encoder and VAEs. If SwarmUI filters the adapter out of the LoRA list, set its architecture
 to `minimax-h3/lora`. Choose the adapter at strength 1, Euler, `piflow_1_5`, 2 steps and CFG 1. Start with

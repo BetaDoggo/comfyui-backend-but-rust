@@ -2,9 +2,10 @@
 
 mod cli;
 mod cli_io;
+mod detect;
 mod runners;
 
-use clap::Parser;
+use clap::CommandFactory;
 use crate::cli::{Args, Jobs, Batch};
 use anyhow::{bail, Context, Result};
 use diffusion::{pipeline, st, families};
@@ -44,7 +45,7 @@ impl Args {
 }
 
 fn main() -> Result<()> {
-    let mut args = Args::parse();
+    let mut args = detect::resolve(Args::command().get_matches())?;
     if let Some(path) = &args.benchmark_gpu {
         return diffusion::calibration::benchmark(path);
     }

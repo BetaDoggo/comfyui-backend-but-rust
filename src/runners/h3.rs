@@ -86,14 +86,17 @@ fn run_h3_image(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions, dit: Path
 pub(crate) fn run_h3(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
     use diffusion::h3;
     let t_all = Instant::now();
-    let fam = &families::H3;
+    let fam = args.family();
     let (dit, te) = (args.model(&args.dit, fam.dit), args.te_of(fam));
     args.check_shift(fam)?;
-    if args.h3_image || h3::is_h3_image(|k| st::SafeTensors::open(&dit).is_ok_and(|f| f.has(k))) {
-        args.reject_video_options()?;
-        let dit = if args.h3_image { args.model(&args.dit, families::H3_IMAGE.dit) } else { dit };
+    if args.h3_image {
         return run_h3_image(args, jobs, load, dit, te);
     }
+    let header = st::SafeTensors::open(&dit)?;
+    if h3::is_h3_image(|k| header.has(k)) {
+        bail!("{} is MiniMax-H3-Image. Use --h3-image or omit --h3", dit.display());
+    }
+    drop(header);
     let ms = args.model_sampling(fam)?;
     let sparse = args.sparse_attention(ms)?;
     let output = args.video_out()?;

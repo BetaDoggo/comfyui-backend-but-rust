@@ -19,8 +19,11 @@ pub(crate) mod video;
 mod tests;
 
 #[derive(Parser, Debug, Clone)]
-#[command(version, about = "ComfyUI-compatible generation from quantized checkpoints; Krea 2 unless a model flag picks another \
-    family (docs/USAGE.md)")]
+#[command(version, about = "ComfyUI-compatible generation. Detect the family from --dit, or use Krea 2 by default. A model flag overrides the \
+    selection (docs/USAGE.md)")]
+// Check these groups after --dit detection, including options explicitly set to their default.
+#[command(group(clap::ArgGroup::new("anima_only").multiple(true)))]
+#[command(group(clap::ArgGroup::new("moss_only").multiple(true)))]
 // The flags in the `mode` group pick the model or tool that runs, so clap refuses any two of them together.
 pub(super) struct Args {
     /// Benchmark synthetic CUDA workloads, save a new GPU profile and exit. No models required.
@@ -69,7 +72,7 @@ pub(super) struct Args {
     /// Folder holding Stable-diffusion/, clip/ and VAE/ (default: $MODELS_ROOT, else ./models)
     #[arg(long)]
     pub(super) models: Option<PathBuf>,
-    /// Diffusion model, instead of the default file in the models folder
+    /// Checkpoint path. Detect its family from the header unless a model or tool flag is given
     #[arg(long)]
     pub(super) dit: Option<PathBuf>,
     /// Text encoder, instead of the default file in the models folder
@@ -122,6 +125,9 @@ pub(super) struct Args {
     /// Write intermediate tensors (safetensors) for parity checks
     #[arg(long)]
     pub(super) dump: Option<PathBuf>,
+    /// Run Krea 2 even when --dit detection would select another family
+    #[arg(long, group = "mode")]
+    pub(super) krea2: bool,
     /// Run Anima instead of Krea 2 (--dit and --te then default to the Anima files, --shift to 3)
     #[arg(long, group = "mode")]
     pub(super) anima: bool,
@@ -439,13 +445,13 @@ pub(super) struct Args {
     #[arg(long, default_value = "auto")]
     pub(super) snapref_background: String,
     /// MOSS Image: read artist engrams from this standalone MOSS-TARD safetensors file
-    #[arg(long, requires = "moss")]
+    #[arg(long, group = "moss_only")]
     pub(super) moss_tard_table: Option<PathBuf>,
     /// MOSS-TARD: strength of artist engrams, from 0 (off) to 2.5
-    #[arg(long, requires = "moss")]
+    #[arg(long, group = "moss_only")]
     pub(super) moss_tard_strength: Option<f32>,
     /// MOSS-TARD: blend multiple artists into four tokens
-    #[arg(long, requires = "moss")]
+    #[arg(long, group = "moss_only")]
     pub(super) moss_tard_blend: bool,
     /// MOSS Image: skip-layer guidance, ComfyUI's SkipLayerGuidanceDiTSimple: blocks the negative prompt's evaluations
     /// leave out, such as "22", the setting SnapRef Moss was evaluated with
@@ -475,7 +481,7 @@ pub(super) struct Args {
     #[arg(long, default_value_t = 1.0)]
     pub(super) snapref_style_strength: f32,
     /// SnapRef Moss v4 in cs and mix: how much the character read counts, on top of --snapref-strength (0 to 2)
-    #[arg(long, default_value_t = 1.0, requires = "moss")]
+    #[arg(long, default_value_t = 1.0, group = "moss_only")]
     pub(super) snapref_character_strength: f32,
     /// SnapRef: below 1 the negative prompt reads the pictures too, weaker, so the prompt is followed more freely
     #[arg(long, default_value_t = 1.0)]
@@ -485,33 +491,33 @@ pub(super) struct Args {
     pub(super) snapref_megapixels: f64,
     /// Refrain (an Anima file whose name --dit gives): how often its repeating blocks run, 1 to 3 (default 2). More is
     /// slower. It takes --image as pictures of characters or art styles, up to eight
-    #[arg(long, requires = "anima")]
+    #[arg(long, group = "anima_only")]
     pub(super) refrain_passes: Option<usize>,
     /// Refrain: what the pictures give: "cs" (character and style), "char" (character only), "style" (art style only) or
     /// "mix" (each picture its own, --refrain-roles)
-    #[arg(long, requires = "anima", default_value = "cs")]
+    #[arg(long, group = "anima_only", default_value = "cs")]
     pub(super) refrain_mode: String,
     /// Refrain Mix: each --image's cs, char or style, in order, such as "char,style". Without it, or for pictures past
     /// its end, the first is the character and the others the style
-    #[arg(long, requires = "anima")]
+    #[arg(long, group = "anima_only")]
     pub(super) refrain_roles: Option<String>,
     /// Refrain: how much each --image counts, in order, such as "1,0.6": above 0, up to 2 (default 1)
-    #[arg(long, requires = "anima")]
+    #[arg(long, group = "anima_only")]
     pub(super) refrain_strengths: Option<String>,
     /// Refrain: below 1 the negative prompt reads the pictures too, weaker, so the prompt is followed more freely
-    #[arg(long, requires = "anima", default_value_t = 1.0)]
+    #[arg(long, group = "anima_only", default_value_t = 1.0)]
     pub(super) refrain_fidelity: f32,
     /// Refrain: the two character pictures are two different people
-    #[arg(long, requires = "anima")]
+    #[arg(long, group = "anima_only")]
     pub(super) refrain_two_characters: bool,
     /// Refrain, two characters: which side the first picture's is on, "left" or "right", or "free"
-    #[arg(long, requires = "anima")]
+    #[arg(long, group = "anima_only")]
     pub(super) refrain_layout: Option<String>,
     /// Refrain, --refrain-layout: where the sides meet, from the left edge: 0.25 to 0.75
-    #[arg(long, requires = "anima", default_value_t = 0.5)]
+    #[arg(long, group = "anima_only", default_value_t = 0.5)]
     pub(super) refrain_divider: f64,
     /// Refrain, --refrain-layout: keep the sides apart in every block, not only the middle ones
-    #[arg(long, requires = "anima")]
+    #[arg(long, group = "anima_only")]
     pub(super) refrain_all_blocks: bool,
     /// Krea 2: PNG for a reference latent, for edit LoRAs (repeatable)
     #[arg(long)]

@@ -1,12 +1,11 @@
-//! H3 video options are checked before opening checkpoints or creating CUDA streams.
+//! H3 video options are checked after family selection and before loading weights.
 use super::Args;
 use anyhow::{bail, ensure, Result};
 use diffusion::h3::{SparseAttn, SparseMethod, SparseSinks};
 use diffusion::samplers::ModelSampling;
 
 impl Args {
-    /// Also checked when --h3 detects an image-only checkpoint.
-    pub(crate) fn reject_video_options(&self) -> Result<()> {
+    pub(super) fn reject_video_options(&self) -> Result<()> {
         let flags = [
             (self.first_frame.is_some(), "--first-frame"),
             (self.last_frame.is_some(), "--last-frame"),

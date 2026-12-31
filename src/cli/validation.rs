@@ -1,4 +1,4 @@
-//! Checks that can run before opening model files or initializing the GPU.
+//! Checks that run after family selection, before loading model weights.
 use super::Args;
 use anyhow::{bail, Result};
 use diffusion::families;

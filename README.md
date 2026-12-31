@@ -154,7 +154,8 @@ target/release/diffusion.exe -p "a red fox in a snowy forest" --seed 42 -o fox.p
 target/release/diffusion.exe --anima -p "no humans, scenery, mountain lake at sunrise" -o lake.png
 ```
 
-Every other family has its own flag, and an example in [Models](docs/MODELS.md). [Usage](docs/USAGE.md) lists the flags,
+Use `--dit` with a checkpoint path for [automatic family detection](docs/USAGE.md#model-family), or choose a family
+with a flag as in [Models](docs/MODELS.md). [Usage](docs/USAGE.md) lists the flags,
 LoRAs and samplers. The command line program can also [write a detailed prompt](docs/MODELS.md#text-generation) from a short
 one, or [expand booru tags](docs/MODELS.md#tipo).
 

@@ -65,6 +65,7 @@ The native sampler refuses a separate Negative Model on every GPU.
 
 | Feature | RTX 20-series | RTX 30 and 40-series | RTX 50-series |
 |---|---|---|---|
+| [CLI checkpoint detection](USAGE.md#model-family) | Yes | Yes | Yes |
 | [GPU calibration](USAGE.md#gpu-calibration) | Yes | Yes | Yes |
 | `--auto-fp16-shortcuts` | Yes | Blocked | Blocked |
 | Int8 attention (the default for most families) | Yes | Yes | Yes |

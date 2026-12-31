@@ -57,7 +57,7 @@ blocks of the model used longest ago go first. Blocks that don't fit are copied 
 
 | Path | What it is |
 |---|---|
-| `src/cli/`, `src/runners/`, `src/main.rs` | The command line: flags, validation and one runner per family |
+| `src/cli/`, `src/detect.rs`, `src/runners/`, `src/main.rs` | Command line flags, checkpoint detection, validation and one runner per family |
 | `src/families.rs` | Each family's default files, sampler, steps and CFG |
 | `src/pipeline/` | The loaded models and every cache they keep, one file per family |
 | `src/offload.rs`, `src/comfy_memory.rs` | Which weights are in VRAM |

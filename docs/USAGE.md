@@ -5,14 +5,26 @@ model, see [Models](MODELS.md).
 
 ## Command line flags
 
-`target/release/diffusion.exe` runs Krea 2 unless you pick another family. These are the flags you're most likely to need.
-`--help` lists every one, with its default.
+These are the most common flags. `--help` lists every one, with its default.
 
 ### Model family
 
+Pass a checkpoint with `--dit` to detect the image or video family from its safetensors header. The filename can change.
+For example, to use an SDXL base checkpoint with its own text encoders and VAE, run
+
+```bash
+target/release/diffusion --dit "models/Stable-diffusion/landscape.safetensors" -p "no humans, scenery, a mountain lake at sunrise"
+```
+
+The detected family supplies the same defaults as its flag. Use `--models` or `MODELS_ROOT` for companion files, or
+give their paths with `--te` and `--vae`. The path after `--dit` is used as given. Beers-CPT also accepts its folder.
+
+An explicit family flag skips detection, even with `--dit`. If the header is unfamiliar, check the file or pass the
+matching flag. With neither a family nor a checkpoint, the CLI runs Krea 2. Text generation and tools still need their flags.
+
 | Flag | Runs |
 |---|---|
-| none | [Krea 2](MODELS.md#krea-2) |
+| `--krea2` | [Krea 2](MODELS.md#krea-2) |
 | `--anima` | [Anima](MODELS.md#anima), or [Refrain](MODELS.md#refrain) with its file in `--dit` |
 | `--moss` | [MOSS Image](MODELS.md#moss-image) |
 | `--qwen21` | [Qwen Image 2.1](MODELS.md#qwen-image-21) |

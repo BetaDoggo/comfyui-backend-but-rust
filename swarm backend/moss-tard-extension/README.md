@@ -17,8 +17,7 @@ custom node search paths to avoid registering duplicate node classes and web rou
    MOSS Image checkpoint, put the standalone engram file in the backend's `embeddings` directory and enter its filename
    in **MOSS-TARD Engram File**.
 
-The Python backend uses the upstream artist matcher through ComfyUI's stock text encoder. Its SwarmUI route supports
-plain positive and negative prompts, artist weights and mixes. It refuses Swarm prompt schedules, image-conditioned text
-and scheduled LoRAs. The native backend uses the engine's own matcher. See [native usage](../../docs/USAGE.md#command-line-flags).
+On ComfyUI, prompt schedules, prompt images and scheduled LoRAs are refused. For the command line, see
+[MOSS-TARD](../../docs/MODELS.md#moss-tard).
 
 MOSS-TARD is by [LyloGummy](https://civitai.com/models/3083491).

@@ -16,7 +16,7 @@ Done. ComfyUI's value, text, logic, list, image and mask nodes are in the server
 and `colour.rs` under [`nodes`](../crates/comfy-server/src/nodes). [`stock.rs`](../crates/comfy-server/src/nodes/stock.rs)
 says how to add one: its `/object_info` entry goes in `stock_nodes.json`, and a case for it in
 [`snapshot_simple_nodes.py`](../tools/snapshot_simple_nodes.py), which records ComfyUI's own result for a test to compare
-with. [ComfyUI's simple nodes](../README.md#comfyuis-simple-nodes) says where they differ from ComfyUI.
+with. 
 
 ## 2. Fairly easy: existing engine features, ffmpeg, or more server code
 

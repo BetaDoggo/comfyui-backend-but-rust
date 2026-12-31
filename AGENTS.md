@@ -172,16 +172,16 @@ never touched. [Testing](docs/TESTING.md#testing-in-swarmui) has the steps: the 
 | Document | Holds | Update it when |
 |---|---|---|
 | [README.md](README.md) | Setup and a short summary; supported models are listed in the support matrix, not here | Requirements or a family's files change |
-| [docs/USAGE.md](docs/USAGE.md) | CLI, LoRAs, samplers | A flag or behaviour changes |
+| [docs/USAGE.md](docs/USAGE.md) | The CLI flags people need, LoRAs, samplers. `--help` has every flag | A common flag or behaviour changes |
 | [docs/STEERING.md](docs/STEERING.md) | Anima's activation steering and style transfer | A steering flag or tool changes |
-| [docs/MODELS.md](docs/MODELS.md) | Current timings, parity and limits per family, and the support matrix by family | Anything is measured again, or a family takes or refuses something new |
+| [docs/MODELS.md](docs/MODELS.md) | How to use each family, its headline speed, known problems and refusals, and the support matrix by family | A headline speed is measured again, or a family takes or refuses something new |
 | [docs/SPEED.md](docs/SPEED.md) | Timings against ComfyUI from `tools/compare_backends.py`, with settings and method; the README repeats the headline table | The comparison is run again, or its cases or method change |
 | [docs/STATUS.md](docs/STATUS.md) | What works, by priority: one line a feature | A feature lands, or its status changes |
 | [docs/per-gpu-support.md](docs/per-gpu-support.md) | The support matrix by GPU: every model family and feature by GPU generation | A GPU-specific change is made, or a feature or family is added |
-| [docs/TECHNICAL_OVERVIEW.md](docs/TECHNICAL_OVERVIEW.md) | Design and dependencies | The design changes |
+| [docs/TECHNICAL_OVERVIEW.md](docs/TECHNICAL_OVERVIEW.md) | A short map of the code, and dependencies | A part is added or moved |
 | [docs/TESTING.md](docs/TESTING.md) | Setting up ComfyUI and SwarmUI for checks | A reference script, its ComfyUI or the live-test setup changes |
 | [swarm backend/README.md](swarm%20backend/README.md) | Running the server | Flags or SwarmUI behaviour change |
-| [INPUT_MAPPING.md](swarm%20backend/docs/INPUT_MAPPING.md) | What SwarmUI sends | SwarmUI or the engine API changes |
+| [INPUT_MAPPING.md](swarm%20backend/docs/INPUT_MAPPING.md) | What SwarmUI sends for each model, where the code doesn't make it plain | SwarmUI or the engine API changes |
 | [ADDING_MODELS.md](swarm%20backend/docs/ADDING_MODELS.md) | How to add a model family | The steps for adding one change |
 | [NODES_TO_ADD.md](swarm%20backend/docs/NODES_TO_ADD.md) | ComfyUI nodes that could be added, easiest first | A node is added, or `refused.rs` changes |
 | [COMPATIBILITY.md](swarm%20backend/docs/COMPATIBILITY.md) | Generated, don't edit | Edit `swarm backend/tools/gen_compat_doc.py` and run it |
@@ -199,6 +199,12 @@ never touched. [Testing](docs/TESTING.md#testing-in-swarmui) has the steps: the 
 | [YABBE extension](swarm%20backend/yabbe-extension/README.md) | Drawing boxes over the image | The canvas changes |
 | [assets/README.md](assets/README.md) | Tokenizer provenance and licenses | A tokenizer is added |
 
+* **Write for someone using the models.** A doc says what a thing does, how to use it, what it needs, its headline speed, and
+  what goes wrong or is refused. Keep short practical lines, such as a command, what it needs and where to read more, even
+  when another document goes deeper. Before deleting one, check that it exists elsewhere.
+* **Technical explanation goes in the code.** How a model, kernel or cache works belongs in the comments of its source
+  file, not in Markdown. The technical overview is only a map. Parity tables, error figures and profiling go in the commit
+  message, and a script's usage in its docstring.
 * **Replace, don't append.** When something is measured again, the new number takes the old one's place. Before and after
   comparisons, isolated kernel timings and experiments that didn't work out go in the commit message, not the docs. Keep a
   failed experiment only as one sentence, when it stops someone trying it again.

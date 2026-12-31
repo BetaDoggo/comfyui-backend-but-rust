@@ -12,15 +12,11 @@ backends.
 
 1. Copy this folder into `SwarmUI/src/Extensions/`, then restart SwarmUI. It rebuilds with the extension.
 
-   SwarmUI names each compiled extension after its folder's git commit and reuses it. So after changing the C# of an
-   extension that isn't its own git repository, delete `SwarmUI/src/bin/extensions/SwarmExtensionrefrain-extension`
-   before restarting.
+   After updating it, delete `SwarmUI/src/bin/extensions/SwarmExtensionrefrain-extension` before restarting.
 2. Put `Refrain-BF16.safetensors` (5.8 GB) in `Stable-Diffusion/`. Mind the model's license, which is non-commercial.
-3. For comfy-rust, use one built with the native engine from this version or later. It quantizes the model to int8 in RAM
-   as it loads.
-4. For ComfyUI, install the author's nodes: copy `ComfyUI/custom_nodes/Refrain` from
-   [ArcAnima/Refrain](https://github.com/ArcAnima/Refrain) into ComfyUI's `custom_nodes` folder. They hold the model's
-   code, under their own non-commercial license, so they aren't included here. Use commit `4f3444b`. Their
+3. For ComfyUI, install the author's nodes: copy `ComfyUI/custom_nodes/Refrain` from
+   [ArcAnima/Refrain](https://github.com/ArcAnima/Refrain) into ComfyUI's `custom_nodes` folder. They are
+   under a non-commercial license of their own. Use commit `4f3444b`. Their
    `models/refrain` folder isn't needed.
 
 If SwarmUI read the file before the extension was installed, it keeps the class it was given then. Fix that by setting
@@ -55,28 +51,8 @@ The parameters apply to the base model. A Refrain model picked as the refiner ru
 
 ## On ComfyUI
 
-The author's nodes keep the whole model on the GPU in bf16, and their low-memory modes need a Hopper GPU. The loader in
-`comfy_node`, which SwarmUI adds to the ComfyUI it starts, runs the author's code with these differences:
+This extension's loader runs the author's nodes on cards without bf16 or with less than 12 GB, by streaming blocks from
+RAM. On an RTX 2060, a 768x768 step takes 1.9 s with text only and 2.2 s with one picture. comfy-rust is
+[faster](../../docs/MODELS.md#refrain).
 
-* It takes the model from SwarmUI's folders, and checks its format but not its SHA-256.
-* On a GPU without bf16 (RTX 20 and older), projections and attention run in fp16, with the attention ComfyUI was told to
-  use. On an RTX 2060, a large projection takes 13 ms this way rather than 76.
-* On a GPU with less than 12 GB, as many blocks as fit stay on the GPU and the rest are copied from RAM as they run. The
-  pictures' keys and values stay in RAM. After sampling, everything leaves the GPU to make room for the VAE.
-
-On an RTX 2060 with `--use-ck-attention`, CFG 4.5 and 2 passes:
-
-| | Time per step | Peak VRAM in use |
-|---|---|---|
-| 768x768, text only | 1.9 s | 5.1 GB |
-| 768x768, one picture | 2.2 s | 5.0 GB |
-| 768x768, two characters with a side each | 2.4 s | 5.3 GB |
-
-A 1024x1024 image with one picture peaked at 4.7 GB. With one 768x768 picture, the process held about 7 GB of
-RAM besides the model file's own pages. comfy-rust is faster on this card: see [Models](../../docs/MODELS.md#refrain).
-
-A LoRA made for Anima-2.9B (40 blocks) isn't refused here, as it is on comfy-rust: ComfyUI applies it by block number, to
-the wrong blocks. Don't use one.
-
-comfy-rust and ComfyUI give nearly the same picture from the extension's workflow. Text only at the same seed was 27.6 dB
-apart on an RTX 2060. [Models](../../docs/MODELS.md#refrain) has comfy-rust's timings.
+A LoRA made for Anima-2.9B (40 blocks) isn't refused here, and lands on the wrong blocks. Don't use one.

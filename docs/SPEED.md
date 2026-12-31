@@ -27,12 +27,11 @@ Sampling alone, without text encoding, model loading, VAE decoding or saving:
 | Ideogram 4.6, int8 | 2.45 s/it (0.41 it/s) | 1.80 s/it (0.56 it/s) | 1.36× |
 | Anima Turbo v1.2, ComfyUI in fp16 | 0.64 s/it (1.55 it/s) | 0.43 s/it (2.31 it/s) | 1.48× |
 
-This backend's steps leave out the short CPU work between them and ComfyUI's don't, so the whole-image times are the
-fairer comparison.
+The whole-image times are the fairer comparison: this backend's steps leave out the short CPU work between them.
 
 ## Are the pictures the same?
 
-No, there are differences between images due to slighly different math, and rounding errors. Image quality should be very similar.
+No, there are differences between images due to slightly different math, and rounding errors. Image quality should be very similar.
 
 ## Settings
 
@@ -57,38 +56,19 @@ No, there are differences between images due to slighly different math, and roun
 | Ideogram | `ideogram_4.6_int8_convrot` | `qwen3vl_8b_int8_convrot` | `flux2-vae` | `euler`, Ideogram 4.6 |
 
 Both backends load the same files, except for Anima in int8. There ComfyUI gets an
-[int8 ConvRot file](https://huggingface.co/Bedovyy/Anima-INT8), and this backend quantizes the original as it loads. It
-can't load ComfyUI's file, which leaves 26 of the blocks' 280 attention and MLP projections in bf16. This backend also
-quantizes those and the modulation layers, so it runs slightly more in int8. Anima's text encoder isn't quantized on
-either side.
+[int8 ConvRot file](https://huggingface.co/Bedovyy/Anima-INT8), and this backend quantizes the original as it loads, so it
+runs slightly more of the model in int8.
 
-### Workflow
+### Method
 
-* One image at a time, CFG 1, full denoising, no LoRAs and no prompt expansion.
-* The prompt is `no humans, scenery, a white lighthouse on a rocky cliff above the ocean, sunset, waves, clouds, seascape`.
-  Each image has its own lighthouse colour and seed, counting up from 42, so neither backend can reuse the last image's
-  text encoding or sampling.
-* Ideogram's schedule has mu 1.25, std 2.25 and alpha 0.25. ComfyUI gets it from `SamplerCustom` with
-  `Ideogram4Scheduler`, this backend from `SwarmKSampler`'s `ideogram46`.
-
-### Backends
-
-* **ComfyUI:** a fresh install without custom nodes, started with `--use-ck-attention --fast` and its standard memory
-  management. `--offline`, `--disable-assets` and `--disable-all-custom-nodes` are set too.
-* **This backend:** the release server with its default precision, a [GPU calibration](USAGE.md#gpu-calibration)
-  (`--gpu-profile`) and a pinned RAM limit (`--max-pinned-ram`) of 4096 MiB for Anima and 6144 MiB for the others. On
-  this GPU the default turns fp16 shortcuts on.
-
-## How it's measured
-
-* Only one backend runs at a time, in a new process for every pass.
-* Each pass makes two images that don't count, then five that do. Every model runs in both orders, ComfyUI first and
-  this backend first, which gives ten timed images per backend. No timed image is left out, however slow.
-* The time runs from just before the request to `/prompt` until `/history` reports it complete, checked every 25 ms. It
-  includes text encoding, sampling, VAE decoding and saving the PNG, but not starting the server.
-* The sampling speeds come from each server's log: the median of an image's steps from the third on, then the median of
-  the timed images. ComfyUI's first two steps read too fast, probably because it queues work ahead of the GPU, and so
-  does the average its progress bar ends on. The bar's times are rounded to two decimals.
+* One image at a time, CFG 1, no LoRAs, of a lighthouse on a cliff. Each image has its own seed and prompt, so neither
+  backend can reuse the last one's work.
+* **ComfyUI:** a fresh install without custom nodes, started with `--use-ck-attention --fast`.
+* **This backend:** the release server with a [GPU calibration](USAGE.md#gpu-calibration) and `--max-pinned-ram` of 4096 MiB
+  for Anima and 6144 MiB for the others.
+* Only one backend runs at a time, in a new process for every pass. Each pass makes two images that don't count, then five
+  that do, and every model runs in both orders.
+* The time includes text encoding, sampling, decoding and saving the PNG, but not starting the server.
 
 ## Repeating it
 
@@ -106,18 +86,5 @@ python3 tools/compare_backends.py run --cases anima-int8 moss ideogram --both-or
 That calibrates the GPU first; pass `--profile` to use a calibration you already have. Close SwarmUI and anything else
 using the GPU.
 
-The medians of separate passes, on the same computer and day:
-
-| Model | ComfyUI | This backend |
-|---|---|---|
-| Anima, int8 on both | 4.37, 4.38, 4.39, 4.40 s | 2.87, 2.89, 2.91 s |
-| Anima, ComfyUI in fp16 | 4.84, 4.88 s | 3.07, 3.08 s |
-| MOSS | 9.71, 9.78 s | 5.11, 5.31 s |
-| Ideogram | 33.24, 33.56 s | 22.93, 22.93 s |
-
-For Anima in int8, 4.38 and 2.87 s come from a shorter check, and 4.39 s from a pass that had no matching one from this
-backend. None of those count in the results above.
-
-`setup` always fetches the same ComfyUI commit, but installs the newest packages that commit allows, so a later install
-can differ. Each run saves its package versions, commands, logs, pictures and timings under `prof/compare/`, which isn't
-in the repository.
+`setup` always fetches the same ComfyUI commit, but installs the newest packages that commit allows, so a later install can
+differ. Results go under `prof/compare/`.

@@ -4,18 +4,15 @@
 
 A SwarmUI extension that generates with ByteDance's [DreamLite2](https://huggingface.co/ByteDance/DreamLite2) on the
 **comfy-rust** backend: text to image, and with prompt images an edit or a composition of them. It is a 0.39B model with a
-small text encoder and a tiny autoencoder. comfy-rust runs all of it in one node, `DreamLite2Generate`.
+small text encoder and a tiny autoencoder.
 
-When the selected model is DreamLite2, the extension replaces SwarmUI's whole workflow (model loader, prompt encoding,
-sampler, VAE decode) with that node and the save. It runs only on comfy-rust: ComfyUI has no node for this model.
+It runs only on comfy-rust: ComfyUI has no node for this model.
 
 ## Install
 
 1. Copy this folder into `SwarmUI/src/Extensions/`, then restart SwarmUI. It rebuilds with the extension.
 
-   SwarmUI names each compiled extension after its folder's git commit and reuses it. So after changing the C# of an
-   extension that isn't its own git repository, delete `SwarmUI/src/bin/extensions/SwarmExtensiondreamlite2-extension`
-   before restarting.
+   After updating it, delete `SwarmUI/src/bin/extensions/SwarmExtensiondreamlite2-extension` before restarting.
 2. Put the release's files in SwarmUI's model folders under these names. Base and Mobile share the last two:
 
    | In the release | In SwarmUI's `Models/` |
@@ -56,15 +53,12 @@ SwarmUI doesn't set these for you: set **Steps** to 4 for Mobile.
   about a third off the time.
 
 Mobile is distilled to run without guidance, so CFG Scale and Image CFG do nothing there, whatever they are set to.
-Anything else the model can't honour is refused with an error, not dropped:
+These are refused:
 
 * LoRAs and embeddings
-* Prompt syntax SwarmUI leaves to the backend, such as `<break>`, `<segment>`, `<region>`, `<object>`, `<alternate>`,
-  `<fromto>` and `<base>`/`<refiner>` sections
+* `<break>`, `<segment>`, `<region>`, `<object>` and other prompt sections
 * A Sampler, Scheduler, Sigma Shift, Sigma Min, Sigma Max or Rho setting
 * A negative prompt with Mobile, and a CFG Scale below 1 with Base
 * Init images (use prompt images to edit), masks, and more than 8 prompt images
 * The refiner and its upscale, ControlNet and variation seeds
-* Image to video, Remove Background, SeedVR and RelayVSR, because the workflow ends at the save
-
-The model preload (SwarmUI's load model action) sends `DreamLite2Load`, which loads the model without generating.
+* Image to video, Remove Background, SeedVR and RelayVSR

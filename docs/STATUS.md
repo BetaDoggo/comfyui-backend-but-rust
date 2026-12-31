@@ -1,6 +1,6 @@
 # Status
 
-What works and what doesn't, by status and priority. One line a feature: its measurements, limits and settings are on the
+What works and what doesn't, by status and priority. One line a feature: its settings and limits are on the
 page it links to, [Models](MODELS.md) unless another is named. The [support matrix](MODELS.md#support-matrix) has features
 by model family, and [per-GPU support](per-gpu-support.md) has them by GPU.
 
@@ -30,10 +30,10 @@ parameter. Its "Works" only means the server does, and this page is what counts.
 | P1 | [Self-starting backend](../swarm%20backend/README.md#let-swarmui-start-it) (the comfy-rust extension) | |
 | P0 | Cancelling and Free VRAM | |
 | P0 | Low-memory block streaming | |
-| P1 | [ComfyUI memory management](TECHNICAL_OVERVIEW.md#comfyui-memory-management) | Pixel-identical to `--legacy-offload` on Krea 2 and Anima |
+| P1 | [ComfyUI memory management](TECHNICAL_OVERVIEW.md#comfyui-memory-management) | |
 | P1 | Lazy offloading and `--max-pinned-ram` | |
 | P1 | Idle VRAM release, with `--legacy-offload` | |
-| P0 | [Fused int8 on Turing](MODELS.md#fused-int8-on-the-rtx-2060) | RTX 20-series |
+| P0 | Fused int8 on Turing | RTX 20-series |
 | P1 | [Turing fp16 shortcuts](MODELS.md#fp16-shortcuts-on-an-rtx-20-series) | RTX 20-series |
 | P1 | [GPU calibration](USAGE.md#gpu-calibration) | |
 | P1 | [Text generation](MODELS.md#text-generation) with the Qwen3-VL encoders, Expand Prompt and Text Chat | [Expand Prompt extension](../swarm%20backend/promptexpand-extension/README.md) |
@@ -146,7 +146,7 @@ features may skip them.
 | Priority | Feature | Notes |
 |---|---|---|
 | P0 | Routing each model to its engine | One engine serves every native family, picked from the checkpoint's keys. Others need a real router |
-| P0 | Dynamic VRAM offloading | Open: Krea 2 dropped from 16 to 11 resident blocks at 1024, and ran once at 867 ms/step after ComfyUI |
+| P0 | Dynamic VRAM offloading | Krea 2 can run slower after ComfyUI has used the GPU |
 
 ## Plumbing
 
@@ -183,8 +183,7 @@ features may skip them.
 | P1 | Ming-Image edits and LoRAs | Refused |
 | P1 | SD 1.x and SDXL: LoRAs, embeddings, other checkpoints | [What is refused](MODELS.md#sd-1x-and-sdxl) |
 | P2 | RescaleCFG on SD 1.x and SDXL | Only its flow branch is ported |
-| P1 | Anima's output gap to ComfyUI | [bf16 rounding in the LLM adapter](MODELS.md#anima) |
-| P2 | MOSS Image's output gap to ComfyUI | 0.5% in the text embedder: torch's bf16 GEMM isn't exact there |
+| P1 | Anima's and MOSS Image's small output gaps to ComfyUI | bf16 rounding |
 | P2 | SeedVR2: 7B models, other formats, `pidmodel-*` upscaling | [What is missing](MODELS.md#what-seedvr2-is-missing-here) |
 | P2 | Steppe's video upscalers | Refused. They run on ComfyUI through the same extension |
 | P2 | Tiled sampling | SwarmUI's Tile Sample and refiner tiling |

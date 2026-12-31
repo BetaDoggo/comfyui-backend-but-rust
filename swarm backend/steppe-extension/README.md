@@ -3,7 +3,7 @@
 A SwarmUI extension that adds a **Steppe** parameter group. When it's on, the finished picture is upscaled 2x, 4x or 8x
 in latent space with TensorForger's [Steppe](https://github.com/tensorforger/ComfyUI-Steppe) models.
 
-It emits ComfyUI-Steppe's own nodes, so it runs on either backend:
+It runs on either backend:
 
 * **comfy-rust** (this repository's engine), which has the nodes built in.
 * **ComfyUI**, with the ComfyUI-Steppe node pack. The group shows an install button when the pack is missing.
@@ -12,9 +12,7 @@ It emits ComfyUI-Steppe's own nodes, so it runs on either backend:
 
 1. Copy this folder into `SwarmUI/src/Extensions/`, then restart SwarmUI. It rebuilds with the extension.
 
-   SwarmUI names each compiled extension after its folder's git commit and reuses it. So after changing the C# of an
-   extension that isn't its own git repository, delete `SwarmUI/src/bin/extensions/SwarmExtensionsteppe-extension`
-   before restarting.
+   After updating it, delete `SwarmUI/src/bin/extensions/SwarmExtensionsteppe-extension` before restarting.
 2. On ComfyUI, install the node pack with the group's button. Released models that are missing download when they are
    first used.
 3. On comfy-rust, download the files yourself, from [TensorForger on Hugging Face](https://huggingface.co/TensorForger):
@@ -45,7 +43,7 @@ Advanced:
 `steppe_ayvae` upscalers take a picture of any model. `steppe_flux_2`, `steppe_wan_2_1` and `steppe_h3_video` upscalers
 only take results of a model with that VAE, and decode with the generation's VAE.
 
-The stage runs after SeedVR and RelayVSR. Its seed is the generation's seed plus 11. With Save Intermediate Images on, the
+The stage runs after SeedVR and RelayVSR. With Save Intermediate Images on, the
 picture before the upscale is saved too.
 
 ## Limits

@@ -27,10 +27,7 @@ settings, sampling speeds, picture differences and how to repeat it.
 
 It makes images, video with audio, and 3D models, and upscales pictures and video.
 **[Supported models](docs/per-gpu-support.md)** lists every model family and which GPUs it runs on, and
-[Models](docs/MODELS.md) has each one's speed, closeness to ComfyUI and limits.
-To [compare the speed of two builds](docs/TESTING.md#benchmarking-the-rust-cli), run
-`python tools/bench.py run before`, rebuild, then run `python tools/bench.py run after` and
-`python tools/bench.py compare before after`.
+[Models](docs/MODELS.md) has how to use each one, its speed and its limits.
 
 ControlNet and other model families don't work yet. The server accepts far more of SwarmUI's features than the engine
 has, but they only reach a mock engine, so run this beside a normal ComfyUI backend. [Status](docs/STATUS.md) lists what
@@ -62,7 +59,8 @@ it. On Linux, `comfy-server` needs the toolkit's `lib64` folder in `LD_LIBRARY_P
 [`selfstart.sh`](swarm%20backend/selfstart.sh) sets from `CUDA_HOME`.
 
 For quick CPU checks, run `cargo test-cpu` from the repository root. No CUDA toolkit or checkpoints are needed.
-These tests use recorded outputs and the mock server. See [Testing](docs/TESTING.md) for the GPU checks.
+These tests use recorded outputs and the mock server. See [Testing](docs/TESTING.md) for the GPU checks, and for
+[comparing the speed of two builds](docs/TESTING.md#benchmarking-the-rust-cli).
 
 ### Build by hand
 
@@ -115,78 +113,31 @@ Put your models in one folder, keeping these subfolders, and point `MODELS_ROOT`
 | SD 1.x | `v1-5-pruned-emaonly-fp16.safetensors`, or another SD 1.x checkpoint | in the checkpoint | in the checkpoint, or any SD VAE |
 | SDXL | `sd_xl_base_1.0.safetensors`, or another SDXL base checkpoint | in the checkpoint | in the checkpoint, or any SD VAE |
 
-Ming-Image 0.2 Design takes `diffusion_models/ming_image_0.2_design_int8_convrot.safetensors`,
-`clip/ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors` and `VAE/MingImage/ming_image_vae_bf16.safetensors`, all from
-[Comfy-Org/Ming-Image](https://huggingface.co/Comfy-Org/Ming-Image). Its text encoder is 19.5 GB; the 0.1 one is another file.
+These use other folders too:
 
-Ideogram 4.6 takes `Stable-diffusion/ideogram_4.6_int8_convrot.safetensors` (or the bf16 file, quantized as it loads),
-`clip/qwen3vl_8b_int8_convrot.safetensors` (or Comfy-Org's fp8 `clip/qwen3vl_8b.safetensors`, SwarmUI's default,
-quantized as it loads) and `VAE/flux2-vae.safetensors`, from
-[ideogram-ai/Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy). See [Ideogram
-4.6](docs/MODELS.md#ideogram-46).
-
-Pixal3D uses other folders: `diffusion_models/Pixal3D/pixal3d_int8_convrot.safetensors`, `clip_vision/dino_v3_L_naf_fp32.safetensors`,
-and `VAE/Pixal3D/trellis_2_shape_vae_bf16.safetensors` with `trellis_2_texture_vae_bf16.safetensors`, all from
-[Comfy-Org/Pixal3D](https://huggingface.co/Comfy-Org/Pixal3D). An image without a transparent background is cut out
-first by BiRefNet, `background_removal/birefnet.safetensors` from [Comfy-Org/BiRefNet](https://huggingface.co/Comfy-Org/BiRefNet).
-In SwarmUI it runs from its own tab, the [Pixal3D extension](swarm%20backend/pixal3d-extension/README.md).
-
-SeedVR2, SwarmUI's restoration stage (SeedVR Model), uses `diffusion_models/SeedVR2/seedvr2_3b_int8_convrot.safetensors` and
-`VAE/SeedVR2/seedvr2_ema_vae_fp16.safetensors`, from [Comfy-Org/SeedVR2](https://huggingface.co/Comfy-Org/SeedVR2).
-
-RelayVSR, video upscaling x2 or x4, uses `diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors` or
-`relayvsr_x4_int8_convrot.safetensors`. Its decoder is `VAE/relayvsr_flash_vae_x2_fp32.safetensors` or
-`relayvsr_flash_vae_x4_fp32.safetensors`. All four are from
-[Comfy-Org/RelayVSR](https://huggingface.co/Comfy-Org/RelayVSR). In SwarmUI it is a stage added by the [RelayVSR
-extension](swarm%20backend/relayvsr-extension/README.md).
-
-Steppe, upscaling 2x, 4x or 8x in latent space, uses `VAE/ayvae_2d.safetensors` and an upscaler in
-`latent_upscale_models/`, such as `steppe_ayvae_recursive_500M_1step.safetensors`. Translators in
-`latent_translate_models/` take another model's latent straight into AyVAE's. All are from
-[TensorForger](https://huggingface.co/TensorForger). In SwarmUI it is a stage added by the
-[Steppe extension](swarm%20backend/steppe-extension/README.md); see
-[Steppe](docs/MODELS.md#steppe).
-
-RTX Video Super Resolution uses NVIDIA's `nvngx_vsr.dll` in an `upscale_models` folder, such as
-`upscale_models/nvidia-vfx/`, with `cudart64_12.dll`, `NVCVImage.dll`, `nvngxruntime.dll`, `NVVideoEffects.dll` and
-`nvVFXVideoSuperRes.dll` beside it. All six are in the `nvvfx/libs` folder of NVIDIA's `nvidia-vfx` wheel
-(`pip install nvidia-vfx --extra-index-url https://pypi.nvidia.com`), under NVIDIA's license. In SwarmUI it shows as an
-upscale model, and runs the `RTXVideoSuperResolution` node the RTXVSRExtension adds; see
-[Models](docs/MODELS.md#rtx-video-super-resolution).
-
-Idol uses `diffusion_models/idol_fp16.safetensors`, `clip_vision/dino_v3_vit_h_bf16.safetensors`, and
-`VAE/idol_decoder_fp16.safetensors` with the Flux 2 VAE (`flux2-vae.safetensors`, anywhere in `VAE/`), all from
-[Comfy-Org/Idol](https://huggingface.co/Comfy-Org/Idol). It runs from the same tab, as its second model.
+| Model | Files | From |
+|---|---|---|
+| [Ming-Image 0.2 Design](docs/MODELS.md#ming-image) | `diffusion_models/ming_image_0.2_design_int8_convrot.safetensors`<br>`clip/ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors` (19.5 GB; not the 0.1 one)<br>`VAE/MingImage/ming_image_vae_bf16.safetensors` | [Comfy-Org/Ming-Image](https://huggingface.co/Comfy-Org/Ming-Image) |
+| [Ideogram 4.6](docs/MODELS.md#ideogram-46) | `Stable-diffusion/ideogram_4.6_int8_convrot.safetensors`, or the bf16 file<br>`clip/qwen3vl_8b_int8_convrot.safetensors`, or the fp8 `clip/qwen3vl_8b.safetensors`<br>`VAE/flux2-vae.safetensors` | [ideogram-ai/Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) |
+| [Pixal3D](docs/MODELS.md#pixal3d) | `diffusion_models/Pixal3D/pixal3d_int8_convrot.safetensors`<br>`clip_vision/dino_v3_L_naf_fp32.safetensors`<br>`VAE/Pixal3D/trellis_2_shape_vae_bf16.safetensors`<br>`VAE/Pixal3D/trellis_2_texture_vae_bf16.safetensors` | [Comfy-Org/Pixal3D](https://huggingface.co/Comfy-Org/Pixal3D) |
+| BiRefNet, for 3D from opaque pictures | `background_removal/birefnet.safetensors` | [Comfy-Org/BiRefNet](https://huggingface.co/Comfy-Org/BiRefNet) |
+| [Idol](docs/MODELS.md#triposplat-and-idol) | `diffusion_models/idol_fp16.safetensors`<br>`clip_vision/dino_v3_vit_h_bf16.safetensors`<br>`VAE/idol_decoder_fp16.safetensors`<br>`VAE/flux2-vae.safetensors` | [Comfy-Org/Idol](https://huggingface.co/Comfy-Org/Idol) |
+| [SeedVR2](docs/MODELS.md#seedvr2) | `diffusion_models/SeedVR2/seedvr2_3b_int8_convrot.safetensors`<br>`VAE/SeedVR2/seedvr2_ema_vae_fp16.safetensors` | [Comfy-Org/SeedVR2](https://huggingface.co/Comfy-Org/SeedVR2) |
+| [RelayVSR](docs/MODELS.md#relayvsr) x2 or x4 | `diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors` or `relayvsr_x4_int8_convrot.safetensors`<br>`VAE/relayvsr_flash_vae_x2_fp32.safetensors` or `relayvsr_flash_vae_x4_fp32.safetensors` | [Comfy-Org/RelayVSR](https://huggingface.co/Comfy-Org/RelayVSR) |
+| [Steppe](docs/MODELS.md#steppe) | `VAE/ayvae_2d.safetensors`<br>an upscaler in `latent_upscale_models/`, such as `steppe_ayvae_recursive_500M_1step.safetensors`<br>optional translators in `latent_translate_models/` | [TensorForger](https://huggingface.co/TensorForger) |
+| [RTX Video Super Resolution](docs/MODELS.md#rtx-video-super-resolution) | `upscale_models/nvidia-vfx/nvngx_vsr.dll` and its runtime | NVIDIA's `nvidia-vfx` wheel |
 
 #### Experimental models
 
 These models run, but they aren't a support focus: problems with them may not get fixed, and new
-features may skip them.
+features may skip them. In SwarmUI each needs its extension.
 
-Nemotron-Labs-Image uses `diffusion_models/Nemotron-Labs-Image-30B-A3B-nvfp4.safetensors`, one 24 GB file holding the
-generator with nvfp4 experts, its tokenizer and its image decoder. `tools/nemotron_image_convert.py` writes it from
-[nvidia/Nemotron-Labs-Image-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Image-30B-A3B), one shard at a time,
-and a converted copy is at [HDiffusion/Nemotron-Labs-Image-30B-A3B-NVFP4](https://huggingface.co/HDiffusion/Nemotron-Labs-Image-30B-A3B-NVFP4).
-Both are under NVIDIA's non-commercial license. It needs about 17 GB of free RAM for the pinned experts. In SwarmUI it
-runs through the [Nemotron extension](swarm%20backend/nemotron-extension/README.md).
-
-Beers-CPT uses the folder of [ernie-research/Beers-CPT](https://huggingface.co/ernie-research/Beers-CPT) in
-`Stable-diffusion/`, its two bf16 shards read in place and quantized to int8 as they load. In SwarmUI it runs through
-the [Beers extension](swarm%20backend/beers-extension/README.md). It isn't worth using: its pictures are weak, and
-1024x1024 edits can come out wrong; see [Models](docs/MODELS.md#beers-cpt).
-
-WeGen2 uses `diffusion_models/WeGen2-nvfp4.safetensors`, one 39.6 GB file holding the model with nvfp4 experts, its
-tokenizer and its pixel patchify. `tools/wegen2_convert.py` writes it from
-[GrayShine/WeGen2](https://huggingface.co/GrayShine/WeGen2), a few shards at a time in RAM, and a converted copy is at
-[HDiffusion/WeGen2-NVFP4](https://huggingface.co/HDiffusion/WeGen2-NVFP4). The original repository states no license for
-the weights. It page-locks the file's 33 GB of experts, so it needs that much free RAM. In SwarmUI it runs through the
-[WeGen2 extension](swarm%20backend/wegen2-extension/README.md); see [Models](docs/MODELS.md#wegen2).
-
-DreamLite2 uses `diffusion_models/DreamLite2/dreamlite2_mobile.safetensors` or `dreamlite2_base.safetensors` with
-`text_encoders/qwen3.5_0.8b.safetensors` and `VAE/DreamLite2/taef2.safetensors`, the files of
-[ByteDance/DreamLite2](https://huggingface.co/ByteDance/DreamLite2) as released but renamed; the [DreamLite2
-extension](swarm%20backend/dreamlite2-extension/README.md), which runs it in SwarmUI, says which is which. The weights
-are under CC BY-NC 4.0. See [Models](docs/MODELS.md#dreamlite2).
+| Model | Files | From |
+|---|---|---|
+| Nemotron-Labs-Image, [extension](swarm%20backend/nemotron-extension/README.md) | `diffusion_models/Nemotron-Labs-Image-30B-A3B-nvfp4.safetensors` (24 GB, about 17 GB of free RAM) | [HDiffusion/Nemotron-Labs-Image-30B-A3B-NVFP4](https://huggingface.co/HDiffusion/Nemotron-Labs-Image-30B-A3B-NVFP4), or made with `tools/nemotron_image_convert.py`. Non-commercial license |
+| WeGen2, [extension](swarm%20backend/wegen2-extension/README.md) | `diffusion_models/WeGen2-nvfp4.safetensors` (39.6 GB, about 33 GB of free RAM) | [HDiffusion/WeGen2-NVFP4](https://huggingface.co/HDiffusion/WeGen2-NVFP4), or made with `tools/wegen2_convert.py`. No license stated |
+| DreamLite2, [extension](swarm%20backend/dreamlite2-extension/README.md) | `diffusion_models/DreamLite2/dreamlite2_mobile.safetensors` or `dreamlite2_base.safetensors`<br>`text_encoders/qwen3.5_0.8b.safetensors`<br>`VAE/DreamLite2/taef2.safetensors` | [ByteDance/DreamLite2](https://huggingface.co/ByteDance/DreamLite2), renamed as its extension's page says. CC BY-NC 4.0 |
+| Beers-CPT, [extension](swarm%20backend/beers-extension/README.md). Not worth using | The repository as a folder in `Stable-diffusion/` | [ernie-research/Beers-CPT](https://huggingface.co/ernie-research/Beers-CPT) |
 
 ### Generate from the command line
 
@@ -198,57 +149,15 @@ target/release/diffusion.exe -p "a red fox in a snowy forest" --seed 42 -o fox.p
 target/release/diffusion.exe --anima -p "no humans, scenery, mountain lake at sunrise" -o lake.png
 ```
 
-```bash
-target/release/diffusion.exe --moss -p "a stone lighthouse on a sea cliff at dawn" --steps 20 --cfg 4 -o lighthouse.png
-```
-
-```bash
-target/release/diffusion.exe --ming -p "a travel poster of a stone lighthouse, no people, the title reads NORTH COAST" -o poster.png
-```
-
-```bash
-target/release/diffusion.exe --sdxl --scheduler normal -p "no humans, scenery, a lighthouse on a rocky coast at sunset" -o lighthouse_xl.png
-```
-
-`--generate-text` writes a detailed prompt from a short one instead of an image, with Krea 2's, Qwen Image 2.1's or
-MOSS Image's text encoder ([Text generation](docs/MODELS.md#text-generation)); the server offers the same to SwarmUI through the
-[Expand Prompt extension](swarm%20backend/promptexpand-extension/README.md):
-
-```bash
-target/release/diffusion.exe --generate-text -p "a lighthouse on a rocky coast"
-```
-
-`--tipo` expands booru tags, and writes a caption with `--tipo-caption`, with [TIPO v2.1](docs/MODELS.md#tipo), a small
-model made for that; the Expand Prompt button can use it too:
-
-```bash
-target/release/diffusion.exe --tipo --te clip/TIPO-v2.1-1B-A200M/model.safetensors -p "no humans, scenery, lighthouse, coast" --tipo-caption
-```
-
-Add `--lora path/to/lora.safetensors:0.8` to any of them but Ming-Image, Ideogram 4.6, SD 1.x and SDXL. H3 has its own [example](docs/MODELS.md#minimax-h3).
+Every other family has its own flag, and an example in [Models](docs/MODELS.md). [Usage](docs/USAGE.md) lists the flags,
+LoRAs and samplers. The command line program can also [write a detailed prompt](docs/MODELS.md#text-generation) from a short
+one, or [expand booru tags](docs/MODELS.md#tipo).
 
 ### Generate from SwarmUI
 
-Set `MODELS_ROOT`, run [`swarm backend/start-backend.bat`](swarm%20backend/start-backend.bat), and add
-`http://127.0.0.1:8188` as a "ComfyUI API By URL" backend. Keep a real ComfyUI backend next to it, because anything else
-is refused or reaches a mock engine. See the [SwarmUI backend guide](swarm%20backend/README.md).
-
-To have SwarmUI start and stop the server itself, use the comfy-rust backend extension instead. It uses SwarmUI's own model
-folders, so `MODELS_ROOT` isn't needed.
-
-1. Build the server with `build.bat` or `build.sh` ([Quick start](#quick-start)). SwarmUI doesn't build it, so repeat
-   this after pulling changes.
-
-2. Stop SwarmUI, then link the extension into it. Run this in `cmd` from the SwarmUI folder, with your own repository path:
-
-   ```bat
-   mklink /J src\Extensions\ComfyRustBackend "C:\path\to\repo\swarm backend\swarm-extension"
-   ```
-
-3. Start SwarmUI, which builds the extension.
-4. In Server, Backends, add **comfy-rust Self-Starting** and set Start Script to the full path of
-   [`swarm backend/selfstart.bat`](swarm%20backend/selfstart.bat). For MiniMax H3, add `--ffmpeg <path>` to ExtraArgs if
-   ffmpeg isn't on `PATH`.
+Install the comfy-rust extension and SwarmUI starts and stops the server by itself, with its own model folders. The
+[SwarmUI backend guide](swarm%20backend/README.md#let-swarmui-start-it) has the steps, and how to run the server by hand.
+Keep a real ComfyUI backend next to it for everything this one refuses.
 
 ## Documentation
 
@@ -257,7 +166,7 @@ For users:
 * [Usage](docs/USAGE.md): command line flags, LoRAs and samplers
 * [Activation steering](docs/STEERING.md): Anima's training-free style and concept steering, experimental
 * [Supported models by GPU](docs/per-gpu-support.md): which families and features run on which NVIDIA generation
-* [Models](docs/MODELS.md): each family's timings, closeness to ComfyUI and limits
+* [Models](docs/MODELS.md): how to use each family, its speed and its limits
 * [SwarmUI backend](swarm%20backend/README.md): running the server and what SwarmUI can use
 * [Speed compared with ComfyUI](docs/SPEED.md): timings side by side, the settings used and how to repeat them
 * [Status](docs/STATUS.md): everything that works and everything left to do

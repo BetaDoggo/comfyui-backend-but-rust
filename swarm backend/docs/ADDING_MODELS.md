@@ -1,7 +1,7 @@
 # Adding a new model
 
 How to get a new model family generating through SwarmUI → comfy-server → your engine. Read
-[INPUT_MAPPING.md](INPUT_MAPPING.md) §1 first for how the layers fit.
+[Input mapping](INPUT_MAPPING.md#how-the-layers-fit) first for how the layers fit.
 
 ## Who decides what
 
@@ -80,8 +80,7 @@ fn custom_node(&self, req: &CustomNodeRequest, progress: &mut dyn ProgressSink) 
 * Natively implemented nodes in the same graph (loaders, `SwarmKSampler`, VAE decode, saving) still use the
   typed path. Only the unfamiliar nodes go through `custom_node`.
 
-This is how Wan 2.1 text-to-video and the Krea 2 → Wan 2.1 image-to-video chain were verified live
-(`other_architecture_nodes_go_through_custom_node` in `swarm_compat.rs`). It's the right choice for a model you
+It's the right choice for a model you
 want working soon, or for nodes whose inputs are only meaningful to the engine.
 
 ## Step 3b: native support (typed requests)
@@ -159,12 +158,10 @@ Whichever route the nodes take, this part is always engine work:
    * Add the fake model files to `MODEL_FILES` so the loaders' combos list them.
 3. **Parameter probe.** Add the model to `MODELS` in `tools/probe_swarm_params.py`, and to `MODELS` /
    `MODEL_NAMES` in `tools/gen_compat_doc.py`. Re-run the probe so COMPATIBILITY.md covers every SwarmUI
-   parameter for the new model. This is how model-specific quirks surface, such as Qwen Image 2.1's
-   half-size placeholder latent and MOSS being sent a Krea 2 template it only uses with images.
-4. **INPUT_MAPPING.md.** Add a column to the op table and a section in the same shape as the existing
-   ones: detected class, files, graph, the param → request table, and the engine-side work.
-5. **STATUS.md.** Add the model to [STATUS](../../docs/STATUS.md), and to [Models](../../docs/MODELS.md) once it really
-   generates. Mark it Working only after testing real output.
+   parameter for the new model.
+4. **Docs.** Add the model to [Input mapping](INPUT_MAPPING.md#what-each-model-gets), with only what a reader of the code
+   wouldn't expect. Once it really generates, add it to [STATUS](../../docs/STATUS.md), [Models](../../docs/MODELS.md) and
+   [per-GPU support](../../docs/per-gpu-support.md). Mark it Working only after testing real output.
 
 ## A model SwarmUI doesn't know yet
 

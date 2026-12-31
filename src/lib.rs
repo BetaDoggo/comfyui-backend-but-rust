@@ -1,6 +1,5 @@
 //! diffusion: Rust + CUDA reimplementation of ComfyUI's generation, for specific quantized checkpoints. Each model
-//! family is a module here and a file in [`pipeline`]; docs/MODELS.md lists the families and how close each is to
-//! ComfyUI.
+//! family is a module here and a file in [`pipeline`]; docs/MODELS.md lists the families and how to use each.
 
 pub mod anima;
 pub mod ayvae;

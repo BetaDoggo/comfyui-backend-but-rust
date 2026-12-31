@@ -3,7 +3,7 @@
 use super::{crop, distinct, nothing_for, regions, remember, run_batches, touch, upload, Side, PLAIN};
 use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, Stats, Step, CONTEXTS};
 use crate::cuda::{self, DevBuf, Stream};
-use crate::{lora, ming, mingte, offload, st, vae};
+use crate::{formats, lora, ming, mingte, offload, st, vae};
 use crate::tiled::{Passes, Tiles};
 use anyhow::{bail, ensure, Context, Result};
 use std::path::{Path, PathBuf};
@@ -189,11 +189,9 @@ impl Generator {
         f.clear_prompts();
         f.model = None;
         let t0 = Instant::now();
-        let dst = st::SafeTensors::open(path)?;
+        let mut dst = st::SafeTensors::open(path)?;
         ensure!(ming::is_ming(|k| dst.info(k).ok().and_then(|i| i.shape.first().copied())), "{} is not a Ming-Image diffusion model", path.display());
-        if !ming::is_int8(&dst) {
-            return Err(lora::Unsupported(format!("{}: Ming-Image blocks that aren't int8 ConvRot", path.display())).into());
-        }
+        formats::at(path, ming::prepare(&mut dst, &env.st))?;
         let globals = ming::globals_layout(&dst)?.size;
         let free = cuda::device_free()?;
         let budget = free.saturating_sub(env.reserve + globals + need(env.max_width, env.max_height, 1));

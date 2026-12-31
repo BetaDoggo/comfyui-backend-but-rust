@@ -177,6 +177,16 @@ fn tag(mm: bool, text: bool) -> &'static str {
     }
 }
 
+/// A file as [`Dit::load`] reads it: every block's linears in int8 ConvRot, the rest in floats.
+pub fn open(path: &std::path::Path, s0: &Stream) -> Result<SafeTensors> {
+    let mut st = SafeTensors::open(path)?;
+    let of: Vec<String> = ["vid", "txt", "all"].iter().flat_map(|b| [format!("attn.proj_qkv.{b}"), format!("attn.proj_out.{b}"),
+        format!("mlp.{b}.proj_in_gate"), format!("mlp.{b}.proj_in"), format!("mlp.{b}.proj_out")]).collect();
+    let names = crate::formats::layers(&st, "blocks.", &of.iter().map(String::as_str).collect::<Vec<_>>());
+    crate::formats::at(path, crate::formats::int8_model(&mut st, "seedvr2", &names, s0))?;
+    Ok(st)
+}
+
 pub fn block_layout(st: &SafeTensors, i: usize) -> Result<Layout> {
     let n = |x: &str| format!("blocks.{i}.{x}");
     let mm = st.has(&n("attn.proj_qkv.vid.weight"));
@@ -684,7 +694,7 @@ pub fn check(dit: &std::path::Path, vae: &std::path::Path, reference: &std::path
     eprintln!("roundtrip of ComfyUI's latent: {:.2} dB from ComfyUI's, {:.2} dB from the picture", psnr(&back, &r.f32_vec("roundtrip", false)?),
         psnr(&back, &pre));
 
-    let file = SafeTensors::open(dit)?;
+    let file = open(dit, &st)?;
     let free = crate::cuda::device_free()?;
     let mut d = Dit::load(&file, free.saturating_sub(3 << 30), 2, 6, &st)?;
     d.int8_attn = std::env::var_os("SEEDVR_FLASH").is_none();

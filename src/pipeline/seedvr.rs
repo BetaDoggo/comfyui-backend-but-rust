@@ -85,7 +85,7 @@ impl Generator {
         env.st.sync()?;
         self.seedvr = None;
         let t0 = Instant::now();
-        let dst = st::SafeTensors::open(path)?;
+        let dst = seedvr::open(path, &env.st)?;
         let globals = seedvr::globals_layout(&dst)?.size;
         // under the legacy planner the blocks start in RAM: another family's model usually holds VRAM
         let budget = if env.comfy { usize::MAX } else { 0 };

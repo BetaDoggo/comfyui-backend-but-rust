@@ -5,7 +5,7 @@ use super::{crop, nothing_for, regions, remember, run_batches, shared_te_loras, 
 use super::{Cond, Dump, Env, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, Side, Stats, Step, CONTEXTS};
 use crate::cuda::{DevBuf, Stream};
 use crate::vision::{self, PromptImage};
-use crate::{cuda, lora, offload, qwen21, st, te, vae21};
+use crate::{cuda, formats, lora, offload, qwen21, st, te, vae21};
 use crate::tiled::{Passes, Tiles};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -246,8 +246,10 @@ impl Generator {
         f.clear_prompts();
         f.model = None;
         let t0 = Instant::now();
-        let dst = st::SafeTensors::open(path)?;
+        let mut dst = st::SafeTensors::open(path)?;
         let pre = qwen21::key_prefix(|k| dst.has(k)).context("not a Qwen Image 2.1 checkpoint")?;
+        let names = formats::layers(&dst, &format!("{pre}transformer_blocks."), &qwen21::PROJ);
+        formats::at(path, formats::int8_model(&mut dst, "qwen image 2.1", &names, &env.st))?;
         let globals = qwen21::globals_layout(&dst, pre)?.size;
         let free = cuda::device_free()?;
         let budget = free.saturating_sub(env.reserve + globals + qwen21_need(env.max_width, env.max_height, 0, 1));

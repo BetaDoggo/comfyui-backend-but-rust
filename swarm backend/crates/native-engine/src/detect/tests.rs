@@ -95,10 +95,12 @@ fn families() -> Vec<(Family, &'static str, Tensors)> {
         ]),
         (Family::Anima, "anima", vec![
             ("llm_adapter.blocks.0.cross_attn.q_proj.weight", "BF16", &[1]),
+            ("blocks.0.mlp.layer1.weight", "I8", &[1]),
             ("blocks.0.mlp.layer1.weight_scale", "F32", &[1]),
         ]),
         (Family::Anima, "anima-net", vec![
             ("net.llm_adapter.blocks.0.cross_attn.q_proj.weight", "BF16", &[1]),
+            ("net.blocks.0.mlp.layer1.weight", "I8", &[1]),
             ("net.blocks.0.mlp.layer1.weight_scale", "F32", &[1]),
         ]),
         (Family::Anima, "anima-bf16", vec![
@@ -143,6 +145,7 @@ fn families() -> Vec<(Family, &'static str, Tensors)> {
             ("video_patch_proj.weight", "BF16", &[1]),
             ("audio_patch_proj.weight", "BF16", &[1]),
             ("condition_proj.weight", "BF16", &[1]),
+            ("blocks.0.attn.qkv_proj.weight", "I8", &[1]),
             ("blocks.0.attn.qkv_proj.weight_s_rel", "I8", &[1]),
         ]),
         (Family::H3Image, "h3-image", vec![
@@ -236,8 +239,8 @@ fn h3_int8_video_with_and_without_checkpoint_prefix() {
     ];
     assert_eq!(check_dit(&prefixed(&files, "checkpoint", &tensors)).unwrap(), Family::H3);
     assert_eq!(check_dit(&files.file("bare", &tensors)).unwrap(), Family::H3);
-    tensors.pop();
-    assert!(refusal(&prefixed(&files, "missing_quant", &tensors)).contains("int8 ConvRot"));
+    tensors.truncate(3);
+    assert!(refusal(&prefixed(&files, "missing_scale", &tensors)).contains("MiniMax H3 with I8 weights"));
 }
 
 #[test]
@@ -263,7 +266,7 @@ fn h3_image_nvfp4_requires_both_scales() {
     for missing in [4, 5] {
         let mut broken = tensors.clone();
         broken.remove(missing);
-        assert!(refusal(&files.file("missing", &broken)).contains("NVFP4"));
+        assert!(refusal(&files.file("missing", &broken)).contains("MiniMax-H3-Image"));
     }
 }
 
@@ -271,50 +274,49 @@ fn h3_image_nvfp4_requires_both_scales() {
 fn a_prefixed_checkpoint_is_the_same_family() {
     let files = Files::new("prefixed");
     for (family, name, tensors) in families() {
-        if matches!(name, "anima" | "anima-bf16" | "qwen21" | "relayvsr") {
+        // some of the fixtures have a prefix already
+        if !tensors.iter().any(|(k, ..)| k.starts_with("model.diffusion_model.") || k.starts_with("net.")) {
             assert_eq!(check_dit(&prefixed(&files, name, &tensors)).unwrap(), family, "{name}");
         }
     }
 }
 
+/// `tensors` with every quantized layer stored as `dtype`, without what goes beside it.
+fn stored_as(tensors: &Tensors, dtype: &'static str) -> Tensors {
+    tensors.iter().filter(|(k, ..)| !k.ends_with("weight_scale") && !k.ends_with("weight_s_rel"))
+        .map(|(k, d, s)| (*k, if *d == "I8" { dtype } else { *d }, *s)).collect()
+}
+
 #[test]
-fn weights_in_another_format_are_refused() {
+fn weights_in_an_unknown_format_are_refused() {
     let files = Files::new("formats");
     for (family, name, tensors) in families() {
-        let wanted = match family {
-            Family::Krea2 => "W8A8 (ConvRot int8) Krea 2",
-            Family::Anima if name.starts_with("refrain") => "Refrain's BF16 and FP8 files",
-            Family::Anima => "int8 ConvRot or bf16 Anima",
-            Family::Moss => "int8 ConvRot or bf16 MOSS Image",
-            Family::H3 => "w6a8 MiniMax H3",
-            Family::H3Image => "int8 ConvRot MiniMax-H3-Image",
-            Family::Qwen21 => "int8 ConvRot Qwen Image 2.1",
-            Family::Ming => "int8 ConvRot Ming-Image",
-            Family::Ideogram => "int8 ConvRot or bf16 Ideogram 4.6",
-            Family::SeedVr2 => "int8 ConvRot SeedVR2 3B",
-            Family::RelayVsr => "int8 ConvRot RelayVSR",
-            Family::Sd => "I8 SD weights",
-            Family::SenseNova => "int8 ConvRot SenseNova U1.6",
-        };
-        // without its scales; SD's fp16 and the bf16 files have none
-        let other: Tensors = match (family, name) {
-            (Family::Sd, _) => tensors.iter().map(|(k, _, s)| (*k, "I8", *s)).collect(),
-            (_, "moss-bf16" | "moss-apart-bf16" | "anima-bf16" | "refrain-bf16" | "refrain-fp8-as-bf16") => tensors.iter().map(|(k, _, s)| (*k, "F32", *s)).collect(),
-            _ => tensors.iter().filter(|(k, ..)| !k.ends_with("weight_scale") && !k.ends_with("weight_s_rel")).copied().collect(),
-        };
-        let m = refusal(&files.file(name, &other));
-        assert!(m.contains(wanted), "{name}: {m}");
+        // int8 without its scales
+        if tensors.iter().any(|(_, d, _)| *d == "I8") {
+            let m = refusal(&files.file(name, &stored_as(&tensors, "I8")));
+            assert!(m.contains("with I8 weights that aren't in one of ComfyUI's quantized formats"), "{name}: {m}");
+        }
+        if family == Family::Sd {
+            let other: Tensors = tensors.iter().map(|(k, _, s)| (*k, "I8", *s)).collect();
+            assert!(refusal(&files.file(name, &other)).contains("I8 SD weights"), "{name}");
+        }
+        if name.starts_with("refrain") {
+            let other: Tensors = tensors.iter().map(|(k, _, s)| (*k, "F32", *s)).collect();
+            assert!(refusal(&files.file(name, &other)).contains("Refrain's BF16 and FP8 files"), "{name}");
+        }
     }
 }
 
 #[test]
-fn a_scaled_release_of_another_dtype_is_refused() {
+fn float_and_fp8_files_are_the_same_family() {
     let files = Files::new("dtypes");
     for (family, name, tensors) in families() {
-        if matches!(family, Family::H3Image | Family::Ming | Family::SeedVr2 | Family::RelayVsr | Family::SenseNova) {
-            let other: Tensors = tensors.iter().map(|(k, d, s)| (*k, if *d == "I8" { "F8_E4M3" } else { *d }, *s)).collect();
-            let m = refusal(&files.file(name, &other));
-            assert!(m.contains("int8 ConvRot"), "{name}: {m}");
+        for dtype in ["BF16", "F16", "F32", "F8_E4M3", "F8_E5M2"] {
+            assert_eq!(check_dit(&files.file(name, &stored_as(&tensors, dtype))).unwrap(), family, "{name} in {dtype}");
+            if family == Family::Sd {
+                let other: Tensors = tensors.iter().map(|(k, _, s)| (*k, dtype, *s)).collect();
+                assert_eq!(check_dit(&files.file(name, &other)).unwrap(), family, "{name} in {dtype}");
+            }
         }
     }
 }
@@ -338,10 +340,6 @@ fn unsupported_models_are_refused() {
             let old: Tensors = tensors.iter().filter(|(k, ..)| !k.contains("ref")).copied().collect();
             let m = refusal(&files.file("ideogram4", &old));
             assert!(m.contains("Ideogram 4.0"), "{m}");
-        }
-        if family == Family::SenseNova {
-            let m = refusal(&prefixed(&files, name, &tensors));
-            assert!(m.contains("as published"), "{m}");
         }
     }
     // the first 8 bytes of any other file are a header length far past its end
@@ -388,10 +386,10 @@ fn sd_checkpoints_are_sd1_or_sdxl() {
 }
 
 #[test]
-fn int8_is_told_from_bf16() {
+fn int8_is_told_from_floats() {
     let files = Files::new("bf16");
     for (family, name, tensors) in families() {
-        assert_eq!(has_bf16_blocks(&files.file(name, &tensors), family).unwrap(), name.ends_with("-bf16"), "{name}");
+        assert_eq!(has_float_blocks(&files.file(name, &tensors), family).unwrap(), name.ends_with("-bf16"), "{name}");
     }
 }
 
@@ -474,11 +472,11 @@ fn text_encoders_that_share_a_type_are_told_apart() {
 }
 
 #[test]
-fn the_int8_and_fp8_qwen3vl_8b_load() {
+fn the_qwen3vl_8b_loads_in_every_known_format() {
     let files = Files::new("qwen3vl-formats");
     let int8 = files.file("int8", &[
         ("model.layers.0.self_attn.q_proj.weight", "I8", &[1]),
-        ("model.embed_tokens.weight_scale", "F32", &[1]),
+        ("model.layers.0.self_attn.q_proj.weight_scale", "F32", &[1]),
     ]);
     assert!(check_qwen3vl_8b(&int8).is_ok());
     // Comfy-Org's fp8 file, SwarmUI's default: fp8 layers with a scale each, a bf16 embedding
@@ -490,8 +488,10 @@ fn the_int8_and_fp8_qwen3vl_8b_load() {
     assert!(check_qwen3vl_8b(&fp8).is_ok());
     // bf16 throughout
     let bf16 = files.file("bf16", &[("model.layers.0.self_attn.q_proj.weight", "BF16", &[1]), ("model.embed_tokens.weight", "BF16", &[1])]);
-    let Err(EngineError::Unsupported(m)) = check_qwen3vl_8b(&bf16) else { panic!("the bf16 file was taken") };
-    assert!(m.contains("qwen3vl_8b_int8_convrot"), "{m}");
+    assert!(check_qwen3vl_8b(&bf16).is_ok());
+    let unknown = files.file("unknown", &[("model.layers.0.self_attn.q_proj.weight", "I8", &[1])]);
+    let Err(EngineError::Unsupported(m)) = check_qwen3vl_8b(&unknown) else { panic!("int8 without scales was taken") };
+    assert!(m.contains("Qwen3-VL 8B with I8 weights"), "{m}");
 }
 
 #[test]
@@ -501,7 +501,9 @@ fn only_whole_language_models_write_text() {
     let whole: Vec<(&str, &str, &[usize])> = vec![
         ("model.language_model.layers.0.input_layernorm.weight", "BF16", &[2560]),
         ("model.language_model.layers.0.self_attn.q_norm.weight", "BF16", &[128]),
-        ("model.language_model.layers.35.self_attn.q_proj.weight_scale", "F32", &[4096, 1]),
+        ("model.language_model.layers.35.self_attn.q_proj.weight", "I8", &[1, 2560]),
+        ("model.language_model.layers.35.self_attn.q_proj.weight_scale", "F32", &[1, 1]),
+        ("model.language_model.embed_tokens.weight", "I8", &[1, 2560]),
         ("model.language_model.embed_tokens.weight_scale", "F32", &[1, 1]),
         ("model.language_model.norm.weight", "BF16", &[2560]),
     ];
@@ -522,9 +524,7 @@ fn only_whole_language_models_write_text() {
     let whole: Vec<(&str, &str, &[usize])> = vec![
         ("model.layers.0.input_layernorm.weight", "BF16", &[2560]),
         ("model.layers.0.self_attn.q_norm.weight", "BF16", &[128]),
-        ("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[1, 2560]),
-        ("model.layers.0.self_attn.q_proj.weight_scale", "F32", &[]),
-        ("model.layers.35.self_attn.q_proj.weight_scale", "F32", &[]),
+        ("model.layers.35.self_attn.q_proj.weight", "F8_E4M3", &[1, 2560]),
         ("model.embed_tokens.weight", "BF16", &[1, 2560]),
         ("model.norm.weight", "BF16", &[2560]),
         ("model.visual.deepstack_merger_list.0.linear_fc1.weight", "BF16", &[1, 4096]),

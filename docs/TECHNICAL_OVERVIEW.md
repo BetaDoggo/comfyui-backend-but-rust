@@ -63,7 +63,7 @@ blocks of the model used longest ago go first. Blocks that don't fit are copied 
 | `src/offload.rs`, `src/comfy_memory.rs` | Which weights are in VRAM |
 | `src/samplers.rs`, `src/sampling.rs` | Samplers, schedulers and ComfyUI's noise |
 | `src/lora.rs`, `src/lora_adapters.rs` | LoRA baking |
-| `src/quantize.rs` | Quantizing weights as they load |
+| `src/formats.rs`, `src/quantize.rs` | Reading ComfyUI's weight formats, and quantizing weights as they load |
 | The rest of `src/` | One file per model, text encoder or VAE, named after it |
 | `csrc/` | The CUDA kernels. `common.cuh` has the shared helpers, `gemm.cu` and `attn*.cu` the matrix multiplies and attention, `kernels.cu` the shared fused kernels, and the others belong to one model each |
 | `csrc/vendor/` | Code copied from comfy-kitchen |

@@ -6,7 +6,7 @@ use crate::clip::{self, Clip};
 use crate::cuda::Stream;
 use crate::tokenizer::{clip_chunks, ClipTokenizer, CLIP_CHUNK, CLIP_END, CLIP_START};
 use crate::unet::{self, Unet};
-use crate::{cuda, lora, offload, sdvae, st};
+use crate::{cuda, formats, lora, offload, sdvae, st};
 use crate::tiled::{Passes, Tiles};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -283,11 +283,8 @@ impl Sd {
         Ok((self.chunks(prompt)?, layer, prompt.scale.to_bits()))
     }
 
-    /// Move the encoding of `key` to the end of the cache, encoding it if needed, and keep at most `keep` encodings.
-    fn encode(&mut self, key: &Key, keep: usize, env: &Env) -> Result<()> {
-        if touch(&mut self.contexts, |(k, _)| k == key) {
-            return Ok(());
-        }
+    /// The text encoders' output for a prompt: its hidden states and, for SDXL, its pooled output.
+    fn hidden(&mut self, key: &Key, env: &Env) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
         let st = &env.st;
         self.text_encoders_in(env)?;
         let (_, l, g) = self.te.as_ref().context("no text encoder loaded")?;
@@ -319,29 +316,39 @@ impl Sd {
         if scale != 1.0 {
             ctx.iter_mut().for_each(|v| *v *= scale);
         }
-        if self.model.as_mut().is_some_and(|m| m.unet.weights().any(|w| w.parked())) {
-            self.unet_in(0, env)?;
-        }
-        let m = self.model.as_ref().context("no diffusion model loaded")?;
-        if ctx.len() / (chunks.len() * CLIP_CHUNK) != m.unet.context_dim {
-            bail!("the text encoders give {} wide prompts, the UNet reads {}", ctx.len() / (chunks.len() * CLIP_CHUNK), m.unet.context_dim);
-        }
-        let e = Encoded { ctx: m.unet.context(&ctx, st)?, pooled: xl.then(|| pooled).flatten(), hidden: ctx };
-        st.sync()?;
         eprintln!("text: {} chunk(s) in {:.0} ms", chunks.len(), t0.elapsed().as_secs_f64() * 1e3);
-        remember(&mut self.contexts, (key.clone(), e), keep);
-        Ok(())
+        Ok((ctx, xl.then_some(pooled).flatten()))
     }
 
     /// Encode every key a run needs. They all stay cached for the run: the cache keeps at least as many as there are,
-    /// and drops back to [`CONTEXTS`] on the next run that needs fewer.
+    /// and drops back to [`CONTEXTS`] on the next run that needs fewer. The text of every prompt is encoded before the UNet makes its keys and
+    /// values, so where the encoders leave no room for those they are parked once, not swapped for each prompt.
     fn encode_all(&mut self, keys: &[&Key], env: &Env) -> Result<()> {
         let keep = CONTEXTS.max((0..keys.len()).filter(|&i| !keys[..i].contains(&keys[i])).count());
         while self.contexts.len() > keep {
             self.contexts.remove(0);
         }
-        for key in keys {
-            self.encode(key, keep, env)?;
+        let mut texts: Vec<(&Key, (Vec<f32>, Option<Vec<f32>>))> = Vec::new();
+        for &key in keys {
+            if !touch(&mut self.contexts, |(k, _)| k == key) && !texts.iter().any(|(k, _)| *k == key) {
+                texts.push((key, self.hidden(key, env)?));
+            }
+        }
+        if texts.is_empty() {
+            return Ok(());
+        }
+        let unet = &self.model.as_ref().context("no diffusion model loaded")?.unet;
+        let need = texts.iter().map(|(_, (ctx, _))| unet.context_bytes(ctx.len() / unet.context_dim)).sum();
+        self.unet_in(need, env)?;
+        let unet = &self.model.as_ref().context("no diffusion model loaded")?.unet;
+        for (key, (ctx, pooled)) in texts {
+            let rows = key.0.len() * CLIP_CHUNK;
+            if ctx.len() / rows != unet.context_dim {
+                bail!("the text encoders give {} wide prompts, the UNet reads {}", ctx.len() / rows, unet.context_dim);
+            }
+            let e = Encoded { ctx: unet.context(&ctx, &env.st)?, pooled, hidden: ctx };
+            env.st.sync()?;
+            remember(&mut self.contexts, (key.clone(), e), keep);
         }
         Ok(())
     }
@@ -366,7 +373,8 @@ impl Generator {
         f.clear_prompts();
         f.model = None;
         let t0 = Instant::now();
-        let st = st::SafeTensors::open(path)?;
+        let mut st = st::SafeTensors::open(path)?;
+        formats::at(path, formats::rest_to_bf16(&mut st, "sd", |_| true, &[], &env.st))?;
         let mut unet = Unet::load(&st, env.int8_weights, &env.st)?;
         unet.int8_attn = env.int8_attn;
         let xl = unet.adm > 0;

@@ -64,6 +64,23 @@ pub(crate) fn is_linear(i: usize) -> bool {
     (i + 1) % 4 != 0
 }
 
+/// An encoder file with its layers' projections, embedding and output head in int8 ConvRot, whatever the file has them in.
+pub fn open(path: &Path, s0: &Stream) -> Result<SafeTensors> {
+    let mut st = SafeTensors::open(path)?;
+    let mut names = crate::formats::layers(&st, &format!("{PRE}layers."), &["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj", "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z", "linear_attn.out_proj", "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"]);
+    names.push(format!("{PRE}embed_tokens"));
+    if st.has("lm_head.weight") {
+        names.push("lm_head".into());
+    }
+    crate::formats::at(path, (|| {
+        crate::formats::to_int8(&mut st, "text encoder", &names, s0)?;
+        // its vision tower isn't read
+        crate::formats::rest_to_bf16(&mut st, "text encoder", |k| k.starts_with(PRE), &names, s0)
+    })())?;
+    Ok(st)
+}
+
 /// Bytes of the weights, for deciding how much of the encoder can stay in VRAM.
 pub fn weight_bytes(st: &SafeTensors) -> Result<usize> {
     Ok(layer_layouts(st)?.iter().map(|l| l.size).sum())
@@ -105,8 +122,8 @@ fn layer_layouts(st: &SafeTensors) -> Result<Vec<Layout>> {
 }
 
 impl TextEncoder {
-    pub fn load(path: &Path, vram_budget: usize, threads: usize, s0: &Stream) -> Result<Self> {
-        let st = SafeTensors::open(path)?;
+    /// Load the encoder from its file, as [`open`] reads it.
+    pub fn load(st: SafeTensors, vram_budget: usize, threads: usize, s0: &Stream) -> Result<Self> {
         let layouts = layer_layouts(&st)?;
         let p = plan(&layouts, vram_budget, 2);
         let ws = WeightSet::load("text encoder", &st, layouts, p, threads)?;

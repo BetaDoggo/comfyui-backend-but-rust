@@ -293,8 +293,9 @@ fn patch_matrix(st: &SafeTensors, pre: &str, d: usize) -> Result<Vec<f32>> {
 }
 
 impl Vision {
-    pub fn load(st: SafeTensors, threads: usize, s0: &Stream) -> Result<Self> {
+    pub fn load(mut st: SafeTensors, threads: usize, s0: &Stream) -> Result<Self> {
         let (spec, pre) = Spec::detect(&st)?;
+        crate::formats::rest_to_bf16(&mut st, "vision tower", |k| k.starts_with(pre), &[], s0)?;
         // streamed units have to be in the order they run
         let mut patch = Layout::new();
         patch.bytes("w", f32_bytes(&patch_matrix(&st, pre, spec.d)?));

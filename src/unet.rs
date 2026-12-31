@@ -816,6 +816,19 @@ impl Unet {
         k!(gpu_sd_unet_out(y.ptr(), x.ptr(), out.ptr(), n as i32, CH as i32, p as i64, CH_PAD as i32, sig.ptr(), v_pred as i32, s(st)))
     }
 
+    /// VRAM [`Self::context`] takes for a prompt of `len` tokens, its padded copies included.
+    pub fn context_bytes(&self, len: usize) -> usize {
+        let ops = self.input.iter().flatten().chain(&self.middle).chain(self.output.iter().flatten());
+        let kv: usize = ops.map(|op| match op {
+            Op::Transformer { c, depth, heads, hd, .. } => {
+                let pad = int8_head(*hd).filter(|dp| dp != hd).map_or(0, |dp| heads * dp);
+                depth * len * 2 * (c + pad) * 2
+            }
+            _ => 0,
+        }).sum();
+        kv + len * self.context_dim * 2
+    }
+
     /// Rough activation memory of one image through the model (bytes), at an h x w latent.
     pub fn activation_bytes(&self, h: usize, w: usize) -> usize {
         let p = h * w;

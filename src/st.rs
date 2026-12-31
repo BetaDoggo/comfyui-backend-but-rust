@@ -87,12 +87,20 @@ pub unsafe fn read_in(ptr: *const u8, len: usize) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dt {
+    F64,
     F32,
     F16,
     BF16,
     I8,
+    /// float8_e4m3fn
     F8,
+    /// float8_e5m2
+    F8E5,
+    /// float8_e8m0fnu, a bare exponent
+    F8E8,
     U8,
+    Bool,
+    I16,
     I32,
     I64,
 }
@@ -100,11 +108,10 @@ pub enum Dt {
 impl Dt {
     pub fn size(self) -> usize {
         match self {
-            Dt::F32 => 4,
-            Dt::F16 | Dt::BF16 => 2,
-            Dt::I8 | Dt::U8 | Dt::F8 => 1,
-            Dt::I32 => 4,
-            Dt::I64 => 8,
+            Dt::F64 | Dt::I64 => 8,
+            Dt::F32 | Dt::I32 => 4,
+            Dt::F16 | Dt::BF16 | Dt::I16 => 2,
+            Dt::I8 | Dt::U8 | Dt::F8 | Dt::F8E5 | Dt::F8E8 | Dt::Bool => 1,
         }
     }
 }
@@ -136,6 +143,8 @@ pub struct SafeTensors {
     pub tensors: HashMap<String, TensorInfo>,
     /// The `__metadata__` strings of the files, merged.
     pub metadata: HashMap<String, String>,
+    /// Each layer's quantization, where the metadata holds it in place of `comfy_quant` tensors ([`crate::formats`]).
+    pub quant: HashMap<String, serde_json::Value>,
     /// The pieces of each mapping page-locked for the device, as (file, piece).
     pinned: Mutex<HashSet<(usize, usize)>>,
     /// The mappings [`SafeTensors::add_memory`] made, which no file backs: letting go of their pages loses them on Linux.
@@ -226,7 +235,7 @@ impl SafeTensors {
     /// copied. Under a pin limit neither view registers file pages, so no registrations are shared.
     pub(crate) fn streaming_view(&self) -> Self {
         debug_assert!(crate::cuda::pinned_remaining().is_some());
-        Self { mmaps: self.mmaps.clone(), tensors: self.tensors.clone(), metadata: self.metadata.clone(),
+        Self { mmaps: self.mmaps.clone(), tensors: self.tensors.clone(), metadata: self.metadata.clone(), quant: self.quant.clone(),
             pinned: Default::default(), in_memory: self.in_memory.clone() }
     }
 
@@ -241,6 +250,7 @@ impl SafeTensors {
     pub fn from_file(file: &File) -> Result<Self> {
         let mut st = Self::default();
         st.add_file(file)?;
+        crate::formats::canonical(&mut st);
         Ok(st)
     }
 
@@ -255,6 +265,7 @@ impl SafeTensors {
             let file = File::open(&p).with_context(|| format!("opening {}", p.display()))?;
             st.add_file(&file).with_context(|| format!("reading {}", p.display()))?;
         }
+        crate::formats::canonical(&mut st);
         Ok(st)
     }
 
@@ -275,12 +286,17 @@ impl SafeTensors {
                 continue;
             }
             let dtype = match v["dtype"].as_str().unwrap_or("") {
+                "F64" => Dt::F64,
                 "F32" => Dt::F32,
                 "F16" => Dt::F16,
                 "BF16" => Dt::BF16,
                 "I8" => Dt::I8,
                 "U8" => Dt::U8,
                 "F8_E4M3" => Dt::F8,
+                "F8_E5M2" => Dt::F8E5,
+                "F8_E8M0" => Dt::F8E8,
+                "BOOL" => Dt::Bool,
+                "I16" => Dt::I16,
                 "I32" => Dt::I32,
                 "I64" => Dt::I64,
                 d => bail!("unsupported dtype {d} for {k}"),
@@ -325,6 +341,8 @@ impl SafeTensors {
     pub fn strip_prefix(&mut self, prefix: &str) {
         self.tensors = std::mem::take(&mut self.tensors).into_iter()
             .map(|(k, i)| (k.strip_prefix(prefix).map(String::from).unwrap_or(k), i)).collect();
+        self.quant = std::mem::take(&mut self.quant).into_iter()
+            .map(|(k, q)| (k.strip_prefix(prefix).map(String::from).unwrap_or(k), q)).collect();
     }
 
     /// Add tensors held in RAM rather than in a file, each `(name, dtype, shape)`, replacing any of the same name once
@@ -420,6 +438,7 @@ impl SafeTensors {
         let i = self.info(name)?;
         let b = self.bytes(name)?;
         let v: Vec<f32> = match i.dtype {
+            Dt::F64 => b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap()) as f32).collect(),
             Dt::F32 => b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect(),
             Dt::F16 => b.chunks_exact(2).map(|c| f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
             Dt::BF16 => b.chunks_exact(2).map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
@@ -445,6 +464,11 @@ impl SafeTensors {
         }
         match i.dtype {
             Dt::BF16 => dst.copy_from_slice(b),
+            Dt::F64 => {
+                for (o, c) in dst.chunks_exact_mut(2).zip(b.chunks_exact(8)) {
+                    o.copy_from_slice(&bf16::from_f32(f64::from_le_bytes(c.try_into().unwrap()) as f32).to_le_bytes());
+                }
+            }
             Dt::F32 => {
                 for (o, c) in dst.chunks_exact_mut(2).zip(b.chunks_exact(4)) {
                     o.copy_from_slice(&bf16::from_f32(f32::from_le_bytes([c[0], c[1], c[2], c[3]])).to_le_bytes());

@@ -3,7 +3,7 @@
 use super::{regions, Cond, PLAIN, Side, nothing_for, remember, run_batches, scale_rows, touch};
 use super::{Dump, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, Stats, Step, CONTEXTS};
 use crate::cuda::{self, DevBuf, Stream};
-use crate::{anima, dit, lora, offload, qwen3, refrain, snapref, st, tokenizer, vae};
+use crate::{anima, dit, formats, lora, offload, qwen3, refrain, snapref, st, tokenizer, vae};
 use super::tokens::chunk_tokens;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -588,36 +588,15 @@ impl Generator {
             }
             refrain::prepare(&mut dst)?;
         }
-        let int8 = match anima::format(&dst)? {
-            Some(anima::Format::Int8 | anima::Format::Int8Bf16Mod | anima::Format::Fp4 | anima::Format::Mixed) if env.fp4_weights => {
-                return Err(lora::Unsupported(format!("{}: FP4 weights (--fp4-weights, or the server's --fp4-yolo) are quantized from a bf16 Anima file: load a bf16 one, or turn FP4 off", path.display())).into());
+        if env.fp4_weights {
+            if unsafe { crate::ffi::gpu_fp4_gemm_supported() } == 0 {
+                return Err(lora::Unsupported("FP4 weights: they need an RTX 50-series GPU and a build for it (CUDA_ARCH 120 or 121)".into()).into());
             }
-            Some(anima::Format::Int8 | anima::Format::Int8Bf16Mod | anima::Format::Fp4) => true,
-            Some(anima::Format::Bf16) if env.fp4_weights => {
-                if unsafe { crate::ffi::gpu_fp4_gemm_supported() } == 0 {
-                    return Err(lora::Unsupported("FP4 weights: they need an RTX 50-series GPU and a build for it (CUDA_ARCH 120 or 121)".into())
-                        .into());
-                }
-                anima::quantize_blocks_fp4(&mut dst, &env.st)?;
-                true
-            }
-            Some(anima::Format::Bf16) => {
-                if env.int8_weights && refrain {
-                    anima::quantize_blocks_bf16_mod(&mut dst, &env.st)?;
-                } else if env.int8_weights {
-                    anima::quantize_blocks(&mut dst, &env.st)?;
-                }
-                env.int8_weights
-            }
-            Some(anima::Format::Mixed) if !env.int8_weights => {
-                return Err(lora::Unsupported(format!("{}: --no-quant (No Quant) on Anima blocks that mix int8 ConvRot and bf16, which run with the bf16 ones quantized to int8: turn it off, or load an all-bf16 file", path.display())).into());
-            }
-            Some(anima::Format::Mixed) => {
-                anima::quantize_rest(&mut dst, &env.st)?;
-                true
-            }
-            None => return Err(lora::Unsupported(format!("{}: Anima blocks that are neither int8 ConvRot nor bf16", path.display())).into()),
-        };
+            formats::at(path, anima::prepare_fp4(&mut dst, &env.st))?;
+        } else {
+            formats::at(path, anima::prepare(&mut dst, env.int8_weights, refrain, &env.st))?;
+        }
+        let int8 = anima::format(&dst)? != Some(anima::Format::Bf16);
         let globals = anima::globals_layout(&dst)?.size;
         let free = cuda::device_free()?;
         let budget = free.saturating_sub(env.reserve + globals + anima_need(env.max_width, env.max_height, 1, int8));
@@ -633,7 +612,7 @@ impl Generator {
         Ok(())
     }
 
-    /// Load Anima's bf16 blocks with NVFP4 projections (a test option): [`anima::quantize_blocks_fp4`]. Takes effect at the
+    /// Load Anima's bf16 blocks with NVFP4 projections (a test option): [`anima::prepare_fp4`]. Takes effect at the
     /// next [`Self::ensure_anima`], which reloads a model loaded the other way; an int8 file is refused there.
     pub fn set_anima_fp4_weights(&mut self, on: bool) {
         self.env.fp4_weights = on;
@@ -666,10 +645,11 @@ impl Generator {
         if a.tokenizers.is_none() {
             a.tokenizers = Some((tokenizer::Tokenizer::new()?, tokenizer::T5Tokenizer::new()?));
         }
-        let size = qwen3::weight_bytes(&st::SafeTensors::open(path)?)?;
+        let file = qwen3::open(path, &env.st)?;
+        let size = qwen3::weight_bytes(&file)?;
         let keep = env.reserve + anima_need(env.max_width, env.max_height, 1, a.model.as_ref().is_none_or(|m| m.dit.is_int8()));
         let budget = if cuda::device_free()? >= size + keep { size } else { 0 };
-        a.te = Some((path.to_path_buf(), qwen3::TextEncoder::load(path, budget, env.threads, &env.st)?));
+        a.te = Some((path.to_path_buf(), qwen3::TextEncoder::load(file, budget, env.threads, &env.st)?));
         eprintln!("text encoder ready in {:.1}s", t0.elapsed().as_secs_f64());
         Ok(())
     }

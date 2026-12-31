@@ -124,7 +124,7 @@ The docstrings of the scripts in the last rows say which checkout and packages t
 
 ## Golden files
 
-The tests under `tests/` compare with JSON files recorded from ComfyUI's own code, so they need no checkpoint. Record one
+These tests compare with files recorded from ComfyUI's own code, so they need no checkpoint. Record one
 again when ComfyUI changes that code:
 
 | Golden file | Recorded by |
@@ -137,6 +137,7 @@ again when ComfyUI changes that code:
 | `tests/sol3_golden.json` | `tools/sol3_ref.py` |
 | `tests/swarm_tokens_golden.json` | `tools/swarm_prompt_ref.py` |
 
+| `tests/formats_golden.bin` | `tools/formats_ref.py` |
 Each file's `source` key says what it was recorded from. Don't write one with PowerShell 5.1's `>`, whose encoding the
 tests can't read.
 

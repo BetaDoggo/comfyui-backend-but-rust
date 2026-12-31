@@ -79,7 +79,7 @@ chat turns.
 |---|---|
 | `--attention flash` | More exact attention than the default `int8`, and slower: about 15% on Krea 2, and twice as slow on SD 1.x and SDXL. WeGen2 uses it by default |
 | `--override-attention` | Ming-Image and Ideogram 4.6: int8 attention on every block, which can spoil the picture |
-| `--no-quant` | Run a bf16 Anima or MOSS Image file in bf16, or SD's UNet in fp16, instead of quantizing it to int8 |
+| `--no-quant` | Run a float or fp8 Anima or MOSS Image file in bf16, or SD's UNet in fp16, instead of quantizing it to int8 |
 | `--lossy` | [Faster paths that change the picture](MODELS.md#faster-paths-that-change-the-picture) |
 | `--fp16-shortcuts`, `--no-fp16-shortcuts` | [For RTX 20-series cards](MODELS.md#fp16-shortcuts-on-an-rtx-20-series), on by default there |
 | `--reserve-vram MB` | VRAM left for other programs, 256 by default |

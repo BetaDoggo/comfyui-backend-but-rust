@@ -46,7 +46,7 @@ impl Generator {
         env.st.sync()?;
         self.relayvsr = None;
         let t0 = Instant::now();
-        let dst = st::SafeTensors::open(path)?;
+        let dst = relayvsr::open(path, &env.st)?;
         // under the legacy planner the blocks start in RAM: another family's model usually holds VRAM
         let budget = if env.comfy { usize::MAX } else { 0 };
         let mut dit = relayvsr::Dit::load(&dst, budget, env.slots, env.threads, &env.st)?;

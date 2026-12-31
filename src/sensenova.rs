@@ -379,14 +379,6 @@ fn layer_layout(st: &SafeTensors, pre: &str, i: usize, gen: bool) -> Result<Layo
 
 /// Refuses checkpoints this engine can't run: only int8 ConvRot weights, with 256-wide rotation groups.
 pub fn check(st: &SafeTensors, pre: &str) -> Result<()> {
-    for name in ["language_model.model.layers.0.self_attn.q_proj.weight", "language_model.model.layers.0.self_attn.q_proj_mot_gen.weight",
-        "language_model.model.embed_tokens.weight"]
-    {
-        let full = format!("{pre}{name}");
-        if st.info(&full)?.dtype != crate::st::Dt::I8 || !st.has(&format!("{}_scale", full)) {
-            return Err(crate::lora::Unsupported("SenseNova checkpoints other than the int8 ConvRot release".into()).into());
-        }
-    }
     let layers = (0..).take_while(|i| st.has(&format!("{pre}language_model.model.layers.{i}.input_layernorm.weight"))).count();
     if layers != LAYERS || st.info(&format!("{pre}language_model.model.layers.0.input_layernorm.weight"))?.shape != [F] {
         bail!("a SenseNova checkpoint of {layers} layers (expected {LAYERS} of width {F})");
@@ -394,10 +386,35 @@ pub fn check(st: &SafeTensors, pre: &str) -> Result<()> {
     Ok(())
 }
 
+/// A checkpoint under the release's own names, with the layers of one tower in int8 ConvRot (the image's with `image`, else
+/// the text's and the embedding) and what is outside the layers in floats.
+pub fn open(path: &Path, image: bool, s0: &Stream) -> Result<SafeTensors> {
+    const LAYER: &str = "language_model.model.layers.";
+    let mut st = SafeTensors::open(path)?;
+    let pre = key_prefix(|k| st.has(k)).context("not a SenseNova checkpoint")?;
+    if !pre.is_empty() {
+        st.strip_prefix(pre);
+    }
+    let g = if image { "_mot_gen" } else { "" };
+    let of: Vec<String> = ["q", "k", "v", "o"].iter().map(|x| format!("self_attn.{x}_proj{g}"))
+        .chain(["gate", "up", "down"].iter().map(|x| format!("mlp{g}.{x}_proj"))).collect();
+    let mut names = crate::formats::layers(&st, LAYER, &of.iter().map(String::as_str).collect::<Vec<_>>());
+    let embed = "language_model.model.embed_tokens".to_string();
+    if !image {
+        names.push(embed.clone());
+    }
+    crate::formats::at(path, (|| {
+        crate::formats::to_int8(&mut st, "sensenova", &names, s0)?;
+        // the other tower's layers aren't read from here
+        crate::formats::rest_to_bf16(&mut st, "sensenova", |k| !k.starts_with(LAYER) && !k.starts_with(&embed), &names, s0)
+    })())?;
+    Ok(st)
+}
+
 impl TextTower {
-    pub fn load(path: &Path, threads: usize) -> Result<Self> {
-        let st = SafeTensors::open(path)?;
-        let pre = key_prefix(|k| st.has(k)).context("not a SenseNova checkpoint")?;
+    pub fn load(path: &Path, threads: usize, s0: &Stream) -> Result<Self> {
+        let st = open(path, false, s0)?;
+        let pre = "";
         check(&st, pre)?;
         let layouts = (0..LAYERS).map(|i| layer_layout(&st, pre, i, false)).collect::<Result<Vec<_>>>()?;
         let p = plan(&layouts, 0, 2);

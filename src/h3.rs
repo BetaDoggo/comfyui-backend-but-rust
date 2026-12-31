@@ -122,6 +122,28 @@ pub fn is_h3_image(has: impl Fn(&str) -> bool) -> bool {
     has("video_patch_proj.weight") && has("condition_proj.weight") && !has("audio_patch_proj.weight")
 }
 
+/// Hold the blocks of a MiniMax H3 file in int8 ConvRot and its token refiner in floats, when they are in a format without
+/// kernels of its own here. W6A8, int8 ConvRot, both NVFP4 releases and HyperFlow's low-rank layers run as stored.
+pub fn other_formats(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
+    let q = "blocks.0.attn.qkv_proj";
+    if is_hyperflow(|k| st.has(k)) || st.has(&format!("{q}.smooth_scale")) || !(is_h3(|k| st.has(k)) || is_h3_image(|k| st.has(k))) {
+        return Ok(());
+    }
+    // files that leave the configuration out are the W6A8 release's
+    let format = crate::formats::name_of(st, &format!("{q}.weight"))?;
+    let native = match format.as_deref() {
+        Some("w6a8_int8") => true,
+        Some("nvfp4") => is_h3_image(|k| st.has(k)),
+        None => st.has(&format!("{q}.weight_s_rel")),
+        _ => false,
+    };
+    if native {
+        return Ok(());
+    }
+    let names = crate::formats::layers(st, "blocks.", &MODULES.map(|(_, m)| m));
+    crate::formats::int8_model(st, "minimax h3", &names, s0)
+}
+
 mod shape;
 pub use shape::{align_frames, audio_latent_t, checked_align_frames, video_latent_t, Shape};
 pub(crate) use shape::{ACH, FRAME_PER_TOKEN, VCH};

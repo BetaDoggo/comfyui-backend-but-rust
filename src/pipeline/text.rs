@@ -222,7 +222,7 @@ impl Generator {
             self.te = None;
         }
         let t0 = Instant::now();
-        let enc = qwen35::TextEncoder::load(path, 0, self.env.threads, &self.env.st)?;
+        let enc = qwen35::TextEncoder::load(qwen35::open(path, &self.env.st)?, 0, self.env.threads, &self.env.st)?;
         eprintln!("text encoder ready in {:.1}s", t0.elapsed().as_secs_f64());
         Ok(Te { path: path.to_path_buf(), enc, tok: tokenizer::Tokenizer::qwen35()? })
     }

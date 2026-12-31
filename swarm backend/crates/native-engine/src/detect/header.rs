@@ -97,7 +97,13 @@ impl Cache<Value> {
             let bytes = diffusion::st::header_len(first, len)?;
             let mut json = vec![0; bytes];
             file.read_exact(&mut json)?;
-            Ok((Value::Object(diffusion::st::parse_header(&json)?), bytes))
+            let mut header = diffusion::st::parse_header(&json)?;
+            // the names the loaders see
+            for (k, bare) in diffusion::formats::unprefixed(header.keys()) {
+                let v = header.remove(&k).unwrap();
+                header.insert(bare, v);
+            }
+            Ok((Value::Object(header), bytes))
         })
     }
 }

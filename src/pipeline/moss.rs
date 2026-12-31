@@ -4,7 +4,7 @@ use super::tokens::{moss_plain_tokens, moss_tokens};
 use super::{regions, Side, crop, distinct, nothing_for, remember, run_batches, scale_rows, touch, upload, PLAIN};
 use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, SkipLayers, Stats, Step, TokenKey, CONTEXTS};
 use crate::cuda::{self, DevBuf, Stream};
-use crate::{ffi, flux2vae, lora, moss, moss_tard, offload, qwen35, snapref_moss, st, tokenizer};
+use crate::{ffi, flux2vae, formats, lora, moss, moss_tard, offload, qwen35, snapref_moss, st, tokenizer};
 use crate::tiled::{Passes, Tiles};
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
@@ -405,15 +405,7 @@ impl Generator {
         let t0 = Instant::now();
         let mut dst = st::SafeTensors::open(path)?;
         let engrams = moss_tard::Table::load(&dst, false)?;
-        if !moss::is_int8(&dst) {
-            if !moss::is_bf16(&dst) {
-                return Err(lora::Unsupported(format!("{}: MOSS Image blocks that are neither int8 ConvRot nor bf16",
-                    path.display())).into());
-            }
-            if env.int8_weights {
-                moss::quantize_blocks(&mut dst, &env.st)?;
-            }
-        }
+        formats::at(path, moss::prepare(&mut dst, env.int8_weights, &env.st))?;
         let globals = moss::globals_layout(&dst)?.size;
         let free = cuda::device_free()?;
         let budget = free.saturating_sub(env.reserve + globals + moss_need(env.max_width, env.max_height, 1));
@@ -444,10 +436,11 @@ impl Generator {
             return Ok(());
         }
         let t0 = Instant::now();
-        let size = qwen35::weight_bytes(&st::SafeTensors::open(path)?)?;
+        let file = qwen35::open(path, &env.st)?;
+        let size = qwen35::weight_bytes(&file)?;
         let keep = env.reserve + moss_need(env.max_width, env.max_height, 1);
         let budget = if cuda::device_free()? >= size + keep { size } else { 0 };
-        let enc = qwen35::TextEncoder::load(path, budget, env.threads, &env.st)?;
+        let enc = qwen35::TextEncoder::load(file, budget, env.threads, &env.st)?;
         f.te = Some(Te { path: path.to_path_buf(), enc, tok: tokenizer::Tokenizer::qwen35()? });
         eprintln!("text encoder ready in {:.1}s", t0.elapsed().as_secs_f64());
         Ok(())

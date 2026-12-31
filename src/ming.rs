@@ -43,9 +43,16 @@ pub fn is_ming(rows: impl Fn(&str) -> Option<usize>) -> bool {
         && rows("layers.0.attention.qkv.weight").is_some() && rows("cap_pad_token").is_none() && rows("dec_net.cond_embed.weight").is_none()
 }
 
-/// True if the blocks are int8 ConvRot, the only format this runs.
+/// True if the blocks are int8, the only format they run in ([`prepare`]).
 pub fn is_int8(st: &SafeTensors) -> bool {
     st.has("layers.0.attention.qkv.weight_scale") && st.info("layers.0.attention.qkv.weight").is_ok_and(|i| i.dtype == Dt::I8)
+}
+
+/// Ready a file for [`Dit::load`]: every block's projections in int8 ConvRot, the rest in floats.
+pub fn prepare(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
+    const PROJ: [&str; 6] = ["attention.qkv", "attention.out", "feed_forward.w1", "feed_forward.w3", "feed_forward.w2", "adaLN_modulation.0"];
+    let names: Vec<String> = ["noise_refiner.", "context_refiner.", "layers."].iter().flat_map(|p| crate::formats::layers(st, p, &PROJ)).collect();
+    crate::formats::int8_model(st, "ming", &names, s0)
 }
 
 /// Which main blocks take int8 attention: those the checkpoint marks for it, as ComfyUI runs them, or every one when it

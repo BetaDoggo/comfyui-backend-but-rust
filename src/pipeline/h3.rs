@@ -7,7 +7,7 @@ use super::{Cond, Dump, FamilyState, Generator, Kind, Prompt, Sampling, SharedTe
 use crate::cuda::{self, DevBuf, Stream};
 use crate::st::f32_bytes;
 use crate::vision::{self, PromptImage};
-use crate::{h3, h3dwd, h3te, h3vae, h3window, lora, offload, st, tokenizer};
+use crate::{formats, h3, h3dwd, h3te, h3vae, h3window, lora, offload, st, tokenizer};
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -679,6 +679,7 @@ impl Generator {
         }
         let mut file = st::SafeTensors::open(path)?;
         h3::prepare(&mut file)?;
+        formats::at(path, h3::other_formats(&mut file, &env.st))?;
         let dst = Arc::new(file);
         let mut dit = h3::Dit::load(&dst, env.threads, &env.st)?;
         dit.attn_variant = env.attn_variant;

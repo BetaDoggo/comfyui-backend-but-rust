@@ -1,6 +1,7 @@
 //! Krea 2 single-stream MMDiT (W8A8 int8 ConvRot blocks), bf16 activations like ComfyUI.
 
 use crate::cuda::{memcpy_2d_d2d, DevBuf, Stream};
+use crate::formats;
 use crate::ffi::{k, null, off, s, MergeGroups, DT_BF16, MERGE_GROUPS, PRO_GATE, PRO_PLAIN, PRO_RMS, PRO_SWIGLU, P, PM};
 use crate::offload::{plan, Layout, Store, WeightSet};
 use crate::st::{bf16_bytes, f32_bytes, SafeTensors};
@@ -67,20 +68,15 @@ pub fn key_prefix(has: impl Fn(&str) -> bool) -> Option<&'static str> {
         .find(|p| ["txtfusion.projector.weight", "blocks.0.attn.gate.weight", "blocks.0.mod.lin"].iter().all(|k| has(&format!("{p}{k}"))))
 }
 
-/// A Krea 2 file as the rest of this module reads it: its keys without a prefix, and the text fusion's weights in bf16,
-/// which some converters quantize to int8 with the blocks.
+/// A Krea 2 file as the rest of this module reads it: its keys without a prefix, the blocks in int8 ConvRot and everything
+/// else in floats, such as the text fusion, which some converters quantize with the blocks.
 pub fn open(path: &std::path::Path, s0: &Stream) -> Result<SafeTensors> {
     let mut st = SafeTensors::open(path)?;
     if let Some(p) = key_prefix(|k| st.has(k)).filter(|p| !p.is_empty()) {
         st.strip_prefix(p);
     }
-    const LINEAR: [&str; 8] = ["attn.wq", "attn.wk", "attn.wv", "attn.gate", "attn.wo", "mlp.gate", "mlp.up", "mlp.down"];
-    let names: Vec<String> = ["layerwise_blocks.0", "layerwise_blocks.1", "refiner_blocks.0", "refiner_blocks.1"].iter()
-        .flat_map(|b| LINEAR.map(|m| format!("txtfusion.{b}.{m}")))
-        .filter(|n| st.info(&format!("{n}.weight")).is_ok_and(|i| i.dtype == crate::st::Dt::I8)).collect();
-    if !names.is_empty() {
-        crate::quantize::to_bf16(&mut st, "txtfusion", &names, s0)?;
-    }
+    let names = formats::layers(&st, "blocks.", &["attn.wq", "attn.wk", "attn.wv", "attn.gate", "attn.wo", "mlp.gate", "mlp.up", "mlp.down"]);
+    formats::at(path, formats::int8_model(&mut st, "krea 2", &names, s0))?;
     Ok(st)
 }
 

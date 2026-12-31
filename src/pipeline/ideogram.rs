@@ -5,7 +5,7 @@ use super::{nothing_for, regions, remember, run_batches, scale_rows, shared_te_l
 use super::{Cond, Dump, Env, FamilyState, Generator, Kind, Prompt, Reference, Sampling, SharedTe, Side, Stats, Step, CONTEXTS};
 use crate::cuda::{DevBuf, Stream};
 use crate::vision::{self, PromptImage};
-use crate::{cuda, ideogram, lora, offload, st};
+use crate::{cuda, formats, ideogram, lora, offload, st};
 use crate::tiled::Tiles;
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
@@ -201,12 +201,7 @@ impl Generator {
         if !ideogram::is_46(|k| dst.has(k)) {
             return Err(lora::Unsupported(format!("{}: Ideogram 4.0 (only 4.6 runs here)", path.display())).into());
         }
-        if !ideogram::is_int8(&dst) {
-            if !ideogram::is_bf16(&dst) {
-                return Err(lora::Unsupported(format!("{}: Ideogram blocks that are neither int8 ConvRot nor bf16", path.display())).into());
-            }
-            ideogram::quantize_blocks(&mut dst, &env.st)?;
-        }
+        formats::at(path, ideogram::prepare(&mut dst, &env.st))?;
         let globals = ideogram::globals_layout(&dst)?.size;
         let free = cuda::device_free()?;
         let budget = free.saturating_sub(env.reserve + globals + ideogram_need(env.max_width, env.max_height, 0, 1));

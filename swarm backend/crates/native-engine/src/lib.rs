@@ -151,7 +151,7 @@ impl Engine for NativeEngine {
     fn load_diffusion_model(&self, req: &LoadDiffusionModel) -> EngineResult<ModelHandle> {
         // int8 files run as stored. An fp8 weight dtype (SwarmUI's automatic choice for MOSS Image) asks for 8-bit
         // weights: a bf16 file gets them as int8, quantized as it loads, but under --no-quant it would stay bf16
-        if req.weight_dtype != WeightDtype::Default && !self.int8_weights && has_bf16_blocks(&req.file, check_dit(&req.file)?)? {
+        if req.weight_dtype != WeightDtype::Default && !self.int8_weights && has_float_blocks(&req.file, check_dit(&req.file)?)? {
             return Err(unsupported(format!("{}: weight dtype {:?} on a bf16 file, which this server keeps in bf16 (--no-quant): choose default, or restart the server without --no-quant to load it as int8", req.file.name, req.weight_dtype)));
         }
         self.load_model(&req.file)

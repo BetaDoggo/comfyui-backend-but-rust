@@ -15,6 +15,7 @@ pub mod dreamlite2_te;
 pub mod dreamlite2_vae;
 pub mod families;
 pub mod ffi;
+pub mod formats;
 pub mod flux2vae;
 pub mod h3;
 pub mod h3dwd;

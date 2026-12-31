@@ -120,6 +120,17 @@ struct Lin {
     k: usize,
 }
 
+/// A file as [`Dit::load`] reads it: its quantized layers in int8 ConvRot, and its float ones as they are.
+pub fn open(path: &std::path::Path, s0: &Stream) -> Result<SafeTensors> {
+    let mut st = SafeTensors::open(path)?;
+    let p = key_prefix(|k| st.has(k)).context("not a RelayVSR model")?;
+    let mut names = crate::formats::layers(&st, &format!("{p}blocks."), &["self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o",
+        "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o", "ffn.0", "ffn.2"]);
+    names.retain(|n| st.info(&format!("{n}.weight")).is_ok_and(|i| !matches!(i.dtype, Dt::F64 | Dt::F32 | Dt::F16 | Dt::BF16)));
+    crate::formats::at(path, crate::formats::int8_model(&mut st, "relayvsr", &names, s0))?;
+    Ok(st)
+}
+
 /// The int8 ConvRot form of `name` (a `.weight` prefix), refusing other quantizations.
 fn is_int8(st: &SafeTensors, name: &str) -> Result<bool> {
     let w = st.info(&format!("{name}.weight"))?;
@@ -1027,7 +1038,7 @@ pub fn check(dit: &std::path::Path, vae: &std::path::Path, reference: &std::path
     let px = h * w * c;
     let kdata: Vec<f32> = kf.iter().flat_map(|&i| frames[i * px..(i + 1) * px].iter().copied()).collect();
 
-    let file = SafeTensors::open(dit)?;
+    let file = open(dit, &st)?;
     let free = crate::cuda::device_free()?;
     let mut d = Dit::load(&file, free.saturating_sub(6 << 30), 2, 6, &st)?;
     d.int8_attn = std::env::var_os("RELAYVSR_FLASH").is_none();

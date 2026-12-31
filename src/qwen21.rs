@@ -191,6 +191,9 @@ struct Mod {
     vecs: DevBuf,
 }
 
+/// The block projections, as the file names them after `transformer_blocks.{i}.`; all run in int8.
+pub const PROJ: [&str; 6] = ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "img_mlp.gate_up", "img_mlp.out"];
+
 pub fn block_layout(st: &SafeTensors, pre: &str, i: usize) -> Result<Layout> {
     let n = |x: &str| format!("{pre}transformer_blocks.{i}.{x}");
     let mut l = Layout::new();

@@ -75,6 +75,17 @@ pub fn is_pixal3d(has: impl Fn(&str) -> bool) -> bool {
     has("model.img2shape.blocks.0.cross_attn.proj_linear.weight") && has("model.structure_model.t_embedder.mlp.0.weight")
 }
 
+/// A file as [`Flow::load`] reads it: every stage's block linears in int8 ConvRot, the rest in floats.
+pub fn open(path: &std::path::Path, s0: &Stream) -> Result<SafeTensors> {
+    const PROJ: [&str; 8] = ["self_attn.to_qkv", "self_attn.to_out", "cross_attn.cross_attn_block.to_q", "cross_attn.cross_attn_block.to_kv",
+        "cross_attn.cross_attn_block.to_out", "cross_attn.proj_linear", "mlp.mlp.0", "mlp.mlp.2"];
+    let mut st = SafeTensors::open(path)?;
+    let names: Vec<String> = [Stage::Structure, Stage::Shape512, Stage::Shape, Stage::Texture].iter()
+        .flat_map(|s| crate::formats::layers(&st, &format!("{}blocks.", s.prefix()), &PROJ)).collect();
+    crate::formats::at(path, crate::formats::int8_model(&mut st, "pixal3d", &names, s0))?;
+    Ok(st)
+}
+
 fn block_layout(st: &SafeTensors, stage: Stage, i: usize) -> Result<Layout> {
     let p = format!("{}blocks.{i}.", stage.prefix());
     let n = |x: &str| vec![format!("{p}{x}")];

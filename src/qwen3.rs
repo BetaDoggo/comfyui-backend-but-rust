@@ -27,6 +27,16 @@ pub struct TextEncoder {
     lora: crate::lora::State,
 }
 
+/// An encoder file with its quantized weights, and the embedding table, in bf16.
+pub fn open(path: &Path, s0: &Stream) -> Result<SafeTensors> {
+    let mut st = SafeTensors::open(path)?;
+    crate::formats::at(path, (|| {
+        crate::formats::to_bf16(&mut st, "text encoder", &["model.embed_tokens.weight".into()], s0)?;
+        crate::formats::rest_to_bf16(&mut st, "text encoder", |k| k.starts_with("model."), &[], s0)
+    })())?;
+    Ok(st)
+}
+
 /// Bytes of the weights, for deciding how much of the encoder can stay in VRAM.
 pub fn weight_bytes(st: &SafeTensors) -> Result<usize> {
     Ok(layer_layouts(st)?.iter().map(|l| l.size).sum())
@@ -51,8 +61,8 @@ fn layer_layouts(st: &SafeTensors) -> Result<Vec<Layout>> {
 }
 
 impl TextEncoder {
-    pub fn load(path: &Path, vram_budget: usize, threads: usize, s0: &Stream) -> Result<Self> {
-        let st = SafeTensors::open(path)?;
+    /// Load the encoder from its file, as [`open`] reads it.
+    pub fn load(st: SafeTensors, vram_budget: usize, threads: usize, s0: &Stream) -> Result<Self> {
         let layouts = layer_layouts(&st)?;
         let p = plan(&layouts, vram_budget, 2);
         let ws = WeightSet::load("text encoder", &st, layouts, p, threads)?;

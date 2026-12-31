@@ -73,11 +73,11 @@ parameter. Its "Works" only means the server does, and this page is what counts.
 | P1 | Krea 2: Variation Seed, Sigma Shift, `<break>` | |
 | P2 | Krea 2: [prompt images and reference latents](MODELS.md#reference-images) | |
 | P0 | [Anima](MODELS.md#anima), with prompt weights, batches, Sigma Shift and CFG | |
-| P1 | bf16 Anima checkpoints | Quantized to int8 at load, or bf16 with `--no-quant` |
+| P1 | [ComfyUI's quantized, fp8 and float formats](MODELS.md#file-formats), mixed layer by layer | |
 | P0 | [Anima-Gem-2.9B](MODELS.md#anima-gem-29b), and 28-block LoRAs on it | |
 | P1 | [SnapRef](MODELS.md#snapref) | |
 | P1 | [Refrain](MODELS.md#refrain) | |
-| P1 | [MOSS Image](MODELS.md#moss-image), int8 and bf16 checkpoints | |
+| P1 | [MOSS Image](MODELS.md#moss-image) | |
 | P1 | MOSS Image: `<weight>` and `<break>` | |
 | P1 | [MOSS-TARD](MODELS.md#moss-tard) | |
 | P1 | [SnapRef Moss](MODELS.md#snapref-moss) | |
@@ -177,15 +177,13 @@ features may skip them.
 | Priority | Feature | Notes |
 |---|---|---|
 | P1 | LoRA hooks, and `<embed>` in prompts | Refused |
-| P1 | Other Krea 2 files | fp8 and other formats are refused |
-| P1 | Other Anima files | fp8, fp16 and mixed files are refused |
-| P1 | Other MOSS Image files | fp16 and fp8 files are refused |
+| P2 | GGUF files | Refused |
 | P1 | MOSS Image reference images | Need Qwen3.5's vision encoder and reference tokens. The edit LoRA loads but has no image input |
 | P1 | Ming-Image edits and LoRAs | Refused |
 | P1 | SD 1.x and SDXL: LoRAs, embeddings, other checkpoints | [What is refused](MODELS.md#sd-1x-and-sdxl) |
 | P2 | RescaleCFG on SD 1.x and SDXL | Only its flow branch is ported |
 | P1 | Anima's and MOSS Image's small output gaps to ComfyUI | bf16 rounding |
-| P2 | SeedVR2: 7B models, other formats, `pidmodel-*` upscaling | [What is missing](MODELS.md#what-seedvr2-is-missing-here) |
+| P2 | SeedVR2: 7B models, `pidmodel-*` upscaling | [What is missing](MODELS.md#what-seedvr2-is-missing-here) |
 | P2 | Steppe's video upscalers | Refused. They run on ComfyUI through the same extension |
 | P2 | Tiled sampling | SwarmUI's Tile Sample and refiner tiling |
 | P2 | Flux and Flux 2 | Very common in SwarmUI |

@@ -463,7 +463,7 @@ pub fn run(paths: &Paths, rgb: &[f32], mask: &[f32], w: usize, h: usize, p: &Par
     assert_eq!(CTX_LEN, PREFIX);
     dino.free_vit();
 
-    let dit_st = SafeTensors::open(&paths.dit)?;
+    let dit_st = crate::trellis::open(&paths.dit, &st)?;
     if !crate::trellis::is_pixal3d(|k| dit_st.has(k)) {
         bail!("{} is not a Pixal3D diffusion model", paths.dit.display());
     }
@@ -1060,7 +1060,7 @@ pub fn check(paths: &Paths, rgba: &[u8], w: usize, h: usize, ref_path: &std::pat
     }
 
     // first evaluation of each sub-model
-    let dit = SafeTensors::open(&paths.dit)?;
+    let dit = crate::trellis::open(&paths.dit, &st)?;
     let chr = ref_coords(&r, "hr_coords")?;
     check_eval(&r, &dit, Stage::Structure, "structure_generation", &grid_coords(SS_RES), None, threads, int8_attn, &st)?;
     check_eval(&r, &dit, Stage::Shape512, "shape_generation_512", &xyz(&c512), None, threads, int8_attn, &st)?;

@@ -82,8 +82,9 @@ impl Family {
     }
 }
 
-/// True for a MOSS Image or Anima file whose blocks are bf16, which are quantized as they load.
-pub(crate) fn has_bf16_blocks(file: &ModelFile, family: Family) -> EngineResult<bool> {
+/// True for a MOSS Image or Anima file whose blocks are floats or fp8, which are quantized as they load, or run in bf16
+/// with `--no-quant`.
+pub(crate) fn has_float_blocks(file: &ModelFile, family: Family) -> EngineResult<bool> {
     if !matches!(family, Family::Moss | Family::Anima) {
         return Ok(false);
     }
@@ -92,11 +93,20 @@ pub(crate) fn has_bf16_blocks(file: &ModelFile, family: Family) -> EngineResult<
         // its FP8 file is read as bf16
         return Ok(true);
     }
-    let scale = match diffusion::anima::key_prefix(|k| h.get(k).is_some()) {
-        Some(p) => format!("{p}blocks.0.mlp.layer1.weight_scale"),
-        None => format!("layers.0.proj.{}.weight_scale", diffusion::moss::first_qkv(|k| h.get(k).is_some())),
+    let name = match diffusion::anima::key_prefix(|k| h.get(k).is_some()) {
+        Some(p) => format!("{p}blocks.0.mlp.layer1.weight"),
+        None => format!("layers.0.proj.{}.weight", diffusion::moss::first_qkv(|k| h.get(k).is_some())),
     };
-    Ok(h.get(scale).is_none())
+    Ok(!matches!(h[name]["dtype"].as_str(), Some("I8" | "U8")))
+}
+
+/// Refuses a file whose layer `name` isn't in a format the engine reads. The rest of its layers are checked as it loads.
+fn check_format(file: &ModelFile, h: &serde_json::Value, model: &str, name: &str) -> EngineResult<()> {
+    let dtype = h[format!("{name}.weight")]["dtype"].as_str().unwrap_or("no");
+    match diffusion::formats::refused(dtype, |side| h.get(format!("{name}.{side}")).is_some()) {
+        Some(why) => Err(unsupported(format!("{}: {model} with {why}", file.name))),
+        None => Ok(()),
+    }
 }
 
 /// The file's architecture. Refuses other models and formats before any weights are touched.
@@ -112,31 +122,22 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
     }
     let h = read_header(&file.path).map_err(|e| unsupported(format!("{}: not a readable safetensors file ({e})", file.name)))?;
     if diffusion::seedvr::is_seedvr2_7b(|k| h.get(k).is_some()) {
-        return Err(unsupported(format!("{}: SeedVR2 7B (this backend runs the 3B int8 ConvRot release)", file.name)));
+        return Err(unsupported(format!("{}: SeedVR2 7B (this backend runs the 3B)", file.name)));
     }
     if diffusion::seedvr::is_seedvr2(|k| h.get(k).is_some()) {
-        if h.get("blocks.0.attn.proj_qkv.vid.weight_scale").is_none() || h["blocks.0.attn.proj_qkv.vid.weight"]["dtype"] != "I8" {
-            return Err(unsupported(format!("{}: this backend only runs the int8 ConvRot SeedVR2 3B release", file.name)));
-        }
+        check_format(file, &h, "SeedVR2 3B", "blocks.0.attn.proj_qkv.vid")?;
         return Ok(Family::SeedVr2);
     }
     if let Some(p) = diffusion::relayvsr::key_prefix(|k| h.get(k).is_some()) {
-        if h.get(format!("{p}blocks.0.self_attn.q.weight_scale")).is_none() || h[format!("{p}blocks.0.self_attn.q.weight")]["dtype"] != "I8" {
-            return Err(unsupported(format!("{}: this backend only runs the int8 ConvRot RelayVSR releases", file.name)));
-        }
+        check_format(file, &h, "RelayVSR", &format!("{p}blocks.0.self_attn.q"))?;
         return Ok(Family::RelayVsr);
     }
     if let Some(p) = diffusion::qwen21::key_prefix(|k| h.get(k).is_some()) {
-        if h.get(format!("{p}transformer_blocks.0.img_mlp.gate_up.weight_scale")).is_none() {
-            return Err(unsupported(format!("{}: this backend only runs int8 ConvRot Qwen Image 2.1 checkpoints", file.name)));
-        }
+        check_format(file, &h, "Qwen Image 2.1", &format!("{p}transformer_blocks.0.img_mlp.gate_up"))?;
         return Ok(Family::Qwen21);
     }
     if let Some(p) = diffusion::sensenova::key_prefix(|k| h.get(k).is_some()) {
-        let q = &h[format!("{p}language_model.model.layers.0.self_attn.q_proj_mot_gen.weight")];
-        if !p.is_empty() || q["dtype"] != "I8" || h.get(format!("{p}language_model.model.layers.0.self_attn.q_proj_mot_gen.weight_scale")).is_none() {
-            return Err(unsupported(format!("{}: this backend only runs the int8 ConvRot SenseNova U1.6 release, as published", file.name)));
-        }
+        check_format(file, &h, "SenseNova U1.6", &format!("{p}language_model.model.layers.0.self_attn.q_proj_mot_gen"))?;
         return Ok(Family::SenseNova);
     }
     if diffusion::refrain::is_refrain(|k| h.get(k).is_some()) {
@@ -147,34 +148,23 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         return Ok(Family::Anima);
     }
     if let Some(p) = diffusion::anima::key_prefix(|k| h.get(k).is_some()) {
-        let bf16 = h[format!("{p}blocks.0.mlp.layer1.weight")]["dtype"] == "BF16";
-        if h.get(format!("{p}blocks.0.mlp.layer1.weight_scale")).is_none() && !bf16 {
-            return Err(unsupported(format!("{}: this backend only runs int8 ConvRot or bf16 Anima checkpoints", file.name)));
-        }
+        check_format(file, &h, "Anima", &format!("{p}blocks.0.mlp.layer1"))?;
         return Ok(Family::Anima);
     }
     if diffusion::moss::is_moss(|k| h.get(k).is_some()) {
         let qkv = format!("layers.0.proj.{}", diffusion::moss::first_qkv(|k| h.get(k).is_some()));
-        let bf16 = h.get(format!("{qkv}.weight")).and_then(|t| t.get("dtype")).is_some_and(|d| d == "BF16");
-        if h.get(format!("{qkv}.weight_scale")).is_none() && !bf16 {
-            return Err(unsupported(format!("{}: this backend only runs int8 ConvRot or bf16 MOSS Image checkpoints", file.name)));
-        }
+        check_format(file, &h, "MOSS Image", &qkv)?;
         return Ok(Family::Moss);
     }
     if diffusion::ming::is_ming(|k| h.get(k).and_then(|t| t["shape"][0].as_u64()).map(|n| n as usize)) {
-        if h.get("layers.0.attention.qkv.weight_scale").is_none() || h["layers.0.attention.qkv.weight"]["dtype"] != "I8" {
-            return Err(unsupported(format!("{}: this backend only runs int8 ConvRot Ming-Image checkpoints", file.name)));
-        }
+        check_format(file, &h, "Ming-Image", "layers.0.attention.qkv")?;
         return Ok(Family::Ming);
     }
     if diffusion::ideogram::is_ideogram(|k| h.get(k).is_some()) {
         if !diffusion::ideogram::is_46(|k| h.get(k).is_some()) {
             return Err(unsupported(format!("{}: Ideogram 4.0 (this backend runs Ideogram 4.6)", file.name)));
         }
-        let qkv = &h["layers.0.attention.qkv.weight"]["dtype"];
-        if !(qkv == "I8" && h.get("layers.0.attention.qkv.weight_scale").is_some() || qkv == "BF16") {
-            return Err(unsupported(format!("{}: this backend only runs int8 ConvRot or bf16 Ideogram 4.6 checkpoints", file.name)));
-        }
+        check_format(file, &h, "Ideogram 4.6", "layers.0.attention.qkv")?;
         return Ok(Family::Ideogram);
     }
     if diffusion::pipeline::is_sd(|k| h.get(k).is_some()) {
@@ -182,11 +172,12 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         return Ok(Family::Sd);
     }
     if h3::is_h3_image(|k| h.get(k).is_some()) {
-        let dt = &h["blocks.0.attn.qkv_proj.weight"]["dtype"];
-        let fp4 = dt == "U8" && h["blocks.0.attn.qkv_proj.weight_scale"]["dtype"] == "F8_E4M3"
-            && h["blocks.0.attn.qkv_proj.weight_scale_2"]["dtype"] == "F32" && h.get("blocks.0.attn.qkv_proj.comfy_quant").is_some();
-        if !fp4 && !(dt == "I8" && h.get("blocks.0.attn.qkv_proj.weight_scale").is_some()) {
-            return Err(unsupported(format!("{}: this backend runs int8 ConvRot MiniMax-H3-Image or ComfyUI NVFP4", file.name)));
+        let q = "blocks.0.attn.qkv_proj";
+        check_format(file, &h, "MiniMax-H3-Image", q)?;
+        // NVFP4 has both its scales
+        if h[format!("{q}.weight")]["dtype"] == "U8" && h.get(format!("{q}.weight_s_rel")).is_none()
+            && !(h[format!("{q}.weight_scale")]["dtype"] == "F8_E4M3" && h[format!("{q}.weight_scale_2")]["dtype"] == "F32") {
+            return Err(unsupported(format!("{}: MiniMax-H3-Image in NVFP4 without its scales", file.name)));
         }
         return Ok(Family::H3Image);
     }
@@ -194,13 +185,7 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         return Ok(Family::H3);
     }
     if let Some(p) = h3::key_prefix(|k| h.get(k).is_some()) {
-        let qkv = format!("{p}blocks.0.attn.qkv_proj");
-        let int8 = h[format!("{qkv}.weight")]["dtype"] == "I8"
-            && h[format!("{qkv}.weight_scale")]["dtype"] == "F32"
-            && h[format!("{qkv}.comfy_quant")]["dtype"] == "U8";
-        if !int8 && h.get(format!("{qkv}.weight_s_rel")).is_none() {
-            return Err(unsupported(format!("{}: expected w6a8 MiniMax H3, int8 ConvRot or tela's NVFP4 release", file.name)));
-        }
+        check_format(file, &h, "MiniMax H3", &format!("{p}blocks.0.attn.qkv_proj"))?;
         return Ok(Family::H3);
     }
     if wegen2_file(&file.path) {
@@ -224,20 +209,18 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
     let Some(p) = diffusion::dit::key_prefix(|k| h.get(k).is_some()) else {
         return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6, SenseNova U1.6, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image models", file.name)));
     };
-    if h.get(format!("{p}blocks.0.attn.gate.weight_scale")).is_none() {
-        return Err(unsupported(format!("{}: this backend only runs W8A8 (ConvRot int8) Krea 2 checkpoints", file.name)));
-    }
+    check_format(file, &h, "Krea 2", &format!("{p}blocks.0.attn.gate"))?;
     Ok(Family::Krea2)
 }
 
-/// Whether an SD checkpoint is SDXL (else SD 1.x), from its header: fp16, bf16 or fp32 weights, quantized to int8 here
-/// unless the server runs with `--no-quant`. SD 2.x, the SDXL refiner, inpainting UNets and quantized files are refused.
+/// Whether an SD checkpoint is SDXL (else SD 1.x), from its header: float or fp8 weights, quantized to int8 here unless the
+/// server runs with `--no-quant`. SD 2.x, the SDXL refiner, inpainting UNets are refused.
 fn sd_is_xl(file: &ModelFile, h: &serde_json::Value) -> EngineResult<bool> {
     let p = diffusion::unet::key_prefix(|k| h.get(k).is_some()).ok_or_else(|| unsupported(format!("{}: no SD UNet", file.name)))?;
     let conv_in = &h[format!("{p}input_blocks.0.0.weight")];
     let dtype = conv_in["dtype"].as_str().unwrap_or("?");
-    if !matches!(dtype, "F16" | "BF16" | "F32") {
-        return Err(unsupported(format!("{}: {dtype} SD weights (this backend runs fp16, bf16 or fp32 SD 1.x and SDXL checkpoints, and quantizes them to int8 itself)", file.name)));
+    if !matches!(dtype, "F16" | "BF16" | "F32" | "F8_E4M3" | "F8_E5M2") {
+        return Err(unsupported(format!("{}: {dtype} SD weights (this backend runs fp16, bf16, fp32 or fp8 SD 1.x and SDXL checkpoints, and quantizes them to int8 itself)", file.name)));
     }
     if conv_in["shape"][1] != 4 {
         return Err(unsupported(format!("{}: a UNet that takes {} input channels (inpainting and instruct models)", file.name, conv_in["shape"][1])));
@@ -272,21 +255,10 @@ pub(crate) fn is_qwen3vl_8b(file: &ModelFile) -> bool {
     })
 }
 
-/// The Qwen3-VL 8B as the encoder loads it: int8 ConvRot, embeddings included, or Comfy-Org's fp8 file
-/// (`qwen3vl_8b.safetensors`, SwarmUI's own default for Qwen Image 2.1 and Ideogram), which is quantized to int8 ConvRot as
-/// it loads. Anything else is refused here before any weights are read.
+/// The Qwen3-VL 8B in a format the encoder reads. Anything else is refused here before any weights are read.
 pub(crate) fn check_qwen3vl_8b(file: &ModelFile) -> EngineResult<()> {
     let h = read_header(&file.path).map_err(internal)?;
-    let q = &h["model.layers.0.self_attn.q_proj.weight"]["dtype"];
-    let int8 = q == "I8" && h.get("model.embed_tokens.weight_scale").is_some();
-    let fp8 = q == "F8_E4M3" && h.get("model.layers.0.self_attn.q_proj.weight_scale").is_some() && h["model.embed_tokens.weight"]["dtype"] == "BF16";
-    if int8 || fp8 {
-        return Ok(());
-    }
-    Err(unsupported(format!(
-        "{}: this backend runs the Qwen3-VL 8B as int8 ConvRot (qwen3vl_8b_int8_convrot.safetensors) or Comfy-Org's fp8 (qwen3vl_8b.safetensors); choose one in SwarmUI's Qwen Model parameter",
-        file.name
-    )))
+    check_format(file, &h, "Qwen3-VL 8B", "model.layers.0.self_attn.q_proj")
 }
 
 /// Ming-Image's text encoder, whose `CLIPLoader` type is `qwen_image` too.

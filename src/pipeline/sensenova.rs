@@ -162,11 +162,8 @@ impl Generator {
         env.st.sync()?;
         f.model = None;
         let t0 = Instant::now();
-        let dst = st::SafeTensors::open(path)?;
-        let pre = sensenova::key_prefix(|k| dst.has(k)).context("not a SenseNova checkpoint")?;
-        if !pre.is_empty() {
-            bail!("a SenseNova checkpoint with ComfyUI's model.diffusion_model. prefix (this backend runs the release's own names)");
-        }
+        let dst = sensenova::open(path, true, &env.st)?;
+        let pre = "";
         let globals = sensenova::globals_layout(&dst, pre)?.size;
         let free = cuda::device_free()?;
         let budget = free.saturating_sub(env.reserve + globals + step_need(env.max_width, env.max_height, 0) + text_need(PROMPT_TOKENS));
@@ -189,7 +186,7 @@ impl Generator {
         f.text = None;
         f.prompts.clear();
         let t0 = Instant::now();
-        f.text = Some((path.to_path_buf(), TextTower::load(path, threads)?));
+        f.text = Some((path.to_path_buf(), TextTower::load(path, threads, &self.env.st)?));
         eprintln!("SenseNova text tower ready in {:.1}s", t0.elapsed().as_secs_f64());
         Ok(())
     }

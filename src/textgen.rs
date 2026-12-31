@@ -475,7 +475,7 @@ pub(crate) fn write_drafted(ids: &[u32], max_tokens: usize, drafts: usize, sampl
     Ok(Written { tokens: reply, ended, prompt_s, wrote_s: t0.elapsed().as_secs_f64() - prompt_s })
 }
 
-/// Whether `st` is a text encoder that can write text: Qwen3-VL 4B or 8B, or Qwen3.5 9B, in int8, with the layers and the
+/// Whether `st` is a text encoder that can write text: Qwen3-VL 4B or 8B, or Qwen3.5 9B, with the layers and the
 /// norm that encoding alone doesn't need.
 pub fn writes_text(st: &crate::st::SafeTensors) -> bool {
     crate::qwen35gen::writes_text(st) || qwen3vl_writes_text(st)
@@ -484,8 +484,8 @@ pub fn writes_text(st: &crate::st::SafeTensors) -> bool {
 fn qwen3vl_writes_text(st: &crate::st::SafeTensors) -> bool {
     let Ok(spec) = Spec::detect(st) else { return false };
     let has = |x: &str| st.has(&format!("{}{x}", spec.pre));
-    // an fp8 file's embedding is quantized as it loads
-    has("layers.35.self_attn.q_proj.weight_scale") && has("layers.0.self_attn.q_norm.weight") && (has("embed_tokens.weight_scale") || spec.is_fp8(st)) && has("norm.weight")
+    let layer = |x: &str| crate::formats::readable(st, &format!("{}{x}", spec.pre));
+    layer("layers.35.self_attn.q_proj") && has("layers.0.self_attn.q_norm.weight") && layer("embed_tokens") && has("norm.weight")
         && !has("layers.36.input_layernorm.weight")
 }
 
@@ -550,7 +550,7 @@ impl TextEncoder {
             return Ok(());
         }
         let d = self.spec.d;
-        ensure!(qwen3vl_writes_text(&self.st), "this text encoder file can't write text: it isn't a whole Qwen3-VL 4B or 8B in int8 or fp8");
+        ensure!(qwen3vl_writes_text(&self.st), "this text encoder file can't write text: it isn't a whole Qwen3-VL 4B or 8B");
         let t0 = Instant::now();
         let pack = |l: &Layout| -> Result<PinnedBuf> {
             let mut b = PinnedBuf::alloc(l.size)?;

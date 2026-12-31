@@ -1,12 +1,12 @@
 //! MOSS Image: single-stream DiT over [image tokens ; text tokens] with one modulation shared by all blocks,
 //! 128-channel latents at /16. bf16 activations like ComfyUI. The blocks run int8 ConvRot weights, from the file or
-//! quantized at load ([`quantize_blocks`]), or bf16 weights as stored.
+//! quantized at load ([`prepare`]), or bf16 weights as stored.
 
 use crate::cuda::{self, DevBuf, Stream};
+use crate::formats;
 use crate::dit::Dit as KreaDit;
 use crate::ffi::{k, null, off, s, MergeGroups, DT_BF16, MERGE_GROUPS, P, PM, PRO_ADALN, PRO_PLAIN, PRO_RMS, PRO_SITU, PRO_SITU_FAST};
 use crate::snapref_moss::{self as srm, Adapter as SrmAdapter, Side as SrmSide};
-use crate::st::Dt;
 use crate::offload::{plan, Layout, Store, WeightSet};
 use crate::st::{bf16_bytes, SafeTensors};
 use anyhow::{bail, Result};
@@ -57,16 +57,13 @@ pub fn is_int8(st: &SafeTensors) -> bool {
     st.has(&format!("layers.0.proj.{}.weight_scale", first_qkv(|k| st.has(k))))
 }
 
-/// True if the blocks hold bf16 weights, which run as stored or quantize at load.
-pub fn is_bf16(st: &SafeTensors) -> bool {
-    st.info(&format!("layers.0.proj.{}.weight", first_qkv(|k| st.has(k)))).is_ok_and(|i| i.dtype == Dt::BF16) && !is_int8(st)
-}
-
-/// Quantize the block projections of a bf16 file to int8 ConvRot in RAM ([`crate::quantize`]).
-pub fn quantize_blocks(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
+/// Ready a file for [`Dit::load`]: the block projections in int8 ConvRot, or in bf16 without `int8_weights` if the file holds
+/// floats, and the rest in floats.
+pub fn prepare(st: &mut SafeTensors, int8_weights: bool, s0: &Stream) -> Result<()> {
     let ro: &SafeTensors = st;
     let names: Vec<String> = (0..n_blocks(ro)).flat_map(|i| PROJ.iter().flat_map(move |(_, name)| proj_stems(ro, i, name))).collect();
-    crate::quantize::to_int8(st, "moss", &names, s0)
+    formats::blocks(st, "moss", &names, int8_weights, s0)?;
+    formats::rest_to_bf16(st, "moss", |k| k != crate::moss_tard::EMBEDDED, &names, s0)
 }
 
 pub struct Dit {

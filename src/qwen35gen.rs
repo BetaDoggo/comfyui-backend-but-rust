@@ -7,7 +7,7 @@ use crate::ffi::{k, off, s, PM, PRO_RMS};
 use crate::offload::Layout;
 use crate::pipeline::Dump;
 use crate::qwen35::{is_linear, rope_rows, Memory, Past, TextEncoder, CONV, D, DV, EPS, FF, HA, HD, HKV, HV, LAYERS, PRE, ROPE_PAIRS, VAL};
-use crate::st::{Dt, SafeTensors};
+use crate::st::SafeTensors;
 use crate::textgen::{check_request, write_reply, Role, Sampling};
 use anyhow::{ensure, Result};
 use std::time::Instant;
@@ -40,18 +40,18 @@ pub struct Token {
     pub eps: f32,
 }
 
-/// Whether `st` is a whole Qwen3.5 9B in int8.
+/// Whether `st` is a whole Qwen3.5 9B.
 pub fn writes_text(st: &SafeTensors) -> bool {
     let shape = |x: &str, d: &[usize]| st.info(x).is_ok_and(|i| i.shape == d);
-    let int8 = |x: &str| st.info(&format!("{x}.weight")).is_ok_and(|i| i.dtype == Dt::I8) && st.has(&format!("{x}.weight_scale"));
+    let layer = |x: &str| crate::formats::readable(st, x);
     let last = LAYERS - 1;
     shape(&format!("{PRE}norm.weight"), &[D])
         && shape(&format!("{PRE}layers.0.linear_attn.A_log"), &[HV])
         && shape(&format!("{PRE}layers.{last}.self_attn.q_norm.weight"), &[HD])
-        && int8(&format!("{PRE}layers.0.linear_attn.in_proj_qkv"))
-        && int8(&format!("{PRE}layers.{last}.self_attn.q_proj"))
-        && int8(&format!("{PRE}embed_tokens"))
-        && int8("lm_head")
+        && layer(&format!("{PRE}layers.0.linear_attn.in_proj_qkv"))
+        && layer(&format!("{PRE}layers.{last}.self_attn.q_proj"))
+        && layer(&format!("{PRE}embed_tokens"))
+        && layer("lm_head")
         && st.info("lm_head.weight").is_ok_and(|i| i.shape.len() == 2 && i.shape[1] == D)
         && !st.has(&format!("{PRE}layers.{LAYERS}.input_layernorm.weight"))
 }
@@ -133,7 +133,7 @@ impl TextEncoder {
         on_token: &mut dyn FnMut(u32) -> bool) -> Result<(Vec<u32>, bool)> {
         check_request(ids, max_tokens, sampling)?;
         if self.head.is_none() {
-            ensure!(writes_text(&self.st), "this text encoder file can't write text: it isn't a whole Qwen3.5 9B in int8");
+            ensure!(writes_text(&self.st), "this text encoder file can't write text: it isn't a whole Qwen3.5 9B");
             let t0 = Instant::now();
             let l = head_layout(&self.st)?;
             let mut b = PinnedBuf::alloc(l.size)?;

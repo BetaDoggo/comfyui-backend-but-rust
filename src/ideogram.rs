@@ -119,16 +119,11 @@ pub fn is_int8(st: &SafeTensors) -> bool {
     st.has("layers.0.attention.qkv.weight_scale") && st.info("layers.0.attention.qkv.weight").is_ok_and(|i| i.dtype == Dt::I8)
 }
 
-/// True if the blocks hold bf16 weights, which quantize at load.
-pub fn is_bf16(st: &SafeTensors) -> bool {
-    st.info("layers.0.attention.qkv.weight").is_ok_and(|i| i.dtype == Dt::BF16) && !is_int8(st)
-}
-
-/// Quantize the block projections of a bf16 file to int8 ConvRot in RAM ([`crate::quantize`]).
-pub fn quantize_blocks(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
+/// Ready a file for [`Dit::load`]: the block projections in int8 ConvRot, the rest in floats.
+pub fn prepare(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
     let names: Vec<String> =
         (0..n_blocks(st)).flat_map(|i| PROJ.iter().flat_map(move |(_, names)| names.iter().map(move |n| format!("layers.{i}.{n}")))).collect();
-    crate::quantize::to_int8(st, "ideogram", &names, s0)
+    crate::formats::int8_model(st, "ideogram", &names, s0)
 }
 
 pub fn n_blocks(st: &SafeTensors) -> usize {

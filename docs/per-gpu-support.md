@@ -67,6 +67,7 @@ The native sampler refuses a separate Negative Model on every GPU.
 |---|---|---|---|
 | [CLI checkpoint detection](USAGE.md#model-family) | Yes | Yes | Yes |
 | [GPU calibration](USAGE.md#gpu-calibration) | Yes | Yes | Yes |
+| [Every ComfyUI weight format](MODELS.md#file-formats) | Yes | Yes | Yes |
 | `--auto-fp16-shortcuts` | Yes | Blocked | Blocked |
 | Int8 attention (the default for most families) | Yes | Yes | Yes |
 | `--attention flash` | Yes, slower than int8 | Yes, FlashAttention-2 | Yes, FlashAttention-2 |

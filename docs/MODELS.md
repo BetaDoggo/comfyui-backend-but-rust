@@ -9,24 +9,24 @@ models, stochastic samplers and high CFG magnify the difference.
 
 | Family | Generates | Sampler default | Checkpoint this engine accepts |
 |---|---|---|---|
-| Krea 2 Turbo | Images | `euler`, `simple` | int8 only: W8A8 or ComfyUI's int8 ConvRot |
-| Anima | Images | `er_sde`, `simple` | int8 ConvRot or bf16 |
-| MOSS Image | Images | `euler`, `simple` | int8 ConvRot or bf16 |
-| Qwen Image 2.1 | Images with alpha, and edits | `euler`, `simple` | int8 ConvRot only |
-| Ming-Image 0.2 Design | Images with alpha | `euler`, `simple`, 12 steps, CFG 1 | int8 ConvRot only |
-| SD 1.x and SDXL | Images | `euler`, `simple`, 20 steps, CFG 7 on the CLI | fp16 base checkpoints with their CLIP and VAE |
-| MiniMax H3 | Video with audio | `res_multistep`, `simple` | `w6a8`, int8 ConvRot or NVFP4 |
+| Krea 2 Turbo | Images | `euler`, `simple` | [any ComfyUI format](#file-formats) |
+| Anima | Images | `er_sde`, `simple` | [any ComfyUI format](#file-formats) |
+| MOSS Image | Images | `euler`, `simple` | [any ComfyUI format](#file-formats) |
+| Qwen Image 2.1 | Images with alpha, and edits | `euler`, `simple` | [any ComfyUI format](#file-formats) |
+| Ming-Image 0.2 Design | Images with alpha | `euler`, `simple`, 12 steps, CFG 1 | [any ComfyUI format](#file-formats) |
+| SD 1.x and SDXL | Images | `euler`, `simple`, 20 steps, CFG 7 on the CLI | fp16, bf16, fp32 or fp8 base checkpoints with their CLIP and VAE |
+| MiniMax H3 | Video with audio | `res_multistep`, `simple` | `w6a8`, int8 ConvRot or tela's NVFP4 as they are, and [other ComfyUI formats](#file-formats) |
 | HyperFlow H3 Flash | Video with audio, with reference pictures on `ref2va` | `euler` or `res_multistep`, `hyperflow`, 6 steps | int8 ConvRot, ComfyUI's single file of either task |
 | pi-H3 (2- and 4-step DWD adapters) | Video with audio | `euler`, `piflow` (`piflow_1_5` for 1.5's adapters), the adapter's steps, CFG 1 | the adapter on H3's `w6a8` or NVFP4 checkpoint |
-| MiniMax-H3-Image | Images | `euler`, `simple`, 6 steps | int8 ConvRot or ComfyUI NVFP4. Use `--h3-image` or [automatic detection](USAGE.md#model-family). `--h3` requires video weights |
-| SenseNova U1.6 | Images in pixel space, and edits | `euler`, `normal`; 8 steps at CFG 1 with its LoRA | int8 ConvRot (`sensenova_u1.6_8b_mot_int8_convrot`) only |
-| Pixal3D | A 3D mesh from one image | the example workflow's four `euler` samplers | int8 ConvRot (`pixal3d_int8_convrot`) only |
+| MiniMax-H3-Image | Images | `euler`, `simple`, 6 steps | int8 ConvRot or ComfyUI NVFP4 as they are, and [other ComfyUI formats](#file-formats). Use `--h3-image` or [automatic detection](USAGE.md#model-family). `--h3` requires video weights |
+| SenseNova U1.6 | Images in pixel space, and edits | `euler`, `normal`; 8 steps at CFG 1 with its LoRA | [any ComfyUI format](#file-formats), such as `sensenova_u1.6_8b_mot_int8_convrot` |
+| Pixal3D | A 3D mesh from one image | the example workflow's four `euler` samplers | [any ComfyUI format](#file-formats), such as `pixal3d_int8_convrot` |
 | Idol (TripoSplat) | A 3D gaussian splat from one image | `dpmpp_2m`, `simple`, 20 steps, CFG 3 | Comfy-Org's fp16 files |
-| SeedVR2 3B | A restored copy of a picture (SwarmUI's SeedVR stage) | `euler`, `simple`, 1 step, CFG 1 | int8 ConvRot (`seedvr2_3b_int8_convrot`) only |
-| RelayVSR | A video upscaled x2 or x4 (the RelayVSR extension's stage) | `euler`, `simple`, 1 step, CFG 1 | int8 ConvRot keyframe models, fp32 Flash decoders |
+| SeedVR2 3B | A restored copy of a picture (SwarmUI's SeedVR stage) | `euler`, `simple`, 1 step, CFG 1 | [any ComfyUI format](#file-formats), such as `seedvr2_3b_int8_convrot` |
+| RelayVSR | A video upscaled x2 or x4 (the RelayVSR extension's stage) | `euler`, `simple`, 1 step, CFG 1 | keyframe models in [any ComfyUI format](#file-formats), fp32 Flash decoders |
 | Steppe, with AyVAE | A picture upscaled 2x, 4x or 8x in latent space, and latents translated between VAEs | its own: 1 step, or more on base models | the released files (AyVAE and FLUX.2 upscalers, translators); not the video upscalers |
 | RTX Video Super Resolution | A picture or video upscaled up to x4, or deblurred | none: no sampling | NVIDIA's `nvngx_vsr.dll`, with its runtime |
-| Ideogram 4.6 | Images, and edits | `euler`, `ideogram46`, 12 steps, CFG 1 | int8 ConvRot or bf16 |
+| Ideogram 4.6 | Images, and edits | `euler`, `ideogram46`, 12 steps, CFG 1 | [any ComfyUI format](#file-formats) |
 
 [Experimental](#experimental-models), and not a support focus:
 
@@ -45,8 +45,8 @@ means the engine returns an error that SwarmUI shows, and never drops the settin
 | | Krea 2 Turbo | Anima | MOSS Image | Qwen Image 2.1 | SD 1.x and SDXL | MiniMax H3 | Pixal3D |
 |---|---|---|---|---|---|---|---|
 | Makes | Images | Images | Images | Images with alpha | Images | Video with audio | A mesh from one image |
-| Checkpoint | int8 (W8A8 or int8 ConvRot) | int8 ConvRot, bf16 or a mix of the two | int8 ConvRot or bf16 | int8 ConvRot | fp16 with its CLIP and VAE, linears quantized to int8 at load | `w6a8`, int8 ConvRot or NVFP4 | int8 ConvRot |
-| Other file formats | Refused | Refused | Refused | Refused | bf16 and fp32 run; int8 and fp8 refused | Refused | Refused |
+| Checkpoint, best | int8 ConvRot | int8 ConvRot | int8 ConvRot | int8 ConvRot | fp16 with its CLIP and VAE | `w6a8`, int8 ConvRot or NVFP4 | int8 ConvRot |
+| [Other ComfyUI formats](#file-formats) | Yes | Yes | Yes | Yes | bf16, fp32 and fp8: yes; an int8 UNet input layer refused | Yes, but for HyperFlow | Yes |
 | Every sampler and scheduler | Yes | Yes | Yes | Yes | Yes | Yes | Fixed to the example's four `euler` |
 | CFG and negative prompts | Yes | Yes | Yes | Yes | Yes | Yes | - |
 | Rescale, Renorm, Zero Star, TCFG | Yes | Yes | Yes | Yes | Rescale refused, the others yes | Refused | - |
@@ -77,6 +77,27 @@ SwarmUI's own node does.
 The images of a batch are sampled together, as many at a time as fit in VRAM. This saves the most time when the model
 streams from RAM and the images are small: four 512x512 Krea 2 images took 4.26 s together and 7.83 s one at a time. At
 1024x1024 it makes little difference.
+
+### File formats
+
+Diffusion models and text encoders load from any format that ComfyUI itself reads, and one file can mix them layer by layer:
+
+* bf16, fp16 and fp32
+* fp8 (`e4m3fn` and `e5m2`), plain, scaled, or in the older `scaled_fp8` files
+* int8, with or without ConvRot
+* `w3a8`, `w4a8`, `w5a8`, `w6a8`, `convrot_w4a4`, NVFP4 and MXFP8
+
+Files saved as a full checkpoint, with ComfyUI's `model.diffusion_model.` prefix on their tensor names, load too.
+
+An int8 ConvRot file (groups of 256) runs as it is and loads fastest. Other formats are turned into int8 ConvRot in RAM as
+they load, which takes a few seconds and about a byte of RAM for each weight, so a smaller file such as `w4a8` runs at int8's
+speed but saves only disk space. The file itself is only read. When RAM is too short for that, the load is refused.
+
+`--no-quant` (No Quant in the SwarmUI backend's settings) runs float and fp8 files of Anima and MOSS Image in bf16 instead,
+and SD's UNet in fp16. It refuses blocks that mix float and quantized weights.
+
+Refused: GGUF, and formats ComfyUI has no name for. MiniMax H3's and Ming-Image's own text encoders, HyperFlow H3 Flash and the
+[experimental models](#experimental-models) take only the files their sections name. Refrain takes its BF16 and FP8 files.
 
 ### Shared features
 
@@ -110,7 +131,7 @@ Runs int8 Krea 2 Turbo checkpoints, W8A8 or ConvRot, with the Qwen3-VL 4B text e
 target/release/diffusion.exe -p "a red fox sitting in a snowy forest, golden hour, photograph" --seed 42 -o fox.png
 ```
 
-The text encoder can be int8 or fp8 (quantized to int8 as it loads). A Qwen3 4B without the vision tower is refused.
+A Qwen3 4B text encoder without the vision tower is refused.
 
 A 1024x1024 image takes about 5.3 s, at 0.58 to 0.61 s a step (ComfyUI: about 9.0 s). On an RTX 2060 it takes 19 s, at
 2.3 s a step.
@@ -132,17 +153,15 @@ are refused.
 
 ## Anima
 
-Runs int8 ConvRot and bf16 Anima checkpoints with the Qwen3 0.6B text encoder and the Qwen-Image VAE. SwarmUI's default
+Runs Anima checkpoints with the Qwen3 0.6B text encoder and the Qwen-Image VAE. SwarmUI's default
 sampler for it is `er_sde`. Prompts take `(word:1.2)` emphasis.
 
 ```bash
 target/release/diffusion.exe --anima -p "no humans, scenery, mountain lake at sunrise" --seed 42 -o lake.png
 ```
 
-A bf16 file is quantized to int8 in RAM as it loads, unless `--no-quant` (No Quant in the SwarmUI backend's settings) is
-given. The file itself is only read. An int8 file that keeps some layers in bf16 loads too: those are quantized as well,
-where ComfyUI runs them in bf16, except modulation layers, which stay bf16 when all of them are. `--no-quant` refuses
-such a mix.
+An int8 file that keeps some layers in bf16 has those quantized too, where ComfyUI runs them in bf16, except modulation
+layers, which stay bf16 when all of them are.
 
 Eight steps at 1024x1024 take 0.87 s to sample (ComfyUI: 1.59 s), and a whole image about 1.0 s. On an RTX 2060 a
 6-step image takes 2.93 s.
@@ -172,7 +191,7 @@ it.
 
 ### FP4 weights (test)
 
-`--fp4-weights` runs a bf16 Anima checkpoint's main layers in FP4 on an RTX 50-series card: 87 to 89 ms an evaluation
+`--fp4-weights` runs a bf16 or fp8 Anima checkpoint's main layers in FP4 on an RTX 50-series card: 87 to 89 ms an evaluation
 against 108 to 110 ms for int8, with clearly worse pictures. Int8 files, LoRAs and SnapRef are refused with it. On the
 server, `--fp4-yolo` turns on both FP4 tests.
 
@@ -224,8 +243,7 @@ such as Anima-2.9B's.
 
 ## MOSS Image
 
-Runs int8 ConvRot and bf16 MOSS Image checkpoints with the Qwen3.5 9B text encoder and the Flux 2 VAE. A bf16 file is
-quantized to int8 as it loads, unless `--no-quant` is given. Prompts are literal: there is no `(word:1.2)` emphasis.
+Runs MOSS Image checkpoints with the Qwen3.5 9B text encoder and the Flux 2 VAE. Prompts are literal: there is no `(word:1.2)` emphasis.
 
 ```bash
 target/release/diffusion.exe --moss -p "a stone lighthouse on a sea cliff at dawn, no people" --steps 20 --cfg 4 --negative "blurry" -o lighthouse.png
@@ -272,7 +290,7 @@ the character pictures as different people. The FP8 file is the smaller one (740
 
 ## Qwen Image 2.1
 
-Runs int8 ConvRot Qwen Image 2.1 checkpoints with the Qwen3-VL 8B text encoder and an RGBA VAE, so images can have
+Runs Qwen Image 2.1 checkpoints with the Qwen3-VL 8B text encoder and an RGBA VAE, so images can have
 transparency. Use CFG 1: pictures turn oversharp at 1.5 and break into stripes at 3, in ComfyUI too.
 
 ```bash
@@ -286,8 +304,6 @@ of a transparent picture can come back with a pink background. The CLI keeps it.
 
 A 1024x1024 step takes 0.36 s (ComfyUI: 0.46 s), and a step of a 768x768 edit 0.22 s. On an RTX 2060 a warm 1024x1024
 picture takes 15.5 s, and a 2048x2048 one 88 s.
-
-The fp8 and bf16 diffusion files are refused.
 
 ## Ming-Image
 
@@ -304,12 +320,11 @@ contains `0.2`. Leave attention at its default, because int8 on every block (`--
 
 Twelve steps take 3.92 to 3.98 s at 1024x1024 (ComfyUI: 4.86 s) and 20.4 s at 2048x2048.
 
-Refused: Prompt Images and reference latents, LoRAs, prompt weights, `<break>`, and files that aren't int8 ConvRot.
+Refused: Prompt Images and reference latents, LoRAs, prompt weights and `<break>`.
 
 ## Ideogram 4.6
 
-Runs [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) from the int8 ConvRot or bf16 file, with the
-Qwen3-VL 8B text encoder (int8, or Comfy-Org's fp8 file) and the Flux 2 VAE. Defaults: 12 steps, `euler`, CFG 1, and its
+Runs [Ideogram 4.6 dev](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) with the Qwen3-VL 8B text encoder and the Flux 2 VAE. Defaults: 12 steps, `euler`, CFG 1, and its
 own `ideogram46` schedule. There is no transparency.
 
 ```bash
@@ -339,7 +354,7 @@ Refused: prompt weights, `<break>`, init images, text encoder LoRAs, and SenseNo
 
 ## SD 1.x and SDXL
 
-Runs SD 1.x and SDXL base checkpoints with the CLIP and VAE inside them. Fp16, bf16 and fp32 files work, including
+Runs SD 1.x and SDXL base checkpoints with the CLIP and VAE inside them. Fp16, bf16, fp32 and fp8 files work, including
 v-prediction ones. The UNet's transformer layers are quantized to int8 as the file loads; `--no-quant` keeps them in fp16.
 Sides can be any multiple of 8.
 
@@ -351,12 +366,12 @@ target/release/diffusion.exe --sdxl --clip-layer -2 --scheduler normal -p "no hu
 Twenty steps at CFG 7 take 0.76 s on SD 1.5 at 512x512 (ComfyUI: 1.01 s) and 3.79 s on SDXL at 1024x1024 (ComfyUI:
 5.72 s). On an RTX 2060 a 20-step SDXL picture takes 12 s.
 
-Refused: LoRAs, embeddings, SD 2.x, the SDXL refiner, inpainting and instruct models, int8 and fp8 files, CLIP from
+Refused: LoRAs, embeddings, SD 2.x, the SDXL refiner, inpainting and instruct models, files whose UNet input layer is int8, CLIP from
 another file, different `text_g` and `text_l` prompts, and Rescale CFG.
 
 ## MiniMax H3
 
-Text to video with audio, from a `w6a8`, int8 ConvRot or NVFP4 checkpoint. The CLI writes an mp4 through `ffmpeg`, which
+Text to video with audio, best from a `w6a8`, int8 ConvRot or NVFP4 checkpoint. The CLI writes an mp4 through `ffmpeg`, which
 must be on `PATH`.
 
 ```bash
@@ -368,7 +383,7 @@ target/release/diffusion.exe --h3 --width 512 --height 512 --frames 5 --steps 4 
 * Clip lengths are 5, 22, 39 frames and so on, 17 more each time. `--frames` rounds up to the next one.
 * One frame makes a still image.
 * For NVFP4, use `minimax-h3-fl2va-nvfp4.safetensors` from
-  [sfumato-ai/MiniMax-H3-NVFP4](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4). Other NVFP4 layouts are refused.
+  [sfumato-ai/MiniMax-H3-NVFP4](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4).
 
 | Clip, 4 steps | ComfyUI | This engine |
 |---|---|---|
@@ -502,8 +517,7 @@ target/release/diffusion.exe --h3-image --width 2048 --height 2048 -p "a stone l
 A step takes 0.35 s at 1024x1024 (ComfyUI: 0.68 s) and 1.07 s at 2048x2048 (ComfyUI: 1.34 s). On an RTX 2060 the NVFP4 file
 makes a 1024x1024 picture in 30.9 s, loading included. Edits there use a lot of RAM: with 24 GB the desktop may stall.
 
-Refused: LoRAs, init images, noise masks, `<break>`, context windows, sparse attention, a batch size above 1 (use Images),
-and the bf16 and w4a8 files.
+Refused: LoRAs, init images, noise masks, `<break>`, context windows, sparse attention, and a batch size above 1 (use Images).
 
 ## Pixal3D
 
@@ -521,7 +535,7 @@ target/release/diffusion.exe --pixal3d teapot.png --resolution 1536 -o teapot.gl
 
 A mesh takes 40 s at 1024 and 110 to 128 s at 1536.
 
-Not done: multi-view, estimating the field of view, UV unwrapping and texture baking, and the bf16 checkpoint.
+Not done: multi-view, estimating the field of view, UV unwrapping and texture baking.
 
 ### Background removal (BiRefNet)
 
@@ -547,7 +561,7 @@ A splat takes 14.3 to 14.6 s.
 
 ## SeedVR2
 
-ByteDance's one-step restoration model, run by SwarmUI's SeedVR stage on pictures and clips. Only the 3B int8 ConvRot file
+ByteDance's one-step restoration model, run by SwarmUI's SeedVR stage on pictures and clips. Only the 3B model
 runs. The files are from [Comfy-Org/SeedVR2](https://huggingface.co/Comfy-Org/SeedVR2). Pictures and clips that don't fit in
 VRAM are tiled by themselves.
 
@@ -560,7 +574,7 @@ For long clips, SeedVR Split Latent samples in chunks. Its `auto` setting picks 
 
 These are refused:
 
-* The 7B models, and the 3B's other file formats
+* The 7B models
 * Variation Seed or a noise mask on a clip
 * The `model-*` upscale methods, except [RTX Video Super Resolution](#rtx-video-super-resolution), and `pidmodel-*`
 * LoRAs that patch SeedVR2
@@ -569,11 +583,11 @@ These are refused:
 
 Upscales a video by 2 or 4 with Comfy-Org's [RelayVSR](https://huggingface.co/Comfy-Org/RelayVSR). It runs in SwarmUI, as a
 stage after the generation, from the [RelayVSR extension](../swarm%20backend/relayvsr-extension/README.md). It needs an
-RTX 30-series or newer, the int8 ConvRot keyframe model, and the Flash decoder of the same factor.
+RTX 30-series or newer, the keyframe model, and the Flash decoder of the same factor.
 
 Seventeen frames at 640x360 took 371 ms to sample and 425 ms to decode.
 
-Refused: LoRAs, CFG other than 1, Variation Seed, noise masks, and other file formats.
+Refused: LoRAs, CFG other than 1, Variation Seed and noise masks.
 
 ## Steppe
 
@@ -624,7 +638,7 @@ reply.
 A token takes 7.8 to 8.4 ms on the 4B, 13.6 to 14.3 ms on the 8B and 15.1 to 15.7 ms on the 9B, when the encoder fits in
 VRAM. The 9B can think first (`--thinking`), which took 17 to 50 s for most prompts and sometimes never reached a reply.
 
-Refused: conversations past 8192 tokens, and encoders that aren't int8.
+Refused: conversations past 8192 tokens, and encoders without all of their layers.
 
 ## TIPO
 

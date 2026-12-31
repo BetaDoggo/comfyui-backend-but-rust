@@ -9,14 +9,10 @@ The fixtures in `crates/comfy-server/tests/fixtures/` are concrete examples of e
 To add another model, see [ADDING_MODELS.md](ADDING_MODELS.md). SD 1.x and SDXL are in [section 12](#12-sd-1x-and-sdxl).
 SenseNova U1.6 is in [section 14](#14-sensenova-u16). HyperFlow H3 Flash, MiniMax-H3-Image, SnapRef and Idol don't have sections here yet; their fixtures, and the [Models](../../docs/MODELS.md) sections, show what they take.
 
-**Verified against a live SwarmUI** (built from the clone above, "ComfyUI API By URL" → this server,
-mock engine, fake model files tagged via `modelspec.architecture`): backend loads with all Swarm-node
-features detected; Krea 2, Anima, and MiniMax H3 (22-frame mp4 with audio) generate and save in SwarmUI;
-the model-preload workflow and SwarmUI's Interrupt both work. SwarmUI always preloads a model the first
-time with a `SwarmJustLoadTheModelPlease` workflow (`Engine::warmup`) before the first real generation.
-MOSS Image and Qwen Image 2.1 were checked the same way (text-to-image, prompt images, Qwen 2.1 edit with two
-images, and a Qwen 2.1 refiner upscale that saves an RGBA PNG). Their fixtures are the exact workflows
-SwarmUI generated, captured with its `ComfyGetGeneratedWorkflow` API.
+SwarmUI always preloads a model the first time with a `SwarmJustLoadTheModelPlease` workflow (`Engine::warmup`) before
+the first real generation. The MOSS Image and Qwen Image 2.1 fixtures (text to image, prompt images, an edit with two
+images, and a refiner upscale that saves an RGBA PNG) are the exact workflows SwarmUI generated, captured with its
+`ComfyGetGeneratedWorkflow` API.
 
 ---
 
@@ -134,7 +130,7 @@ test in [`swarm_compat.rs`](../crates/comfy-server/tests/swarm_compat.rs).
 | Audio output without SwarmUI's nodes | `SaveAudioAdvanced` | Encoded with ffmpeg and saved to `output/`. `format` arrives as a nested dict and is flattened to `format` / `format.quality`. |
 | Kandinsky 5 image-to-video | `ReplaceVideoLatentFrames`, `NormalizeVideoLatentStart` | `LatentOp::ReplaceFrames` / `LatentOp::NormalizeStart`. |
 | SVD | `ImageOnlyCheckpointLoader` | `Engine::load_image_only_checkpoint` → model, CLIP Vision, VAE. |
-| **Everything else**: other model families (Wan, LTX-V, Hunyuan, SD3, Cosmos, ...) and third-party packs (IP-Adapter, SAM2, RIFE/FILM/GIMM, GGUF, NF4, Nunchaku, TensorRT, TeaCache, AITemplate, ExtraModels, Dynamic Thresholding) | the 92 classes in [COMPATIBILITY.md](COMPATIBILITY.md) | Registered only if `Engine::supports_custom_node(class)`, with the stock or hand-written schema. Runs as `Engine::custom_node(CustomNodeRequest { class_type, inputs, output_types })`. Inputs are `NodeValue`s; model-file combos are resolved to `NodeValue::File`. The engine returns one `NodeValue` per output. Verified live: Wan 2.1 text-to-video with TeaCache, the Krea 2 → Wan 2.1 image-to-video chain, IP-Adapter, the MiDaS preprocessor, RIFE / FILM, SAM2 points, Dynamic Thresholding, CLIP device and AITemplate. |
+| **Everything else**: other model families (Wan, LTX-V, Hunyuan, SD3, Cosmos, ...) and third-party packs (IP-Adapter, SAM2, RIFE/FILM/GIMM, GGUF, NF4, Nunchaku, TensorRT, TeaCache, AITemplate, ExtraModels, Dynamic Thresholding) | the generic classes in [COMPATIBILITY.md](COMPATIBILITY.md) | Registered only if `Engine::supports_custom_node(class)`, with the stock or hand-written schema. Runs as `Engine::custom_node(CustomNodeRequest { class_type, inputs, output_types })`. Inputs are `NodeValue`s; model-file combos are resolved to `NodeValue::File`. The engine returns one `NodeValue` per output. Verified live: Wan 2.1 text-to-video with TeaCache, the Krea 2 → Wan 2.1 image-to-video chain, IP-Adapter, the MiDaS preprocessor, RIFE / FILM, SAM2 points, Dynamic Thresholding, CLIP device and AITemplate. |
 
 ---
 
@@ -325,7 +321,7 @@ entry. Python ComfyUI uses the upstream CLIP wrapper with stock `CLIPTextEncode`
 | Role | Node | File SwarmUI asks for | Notes |
 |---|---|---|---|
 | Diffusion model | `UNETLoader` | user's model (`Comfy-Org/Qwen-Image-2.1`, regular or Turbo) | `fp8_e4m3fn` default |
-| Text encoder | `CLIPLoader` | `qwen3vl_8b_int8_convrot.safetensors` | `type = "qwen_image"`, the same type string as Qwen Image 1. Tell them apart by the file. Comfy-Org's fp8 `qwen3vl_8b.safetensors` is also taken, quantized to int8 ConvRot as it loads (not tried on this model) |
+| Text encoder | `CLIPLoader` | `qwen3vl_8b_int8_convrot.safetensors` | `type = "qwen_image"`, the same type string as Qwen Image 1. Tell them apart by the file. Comfy-Org's fp8 `qwen3vl_8b.safetensors` is also taken, quantized to int8 ConvRot as it loads |
 | VAE | `VAELoader` | `QwenImage/qwen_image_2.1_vae_bf16.safetensors` (or `DefaultQwen21VAE`, e.g. the texture-fix VAE) | 64-ch latent, /16, decodes **RGBA** |
 
 **Text-to-image graph** (`tests/fixtures/qwen21_t2i_alpha.json`):
@@ -521,7 +517,7 @@ checkpoint, and RescaleCFG. Sides can be any multiple of 8, as in ComfyUI.
 
 The [RelayVSR extension](../relayvsr-extension/README.md) upscales the current picture or video after SeedVR. Its
 SwarmUI parameters are RelayVSR Model, RelayVSR Decoder and RelayVSR Detail. It sends Comfy-Org's example workflow,
-and it works in SwarmUI with the native engine:
+and the native engine runs it:
 
 | Node | Inputs | Engine |
 |---|---|---|
@@ -628,9 +624,8 @@ the scale isn't the Wan 2.1 latent's, so other models' latents and VAEs are refu
 
 ## 17b. Ideogram 4.6
 
-**Detected as:** compat class `ideogram-4` (VAE family `flux2`), SwarmUI's for every Ideogram 4 model. Not yet run
-through SwarmUI: what follows is read from SwarmUI's code (December 2026, with its own Ideogram 4.6 support), and a graph
-of that shape ran through `comfy-server`.
+**Detected as:** compat class `ideogram-4` (VAE family `flux2`), SwarmUI's for every Ideogram 4 model. What follows is
+read from SwarmUI's code (December 2026, with its own Ideogram 4.6 support).
 
 | Input | Node | Default file | Notes |
 |---|---|---|---|

@@ -1,5 +1,7 @@
 # DreamLite2 for SwarmUI
 
+> **Experimental.** DreamLite2 isn't a support focus: problems with it may not get fixed, and new features may skip it.
+
 A SwarmUI extension that generates with ByteDance's [DreamLite2](https://huggingface.co/ByteDance/DreamLite2) on the
 **comfy-rust** backend: text to image, and with prompt images an edit or a composition of them. It is a 0.39B model with a
 small text encoder and a tiny autoencoder. comfy-rust runs all of it in one node, `DreamLite2Generate`.
@@ -66,10 +68,3 @@ Anything else the model can't honour is refused with an error, not dropped:
 * Image to video, Remove Background, SeedVR and RelayVSR, because the workflow ends at the save
 
 The model preload (SwarmUI's load model action) sends `DreamLite2Load`, which loads the model without generating.
-
-## Status
-
-* Works in SwarmUI, per the maintainer, on an RTX 2060.
-* The workflows it sends were run over HTTP on comfy-rust's native server on an RTX 2060: text to image, edits, a
-  two-picture composition, the preload and a cancel.
-* See [Models](../../docs/MODELS.md#dreamlite2) for times and how it compares with the model's own code.

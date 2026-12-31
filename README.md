@@ -3,6 +3,11 @@
 > [!CAUTION]
 > # VIBECODED WIP. Tailored to my hardware specifically (rtx 5070, 64GB ddr4), though it might have some things that you can use.
 
+> [!WARNING]
+> Testing hasn't been as thorough as it could be. The docs list a feature as working without saying how far it was
+> tested, so expect some combinations of model, setting and GPU to have bugs. The cards used are an RTX 5070 on Windows
+> and an RTX 2060 on Linux.
+
 It mimics the comfyui api that SwarmUI uses so that it can be used as a drop-in replacement. It starts in ~4 seconds vs the 1 minute+ that comfy tends to take. Smaller models also initialize faster (larger ones are closer because you can't beat hardware limits). It will never have feature parity, it will only support the things I actually use.
 
 ## 1.5 to 1.9 times as fast as ComfyUI
@@ -14,10 +19,9 @@ It mimics the comfyui api that SwarmUI uses so that it can be used as a drop-in 
 | **Ideogram 4.6**, 1024×1024, 12 steps | 33.39 s | 22.93 s | **1.46×** |
 
 Whole images on an RTX 2060 (6 GB) under Linux, with int8 models on both sides, ComfyUI's `--fast` and Comfy Kitchen
-attention on, and the median of ten warm images each. Other GPUs haven't been compared this way. The pictures are close
-but not identical: some of Anima's differ in composition, and Ideogram's are bluer and more saturated.
-**[Speed compared with ComfyUI](docs/SPEED.md)** has the settings, sampling speeds, picture differences and how to
-repeat it.
+attention on, and the median of ten warm images each. The pictures are close but not identical: some of Anima's differ
+in composition, and Ideogram's are bluer and more saturated. **[Speed compared with ComfyUI](docs/SPEED.md)** has the
+settings, sampling speeds, picture differences and how to repeat it.
 
 ## What it does
 
@@ -39,7 +43,7 @@ You need Windows x64 or Linux x64, an NVIDIA GPU, git, [Rust](https://rustup.rs)
 binutils. Then build the command line program and the SwarmUI server with one script, and run it again after pulling
 changes:
 
-* **Windows:** double-click [`build.bat`](build.bat). **It still needs testing on Windows:** it hasn't been run there yet.
+* **Windows:** double-click [`build.bat`](build.bat).
 * **Linux:** run [`build.sh`](build.sh):
 
   ```bash
@@ -118,8 +122,8 @@ Ming-Image 0.2 Design takes `diffusion_models/ming_image_0.2_design_int8_convrot
 Ideogram 4.6 takes `Stable-diffusion/ideogram_4.6_int8_convrot.safetensors` (or the bf16 file, quantized as it loads),
 `clip/qwen3vl_8b_int8_convrot.safetensors` (or Comfy-Org's fp8 `clip/qwen3vl_8b.safetensors`, SwarmUI's default,
 quantized as it loads) and `VAE/flux2-vae.safetensors`, from
-[ideogram-ai/Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy). See
-[Ideogram 4.6](docs/MODELS.md#ideogram-46) for what has and hasn't run.
+[ideogram-ai/Ideogram-4.6-dev-Comfy](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy). See [Ideogram
+4.6](docs/MODELS.md#ideogram-46).
 
 Pixal3D uses other folders: `diffusion_models/Pixal3D/pixal3d_int8_convrot.safetensors`, `clip_vision/dino_v3_L_naf_fp32.safetensors`,
 and `VAE/Pixal3D/trellis_2_shape_vae_bf16.safetensors` with `trellis_2_texture_vae_bf16.safetensors`, all from
@@ -132,15 +136,15 @@ SeedVR2, SwarmUI's restoration stage (SeedVR Model), uses `diffusion_models/Seed
 
 RelayVSR, video upscaling x2 or x4, uses `diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors` or
 `relayvsr_x4_int8_convrot.safetensors`. Its decoder is `VAE/relayvsr_flash_vae_x2_fp32.safetensors` or
-`relayvsr_flash_vae_x4_fp32.safetensors`. All four are from [Comfy-Org/RelayVSR](https://huggingface.co/Comfy-Org/RelayVSR).
-In SwarmUI it is a stage added by the [RelayVSR extension](swarm%20backend/relayvsr-extension/README.md). It works in
-SwarmUI, and it has been compared with ComfyUI through the CLI.
+`relayvsr_flash_vae_x4_fp32.safetensors`. All four are from
+[Comfy-Org/RelayVSR](https://huggingface.co/Comfy-Org/RelayVSR). In SwarmUI it is a stage added by the [RelayVSR
+extension](swarm%20backend/relayvsr-extension/README.md).
 
 Steppe, upscaling 2x, 4x or 8x in latent space, uses `VAE/ayvae_2d.safetensors` and an upscaler in
 `latent_upscale_models/`, such as `steppe_ayvae_recursive_500M_1step.safetensors`. Translators in
 `latent_translate_models/` take another model's latent straight into AyVAE's. All are from
 [TensorForger](https://huggingface.co/TensorForger). In SwarmUI it is a stage added by the
-[Steppe extension](swarm%20backend/steppe-extension/README.md), and it works there; see
+[Steppe extension](swarm%20backend/steppe-extension/README.md); see
 [Steppe](docs/MODELS.md#steppe).
 
 RTX Video Super Resolution uses NVIDIA's `nvngx_vsr.dll` in an `upscale_models` folder, such as
@@ -154,30 +158,35 @@ Idol uses `diffusion_models/idol_fp16.safetensors`, `clip_vision/dino_v3_vit_h_b
 `VAE/idol_decoder_fp16.safetensors` with the Flux 2 VAE (`flux2-vae.safetensors`, anywhere in `VAE/`), all from
 [Comfy-Org/Idol](https://huggingface.co/Comfy-Org/Idol). It runs from the same tab, as its second model.
 
+#### Experimental models
+
+These models run, but they aren't a support focus: problems with them may not get fixed, and new
+features may skip them.
+
 Nemotron-Labs-Image uses `diffusion_models/Nemotron-Labs-Image-30B-A3B-nvfp4.safetensors`, one 24 GB file holding the
 generator with nvfp4 experts, its tokenizer and its image decoder. `tools/nemotron_image_convert.py` writes it from
 [nvidia/Nemotron-Labs-Image-30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Image-30B-A3B), one shard at a time,
 and a converted copy is at [HDiffusion/Nemotron-Labs-Image-30B-A3B-NVFP4](https://huggingface.co/HDiffusion/Nemotron-Labs-Image-30B-A3B-NVFP4).
 Both are under NVIDIA's non-commercial license. It needs about 17 GB of free RAM for the pinned experts. In SwarmUI it
-runs through the [Nemotron extension](swarm%20backend/nemotron-extension/README.md), and works there.
+runs through the [Nemotron extension](swarm%20backend/nemotron-extension/README.md).
 
 Beers-CPT uses the folder of [ernie-research/Beers-CPT](https://huggingface.co/ernie-research/Beers-CPT) in
-`Stable-diffusion/`, its two bf16 shards read in place and quantized to int8 as they load. In SwarmUI it runs through the
-[Beers extension](swarm%20backend/beers-extension/README.md). It works in SwarmUI, per the maintainer, but isn't worth using: its pictures are weak, and 1024x1024 edits can come out wrong; see
-[Models](docs/MODELS.md#beers-cpt).
+`Stable-diffusion/`, its two bf16 shards read in place and quantized to int8 as they load. In SwarmUI it runs through
+the [Beers extension](swarm%20backend/beers-extension/README.md). It isn't worth using: its pictures are weak, and
+1024x1024 edits can come out wrong; see [Models](docs/MODELS.md#beers-cpt).
 
 WeGen2 uses `diffusion_models/WeGen2-nvfp4.safetensors`, one 39.6 GB file holding the model with nvfp4 experts, its
-tokenizer and its pixel patchify. `tools/wegen2_convert.py` writes it from [GrayShine/WeGen2](https://huggingface.co/GrayShine/WeGen2),
-a few shards at a time in RAM, and a converted copy is at [HDiffusion/WeGen2-NVFP4](https://huggingface.co/HDiffusion/WeGen2-NVFP4).
-The original repository states no license for the weights. It page-locks the file's 33 GB of experts, so it needs that
-much free RAM. In SwarmUI it runs through the [WeGen2 extension](swarm%20backend/wegen2-extension/README.md), not tested
-there yet; see [Models](docs/MODELS.md#wegen2).
+tokenizer and its pixel patchify. `tools/wegen2_convert.py` writes it from
+[GrayShine/WeGen2](https://huggingface.co/GrayShine/WeGen2), a few shards at a time in RAM, and a converted copy is at
+[HDiffusion/WeGen2-NVFP4](https://huggingface.co/HDiffusion/WeGen2-NVFP4). The original repository states no license for
+the weights. It page-locks the file's 33 GB of experts, so it needs that much free RAM. In SwarmUI it runs through the
+[WeGen2 extension](swarm%20backend/wegen2-extension/README.md); see [Models](docs/MODELS.md#wegen2).
 
 DreamLite2 uses `diffusion_models/DreamLite2/dreamlite2_mobile.safetensors` or `dreamlite2_base.safetensors` with
 `text_encoders/qwen3.5_0.8b.safetensors` and `VAE/DreamLite2/taef2.safetensors`, the files of
-[ByteDance/DreamLite2](https://huggingface.co/ByteDance/DreamLite2) as released but renamed; the
-[DreamLite2 extension](swarm%20backend/dreamlite2-extension/README.md), which runs it in SwarmUI, says which is which. The
-weights are under CC BY-NC 4.0. It works in SwarmUI, per the maintainer; see [Models](docs/MODELS.md#dreamlite2).
+[ByteDance/DreamLite2](https://huggingface.co/ByteDance/DreamLite2) as released but renamed; the [DreamLite2
+extension](swarm%20backend/dreamlite2-extension/README.md), which runs it in SwarmUI, says which is which. The weights
+are under CC BY-NC 4.0. See [Models](docs/MODELS.md#dreamlite2).
 
 ### Generate from the command line
 

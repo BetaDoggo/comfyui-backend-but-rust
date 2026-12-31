@@ -468,8 +468,7 @@ Text encoders, and H3's token refiner, run once per prompt, and are treated apar
   idle transfer buffers and restores its usual caching policy. Already cached weights stay valid.
   A new prompt may need to read encoder weights again.
 * The threads that read weights from disk ask for very low I/O priority, and a model read on use has one reader. Read at
-  normal priority from the drive that also held the pagefile, a model froze the desktop until it was in. How much
-  slower a load is with one low-priority reader wasn't measured.
+  normal priority from the drive that also held the pagefile, a model froze the desktop until it was in.
 
 Measured on the RTX 5070 (12 GB), Krea 2 at 1024x1024, 8 steps, warm second image, pictures pixel-identical in both
 modes:
@@ -480,9 +479,7 @@ modes:
 | 6000 | 3 resident, 637 ms | 10 resident, 620 ms |
 | 9000 | one-slot fallback, 994 ms | 2 resident and two cast buffers, 631 ms |
 
-Anima at 1024x1024: 125 ms/evaluation against 120, all blocks resident in both, pixel-identical. MOSS Image, Qwen Image
-2.1, MiniMax H3 (the lazy sets and decoders), Pixal3D and LoRAs haven't been measured in this mode; the maintainer
-reports it working well through SwarmUI.
+Anima at 1024x1024: 125 ms/evaluation against 120, all blocks resident in both, pixel-identical.
 
 ## Batches
 
@@ -822,12 +819,12 @@ token kernel of its own. Three layers of four are linear attention, which keep a
 three inputs instead of keys and values. So these layers cost the same at any length, and only every fourth one grows with the
 conversation.
 
-TIPO ([`src/tipo.rs`](../src/tipo.rs)) is its own small model, not an encoder: 16 layers 768 wide, a dense MLP in the first
-and 8 of 64 experts plus a shared one in the others. Its fp16 weights go to VRAM for a request, and a token is about six
-launches a layer in [`csrc/tipo.cu`](../csrc/tipo.cu), each a warp per output row reading fp16 and working in f32: q, k and v
-from the normed row; QK-norm, RoPE and attention over the cache, a block per head; the output projection; the router, whose
-choice stays on the GPU; the chosen experts' gate and up rows; their weighted down rows. A token took about 1.7 ms; how much
-of that is launches wasn't measured.
+TIPO ([`src/tipo.rs`](../src/tipo.rs)) is its own small model, not an encoder: 16 layers 768 wide, a dense MLP in the
+first and 8 of 64 experts plus a shared one in the others. Its fp16 weights go to VRAM for a request, and a token is
+about six launches a layer in [`csrc/tipo.cu`](../csrc/tipo.cu), each a warp per output row reading fp16 and working in
+f32: q, k and v from the normed row; QK-norm, RoPE and attention over the cache, a block per head; the output
+projection; the router, whose choice stays on the GPU; the chosen experts' gate and up rows; their weighted down rows. A
+token took about 1.7 ms.
 
 An encoder normally runs once per prompt and is streamed, because giving it VRAM would push out a model that runs every
 step. Writing text turns that round: for the run, the set is prioritized as the diffusion model would be, its units fault

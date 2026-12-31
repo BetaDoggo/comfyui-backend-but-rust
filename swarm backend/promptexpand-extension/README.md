@@ -99,22 +99,3 @@ counts. Later messages don't see the earlier thoughts.
 The chat is text alone, and Markdown is shown as written. It lives in the page: reloading it, or **Clear chat**, ends it. A
 chat and its longest reply have to fit 8192 tokens, and a longer one is refused. Its model is chosen apart from the
 button's. The permissions are **View Extension Tab Text Chat** and **Expand Prompts**.
-
-## Status
-
-* The extension builds against SwarmUI.
-* In a separate SwarmUI instance, with a self-starting comfy-rust backend, the button rewrote prompts, kept a `<segment>`
-  section and stopped. Ctrl+Z and the cog were checked on SwarmUI's own markup outside it.
-* There too, the chat kept earlier messages, followed the system message, repeated a reply with the same seed, stopped, and
-  showed cut-off replies and refusals. Only with the 4B.
-* Through the extension's API calls there, a rewrite sent during a Krea 2 image waited for it and left it unchanged byte
-  for byte, and the 8B replied beside the loaded Krea 2.
-* The Qwen3.5 9B was run through the server, but not through SwarmUI. **Think first** was checked with it on SwarmUI's own
-  markup outside it, in the cog, the button and the chat.
-* Not tried by the maintainer yet.
-* Auto Expand Prompt with TIPO, **Leave out the prompt's own tags** and **Ignore @ tags** ran in SwarmUI: an Anima image
-  of `no humans, scenery, quiet library reading room @tsukumizu yuu,` was made from `@tsukumizu yuu` and TIPO's tags, and
-  the metadata had both prompts. The button kept the `@` tag the same way. Auto Expand with a Qwen encoder hasn't run
-  there.
-* TIPO: the C# compiles against SwarmUI, the page's script parses, and the server's `/tipo` ran on the real engine over
-  HTTP. The button and cog with TIPO haven't run in SwarmUI.

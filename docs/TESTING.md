@@ -115,7 +115,7 @@ lacks the newer models and SwarmUI's nodes, which is why newer scripts use Swarm
 | `MODELS_ROOT` | The models folder. The CLI, `start-backend.bat` and most reference scripts read it |
 | `SWARM_DIR` | The SwarmUI folder. Scripts that use SwarmUI's ComfyUI read it, and stop with a message when it isn't set |
 | `COMFY_DIR` | A different ComfyUI, in place of SwarmUI's or `ref/ComfyUI` for every script, such as one with a model only an unmerged ComfyUI branch has (`tools/h3_image_ref.py`, `tools/ideogram_ref.py`). Leave it unset otherwise |
-| `CUDA_ARCH` | The GPU architecture to build for, `120` by default |
+| `CUDA_ARCH` | The GPU architecture to build for, such as `120`. By default it's the one of the GPU found, or `120` when none is |
 | `PROFILE=1`, `RUST_LOG=debug` | Stage timings, and per-node server logs |
 
 Set them once for your Windows user, so every new terminal has them:

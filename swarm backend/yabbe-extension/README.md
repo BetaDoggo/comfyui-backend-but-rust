@@ -27,11 +27,6 @@ Click **Boxes** in the top right of the image area to draw; hovering it shows th
 
 Every change goes into the prompt as it happens, and editing a tag in the prompt moves its box.
 
-## Status
-
-The canvas has been used in SwarmUI. Images were made with MOSS Image when YABBE still sent its own layout prompt; since
-it leaves the format to SwarmUI, no model has been tried with real images. See [STATUS](../../docs/STATUS.md).
-
 ## License
 
 GPL-3.0, like the repository it comes from.

@@ -20,7 +20,7 @@ backends.
    as it loads.
 4. For ComfyUI, install the author's nodes: copy `ComfyUI/custom_nodes/Refrain` from
    [ArcAnima/Refrain](https://github.com/ArcAnima/Refrain) into ComfyUI's `custom_nodes` folder. They hold the model's
-   code, under their own non-commercial license, so they aren't included here. Tested with commit `4f3444b`. Their
+   code, under their own non-commercial license, so they aren't included here. Use commit `4f3444b`. Their
    `models/refrain` folder isn't needed.
 
 If SwarmUI read the file before the extension was installed, it keeps the class it was given then. Fix that by setting
@@ -78,11 +78,5 @@ RAM besides the model file's own pages. comfy-rust is faster on this card: see [
 A LoRA made for Anima-2.9B (40 blocks) isn't refused here, as it is on comfy-rust: ComfyUI applies it by block number, to
 the wrong blocks. Don't use one.
 
-## Status
-
-* It works in SwarmUI on the ComfyUI backend, on an RTX 2060.
-* The workflow it sends, with SwarmUI's own nodes, gave nearly the same picture of two characters on comfy-rust and on
-  ComfyUI, on an RTX 2060. Text only at the same seed was 27.6 dB apart.
-* On ComfyUI, text only, Character & Style, Mix with Fidelity below 1, and two characters with a layout ran. GPUs with
-  bf16 or 12 GB and more, which take the author's own path, are untried, as is the FP8 file.
-* [Models](../../docs/MODELS.md#refrain) has comfy-rust's timings, and how it compares with the author's own code.
+comfy-rust and ComfyUI give nearly the same picture from the extension's workflow. Text only at the same seed was 27.6 dB
+apart on an RTX 2060. [Models](../../docs/MODELS.md#refrain) has comfy-rust's timings.

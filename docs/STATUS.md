@@ -1,189 +1,194 @@
 # Status
 
-What works and what doesn't, by status and priority. P0 comes first in each group.
+What works and what doesn't, by status and priority. One line a feature: its measurements, limits and settings are on the
+page it links to, [Models](MODELS.md) unless another is named. The [support matrix](MODELS.md#support-matrix) has features
+by model family, and [per-GPU support](per-gpu-support.md) has them by GPU.
 
-* **Working:** really generates, or really works end to end, tested through SwarmUI.
+* **Working:** runs on the real engine.
+* **Experimental:** runs on the real engine, but isn't a support focus.
 * **Doing:** partly done.
-* **Plumbing:** the server accepts it and passes it on, but only the mock engine receives it.
-* **Todo:** not started.
+* **Plumbing:** the server accepts it and passes it on, but the engine doesn't run it.
+* **Todo:** not started, or refused with an error.
 
-[COMPATIBILITY.md](../swarm%20backend/docs/COMPATIBILITY.md) answers a different question: whether the server accepts a parameter. Its "Works" can mean only the mock engine has handled it, and this page is what counts.
+> [!WARNING]
+> Testing hasn't been as thorough as it could be. Expect some combinations of model, setting and GPU under **Working**
+> to have bugs, and check the output before relying on one.
+
+[COMPATIBILITY.md](../swarm%20backend/docs/COMPATIBILITY.md) answers a different question: whether the server accepts a
+parameter. Its "Works" only means the server does, and this page is what counts.
 
 ## Working
 
-| Priority | Area | Item | Notes |
-|---|---|---|---|
-| P0 | Server | ComfyUI HTTP and websocket protocol | /prompt, /history, /queue, /interrupt, /free, /object_info and the binary image frames. Tested against real SwarmUI. |
-| P0 | Server | Swarm backend connection | Connects as "ComfyUI API By URL". Swarm reads the model list and features and generates. The maintainer confirmed the native build at `a0a559b` works in SwarmUI. |
-| P0 | Server | Runs beside a real ComfyUI backend | Live test: Krea 2 stayed here and Anima went to ComfyUI. First job isn't pinned without Exact Backend ID. |
-| P0 | Server | Model folder scanning | Uses Swarm's and ComfyUI's folder names, including Stable-diffusion, clip and VAE. |
-| P0 | Server | Start script | start-backend.bat builds, starts the server and prints the connection steps. |
-| P1 | Server | Self-starting SwarmUI backend | The comfy-rust backend extension lets SwarmUI start, stop and restart the native server, using SwarmUI's own model paths file. The maintainer has used it extensively inside SwarmUI. |
-| P0 | Engine core | Low-memory block streaming | Packed blocks in pinned RAM, streamed through VRAM slots on a copy stream. |
-| P0 | Engine core | Cancelling and Free VRAM | Interrupt stops at the next step. Free VRAM unloads models, and they reload on next use. `/free` with `free_memory` alone moves the weights to RAM and keeps the models loaded: tested on Krea 2 through a direct workflow, not through SwarmUI. |
-| P0 | Engine core | Fused int8 projections on Turing | The maintainer confirmed this build works in SwarmUI on the RTX 2060. [CLI checks](MODELS.md#fused-int8-on-the-rtx-2060) reproduced the Anima, MOSS Image and Ideogram 4.6 PNGs byte for byte. |
-| P1 | Engine core | [GPU calibration](USAGE.md#gpu-calibration) | The maintainer confirmed generation in SwarmUI on the RTX 2060 with `--gpu-profile` and a measured INT8 tile override. The optional auto flags remain untried in SwarmUI. |
-| P0 | Engine core | Sampler: er_sde | Anima and MOSS Image, generated through SwarmUI. Noise follows torch's CUDA Philox layout on this GPU. Other GPUs untested. |
-| P0 | Krea 2 | Turbo text-to-image | W8A8 int8 DiT, 4.65 s at 1024. Pixel-identical to the CLI through SwarmUI. |
-| P0 | Krea 2 | Seed parity with SwarmKSampler | Per-image seeds match Swarm's noise code. Batches confirmed against single renders. |
-| P0 | Krea 2 | Batch Size | The images go through the model together. Pixel-identical to single renders with euler on Krea 2, Anima, MOSS Image and Qwen Image 2.1 through the CLI, and on Anima through comfy-server over HTTP. The maintainer reports it works from Swarm's UI. |
-| P0 | Krea 2 | LoRAs | Baked into the int8 ConvRot weights like ComfyUI. Weights bit-identical on the modules checked, 31.6 dB image, about 3 s to bake 12 GB. Tested through SwarmUI. |
-| P0 | Anima | Anima engine | Int8 turbo checkpoint through real SwarmUI: 115 ms/step, 1.14 s per image at 1024, against 199 ms/step in ComfyUI. Same picture as ComfyUI at about 25 dB, not pixel-identical. |
-| P0 | Anima | Anima-Gem-2.9B v3 | Works in SwarmUI, per the maintainer. Generated a 1024x1024 image through the native server API using load-time int8 quantization, Euler / sgm_uniform, 30 steps and CFG 4.5. All 40 blocks resident. The int8 file and the Turbo LoRA run through the server API on an RTX 2060 (0.64 s/evaluation at 1024x1024), one step 33.8 dB and six 22.5 dB from ComfyUI; not tested in SwarmUI, nor the LoRA on the bf16 file. |
-| P0 | Anima | Anima LoRAs | Baked into the int8 ConvRot weights like ComfyUI, and cached contexts and modulation are dropped. Weights bit-identical on the modules checked. Tested through SwarmUI. |
-| P0 | Anima | 28-block Anima LoRAs on Anima-2.9B | Moved to the matching blocks as they load. Works in SwarmUI, per the maintainer. Through the CLI on an RTX 2060, a renumbered copy of Anima-Gem-2.9B's Turbo LoRA gives a byte-identical picture to the original numbering. |
-| P0 | LoRA and control | LoRA formats | Every ComfyUI format on Krea 2, Anima and MOSS Image (and Qwen Image 2.1, per the maintainer's SwarmUI test): LoCon, DoRA, LoHa, LoKr, GLoRA, OFT, BOFT, diff, set, MOSS control adapters. Compared with ComfyUI on real modules, identical or within 2e-4 where ComfyUI can compute them. |
-| P0 | LoRA and control | Text encoder LoRAs | Baked in float32 at the clip strength. Weights match ComfyUI on Krea 2 and MOSS Image. Run through the server on Anima, not through SwarmUI. |
-| P0 | MOSS Image | MOSS Image LoRAs | Baked like ComfyUI, including fused q/k/v slices. All 168 weights identical. Tested through SwarmUI with the DMD LoRA; the edit LoRA applies but has no image input yet. |
-| P0 | Engine core | Sampler: euler for all flow models | Every flow model samples on the host, Krea 2 included, with real images. |
-| P0 | Engine core | `ab3` sampler | Tested on Anima Turbo through the CLI. No live SwarmUI test. |
-| P0 | Engine core | Sampler: res_multistep | Ported with the other samplers. Tested on Anima against ComfyUI; 25 dB with flash attention. |
-| P0 | Engine core | CFG and negative prompts | Tested through SwarmUI on Krea 2, Anima and MOSS Image. [Models](MODELS.md#support-matrix) covers the other families. |
-| P0 | Krea 2 | CFG above 1 and negative prompts | Tested through SwarmUI at CFG 2 with prompt images and references. Compared with ComfyUI only with a reference latent, at 24.9 dB. |
-| P0 | Image workflows | VAE encoder | Qwen Image VAE encoder, 0.6% from ComfyUI, about 50 ms at 768. Used by Krea 2 reference latents and init images. Flux 2 VAE encoder for MOSS Image: cosine 0.99984 against ComfyUI's on a 768x512 picture, and the two latents decode 55.5 dB apart, 44.0 dB from the picture against ComfyUI's 43.9; 116 ms (`tools/flux2_vae_ref.py`, `--flux2-vae-check`). |
-| P0 | Engine core | Partial sampling | Init images with Creativity, refiners and inpainting: init latents, start and end steps, `denoise`, add noise off, leftover noise, `SetLatentNoiseMask` and `DifferentialDiffusion`. Tested through SwarmUI at 768x512 against standalone ComfyUI running the same workflows. Krea 2: Creativity 0.3 and 0.6 at 42.3 and 38.1 dB, inpainting with Differential Diffusion at 40.0 and 39.1 dB (the kept half identical), a latent bislerp x1.5 refiner at 33.7 dB, against 34.2 dB for text to image. Anima: img2img 28.2, inpainting 32.0, against 26.1 for text to image. Qwen Image 2.1: 47.6 and 51.7, against 31.0. MOSS Image: Creativity 0.6 at 33.2 dB, inpainting at 38.4 dB (the kept half identical, the repainted half 35.3), the refiner at 26.6, against 27.2 for text to image. KSampler's step ranges match ComfyUI's code in all 840 recorded cases, and 132 runs of 11 samplers match `KSamplerX0Inpaint` on a mock model to within 5.8e-7 (`tools/partial_ref.py`). Refused on MiniMax H3. A batch of different masks is refused except on MOSS Image, because ComfyUI resizes it across the batch on 5D latents. |
-| P1 | Krea 2 | Variation Seed | Direct workflow test; output changes as expected. Not compared with ComfyUI. |
-| P1 | Krea 2 | Sigma Shift | ModelSamplingFlux. Direct workflow test. |
-| P1 | MiniMax H3 | ComfyUI int8 ConvRot video checkpoints | The maintainer confirmed Singularity ref2va v3 works in SwarmUI. |
-| P1 | MiniMax H3 | H3 text to video with audio | Through real SwarmUI and the CLI: w6a8 DiT, nvfp4 text encoder, turbo LoRA, video and audio decoders, mp4 through ffmpeg. 512x512, 5 and 22 frames, 0.24 to 0.53 s/step against 1.59 in ComfyUI; a warm repeat takes 2.6 to 3.8 s. Same picture at 21 dB; both are 1.2% from an exact refiner run. Audio not judged by ear. |
-| P1 | MiniMax H3 | HyperFlow H3 Flash reference to video | The `ref2va` release as ComfyUI-HyperFlow-Flash's single file (`minimax_h3_ref2va_hyperflow_flash_14b-int8_convrot.safetensors`, ComfyUI's tensor names), with reference pictures through H3's own path; reference rows read `r = t`, as the HyperFlow node gives them. Through the CLI at 512x512, 22 frames, 6 `hyperflow` steps, one 512x512 reference: the clip keeps the pictured animal and scene, 0.53 s/evaluation warm. Works through SwarmUI per the maintainer, classed as MiniMax H3 by the comfy-rust extension. Euler and res_multistep only (res_multistep tried once: same clip with white blown-out patches, so euler is better); LoRAs refused. Not compared with ComfyUI's HyperFlow node, audio not judged by ear. Reference videos and audio not tried on it. |
-| P1 | MiniMax H3 | pi-H3 2- and 4-step DWD adapters (int8 ConvRot) | Loads as a LoRA on the w6a8 base; `piflow` scheduler; the DWD pixel head writes the frames in place of the video VAE. Through the CLI at 512x512 (5 frames) and 512x384 (22 frames): 28 dB from ComfyUI-piFlow, 2.1 s warm for sampling and the head against 15.1 s in ComfyUI. Through `comfy-server` over HTTP (SwarmKSampler, LTXVSeparateAVLatent, DWD Decode): 26.2 to 26.6 dB, deterministic. The frames now travel with the sampled latent, and SwarmUI's own `VAEDecodeTiled` returns them; the extension no longer swaps in `DWD Decode`. Working in SwarmUI itself, context windows included. Working in SwarmUI itself. The 4-step adapter hasn't been compared with ComfyUI; its `piflow` sigmas match ComfyUI-piFlow's. The full-precision (diffusers-named) files are refused. pi-H3 1.5's adapters have 1.0's tensors and take the `piflow_1_5` scheduler, whose sigmas match ComfyUI-piFlow's. The 2-step 1.5 adapter ran on NVFP4 through the CLI on the RTX 5070 and through SwarmUI on the RTX 2060. The 4-step 1.5 adapter is untested. Audio not judged by ear. With context windows, the windows' features are blended with the video's fuse weights before the head: through the CLI at 384x384, 260 frames, 2 steps, windows of 124 and 39 frames, the clip holds together with no jump where windows meet; smeared birds show inside and outside the overlaps, so ghosting from the blend isn't ruled out. A DWD run never falls back to the VAE: missing features fail the run. |
-| P1 | MiniMax H3 | H3 reference audio and video soundtracks | A video's soundtrack works in SwarmUI per the maintainer, as the Long Video tab's **Pass the sound from the previous section**. `SwarmMiniMaxH3CollectReferences`' `ref_video_audios` and `ref_audios`, and the CLI's `--ref-video-sound` and `--ref-audio`: the audio VAE's encoder, the `<Audio j>` labels, and reference audio rows in the DiT. The encoder's latents are 3e-6 from ComfyUI's on synthetic sound, and the tokens and row positions are identical; the model's output hasn't been compared with ComfyUI's. Audio on its own (`ref_audios`, SwarmUI's prompt audios) and the CLI's options haven't been run. |
-| P1 | MiniMax H3 | MiniMax-H3-Image text to image | ComfyUI NVFP4 ran on the RTX 2060 through the CLI at 512x512 with shortcuts disabled and 1024x1024 with `--fp16-shortcuts`. The int8 ConvRot release uses H3's text encoder and its own VAE, with 6 steps on its PDD sigma grid. Int8 ran through the CLI and `comfy-server` over HTTP (`MiniMaxH3ImageConditioning`, KSampler, VAEDecode) at 1024x1024 and 2048x2048. Against ComfyUI at 1024: first evaluation within 2.5%, images 30.6 dB apart. 1.07 s/step at 2048 against ComfyUI's 1.34. Takes SwarmUI's MiniMax H3 Image graph (`SwarmEmptyMiniMaxH3ImageLatent`), tested over HTTP with the real engine but not yet from SwarmUI itself. LoRAs refused. |
-| P1 | Engine core | Idle VRAM release | With `--legacy-offload`, diffusion blocks move to RAM after 5 minutes with no work (IDLE_RELEASE_SECS). Direct workflow test. The default ComfyUI memory management keeps them in VRAM until something needs the room. |
-| P1 | Engine core | Turing fp16 shortcuts | The CLI and native server enable scaled fp16 products by default on sm_75. Both startup paths were checked on the RTX 2060 with no flag, `--fp16-shortcuts` and `--no-fp16-shortcuts`. See [measurements](MODELS.md#fp16-shortcuts-on-an-rtx-20-series). |
-| P1 | Engine core | Lazy offloading | H3 reads weights on demand through staging buffers. With `--max-pinned-ram`, the default VRAM policy also reads other oversized weight sets on demand. Rewritten weights retain a host copy. The RTX 2060 CLI reproduced Anima with pinning disabled and an H3-Image NVFP4 edit with a 4096 MiB limit. |
-| P1 | Qwen Image 2.1 | Qwen Image 2.1 engine | Text to image with alpha, CFG and negatives, through `comfy-server` over HTTP and the CLI: 0.36 s/step at 1024x1024 against ComfyUI's 0.46, picture 36.6 dB from ComfyUI's at 4 steps. Not run through SwarmUI itself. |
-| P1 | Qwen Image 2.1 | Qwen Image 2.1 edits | Reference images through the vision tower, the VAE encoder and a cached prefix: 46.1 dB from ComfyUI at 768x768, a two-picture edit through the server. 0.22 s/step at 768x768 with one reference. The maintainer reports edits work through SwarmUI, including a large reference image, which failed before in the VAE encoder's convs and the text's attention over the prefix. Its size wasn't recorded. |
-| P1 | Qwen Image 2.1 | Qwen Image 2.1 LoRAs | Baked into the int8 weights like ComfyUI. A rank 32 DoRA on 22 blocks: baked weights within 0.05% of values of ComfyUI's, picture 45.1 dB at 768x768, 23 s to bake once, removed again in 1.3 s with an identical picture. Checked here through `comfy-server` over HTTP and the CLI; the maintainer reports it and the other LoRA formats work through SwarmUI, which I didn't repeat. Text encoder LoRAs untested. |
-| P1 | Ming-Image | Ming-Image 0.2 Design | Text to image with alpha, CFG and negatives, and partial sampling, through `comfy-server` over HTTP and the CLI. Tokens and every text encoder layer match ComfyUI's. 0.33 s/step at 1024x1024 against ComfyUI's 0.41, pictures 29.2 and 34.6 dB from ComfyUI's at 12 steps. Follows the checkpoint's attention marks, or int8 everywhere with `--override-attention`. Works in SwarmUI itself, per the maintainer, with the comfy-rust backend extension choosing the 0.2 text encoder; which settings were tried wasn't recorded. |
-| P1 | SenseNova U1.6 | SenseNova U1.6 text to image | The int8 ConvRot release: the text tower runs once per prompt and keeps each layer's keys and values, and the W8A8 generation tower samples the pixels. Through `comfy-server` over HTTP with SwarmUI's graph (CheckpointLoaderSimple, SwarmTextEncodeAdvanced, EmptyHiDreamO1LatentImage, SwarmKSampler, VAEDecode) and with ComfyUI's (CLIPTextEncode, KSampler). Tokens match ComfyUI's. 1024x1024, 8 steps, CFG 1: 45.97 dB from ComfyUI, 1.12 s sampling against about 1.04 s/step in ComfyUI. CFG 4, shift 2.5, 1280x768, 20 steps: 26.45 dB, with this engine's int8 and flash attention 26.06 dB apart, so CFG magnifies rounding. A batch of 2 works. Works in SwarmUI itself, per the maintainer; only `euler` with the `normal` scheduler compared. Prompt weights and `<break>` refused. |
-| P1 | SenseNova U1.6 | SenseNova 8-step LoRA | Baked into the int8 weights, 294 tensors in 1.29 s. 1024x1024, 8 steps: 39.68 dB from ComfyUI. 2048x2048: 3.49 s sampling. Text tower LoRAs refused. |
-| P1 | SenseNova U1.6 | SenseNova edits | Reference pictures through `HiDreamO1ReferenceImages`, read by the text tower's own patch embedding, as ComfyUI's SenseNova Conditioning `image` task encodes them; the negative becomes the pictures alone. Tokens and the first layers' keys and values match ComfyUI's. With the 8-step LoRA: 30.84 dB from ComfyUI (int8 against flash 31.31 dB). Base model, CFG 4, 20 steps: 20.2 dB (int8 against flash 20.5), 4.4 s sampling against 9.2 s in ComfyUI. SwarmUI's graph, which has no SenseNova Conditioning, gives the same picture as ComfyUI's graph with it. SenseNova Conditioning's text-generating tasks are refused. Edits weren't confirmed in SwarmUI separately. |
-| P1 | Nemotron-Labs-Image | Text to image (the Nemotron extension) | Works in SwarmUI, per the maintainer, through the Nemotron extension, which sends comfy-server's `NemotronImageGenerate` in place of SwarmUI's workflow and `NemotronImageLoad` for its model preload. From the nvfp4 file `tools/nemotron_image_convert.py` writes. The CLI and the node over HTTP give the same pixels: 99 s per 1024x1024 image, 139 s for two together. Logits match the model's own code on the same weights over the first 40 tokens; the decoder isn't compared. Only 1024x1024 measured; at 512x512 the model wrote a 1024 header and the request was refused. |
-| P1 | DreamLite2 | Text to image, edits and compositions, Base and Mobile (the DreamLite2 extension) | Works in SwarmUI, per the maintainer, on an RTX 2060, through the DreamLite2 extension, which sends comfy-server's `DreamLite2Generate`. Over HTTP on the same card, in fp16: 0.59 s for a 1024x1024 picture with Mobile, 4.1 s with Base. 58.7 dB or better against the model's own code in f32 (73.8 dB with `--no-fp16-shortcuts`) on text to image, edits and a two-picture composition. See [DreamLite2](MODELS.md#dreamlite2) |
-| P1 | WeGen2 | Text to image, edits and compositions (the WeGen2 extension) | Working from the CLI on the nvfp4 file `tools/wegen2_convert.py` writes: a clean 1024x1024 picture in 37.1 s at CFG 4, and an edit of it (night, lit windows) that kept the composition. Against the model's own code: text to image's first step matches to 1.6%; an edit's branch with both picture and text differs by 23%, which int8 rounding accounts for (see Models), and the full edit ends with the same subject and lighting but a different background. The `WeGen2ImageGenerate` and `WeGen2ImageLoad` nodes and the WeGen2 extension are plumbing: mock-engine tests pass and the C# compiles, but neither has run on the real engine through the server or in SwarmUI. The model's prompt enhancer isn't run. Compositions of several pictures, image guidance above 1, sizes other than 512x512 and 1024x1024, and batches weren't tried. See [WeGen2](MODELS.md#wegen2). |
-| P3 | Beers-CPT | Text to image and edits (the Beers extension) | Works in SwarmUI, per the maintainer, through the Beers extension, which sends comfy-server's `BeersImageGenerate` in place of SwarmUI's workflow and `BeersImageLoad` for its model preload. Not worth using: the pictures are weak, and a 1024x1024 edit at 75 steps came out as a woodcut where the model's own code didn't. Within int8 rounding of the model's own code otherwise; 0.24 s/step at 1024x1024 and CFG 4. See [Beers-CPT](MODELS.md#beers-cpt). |
-| P1 | Server | TIPO v2.1 (tag expansion) | Working from the CLI (`--tipo`) and through `comfy-server`'s `POST /tipo` over HTTP: it expanded tags and wrote captions, at 1.7 ms a token and about 1.3 s a server request, 1 s of it reading the weights. Scores within 2e-6 of the model's own code in f32, the same likeliest token at every position. The Expand Prompt extension's TIPO mode is plumbing: its C# compiles and the server's tests pass on the mock engine, but it hasn't run in SwarmUI. One pass, without KGen's retries, ban list and tag database. See [TIPO](MODELS.md#tipo). |
-| P1 | Server | Text generation (prompt expansion) | The Qwen3-VL 4B and 8B and the Qwen3.5 9B text encoders write text from the CLI (`--generate-text`) and through `comfy-server`'s `/v1/chat/completions` over HTTP: about 8, 13 and 15 ms a token. Qwen3-VL also drafts tokens from the conversation and checks them in the same pass, the same replies faster where they repeat what came before: Ideogram 4.6's magic prompt captions took about 9 ms a token instead of 14 (CLI and server, not yet in SwarmUI). Scores of short prompts within 4.2e-6 of ComfyUI's in f32, and the same likeliest token at every step. Images before and after a reply are byte-identical on Krea 2 and Anima, and on MOSS Image with the 9B. In SwarmUI it is the Expand Prompt extension's button, and its sidebar switch **Auto Expand Prompt**, which expands every image's prompt with the image's seed (run in SwarmUI with TIPO on Anima; not with a Qwen encoder). The button rewrote prompts in a separate SwarmUI instance on a self-starting backend, and its Text Chat tab, which chatted there with the 4B; not tried by the maintainer yet, nor the 9B in SwarmUI. The 9B can think first, with the thinking left out of the reply: run on the CLI, through the server, and in the extension's page on SwarmUI's markup outside it. Pictures and streaming are refused, and ComfyUI's `TextGenerate` node isn't there. |
-| P1 | MOSS Image | MOSS engine | Int8 ConvRot checkpoint through real SwarmUI: 550 to 573 ms/step at CFG 4, against 601 in ComfyUI, VAE 268 ms against 530 or more. Same picture at about 34 dB, not pixel-identical. |
-| P1 | MOSS Image | MOSS-TARD artist engrams | Works in SwarmUI, per the maintainer. A weighted artist mix rendered with the INT8 checkpoint in the CLI and through the extension's checkpoint node in headless Python ComfyUI. The eight BF16 artist rows match exactly, and the largest key-bias difference was 3e-8. A separate live SwarmUI instance generated images with this extension on both Python ComfyUI and comfy-rust from the Stable-diffusion folder, with a weighted blend. The BF16 checkpoint is untested. |
-| P1 | MOSS Image | bf16 MOSS Image checkpoints | MossYume v0.1: the maintainer reports it works in SwarmUI; the numbers here are from the CLI. Quantized to int8 ConvRot at load by default, rounded to nearest as convert_to_quant `--simple` does: 574 ms/evaluation at 1024 and CFG 4. `--no-quant` runs bf16: 1439 to 1529 ms/evaluation with blocks streamed. First evaluation 0.98% and 0.7% from ComfyUI on the same file, images after 4 steps 27.6 and 27.3 dB; 29.5 dB between the two at 20 steps. LoRAs bake on both. |
-| P1 | Anima | Anima prompt weights | (word:1.2) and <weight> scale the T5 tokens, as ComfyUI does. Token ids match ComfyUI. |
-| P1 | Anima | Anima Batch Size, Sigma Shift and CFG | Generated through real SwarmUI. Output not compared with ComfyUI at CFG above 1. |
-| P1 | MOSS Image | MOSS Image Batch Size, Sigma Shift and CFG | Generated through real SwarmUI at 1024x1024 and 832x1216. Euler at CFG 4 compared with ComfyUI; er_sde and CFG 1 not compared. |
-| P1 | Engine core | Samplers: dpmpp_2m, dpmpp_2m_sde, uni_pc, ddim | Every sampler is tested against ComfyUI's recorded output on a mock model. Real images on Krea 2, Anima and MOSS Image, through the server API and CLI, not the SwarmUI page. dpm_adaptive picks steps per batch, as ComfyUI does, unless the batch is split to fit in VRAM. |
-| P1 | Engine core | Schedulers: normal, karras, sgm_uniform, beta | Every ComfyUI scheduler plus turbo, align_your_steps, flux2 and ideogram4. Within 2e-6 of ComfyUI on 1105 schedules. ltxv-image is refused. |
-| P1 | Engine core | Live previews | Off unless the server gets `--live-previews`. Krea 2, Anima, MOSS Image and H3, through the ComfyUI latent-to-RGB factors, honouring Swarm's preview modes. Direct workflow test: previews arrive and the final image is pixel-identical without them. Not looked at in SwarmUI's page. H3 shows the first frame only, where ComfyUI can animate. |
-| P1 | Engine core | Conditioning Multiplier, Negative Conditioning Multiplier, Zero Negative | Krea 2, Anima, MOSS Image and H3 in the engine. Direct workflow tests on Krea 2, MOSS Image and Anima; H3 not run. Krea 2 and MOSS Image match ComfyUI's picture at 23 to 26 dB, as their plain images do. Zero Negative's mottled texture at CFG above 1 is in ComfyUI too. |
-| P1 | Krea 2 | <break> | Chunks encoded apart and joined. 27.9 dB from ComfyUI at 768, direct workflow test. Refused with Prompt Images. |
-| P1 | MOSS Image | MOSS Image <weight> and <break> | Tokens and weights match SwarmTextEncodeAdvanced's own code. 25.9 and 31.6 dB from ComfyUI at 768, direct workflow test. Prompts now use the model's template, as SwarmUI does without images. |
-| P1 | MiniMax H3 | H3 Video Context Window | `MiniMaxH3ContextWindows`, ComfyUI's static windows with FreeNoise and all four fuse methods. Through real SwarmUI at 384x384, 260 frames, 4 turbo steps: three windows, a clip with audio. First evaluation within 4.6% of ComfyUI on video, frames at 16.6 dB with the same composition; both engines' later windows break up the same way. Other settings not tried, audio not judged by ear. |
-| P1 | MiniMax H3 | H3 single image mode | One latent frame, decoded as ComfyUI does from a chunk of copies. Direct workflow test at 768x512: a clean still. Not compared with ComfyUI, not run through SwarmUI itself. |
-| P1 | MiniMax H3 | H3 <weight> | Tokens and weights match SwarmTextEncodeAdvanced's own code. Direct workflow test, output changes as expected. Not compared with ComfyUI on a real run. |
-| P1 | MiniMax H3 | H3 Variation Seed | Noise matches swarm_fixed_noise on a small latent. Direct workflow test. Not compared with ComfyUI on a real run. |
-| P1 | Engine core | ComfyUI memory management | The default on the CLI and `comfy-server`, with the older planner kept as `--legacy-offload`: comfy-aimdo's fault, watermark and budget policy at block granularity. Through the CLI on Krea 2 and Anima, pixel-identical to the legacy planner. Tested by the maintainer through SwarmUI, where it cuts PCIe transfers in most cases. With 9000 MB reserved, Krea 2 keeps 631 ms/evaluation where our planner falls to its one-slot 994 ms. MOSS Image, Qwen Image 2.1, H3, Pixal3D and LoRAs not tested in this mode here. |
-| P1 | Anima | SnapRef (SwarmUI-SnapRef extension) | The `SnapRef` node runs natively: reference stream with its LoRA and mode embedding, cached keys, target LoRA, strength and Fidelity. Real output through the CLI and through `comfy-server` over HTTP; reference keys within 0.2% to 1.3% of ComfyUI's node, first target block 1.2%. Only Style mode was run through SwarmUI itself. `ref_guidance_on` refused. Stitch, `use_batch`, per-picture weights and pictures 4 and 5 only run on the mock. Style mode (v2s-pre1's branch) works in SwarmUI, and through the CLI is within 1.3% of ComfyUI's node at the first target block. Mix (`SnapRefMixSockets`: character and style pictures together, style read from block 10 of 28) runs through the CLI and through `comfy-server` over HTTP, within 1.2% of ComfyUI's node at the first target block; the extension's Mix mode is not yet run in SwarmUI. `v3` and its Two characters (`two_characters`: the `duo` and `char_duo` modes, with the first target-stream branch) run through the CLI within 1.4% of ComfyUI's node at the first target block, in `cs` and in Mix, and work in SwarmUI itself through the extension. |
-| P1 | Anima | Refrain (Refrain extension) | The looped 28-block model from its BF16 file, quantized to int8 as it loads: 1 to 3 passes, up to eight pictures in Character & Style, Character, Style and Mix, two characters, and placement. Real output through the CLI and through `comfy-server` over HTTP on an RTX 2060. The last block run is 0.4% to 0.5% from the node's own code in bf16, in every mode. The extension sends the same workflow to ComfyUI with the author's nodes, which gave nearly the same picture. It works in SwarmUI on the ComfyUI backend. The FP8 file and LoRAs are untried. See [Models](MODELS.md#refrain). |
-| P1 | MOSS Image | SnapRef Moss (SwarmUI-SnapRef extension) | The `SnapRefMossAdvanced` node runs natively: one to four pictures, per-picture weights, Strength, Fidelity, and the background from the picture's transparency or from isnetis, run on the GPU (mask within 1.2e-5 of ONNX Runtime's). Real output through the CLI and through `comfy-server` over HTTP; reference keys 0.009% from ComfyUI's node at block 0 and 5.5% at the last block, where this engine's own int8 and flash attention differ by 7.5%; images 24.3 dB from ComfyUI's, the same robot. Skip-layer guidance on block 22, as upstream evaluated the adapter (`SkipLayerGuidanceDiTSimple`, `--skip-layers`): it moves one step 6.4% here and 6.2% in ComfyUI; 20-step images 19.5 dB from ComfyUI's, where this engine's int8 and flash runs are 19.4 dB apart. Works in SwarmUI itself through the extension, per the maintainer. v4 ([SnapRef Moss v4](MODELS.md#snapref-moss-v4)), from node 4.1: Character & Style's two reads, Character, Style, Mix, Character and Style Strength, and separate characters run through the CLI; with the int8 Base file on a 6 GB card, v4 FP8 in Character & Style is within 0.8% of ComfyUI's node in both reads' keys at block 0 and 0.44% at the first block. Style, Mix and separate characters weren't compared with ComfyUI, and v4 wasn't run in SwarmUI itself or with the float32 file. |
-| P1 | MOSS Image | Bounding boxes (YABBE, Yet Another Bounding Box Extension) | Boxes drawn over the Generate tab's image become SwarmUI's `<bbox>` tags, which SwarmUI writes in each model's own format. The maintainer has used the canvas in SwarmUI. Two MOSS Image Base images put their subjects in the boxes when the extension still sent MOSS Image's layout prompt itself; with SwarmUI's own format, no model has been run. |
-| P1 | SeedVR2 | SeedVR2 restoration (SwarmUI's SeedVR stage) | The 3B int8 ConvRot model and its VAE, with `SeedVR2Preprocess`, `SeedVR2Conditioning` and `SeedVR2PostProcessing` in the server. Tested through SwarmUI by the maintainer; here through `comfy-server` over HTTP with SwarmUI's node chain: 0.79 s for a 1024 restore warm. DiT 145 ms and VAE decode 234 ms at 1024 against ComfyUI's 235 and 276; 568 and 1119 ms at 2048 against 855 and 2631. Final picture 44.3 dB from ComfyUI's, at the int8-versus-flash noise floor. The VAE tiles itself when a picture doesn't fit, like ComfyUI's: 4096x4096 in 15.7 s and 3328x4864 in 17.8 s on 12 GB (`--max-side` doesn't apply to SeedVR2); tiled decode 62.6 dB from ComfyUI's at 2048. Missing pieces are in the Todo rows below. |
-| P1 | SeedVR2 | Clips (a batch of frames, video input) | One clip of 4n + 1 frames, as ComfyUI: the causal temporal VAE a frame at a time with each conv's last two frames kept, and the DiT's windows over time. Tested here through `comfy-server` over HTTP with SwarmUI's node chain on 9 frames at 384x256, 45.7 to 49.7 dB from ComfyUI's final frames; 17 frames at 768x432 against ComfyUI's own inputs, 50.8 to 52.1 dB. Works in SwarmUI itself; not measured beyond 17 frames or 768x432. Variation Seed and noise masks are refused on clips. |
-| P1 | SeedVR2 | Split Latent (SeedVR Split Latent, Temporal Video Overlap) | `SeedVR2TemporalChunk` and `SeedVR2TemporalMerge`, with ComfyUI's list execution in the server: list outputs, nodes run once per item, input-list nodes. 17 frames at 768x432 in manual chunks of 13 frames overlapping by 3 came out 46.1 to 49.8 dB from ComfyUI's chunked run, through `comfy-server` over HTTP. `auto`, which SwarmUI sends, sizes chunks by this engine's memory estimate, not ComfyUI's law. Works in SwarmUI itself. |
-| P1 | RelayVSR | Video upscaling x2 and x4 (the RelayVSR extension) | Works in SwarmUI. The keyframe model (int8 ConvRot Wan 2.2 TI2V 5B with its windowed, chunked self-attention and int8 key cache) and the Flash decoder are written. They are reached through `RelayVSRConditioning` and `VSRDecode` in the server and a SwarmUI extension that adds the stage. The window attention kernel matches an eager reference. On the real x2 and x4 files through the CLI (`tools/relayvsr_ref.py`, `--relayvsr-check`), on ComfyUI's own inputs: the decoder is 69.6 and 72.4 dB from ComfyUI's frames, and end to end is 50.2 and 48.1 dB from ComfyUI fp16. That matches ComfyUI's own fp16 against bf16 spread of 50.5 dB, since this engine runs bf16. A 44-keyframe clip through the int8 key cache shows no jump at the cached chunk. Through `comfy-server` with the native engine over HTTP, with the extension's node chain: a single 832x1216 frame to 1664x2432, and 17 frames at 640x360. Tested through SwarmUI by the maintainer. |
-| P1 | Steppe | Latent upscaling and translation (the Steppe extension) | Works in SwarmUI on an RTX 2060, per the maintainer. ComfyUI-Steppe's nodes run natively: AyVAE encode and decode with opacity, the upscalers and the translators. Real output on an RTX 2060 through `comfy-server` over HTTP, with the 20M and 500M AyVAE upscalers and the Wan 2.1 and SD 1.5 translators. Against its PyTorch code through the CLI, results are about as far off as PyTorch's own bf16 is from f32. The FLUX.2 upscalers, the multi-step base models and the other translators were only checked on small models with random weights. The extension hasn't been run on a ComfyUI with the pack. See [Models](MODELS.md#steppe). |
-| P1 | Image workflows | NVIDIA RTX Video Super Resolution | Works in SwarmUI. NVIDIA's VFX SDK (the `nvidia-vfx` package) driven through its C API, from `nvngx_vsr.dll` and its runtime in an `upscale_models` folder. Reached through `RTXVideoSuperResolution` (the ComfyUI node RTXVSRExtension sends: scale, quality, deblur) and through `UpscaleModelLoader` + `ImageUpscaleWithModel`, which upscales 4x at ULTRA. Byte-identical to the node's own code: through the CLI and through comfy-server with the native engine over HTTP (2x ULTRA with HIGH deblur, 1.37x LOW, a batch of two, and the model upscaler at 4x). Tested through SwarmUI by the maintainer. The package's other modes (denoise, high bitrate, streaming) run from the CLI only; TrueHDR and frame generation aren't ported. |
-| P1 | SD family | SD 1.x and SDXL | fp16 checkpoints with the CLIP and VAE they carry (bf16 and fp32 files are accepted but untested), as ComfyUI runs them; the UNet's transformer linears quantized to int8 at load by default (`--no-quant` keeps fp16), int8 attention. SD 1.5 and SDXL base 1.0 through the CLI against ComfyUI: CLIP output within 1.5e-6 (weights, a two-chunk prompt, CLIP skip), first evaluation 2.2 to 3.3% fp16 and 2.5 to 9.1% int8, pictures after 20 steps 27.2 to 43.9 dB fp16 and 26.1 to 33.4 dB int8; VAE round trip as good as ComfyUI's. 20 steps at CFG 7: SD 1.5 at 512x512 0.90 s against ComfyUI's 1.01, SDXL at 1024x1024 3.79 s against 5.72. Through `comfy-server` over HTTP with SwarmUI-shaped graphs: SDXL with `CLIPTextEncodeSDXL` and CLIP Stop At Layer at 832x1216, SD 1.5 img2img with `SwarmTextEncodeAdvanced` and `<break>`. Works in SwarmUI itself, at sides that are any multiple of 8. See [Models](MODELS.md#sd-1x-and-sdxl). |
-| P1 | Image workflows | VAE tiling | VAE Tile Size and Overlap, encode and decode, as ComfyUI's `tiled_scale`. Through `comfy-server` over HTTP at 512 and 256 pixel tiles on the Qwen Image, Flux 2, Qwen Image 2.1 and SeedVR2 VAEs, a 1024x1024 round trip is 50 to 54 dB from ComfyUI's own tiled nodes, as whole ones are; SDXL's decode in tiles was looked at, not compared. A picture that runs out of VRAM whole is tried again in tiles by itself: on 6 GB, Qwen Image 2.1 at 2048x2048. H3 still takes only 256 / 64. The VAE Tile Size setting has no separate check in SwarmUI itself. |
-| P2 | Engine core | Sigma overrides | Sigma Min, Sigma Max and Rho for karras and exponential, as SwarmKSampler does. Run once through the server API. |
-| P2 | Krea 2 | Prompt Images | Vision tower and DeepStack, up to several images, on both prompts. Tokens match SwarmUI's text node, 40.8 dB from ComfyUI, tested through SwarmUI. A 1024 image costs 3.9 s against 130 ms at 384. |
-| P2 | Guidance and speed | CFG tweaks | Rescale, Renorm, CFG Zero Star and TCFG on Krea 2, Anima and MOSS Image, against ComfyUI's own code on random tensors, within 2e-5. Sample of real output by direct workflow test, not compared with ComfyUI. Refused on H3. |
-| P2 | Krea 2 | Reference latents | index and index_timestep_zero, tested through SwarmUI. 1% from ComfyUI on the first evaluation; images 25 dB, about what int8 and flash differ by here (27 and 19 dB). No Krea 2 edit LoRA installed, so base model only. |
-| P1 | MiniMax H3 | Spark sparse attention | `--sparse spark` (CLI) and `--spark` (server): Spark-H3's reblock, top-k routing and anchor-weighted block summaries on its patch of the vendored Sol-Attn kernels. The reblock matches Spark-H3's reference exactly. On pi-H3 at 362 frames it cut sampling from 94.6 s to 70.9 s at 32.9 dB from dense. Works in SwarmUI with `--spark`, per the maintainer; the numbers are from the CLI. See [Spark](MODELS.md#spark). |
-| P2 | MiniMax H3 | tela's NVFP4 checkpoint | `minimax-h3-fl2va-nvfp4.safetensors`: SVDQuant NVFP4 block linears (W4A4) with their rank-32 pairs, LoRAs as runtime branches, and pi-H3's DWD adapter with its int8 replacements. CLI with pi-H3 1.5's 2-step adapter produced 22 frames at 512x384 with stereo audio. Frames inspected. The maintainer confirmed the optimized pi-H3 path works in SwarmUI. On the RTX 2060, SwarmUI produced five frames at 256x192 with stereo audio using tiled fp16 products, pi-H3 1.5 two-step and a 4096 MiB pin limit. The 2060 now runs pi-H3's linears in int8, which cut the second evaluation from 3.56 to 1.96 s at 448x320 and 39 frames through the CLI. The maintainer confirmed it works in SwarmUI. Wider tiles and low-rank pairs merged into the int8 weight then took it to 1.81 s, also confirmed in SwarmUI. 832x1216 at 124 frames, which ran out of VRAM, now fits through the CLI; not yet tried in SwarmUI. No ComfyUI comparison for this combination. See [MiniMax H3](MODELS.md#minimax-h3). |
-| P2 | MiniMax H3 | RIFLEx | `--riflex` (CLI), `MiniMaxH3RIFLEx` (server) and the comfy-rust extension's RIFLEx Frequency: slows the time axis's RoPE frequency 8 for clips over about 339 frames. Works in SwarmUI per the maintainer; no long-clip comparison with and without it has been measured. See [RIFLEx](MODELS.md#riflex). |
+### Server and engine
+
+| Priority | Feature | Notes |
+|---|---|---|
+| P0 | ComfyUI's HTTP and websocket protocol, and graph execution | |
+| P0 | SwarmUI backend connection and model folder scanning | |
+| P0 | Running beside a real ComfyUI backend | The first job isn't pinned without Exact Backend ID |
+| P0 | Start script | [Server README](../swarm%20backend/README.md) |
+| P1 | [Self-starting backend](../swarm%20backend/README.md#let-swarmui-start-it) (the comfy-rust extension) | |
+| P0 | Cancelling and Free VRAM | |
+| P0 | Low-memory block streaming | |
+| P1 | [ComfyUI memory management](TECHNICAL_OVERVIEW.md#comfyui-memory-management) | Pixel-identical to `--legacy-offload` on Krea 2 and Anima |
+| P1 | Lazy offloading and `--max-pinned-ram` | |
+| P1 | Idle VRAM release, with `--legacy-offload` | |
+| P0 | [Fused int8 on Turing](MODELS.md#fused-int8-on-the-rtx-2060) | RTX 20-series |
+| P1 | [Turing fp16 shortcuts](MODELS.md#fp16-shortcuts-on-an-rtx-20-series) | RTX 20-series |
+| P1 | [GPU calibration](USAGE.md#gpu-calibration) | |
+| P1 | [Text generation](MODELS.md#text-generation) with the Qwen3-VL encoders, Expand Prompt and Text Chat | [Expand Prompt extension](../swarm%20backend/promptexpand-extension/README.md) |
+| P1 | Text generation with Qwen3.5 9B | |
+| P1 | [TIPO v2.1](MODELS.md#tipo) | |
+| P2 | [Comfy Workflow tab](../swarm%20backend/README.md#comfy-workflow-tab) | |
+
+### Sampling and shared features
+
+| Priority | Feature | Notes |
+|---|---|---|
+| P0 | [Samplers](USAGE.md#samplers) and schedulers | `ltxv-image` is refused |
+| P0 | `ab3` sampler | |
+| P0 | CFG and negative prompts | |
+| P0 | [Batch size](MODELS.md#batches) | |
+| P0 | [Init images, refiners and inpainting](MODELS.md#shared-features) | Refused on MiniMax H3 |
+| P0 | [LoRAs](MODELS.md#shared-features) in ComfyUI's formats | Refused on SD 1.x and SDXL |
+| P0 | Text encoder LoRAs | Refused on SD 1.x and SDXL |
+| P1 | [VAE tiling](MODELS.md#shared-features) | |
+| P1 | Live previews | Need `--live-previews`. H3 shows its first frame only |
+| P1 | Conditioning multipliers, Zero Negative | |
+| P2 | Rescale, Renorm, CFG Zero Star and TCFG | Rescale is refused on SD 1.x and SDXL, and all four on MiniMax H3 |
+| P2 | Sigma Min, Sigma Max and Rho | |
+| P0 | [Latent operations](MODELS.md#shared-features) | Video and audio latents are refused |
+| P1 | `<alternate>`, `<fromto>`, `<region>`, `<object>`, timestep ranges | By family: [support matrix](MODELS.md#support-matrix) |
+| P1 | `<weight>` on Krea 2 and Qwen Image 2.1, `<break>` on Anima and Qwen Image 2.1 | |
+| P1 | Model Attention Backend | |
+| P1 | Mask and image nodes | Crop, scale, blur, grow, threshold and composite |
+| P1 | Use Inpainting Encode | |
+
+### Image models
+
+| Priority | Feature | Notes |
+|---|---|---|
+| P0 | [Krea 2](MODELS.md#krea-2) Turbo | |
+| P1 | Krea 2: Variation Seed, Sigma Shift, `<break>` | |
+| P2 | Krea 2: [prompt images and reference latents](MODELS.md#reference-images) | |
+| P0 | [Anima](MODELS.md#anima), with prompt weights, batches, Sigma Shift and CFG | |
+| P1 | bf16 Anima checkpoints | Quantized to int8 at load, or bf16 with `--no-quant` |
+| P0 | [Anima-Gem-2.9B](MODELS.md#anima-gem-29b), and 28-block LoRAs on it | |
+| P1 | [SnapRef](MODELS.md#snapref) | |
+| P1 | [Refrain](MODELS.md#refrain) | |
+| P1 | [MOSS Image](MODELS.md#moss-image), int8 and bf16 checkpoints | |
+| P1 | MOSS Image: `<weight>` and `<break>` | |
+| P1 | [MOSS-TARD](MODELS.md#moss-tard) | |
+| P1 | [SnapRef Moss](MODELS.md#snapref-moss) | |
+| P1 | [Bounding boxes](../swarm%20backend/yabbe-extension/README.md) (YABBE) | |
+| P1 | [Qwen Image 2.1](MODELS.md#qwen-image-21): text to image, edits and LoRAs | |
+| P1 | [Ming-Image 0.2 Design](MODELS.md#ming-image) | |
+| P1 | [SenseNova U1.6](MODELS.md#sensenova-u16) | |
+| P1 | [SD 1.x and SDXL](MODELS.md#sd-1x-and-sdxl) | |
+| P1 | [MiniMax-H3-Image](MODELS.md#minimax-h3-image) text to image | |
+| P1 | MiniMax-H3-Image edits | |
+| P1 | [Ideogram 4.6](MODELS.md#ideogram-46): text to image, edits, Magic Prompt | |
+| P3 | Anima [FP4 weights](MODELS.md#fp4-weights-test) (test) | RTX 50-series only. Clearly worse pictures than int8 |
+| P3 | Anima [FP4 attention](MODELS.md#fp4-attention-test) (test) | RTX 50-series only |
+
+### Video
+
+| Priority | Feature | Notes |
+|---|---|---|
+| P1 | [MiniMax H3](MODELS.md#minimax-h3) text to video with audio | `w6a8`, and int8 ConvRot files such as Singularity ref2va v3 |
+| P1 | H3 [first and last frames, reference pictures and videos](MODELS.md#reference-pictures-and-keyframes) | |
+| P1 | H3 reference video soundtracks | |
+| P1 | H3 [Video Context Window](MODELS.md#context-windows) | |
+| P1 | H3 single image mode, `<weight>`, Variation Seed | |
+| P2 | [NVFP4 H3 checkpoint](MODELS.md#minimax-h3) | |
+| P1 | [pi-H3](MODELS.md#pi-h3) 2- and 4-step adapters | |
+| P1 | [HyperFlow H3 Flash](MODELS.md#hyperflow-h3-flash) reference to video (`ref2va`) | |
+| P3 | H3 [sparse attention](MODELS.md#sparse-attention): Sol-Attn and top-k | VSA is refused |
+| P3 | H3 [Sol³](MODELS.md#sol³) | |
+| P1 | H3 [Spark](MODELS.md#spark) | |
+| P2 | H3 [RIFLEx](MODELS.md#riflex) | |
+| P1 | [Long Video tab](../swarm%20backend/longvideo-extension/README.md) | |
+| P1 | HyperFlow H3 Flash text to video (`fl2va`) | |
+| P1 | H3 `--prune-refs` and `--ref-kv-refresh` | Not byte-identical. See [MiniMax H3](MODELS.md#reference-pictures-and-keyframes) |
+| P1 | Video and audio output formats | mp4, webm, mov, gif and audio files |
+
+### 3D
+
+| Priority | Feature | Notes |
+|---|---|---|
+| P1 | [Pixal3D](MODELS.md#pixal3d) and [BiRefNet background removal](MODELS.md#background-removal-birefnet) | |
+| P1 | [Idol](MODELS.md#triposplat-and-idol) (TripoSplat) | |
+| P1 | [Pixal3D tab](../swarm%20backend/pixal3d-extension/README.md) | |
+
+### Upscaling and restoration
+
+| Priority | Feature | Notes |
+|---|---|---|
+| P1 | [SeedVR2](MODELS.md#seedvr2) 3B: pictures, clips and Split Latent | |
+| P1 | [RelayVSR](MODELS.md#relayvsr) x2 and x4 | |
+| P1 | [Steppe](MODELS.md#steppe) latent upscaling and translation | The video upscalers are refused |
+| P1 | [RTX Video Super Resolution](MODELS.md#rtx-video-super-resolution) | TrueHDR and frame generation aren't ported |
+
+## Experimental
+
+These models run, but they aren't a support focus: problems with them may not get fixed, and new
+features may skip them.
+
+| Model | Notes |
+|---|---|
+| [Nemotron-Labs-Image](MODELS.md#nemotron-labs-image) | |
+| [DreamLite2](MODELS.md#dreamlite2) Base and Mobile | |
+| [Beers-CPT](MODELS.md#beers-cpt) | Not worth using |
+| [WeGen2](MODELS.md#wegen2) | Needs an RTX 30-series or newer |
 
 ## Doing
 
-| Priority | Area | Item | Notes |
-|---|---|---|---|
-| P0 | Engine core | Route each model to its engine | One backend serves every native family, picked from the checkpoint's keys. Still inside native-engine; other families need a real router. |
-| P0 | Engine core | Dynamic VRAM offloading | Live residency works and adapted to ComfyUI's memory. Open: 16 to 11 drop at 1024, one 867 ms/step run after ComfyUI. |
-| P0 | Engine core | Latent operations | `LatentAdd`, `LatentMultiply`, `SwarmLatentBlendMasked`, `RepeatLatentBatch`, `LatentFromBatch`, `LatentBatch` and `LatentUpscaleBy` with all five methods, on image latents. Each matches ComfyUI's own node code on recorded random latents to within 1e-6 (`tools/latent_ops_ref.py`). Tested through SwarmUI on Krea 2 at 768x512: Init Image Reset To Norm with Creativity 0 (batch 2, and with a mask) decodes at 47.7 and 49.0 dB from ComfyUI, and each upscale method at 41.8 to 44.8 dB, against 46.1 dB for the plain VAE round trip. `LatentFromBatch` and `LatentBatch` after sampling, as raw workflows, give exactly the images of the plain runs. Real ComfyUI fails on the Reset To Norm workflows with Krea 2, because its Qwen Image VAE latents are 5D and the empty latent is 4D, so it was compared with that axis dropped. Sampling from these latents is in the partial sampling row. Video and audio latents, `TrimVideoLatent`, `SwarmReferenceOnly` and the Kandinsky 5 frame ops are refused. Anima, MOSS Image and Qwen Image 2.1 latents not tested. |
-| P1 | Engine core | Per-step and regional prompts: `<alternate>`, `<fromto>`, `<region>`, `<object>`, ConditioningSetTimestepRange | Every entry of a side is its own model evaluation, mixed by mask as ComfyUI's `calc_cond_batch` does, on Krea 2, Anima, Qwen Image 2.1, MOSS Image, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image (region masks refused on the H3 video model, where ComfyUI fails too). Step ranges match SwarmTextEncodeAdvanced's, and token ids and weights were checked against SwarmUI's node code on ComfyUI's tokenizers. The maintainer tried some of these in SwarmUI, not all; which ones wasn't recorded. Not compared with ComfyUI's images. |
-| P1 | Krea 2, Qwen Image 2.1 | `<weight>` | Rows scaled as SwarmTextEncodeAdvanced does, prompts tokenized per piece; `SwarmAttnTokenWeights` in attention on Krea 2 (int8 and flash) and Qwen Image 2.1 (value scaling only, as ComfyUI's model drops the bias). Partly tested in SwarmUI, as above. |
-| P1 | Anima, Qwen Image 2.1 | `<break>` | Chunks encoded apart and joined as SwarmUI does; on Anima the adapter takes the first chunk's T5 tokens, and weights after a `<break>` are refused. Refused on MiniMax H3, where ComfyUI fails on it. Partly tested in SwarmUI, as above. Anima `<weight>` still doesn't scale the Qwen3 states as SwarmUI's node does. |
-| P1 | Krea 2 | Model Attention Backend | int8 and flash, per request. flash not yet run through the server. |
-| P3 | Anima | FP4 weights (test) | `--fp4-weights` on the CLI, or the server's `--fp4-yolo` (with FP4 attention): a bf16 file's projections over the image's tokens as NVFP4 w4a4 GEMMs on RTX 50-series FP4 tensor cores. Real images from the CLI at 1024x1024 with `anima-turbo-v1.2`: 87 to 89 ms per evaluation against 108 to 110 for int8 over two alternated runs each (83 to 85 with `--attention fp4`); clean pictures 17 to 18 dB from bf16 weights, where int8 is 25 to 29 dB. LoRAs, SnapRef and int8 files are refused. `--fp4-yolo` works in SwarmUI, with clearly worse pictures than int8. See [FP4 weights](MODELS.md#fp4-weights-test). |
-| P3 | Anima | FP4 attention (test) | `--attention fp4`, or `fp4` in Model Attention Backend: NVFP4 attention on RTX 50-series FP4 tensor cores. Real images from the CLI at 1024x1024, batches included: 105 to 106 ms/step against 109 to 110 for int8 over three alternated runs each; clean pictures, 10.7 to 11.2 dB from flash where int8 is 16 to 19 dB. Other models refuse it. Not tested in SwarmUI. See [FP4 attention](MODELS.md#fp4-attention-test). |
-| P1 | MiniMax H3 | HyperFlow H3 Flash text to video (`fl2va`) | Read from ComfyUI-HyperFlow-Flash's `fl2va` single file by the same loader as `ref2va`. Its header has the same tensor names and format, differing only in its dropped blocks (6, 21, 22) and per-block ranks, which are read from the file, but it hasn't been run. Its diffusers folder used to run here (a clean clip at 512x512, 22 frames, 0.49 s/evaluation warm) and is now refused. |
-| P1 | Ideogram 4.6 | Ideogram 4.6 text to image and edits | Ported from ComfyUI's PR 18322: the int8 ConvRot or bf16 DiT, the Qwen3-VL 8B's 13 taps, reference latents, pictures through the text encoder's vision tower, 4.6's latent scaling and its schedule, on the CLI (`--ideogram`) and in `comfy-server`. An edit with a picture given both ways is 50.7 dB from ComfyUI's (int8 and flash attention differ by 49.4 dB); text-only taps are identical in f32. SwarmUI now builds Ideogram 4.6's graph itself (reference latents, pictures to the text encoder, `ideogram4` as 4.6's schedule, Snapback); a graph of that shape ran through `comfy-server`, 50.5 dB from ComfyUI, but not yet in SwarmUI. Pictures in the text encoder stop many edits from taking, and Ideogram's pipeline never does it, so the comfy-rust extension takes them off the text encodes (compiled; the server ran the resulting graph, not yet SwarmUI). It also adds Ideogram Magic Prompt, which ran through `comfy-server` for text to image and for an edit, not yet in SwarmUI. The text encoder also loads from Comfy-Org's fp8 Qwen3-VL 8B, SwarmUI's default, quantized to int8 ConvRot as it loads: taps 0.7% from ComfyUI's on that file (the int8 file is 1.9% from it), on the CLI, and two edits through `comfy-server` (one with Magic Prompt); not yet in SwarmUI. |
-| P1 | Pixal3D | Image to 3D | Real meshes from the CLI and through comfy-server's `Pixal3DImageTo3D` node: 40 s at 1024, 110 s at 1536. Each stage compared with ComfyUI. Not yet run through SwarmUI. |
-| P1 | Pixal3D | Background removal (BiRefNet) | Cut-outs from the CLI and through comfy-server's stock `LoadBackgroundRemovalModel` and `RemoveBackground` nodes, compared with ComfyUI. An opaque image went on through them to a mesh over HTTP. Not yet run through SwarmUI, and SwarmUI's own Remove Background parameter (`SwarmRemBg`, rembg) is still refused. |
-| P1 | Idol (TripoSplat) | Image to gaussian splat | Real splats from the CLI and through comfy-server's `TripoSplatImageToSplat` node, from an alpha mask and from BiRefNet's: 14.4 s per splat. Each stage compared with ComfyUI; the splats look the same. TripoSplat's own checkpoint not tested. Not yet run through SwarmUI. |
-| P1 | Pixal3D | SwarmUI tab (the Pixal3D extension) | Compiles against SwarmUI. The tab and its viewer ran in a browser with the server calls stubbed, including the background removal choice and the Idol model with its splat viewer (ComfyUI's and this engine's splats rendered), and the ComfyUI node ran headless on ComfyUI's code. Not yet run in SwarmUI. |
-| P1 | MiniMax H3 | Long Video tab (the Long Video extension) | The maintainer has generated, continued and joined sections with it in SwarmUI, before the progress panel, brightness matching, the sound setting, Run all and Run remaining, pasted pictures and generation times; whether those have been tried there isn't recorded (the stubbed page ran the last three). **Pass the sound from the previous section** works there per the maintainer. **Blend the sound between sections** was run with the tab's own ffmpeg arguments on three of the maintainer's clips: jumps of 5 to 9 dB at the joins became ramps of a second without a dip, and the length stayed the same. It hasn't been run in SwarmUI. Webp pictures were converted as the tab converts them, on one of the maintainer's, but no section was run with one. SwarmUI's aspect ratios and side lengths for a section's size ran in the stubbed page, not in SwarmUI. **Paste project**, which opens a project an LLM wrote and copies instructions for one (the format, and H3's prompt format from MiniMax's guides), ran in the stubbed page with a hand-written reply; no LLM has been given the instructions yet, and no section has been run from its prompts. The C# compiles against SwarmUI. The tab ran in a browser with the server calls stubbed: running, stopping, takes, stale sections, uploads, joins, and loading projects. Its ffmpeg cuts and joins were run on synthetic clips: the overlap's frames, and joined clips of one size, are identical to their sources, and the overlap's sound is cut within 0.2 ms of its time. With SwarmUI's Save Files off it keeps its files in SwarmUI's data folder: that store was run on its own, with its web route's range requests and Clear cached videos (media files deleted; other files, folders, junctions and other users' files kept), not in SwarmUI. A graph with a reference video, a picture and a first-frame keyframe together was accepted by the server on the mock engine; H3 itself hasn't been tried with keyframes and references at once, nor HyperFlow with reference videos. Brightness matching was run on ten of the maintainer's clips: where the first frame was the previous clip's last, the difference fell from 6 to 8 levels of 255 to 2 to 3. A chain of four 22-frame sections through the engine, matched with the same fit, had first frames within 6 levels of the first keyframe (a little brighter in red), where an unmatched one lost 14 to 22. The progress shown while a section runs was checked against the server on the mock engine and in the stubbed page; the native engine's reports of H3's stages compile but haven't been seen on a real run. |
+| Priority | Feature | Notes |
+|---|---|---|
+| P0 | Routing each model to its engine | One engine serves every native family, picked from the checkpoint's keys. Others need a real router |
+| P0 | Dynamic VRAM offloading | Open: Krea 2 dropped from 16 to 11 resident blocks at 1024, and ran once at 867 ms/step after ComfyUI |
 
 ## Plumbing
 
-| Priority | Area | Item | Notes |
-|---|---|---|---|
-| P0 | Server | Graph validation and execution | Native nodes with stock schemas. Exercised with real workflows only for Krea 2 text-to-image. |
-| P0 | Server | Swarm prompt syntax parsing | <break>, <weight>, <alternate>, <fromto>, <embed> and LoRA hooks parse. See the rows for each family and the Todo rows for what is refused. |
-| P0 | Image workflows | Refiner and upscale | Latent upscale refiners work (see partial sampling). Of the model upscalers, the engine runs only NVIDIA's RTX Video Super Resolution (see Working). |
-| P0 | LoRA and control | LoRAs on non-quantised models | Loader, patches and hooks reach the engine. No non-quantised model runs yet; int8 LoRAs work. The LoRA formats are done in src/lora.rs. |
-| P1 | Server | Mask and image nodes | Crop, scale, blur, grow, threshold and composite run in the server. Not yet used with real generations. |
-| P1 | Server | Video and audio output | mp4, webm, mov, gif and audio encoding through ffmpeg. H3 mp4 with audio works through SwarmUI. The other formats have only had placeholder frames. |
-| P1 | Image workflows | Use Inpainting Encode | `VAEEncodeForInpaint` reaches the engine; noise masks and Differential Diffusion work (see partial sampling). Not run through SwarmUI. |
-| P1 | Image workflows | Model upscalers | ESRGAN-family networks through upscale_image, which refuses them. |
-| P1 | LoRA and control | ControlNet One, Two and Three | Hints arrive in conditioning metadata, with union types. |
-| P1 | Masks and detection | <segment:text> with CLIPSeg | Face and object refining. Needs a CLIPSeg model. |
-| P1 | Masks and detection | <segment:yolo-...> | Needs YOLOv8 inference. |
-| P1 | Guidance and speed | EasyCache | Often speeds up long runs. Needs step-output reuse in the sampler. |
-| P2 | Server | Generic custom_node route | Extra node classes can be routed to an engine that claims them. Only the mock does. |
-| P2 | Image workflows | Unsampler Prompt | Sampling in reverse. |
-| P2 | Image workflows | Seamless Tileable | Circular padding in the model and VAE. |
-| P2 | LoRA and control | Style models and CLIP Vision | Needs a CLIP Vision encoder. |
-| P2 | LoRA and control | Use Reference Only | Self-attention key and value extension. |
-| P2 | LoRA and control | GLIGEN | Boxes reach the engine. |
-| P2 | LoRA and control | IP-Adapter | Generic route only. |
-| P2 | Masks and detection | Remove Background | SwarmUI's Remove Background parameter (`SwarmRemBg`) uses rembg, which the engine doesn't run. BiRefNet runs for Pixal3D and Idol (see Doing). |
-| P2 | Guidance and speed | Attention guidance | SAG, PAG and NAG. |
-| P2 | Guidance and speed | FreeU | UNet models only. |
-| P2 | Video and audio | Video generation workflow | Frames, swap, extend, boomerang, trim and end image, on the mock. |
-| P3 | LoRA and control | ControlNet preprocessors | Third-party nodes. Generic route only. |
-| P3 | Masks and detection | SAM2 points and box | Generic route only. |
-| P3 | Guidance and speed | Sparse attention and HyperTile | Sparse attention runs on H3 (Sol-Attn and top-k, kernels bitwise equal to comfy-kitchen's); VSA and other families are refused. Sol³ (`--sparse sol3`, server `--sol3`) matches sol3_attn's routing exactly, with the exact tokens in int8 by default (bf16 with `--attention flash`), and cut a 42k-token pi-H3 clip's sparse steps from 21.8 s to 16.4 s on the CLI; works in SwarmUI with the server's `--sol3`, per the maintainer. Works through SwarmUI per the maintainer, not tested extensively; speedup above 12,288 tokens unmeasured. HyperTile: patch reaches the engine. |
-| P3 | Guidance and speed | Dynamic Thresholding and TeaCache | Third-party. Generic route only. |
-| P3 | Video and audio | Video frame interpolation | RIFE and FILM. Generic route only. |
+| Priority | Feature | Notes |
+|---|---|---|
+| P1 | Model upscalers | ESRGAN-family networks are refused; only RTX Video Super Resolution runs |
+| P1 | ControlNet One, Two and Three | |
+| P1 | `<segment:text>` | Needs a CLIPSeg model |
+| P1 | `<segment:yolo-...>` | Needs YOLOv8 inference |
+| P1 | EasyCache | Needs step-output reuse in the sampler |
+| P2 | Generic `custom_node` route | |
+| P2 | Unsampler Prompt | |
+| P2 | Seamless Tileable | Needs circular padding in the model and VAE |
+| P2 | Style models and CLIP Vision | Need a CLIP Vision encoder |
+| P2 | Use Reference Only | |
+| P2 | GLIGEN | |
+| P2 | IP-Adapter | Generic route only |
+| P2 | Remove Background | `SwarmRemBg` uses rembg, which the engine doesn't run |
+| P2 | Attention guidance: SAG, PAG and NAG | |
+| P2 | FreeU | UNet models only |
+| P2 | Video workflow: frames, swap, extend, boomerang, trim, end image | |
+| P3 | HyperTile | |
+| P3 | ControlNet preprocessors, SAM2, Dynamic Thresholding, TeaCache, RIFE and FILM | Generic route only |
 
 ## Todo
 
-| Priority | Area | Item | Notes |
-|---|---|---|---|
-| P1 | Engine core | Hardware beyond this card | Everything targets sm_120 on Windows. On an RTX 2060 (sm_75) under Linux, Anima with LoRAs, Krea 2 Turbo, SD 1.5, SDXL, MOSS Image base, Qwen Image 2.1 (text to image and an edit), SenseNova U1.6 (text to image and an edit), Ideogram 4.6 (text to image and an edit), MiniMax-H3-Image (NVFP4 text to image and an edit), pi-H3 1.5 on NVFP4 (SwarmUI) and SeedVR2 3B run; the other families and GPUs are untested. SDXL, Qwen Image 2.1, SenseNova and SeedVR2 work there in SwarmUI itself, per the maintainer; Ideogram 4.6 ran through `comfy-server` over HTTP and the CLI. MiniMax-H3-Image NVFP4 ran through the CLI. |
-| P1 | Krea 2 | Non-W8A8 Krea 2 files | fp8 and other formats are refused. |
-| P1 | SD family | SD 1.x and SDXL: LoRAs, embeddings and other checkpoints | LoRAs and textual inversion embeddings are refused, as are SD 2.x, the SDXL refiner, inpainting and instruct UNets, int8 and fp8 checkpoint files, and CLIP and VAE files loaded apart from a checkpoint's CLIP. |
-| P2 | SD family | RescaleCFG on SD | Only its flow branch is ported, so it is refused on SD 1.x and SDXL. |
-| P1 | LoRA and control | LoRA hooks | Refused with an error. |
-| P1 | Anima | bf16 Anima checkpoints | Written and compiled, not run yet. Quantized to int8 ConvRot at load by default, as MOSS Image's are; `--no-quant` runs bf16. |
-| P1 | Anima | Other Anima checkpoint formats | fp8, fp16 and mixed files are refused. Only int8 ConvRot, with int8 or bf16 modulation layers, and bf16 load. |
-| P1 | Anima | Close the ComfyUI output gap | LLM adapter output differs by 1.7%: bf16 rounding, which ComfyUI's adapter has too (1.5% from float32). Same picture at about 25 dB PSNR. A float32 adapter was tried and didn't bring images reliably closer; see [MODELS.md](MODELS.md#anima). |
-| P1 | MiniMax H3 | H3 first and last frame, reference pictures | The single-frame VAE encoder, the 32B vision tower, the picture presentation, and keyframe and reference rows in the DiT, through `SwarmMiniMaxH3AddKeyframes`, `SwarmMiniMaxH3CollectReferences`, Prompt Images and the CLI. Tried through SwarmUI and found working; which modes wasn't recorded. Against ComfyUI at 640x640 with one picture: text encoder output 2.3%, first evaluation 4.3% on video, after a fix to the 32B tower's DeepStack features (108% before). Keyframes not compared. |
-| P1 | MiniMax H3 | H3 reference videos | `SwarmMiniMaxH3CollectReferences`' `ref_videos` and the CLI's `--ref-video`: frame pairs through the vision tower with their timestamps, the clip through the video VAE's temporal encoder, and reference rows on the video's own grid and time. Through the CLI at 640x640, 22 frames, a 22-frame reference: against ComfyUI, reference latent 0.13%, text encoder output 1.5%, first evaluation 4.3% on video. With the pi-H3 adapter the clip keeps the reference's boat and scene when the prompt only names `<Video 1>`. Works in SwarmUI per the maintainer. Encoding the reference takes 12.5 s at this size. `--prune-refs` (CLI and server), which leaves out reference-video tokens that barely change, and `--ref-kv-refresh` (CLI and server), which reuses the keyframes' and references' keys and values between refreshes, are only unit-tested: **Plumbing**. |
-| P1 | MiniMax H3 | MiniMax-H3-Image edits | The NVFP4 release edited a 1024x1024 reference through the CLI on an RTX 2060 with `--fp16-shortcuts`. The following checks used int8. `MiniMaxH3ImageConditioning`'s pictures, or SwarmUI's Prompt Images through `SwarmMiniMaxH3ImageCollectReferences`, through the vision tower and the image VAE's encoder. Tried through SwarmUI and found working; not compared with ComfyUI. The vision tower's DeepStack features were wrong on the 32B tower before 2026-11-24 and haven't been looked at again here. |
-| P1 | MiniMax H3 | H3 long clips | Sampling timed on the CLI up to 768x512 and 124 frames, with int8 attention now the default: faster per step than ComfyUI (5.0 s against 6.2 s at 124 frames). The clips weren't watched, nothing larger was tried, and sparse attention's speedup above its 12,288-token threshold is unmeasured. |
-| P1 | MOSS Image | MOSS Image reference images | Prompt Images and edit LoRAs need Qwen3.5's vision encoder, the VAE encoder and reference tokens. |
-| P1 | MOSS Image | Other MOSS Image checkpoint formats | fp16 and fp8 files are refused. Files with q, k and v apart load; MossRAEL preview is CLI-tested only. |
-| P1 | Ming-Image | Ming-Image edits, LoRAs and other formats | Prompt Images and reference latents need the Qwen2.5-VL vision tower and reference frames. LoRAs, the 0.1 models and the bf16 and w4a8 files are untested or refused. |
-| P2 | SeedVR2 | 7B models and other formats | Only the 3B int8 ConvRot file runs; the 7B (and 7B sharp) and the 3B's fp16, fp8, mxfp8 and nvfp4 files are refused. |
-| P2 | Steppe | Video upscalers | The Wan 2.1 and MiniMax H3 video upscalers are refused. They run on ComfyUI through the same extension. |
-| P2 | SeedVR2 | Upscale methods `model-*` and `pidmodel-*` | SeedVR Upscale Method with a pixel decoder, or an upscale model other than NVIDIA's RTX Video Super Resolution (`ImageUpscaleWithModel`), is refused. That one isn't tested with SeedVR. `pixel-*` works; `latent-*` isn't tested. |
-| P2 | SeedVR2 | Untested settings | SeedVR2 as the refiner model, CFG above 1, the wavelet, AdaIN and none colour methods against ComfyUI, and pictures above 4096x4096. |
-| P2 | Server | Comfy Workflow tab | Plumbing: comfy-canvas is served with `--canvas-dir`, and its buttons and a generation work with SwarmUI's own tab script on the mock engine. Not yet tried in SwarmUI itself. ComfyUI's simple nodes and `SwarmInput*` run in the server, checked against ComfyUI's code on small inputs. See [Comfy Workflow tab](../swarm%20backend/README.md#comfy-workflow-tab). |
-| P2 | Engine core | Tiled sampling | Swarm's Tile Sample and refiner tiling. |
-| P2 | Other models | Flux and Flux 2 | Very common in Swarm. T5 and CLIP encoders, GGUF and NF4 formats. |
-| P2 | Anima | Anima LLLite ControlNet | Needs the patch hooks inside the blocks. |
-| P2 | MOSS Image | Close the MOSS Image output gap | torch's bf16 GEMM isn't exact at text-embedder sizes, so that stage differs by 0.5%. Same picture at about 34 dB PSNR. |
-| P3 | Other models | Wan, LTX-V, Hunyuan and other video | Their stock nodes only reach the mock. |
-| P3 | Video and audio | Text-to-audio models | ACE-Step, YuE and MiniMax Music. |
+| Priority | Feature | Notes |
+|---|---|---|
+| P1 | LoRA hooks, and `<embed>` in prompts | Refused |
+| P1 | Other Krea 2 files | fp8 and other formats are refused |
+| P1 | Other Anima files | fp8, fp16 and mixed files are refused |
+| P1 | Other MOSS Image files | fp16 and fp8 files are refused |
+| P1 | MOSS Image reference images | Need Qwen3.5's vision encoder and reference tokens. The edit LoRA loads but has no image input |
+| P1 | Ming-Image edits and LoRAs | Refused |
+| P1 | SD 1.x and SDXL: LoRAs, embeddings, other checkpoints | [What is refused](MODELS.md#sd-1x-and-sdxl) |
+| P2 | RescaleCFG on SD 1.x and SDXL | Only its flow branch is ported |
+| P1 | Anima's output gap to ComfyUI | [bf16 rounding in the LLM adapter](MODELS.md#anima) |
+| P2 | MOSS Image's output gap to ComfyUI | 0.5% in the text embedder: torch's bf16 GEMM isn't exact there |
+| P2 | SeedVR2: 7B models, other formats, `pidmodel-*` upscaling | [What is missing](MODELS.md#what-seedvr2-is-missing-here) |
+| P2 | Steppe's video upscalers | Refused. They run on ComfyUI through the same extension |
+| P2 | Tiled sampling | SwarmUI's Tile Sample and refiner tiling |
+| P2 | Flux and Flux 2 | Very common in SwarmUI |
+| P2 | Anima LLLite ControlNet | Needs patch hooks inside the blocks |
+| P3 | Wan, LTX-V, Hunyuan and other video models | Their stock nodes only reach the mock |
+| P3 | Text to audio: ACE-Step, YuE and MiniMax Music | |

@@ -1,6 +1,8 @@
 # Beers-CPT for SwarmUI
 
-> It works, but isn't worth using: the model's pictures are weak, and 1024x1024 edits can come out as a black-and-white
+> **Experimental.** Beers-CPT isn't a support focus: problems with it may not get fixed, and new features may skip it.
+>
+> It also isn't worth using: the model's pictures are weak, and 1024x1024 edits can come out as a black-and-white
 > woodcut on comfy-rust where the model's own code makes a clean picture.
 
 A SwarmUI extension that generates with ernie-research's [Beers-CPT](https://huggingface.co/ernie-research/Beers-CPT) on
@@ -55,9 +57,3 @@ dropped:
 * Image to video, Remove Background, SeedVR and RelayVSR, because the workflow ends at the save
 
 The model preload (SwarmUI's load model action) sends `BeersImageLoad`, which loads the model without generating.
-
-## Status
-
-* It works in SwarmUI on comfy-rust, as tested by the maintainer, who doesn't find it worth using.
-* comfy-rust's `BeersImageGenerate` and `BeersImageLoad` nodes pass with the mock engine, prompt images included.
-* See [Models](../../docs/MODELS.md#beers-cpt) for how it compares with the model's own code.

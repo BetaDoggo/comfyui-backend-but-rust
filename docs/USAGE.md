@@ -84,10 +84,6 @@ With `--dump`, Anima re-encodes the first prompt so the dump includes intermedia
 | `--batch N` | sample up to N of a prompt's `-n` images together, through the model at once. Each image keeps its own seed's noise, and the sampler's own noise is one tensor for the batch, as in ComfyUI, so stochastic samplers give other images than with `--batch 1`. Refused on MiniMax H3 |
 | `--attention flash` | bf16 FlashAttention-2 like ComfyUI's default (closest numerics, ~15% slower per step); the default is `int8`, comfy-kitchen's SageAttention-style INT8 attention, except on WeGen2, which takes `flash` unless `--attention int8` is given. On SD 1.x and SDXL, `flash` is exact fp16 attention as a GEMM and a softmax, about twice as slow as `int8` |
 | `--attention fp4` | Anima only, a test: NVFP4 attention on RTX 50-series FP4 tensor cores, a little faster than `int8` and further from exact attention. Needs a build for CUDA_ARCH 120 or 121 (the default); other models refuse it. See [FP4 attention](MODELS.md#fp4-attention-test) |
-
-On a GPU below sm_80 (RTX 20-series) there is no FlashAttention-2: `flash` is tiled fp16 attention on the tensor
-cores of sm_75, and exact fp32 attention on older GPUs. On an RTX 2060 it takes 0.76 s a step against 0.46 s for
-`int8` (Anima turbo, 1024x1024).
 | `--override-attention` | Ming-Image and Ideogram 4.6: int8 attention on every block, rather than on those its checkpoint marks for it; the others use flash. The other families are int8 throughout already. Not with `--attention`. See [Ming-Image](MODELS.md#ming-image) |
 | `--reserve-vram MB` | VRAM left untouched for the desktop (256 MiB by default, 512 with `--legacy-offload`). The reserve must fit a signed byte count |
 | `--max-pinned-ram MiB` | Limit page-locked host memory across the process. `4096` allows 4 GiB, `0` disables backend pinning, and omitting the flag keeps automatic behaviour. Uncached weights may need another read from disk. The CLI reports peak pinned allocations. Ordinary RAM, the OS file cache and VRAM are outside this limit, so swapping is still possible. |
@@ -128,12 +124,12 @@ cores of sm_75, and exact fp32 attention on older GPUs. On an RTX 2060 it takes 
 | `--flux2-vae-check ref.safetensors` | MOSS Image: compare the Flux 2 VAE encoder with `tools/flux2_vae_ref.py` |
 | `--frames N` | Positive H3 video length, snapped up to the 17k + 5 grid (default 5) |
 | `--sparse sol` or `--sparse sla` | H3 block-sparse attention, as ComfyUI's Model Sparse Attention node: Sol-Attn's adaptive threshold (`--sparse-tau`, default 1.3) or SLA-style top-k (`--sparse-keep` percent, default 10). `--sparse-start` (default 0.2), `--sparse-min-tokens` (default 12288) and `--sparse-extra-tokens` (default 256) are the node's start_percent, min_tokens and extra_tokens; see [sparse attention](MODELS.md#sparse-attention) |
-| `--prune-refs TAU` | MiniMax H3: leave out a reference video's tokens that change by less than TAU standard deviations of its latent from their last kept copy (the first latent frame stays whole), so still parts are read once. Not byte-identical; untested on real clips. See [MiniMax H3](MODELS.md#minimax-h3) |
+| `--prune-refs TAU` | MiniMax H3: leave out a reference video's tokens that change by less than TAU standard deviations of its latent from their last kept copy (the first latent frame stays whole), so still parts are read once. Not byte-identical. See [MiniMax H3](MODELS.md#minimax-h3) |
 | `--h3-compact` | MiniMax H3's NVFP4 video checkpoint on a GPU without native FP4: always share the evaluation's buffers and run the MLP in two parts, which takes less VRAM and a little longer. By default this happens above 16,384 tokens. Refused on other H3 video files, with native FP4, and with flash or sparse attention. With `--dump`, the dumped evaluation keeps separate buffers. See [the RTX 2060's measurements](MODELS.md#pi-h3-in-int8-on-the-rtx-2060) |
 | `--no-h3-compact` | Never share those buffers, even for a long clip, which then needs more VRAM. Choose at most one of the two flags |
-| `--ref-kv-refresh N` | MiniMax H3: compute the keyframes' and references' rows every N evaluations of each prompt side and reuse their keys and values, kept in page-locked RAM, in between. Not byte-identical; refused with sparse attention; untested on real clips. 0 or 1 is off. See [MiniMax H3](MODELS.md#minimax-h3) |
+| `--ref-kv-refresh N` | MiniMax H3: compute the keyframes' and references' rows every N evaluations of each prompt side and reuse their keys and values, kept in page-locked RAM, in between. Not byte-identical; refused with sparse attention. 0 or 1 is off. See [MiniMax H3](MODELS.md#minimax-h3) |
 | `--sparse sol3` | H3 Sol³ sparse attention, as MagoNodes' Sol³ Sparse Attention node. `--sol3-dense-steps` (default 1) and `--sol3-dense-blocks` (default 1) are its dense_steps and dense_first_blocks, and `--sparse-min-tokens` defaults to 4096. Sol-Attn's `--sparse-tau`, `--sparse-keep`, `--sparse-start` and `--sparse-extra-tokens` are refused with it. Its exact tokens use int8 unless `--attention flash` makes the whole call bf16; see [Sol³](MODELS.md#sol³) |
-| `--sparse spark` | H3 Spark-H3 sparse attention, as its MiniMax H3 Spark Attention node on the fidelity preset. `--sparse-keep` (default 20) is the percent of the video's key blocks each query block attends exactly, `--spark-warmup` (default 20) the percent of the schedule's steps, rounded up, that stay dense first, and `--sparse-min-tokens` keeps its default of 12288. `--spark-no-reblock` and `--spark-no-reweight` are its ablations. Sol-Attn's `--sparse-tau`, `--sparse-start` and `--sparse-extra-tokens` are refused with it. Works in SwarmUI with the server's `--spark`; see [Spark](MODELS.md#spark) |
+| `--sparse spark` | H3 Spark-H3 sparse attention, as its MiniMax H3 Spark Attention node on the fidelity preset. `--sparse-keep` (default 20) is the percent of the video's key blocks each query block attends exactly, `--spark-warmup` (default 20) the percent of the schedule's steps, rounded up, that stay dense first, and `--sparse-min-tokens` keeps its default of 12288. `--spark-no-reblock` and `--spark-no-reweight` are its ablations. Sol-Attn's `--sparse-tau`, `--sparse-start` and `--sparse-extra-tokens` are refused with it. The server's `--spark` does the same; see [Spark](MODELS.md#spark) |
 | `--context-windows 124,39` | H3: sample in context windows of LENGTH,OVERLAP frames (length at least 22), as SwarmUI's Video Context Window: pyramid blending and FreeNoise; see [context windows](MODELS.md#context-windows) |
 | `--riflex [K]` | H3 text-to-video: RIFLEx on the time axis's RoPE frequency K (default 8), slowed so that its period covers the clip over 0.9. Changes nothing below about 339 frames. In SwarmUI it is the comfy-rust extension's RIFLEx Frequency; see [RIFLEx](MODELS.md#riflex) |
 | `--lora path[:strength[:clip_strength]]` | repeatable, see [LoRAs](#loras) |
@@ -154,6 +150,10 @@ cores of sm_75, and exact fp32 attention on older GPUs. On an RTX 2060 it takes 
 | `--steppe-check ref.safetensors` | Steppe: compare with a dump of `tools/steppe_ref.py`. `--vae` is `ayvae_2d.safetensors`, and `--dit` the upscaler or translator; without it only AyVAE is compared |
 | `--seedvr-check ref.safetensors` | SeedVR2: the stage-by-stage comparison with `tools/seedvr_ref.py` (a picture, or a clip with its `--frames`); `--dit` and `--vae` pick the files (default `diffusion_models/SeedVR2/seedvr2_3b_int8_convrot.safetensors` and `VAE/SeedVR2/seedvr2_ema_vae_fp16.safetensors`); `SEEDVR_FLASH=1` runs it with flash attention |
 | `--clip-vision`, `--texture-vae`, `--pixal3d-check ref.safetensors` | Pixal3D's DINOv3 and texture VAE files (`--dit` and `--vae` are its diffusion model and shape VAE), and the stage-by-stage comparison with `tools/pixal3d_ref.py` |
+
+On a GPU below sm_80 (RTX 20-series) there is no FlashAttention-2: `flash` is tiled fp16 attention on the tensor
+cores of sm_75, and exact fp32 attention on older GPUs. On an RTX 2060 it takes 0.76 s a step against 0.46 s for
+`int8` (Anima turbo, 1024x1024).
 
 Set `PROFILE=1` to print the time of each stage per step and per decoded tile. Stages are timed with events on the compute
 stream, so the run keeps its overlap and its output.
@@ -184,7 +184,7 @@ Compared with ComfyUI under DynamicVRAM, which SwarmUI's `main.py` uses, on the 
 | Sampling with the LoRA | 615 ms/step | 128 ms/step | 289 ms/step |
 | ComfyUI, later runs | 1102 ms/step | 223 ms/step | 309 ms/step |
 | Baked weights | identical | identical | identical |
-| Image PSNR with LoRA / same settings without | 31.6 dB / not measured | 21.2 / 25.6 dB | 22.3 / 40.3 dB |
+| Image PSNR with LoRA / same settings without | 31.6 dB / - | 21.2 / 25.6 dB | 22.3 / 40.3 dB |
 
 "Identical" means every value of the bf16 weight, the row scales and the int8 weight. That was checked on three Krea 2
 modules, four Anima modules, and all 168 MOSS Image weights by fingerprint. What still differs is what already differed

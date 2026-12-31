@@ -1,5 +1,7 @@
 # Nemotron-Labs-Image for SwarmUI
 
+> **Experimental.** Nemotron-Labs-Image isn't a support focus: problems with it may not get fixed, and new features may skip it.
+
 A SwarmUI extension that generates with NVIDIA's [Nemotron-Labs-Image 30B-A3B](https://huggingface.co/nvidia/Nemotron-Labs-Image-30B-A3B)
 on the **comfy-rust** backend. The model isn't diffusion: a language model writes the image as visual tokens, and its
 own decoder turns them into pixels. comfy-rust runs all of that in one node, `NemotronImageGenerate`.
@@ -52,10 +54,3 @@ The model preload (SwarmUI's load model action) sends `NemotronImageLoad`, which
 
 The model writes a size header before the image. If it doesn't match the size you asked for, comfy-rust refuses the
 image: at 512x512 the model wrote a 1024x1024 header. On an RTX 5070 one 1024x1024 image takes about 99 s.
-
-## Status
-
-* The extension builds against SwarmUI.
-* comfy-rust's `NemotronImageGenerate` and `NemotronImageLoad` nodes pass with the mock engine, and
-  `NemotronImageGenerate` made real images over HTTP with the native engine, the same pixels as the CLI.
-* It works in SwarmUI on comfy-rust, as tested by the maintainer.

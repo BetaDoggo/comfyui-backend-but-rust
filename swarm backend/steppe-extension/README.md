@@ -54,10 +54,3 @@ picture before the upscale is saved too.
 * comfy-rust refuses the Wan 2.1 and MiniMax H3 video upscalers. Use ComfyUI for those.
 * A translated picture's colours and fine detail can differ a little from the generation's own decode. Set Steppe
   Translator to None to keep closer to it.
-
-## Status
-
-* The stage works in SwarmUI on comfy-rust, as tested by the maintainer on an RTX 2060.
-* It has not been run on a ComfyUI with ComfyUI-Steppe.
-* comfy-rust's nodes have the same names, inputs, defaults and ranges as ComfyUI-Steppe's. The node chains the extension
-  is written to send ran on an RTX 2060 over HTTP, sent by a script. See [Models](../../docs/MODELS.md#steppe).

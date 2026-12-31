@@ -49,11 +49,3 @@ setting its architecture to **RelayVSR** in the model's metadata editor, or by r
 
 The stage runs after SeedVR and before the video is trimmed and saved. The upscale seed is the generation's seed plus
 10. With Save Intermediate Images on, the frames before the upscale are saved too.
-
-## Status
-
-* The extension builds against SwarmUI.
-* comfy-rust's nodes are tested with its mock engine, and they ran over HTTP with the native engine.
-* The native engine has been compared with ComfyUI through its CLI, on the x2 and x4 files. Its final frames are 48 to
-  50 dB from ComfyUI's, about as far as ComfyUI's own fp16 and bf16 runs are from each other.
-* The stage works in SwarmUI on comfy-rust, as tested by the maintainer. It has not been tested on a ComfyUI backend.

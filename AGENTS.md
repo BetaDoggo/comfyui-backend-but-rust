@@ -27,13 +27,12 @@ models folder instead of downloading checkpoints.
 * **Never use branches.** Commit straight to `master`.
 * **Refuse, don't ignore.** A feature the engine can't honour returns `EngineError::Unsupported`, which SwarmUI shows to
   the user. Never drop a parameter silently.
-* **Don't call something working until real output has been tested.** See [Keeping the docs true](#keeping-the-docs-true).
-  The maintainer tests in SwarmUI, so "it works" from them means it works in SwarmUI itself: record it that way in the
-  docs.
-* **Keep the support matrix current.** Any GPU-specific change (a kernel, a fallback, a refusal, a build or memory path
-  for one generation) and any new feature or model family updates
-  [docs/per-gpu-support.md](docs/per-gpu-support.md) in the same change. Mark a GPU **Untried** until real output has
-  been seen on it.
+* **Don't call something working until real output has been tested.** Tell the maintainer what was and wasn't run, but keep that
+  out of the docs, see [Keeping the docs true](#keeping-the-docs-true).
+* **Keep the support matrices current.** A change to what a family takes or refuses updates the matrix in
+  [docs/MODELS.md](docs/MODELS.md#support-matrix). Any GPU-specific change (a kernel, a fallback, a refusal, a build or
+  memory path for one generation) and any new feature or model family updates
+  [docs/per-gpu-support.md](docs/per-gpu-support.md) in the same change.
 * New code is GPL-3.0. Files in `csrc/vendor/` stay Apache-2.0.
 * Match the surrounding code. Model code is written directly against each checkpoint, with no general layer abstraction,
   because that is what allows fused kernels and caching.
@@ -60,6 +59,7 @@ models folder instead of downloading checkpoints.
 | `swarm backend/nemotron-extension` | Nemotron-Labs-Image: SwarmUI extension that replaces the workflow for that model |
 | `swarm backend/beers-extension` | Beers-CPT: SwarmUI extension that replaces the workflow for that model |
 | `swarm backend/dreamlite2-extension` | DreamLite2: SwarmUI extension that replaces the workflow for that model |
+| `swarm backend/moss-tard-extension` | MOSS-TARD: SwarmUI extension that adds artist mixes to MOSS Image, on comfy-rust or on ComfyUI. `ComfyNodes/SwarmMossTard` bundles the upstream nodes, under their MIT license |
 | `swarm backend/refrain-extension` | Refrain: SwarmUI extension that recognises the model and adds its passes, reference pictures and placement, on comfy-rust or on ComfyUI with the author's nodes. `comfy_node` is the loader for ComfyUI |
 | `swarm backend/wegen2-extension` | WeGen2: SwarmUI extension that replaces the workflow for that model |
 | `swarm backend/longvideo-extension` | Long Video tab: SwarmUI extension that makes a video in sections with MiniMax H3 |
@@ -166,15 +166,18 @@ never touched. [Testing](docs/TESTING.md#testing-in-swarmui) has the steps: the 
 
 ## Keeping the docs true
 
+**Each fact has one home**, the document below that holds it. Everywhere else links there instead of repeating it.
+
+
 | Document | Holds | Update it when |
 |---|---|---|
 | [README.md](README.md) | Setup and a short summary; supported models are listed in the support matrix, not here | Requirements or a family's files change |
 | [docs/USAGE.md](docs/USAGE.md) | CLI, LoRAs, samplers | A flag or behaviour changes |
 | [docs/STEERING.md](docs/STEERING.md) | Anima's activation steering and style transfer | A steering flag or tool changes |
-| [docs/MODELS.md](docs/MODELS.md) | Timings, parity, limits per family | Anything is measured again |
+| [docs/MODELS.md](docs/MODELS.md) | Current timings, parity and limits per family, and the support matrix by family | Anything is measured again, or a family takes or refuses something new |
 | [docs/SPEED.md](docs/SPEED.md) | Timings against ComfyUI from `tools/compare_backends.py`, with settings and method; the README repeats the headline table | The comparison is run again, or its cases or method change |
-| [docs/STATUS.md](docs/STATUS.md) | What works, by priority | A feature lands |
-| [docs/per-gpu-support.md](docs/per-gpu-support.md) | The support matrix: every model family and feature by GPU generation, and the gaps | A GPU-specific change is made, a feature or family is added, or one is tried on another GPU |
+| [docs/STATUS.md](docs/STATUS.md) | What works, by priority: one line a feature | A feature lands, or its status changes |
+| [docs/per-gpu-support.md](docs/per-gpu-support.md) | The support matrix by GPU: every model family and feature by GPU generation | A GPU-specific change is made, or a feature or family is added |
 | [docs/TECHNICAL_OVERVIEW.md](docs/TECHNICAL_OVERVIEW.md) | Design and dependencies | The design changes |
 | [docs/TESTING.md](docs/TESTING.md) | Setting up ComfyUI and SwarmUI for checks | A reference script, its ComfyUI or the live-test setup changes |
 | [swarm backend/README.md](swarm%20backend/README.md) | Running the server | Flags or SwarmUI behaviour change |
@@ -188,6 +191,7 @@ never touched. [Testing](docs/TESTING.md#testing-in-swarmui) has the steps: the 
 | [Nemotron extension](swarm%20backend/nemotron-extension/README.md) | Nemotron-Labs-Image in SwarmUI | The extension or its nodes change |
 | [Beers extension](swarm%20backend/beers-extension/README.md) | Beers-CPT in SwarmUI | The extension or its nodes change |
 | [DreamLite2 extension](swarm%20backend/dreamlite2-extension/README.md) | DreamLite2 in SwarmUI | The extension or its nodes change |
+| [MOSS-TARD extension](swarm%20backend/moss-tard-extension/README.md) | MOSS-TARD in SwarmUI | The extension or its nodes change |
 | [Refrain extension](swarm%20backend/refrain-extension/README.md) | Refrain in SwarmUI | The extension or its nodes change |
 | [WeGen2 extension](swarm%20backend/wegen2-extension/README.md) | WeGen2 in SwarmUI | The extension or its nodes change |
 | [Long Video extension](swarm%20backend/longvideo-extension/README.md) | The Long Video tab | The tab or its API calls change |
@@ -195,8 +199,15 @@ never touched. [Testing](docs/TESTING.md#testing-in-swarmui) has the steps: the 
 | [YABBE extension](swarm%20backend/yabbe-extension/README.md) | Drawing boxes over the image | The canvas changes |
 | [assets/README.md](assets/README.md) | Tokenizer provenance and licenses | A tokenizer is added |
 
-* In STATUS, **Working** needs real output, tested end to end. Server plus mock is **Plumbing**.
+* **Replace, don't append.** When something is measured again, the new number takes the old one's place. Before and after
+  comparisons, isolated kernel timings and experiments that didn't work out go in the commit message, not the docs. Keep a
+  failed experiment only as one sentence, when it stops someone trying it again.
+* **No testing notes.** Don't write where a feature was tested, who tried it or what is untested. The warning in the
+  README, STATUS and per-GPU support covers that for every feature. Do write what is refused, known bugs and bad results.
+* **A STATUS row is one short line**: what is missing, and a link. Numbers, node names and how it works
+  go in MODELS or the extension's README. Move a row when its status changes, and never list a feature twice.
+* In STATUS, **Working** means it runs on the real engine. What only reaches the mock is **Plumbing**.
 * In COMPATIBILITY, **Works** only means the server and mock handle it. Don't quote it as a feature claim.
-* Write only numbers you measured, and say what wasn't tested.
+* Write only numbers you measured.
 * Don't write counts that go stale, such as how many families, nodes or samplers there are. Name them, or say "every".
 * Keep maintainers' machine paths out of the repository.

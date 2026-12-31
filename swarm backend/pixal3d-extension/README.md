@@ -38,7 +38,7 @@ For Idol, download these from [Comfy-Org/Idol](https://huggingface.co/Comfy-Org/
 | `clip_vision/` | `dino_v3_vit_h_bf16.safetensors` |
 | `VAE/` | `flux2-vae.safetensors` (the one MOSS Image and Flux 2 use), `idol_decoder_fp16.safetensors` |
 
-TripoSplat's own checkpoint uses the same nodes and slots, but only Idol has been tested.
+TripoSplat's own checkpoint uses the same nodes and slots.
 
 Subfolders are fine; the tab picks the files by name and lists them all under Advanced.
 

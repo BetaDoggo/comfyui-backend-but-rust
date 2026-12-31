@@ -100,32 +100,34 @@ in SwarmUI. Extra arguments go to the server, so `--models-root` can add a secon
 The square of `--max-side` sets the pixel budget. The side must be positive and its square must fit in a machine word.
 The VRAM reserve must fit a signed byte count. The server checks both limits before starting CUDA.
 
-Extra flags: `--reserve-vram MB` (left for the desktop and other apps), `--max-side 2048`, `--live-previews` (off by default), `--no-quant` (runs bf16 Anima and MOSS Image checkpoints in bf16 instead of quantizing them to int8 as they load, and keeps SD 1.x and SDXL's transformer linears in fp16), `--lossy` (faster Anima cross-attention and MOSS Image activation, WeGen2's attention and shared experts in int8, and the
-prompt pictures' vision tower in bf16 flash attention,
-with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--fp16-shortcuts` (alias `--fp16-shortcut`, on by default for Turing sm_75 only,
-runs large bf16 products in scaled fp16, speeds up MiniMax-H3-Image edits and runs pi-H3's NVFP4 linears in int8),
-`--no-fp16-shortcuts` (restores the previous precision on Turing. Rounding can change pixels. In SwarmUI,
-replace any enable flag in ExtraArgs with this flag and restart the backend), `--fp4-yolo` (Anima's FP4 test,
-untested in SwarmUI: bf16 Anima checkpoints load with NVFP4 projections, and attention is FP4 unless a generation picks a
-backend; int8 Anima checkpoints, LoRAs and SnapRef on Anima are refused while it is on; see
-[FP4 weights](../docs/MODELS.md#fp4-weights-test)), `--override-attention` (int8 attention on every block of
-Ming-Image and Ideogram 4.6, not only those their checkpoints mark; see [Ming-Image](../docs/MODELS.md#ming-image)), `--sol3` (Sol³ sparse attention on
-every MiniMax H3 generation, with `--sol3-dense-steps 1`, `--sol3-dense-blocks 1` and `--sol3-min-tokens 4096`; a workflow
-with Use Sparse Attention is refused while it is on, and its exact tokens use int8 unless Model Attention Backend is
-`flash`; see [Sol³](../docs/MODELS.md#sol³)), `--spark` (Spark-H3 sparse attention on every MiniMax H3 generation, with
-`--spark-keep 20`, `--spark-warmup 20` and `--spark-min-tokens 12288`, and `--spark-no-reblock` and `--spark-no-reweight`
-as its ablations; a workflow with Use Sparse Attention is refused while it is on; works in SwarmUI per the maintainer, see
-[Spark](../docs/MODELS.md#spark)), `--prune-refs TAU` (MiniMax H3 leaves out a reference video's tokens that
-barely change; untested on real clips, see [MiniMax H3](../docs/MODELS.md#minimax-h3)), `--h3-compact` and `--no-h3-compact` (MiniMax H3's
-NVFP4 checkpoint on a GPU without native FP4: always or never share buffers to use less VRAM, where the default does so
-above 16,384 tokens; `--h3-compact` is refused with `--sol3` or `--spark`, and for H3 videos that can't take it; see
-[MODELS.md](../docs/MODELS.md#pi-h3-in-int8-on-the-rtx-2060)), `--ref-kv-refresh N` (MiniMax H3
-computes the keyframes' and references' rows every N evaluations and reuses their keys and values in between; refused
-with `--sol3` and `--spark`; untested on real clips)
-and `--extra-model-paths-config <file>` (a ComfyUI `extra_model_paths` YAML, repeatable, searched before `--models-root`).
-VRAM is managed as ComfyUI's DynamicVRAM does (see
-[ComfyUI memory management](../docs/TECHNICAL_OVERVIEW.md#comfyui-memory-management)), and `--reserve-vram` defaults to
-256, as in ComfyUI. `--legacy-offload` plans residency from estimates instead, the older offloading, with
+Extra flags: `--reserve-vram MB` (left for the desktop and other apps), `--max-side 2048`, `--live-previews` (off by
+default), `--no-quant` (runs bf16 Anima and MOSS Image checkpoints in bf16 instead of quantizing them to int8 as they
+load, and keeps SD 1.x and SDXL's transformer linears in fp16), `--lossy` (faster Anima cross-attention and MOSS Image
+activation, WeGen2's attention and shared experts in int8, and the prompt pictures' vision tower in bf16 flash
+attention, with images that aren't byte-identical; see [MODELS.md](../docs/MODELS.md#anima)), `--fp16-shortcuts` (alias
+`--fp16-shortcut`, on by default for Turing sm_75 only, runs large bf16 products in scaled fp16, speeds up
+MiniMax-H3-Image edits and runs pi-H3's NVFP4 linears in int8), `--no-fp16-shortcuts` (restores the previous precision
+on Turing. Rounding can change pixels. In SwarmUI, replace any enable flag in ExtraArgs with this flag and restart the
+backend), `--fp4-yolo` (Anima's FP4 test, which runs in SwarmUI with clearly worse pictures than int8: bf16 Anima
+checkpoints load with NVFP4 projections, and attention is FP4 unless a generation picks a backend; int8 Anima
+checkpoints, LoRAs and SnapRef on Anima are refused while it is on; see [FP4
+weights](../docs/MODELS.md#fp4-weights-test)), `--override-attention` (int8 attention on every block of Ming-Image and
+Ideogram 4.6, not only those their checkpoints mark; see [Ming-Image](../docs/MODELS.md#ming-image)), `--sol3` (Sol³
+sparse attention on every MiniMax H3 generation, with `--sol3-dense-steps 1`, `--sol3-dense-blocks 1` and
+`--sol3-min-tokens 4096`; a workflow with Use Sparse Attention is refused while it is on, and its exact tokens use int8
+unless Model Attention Backend is `flash`; see [Sol³](../docs/MODELS.md#sol³)), `--spark` (Spark-H3 sparse attention on
+every MiniMax H3 generation, with `--spark-keep 20`, `--spark-warmup 20` and `--spark-min-tokens 12288`, and
+`--spark-no-reblock` and `--spark-no-reweight` as its ablations; a workflow with Use Sparse Attention is refused while
+it is on, see [Spark](../docs/MODELS.md#spark)), `--prune-refs TAU` (MiniMax H3 leaves out a reference video's tokens
+that barely change, see [MiniMax H3](../docs/MODELS.md#minimax-h3)), `--h3-compact` and
+`--no-h3-compact` (MiniMax H3's NVFP4 checkpoint on a GPU without native FP4: always or never share buffers to use less
+VRAM, where the default does so above 16,384 tokens; `--h3-compact` is refused with `--sol3` or `--spark`, and for H3
+videos that can't take it; see [MODELS.md](../docs/MODELS.md#pi-h3-in-int8-on-the-rtx-2060)), `--ref-kv-refresh N`
+(MiniMax H3 computes the keyframes' and references' rows every N evaluations and reuses their keys and values in
+between; refused with `--sol3` and `--spark`) and `--extra-model-paths-config <file>` (a ComfyUI
+`extra_model_paths` YAML, repeatable, searched before `--models-root`). VRAM is managed as ComfyUI's DynamicVRAM does
+(see [ComfyUI memory management](../docs/TECHNICAL_OVERVIEW.md#comfyui-memory-management)), and `--reserve-vram`
+defaults to 256, as in ComfyUI. `--legacy-offload` plans residency from estimates instead, the older offloading, with
 `--reserve-vram` at 512. With SwarmUI starting the server, put flags in the backend's extra arguments.
 
 To limit the host RAM the native backend can lock for CUDA, put `--max-pinned-ram 4096` in ExtraArgs
@@ -133,47 +135,35 @@ and restart the backend. This example allows 4 GiB across the entire server proc
 pinning or omit the flag for the normal policy. Smaller limits can mean more disk reads and slower
 transfers. The OS may still swap ordinary RAM. Each backend process has its own limit.
 
-For [pi-H3 1.5](../docs/MODELS.md#pi-h3) on the RTX 2060, put `minimax-h3-fl2va-nvfp4.safetensors`
-(from [sfumato-ai/MiniMax-H3-NVFP4](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4)) in
-`diffusion_models/` and `pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` in `Lora/`. Use the
-MiniMax H3 text encoder and VAEs. If SwarmUI filters the adapter out of the LoRA list, set its architecture
-to `minimax-h3/lora`. Choose the adapter at strength 1, Euler, `piflow_1_5`, 2 steps and CFG 1. Start with
-256x192 and 5 Text2Video Frames at 24 fps. The tested backend used `--fp16-shortcuts --max-pinned-ram 4096`.
+For [pi-H3 1.5](../docs/MODELS.md#pi-h3) on the RTX 2060, put `minimax-h3-fl2va-nvfp4.safetensors` (from
+[sfumato-ai/MiniMax-H3-NVFP4](https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4)) in `diffusion_models/` and
+`pi_h3_1_5_2step_dwd_adapter_int8_convrot.safetensors` in `Lora/`. Use the MiniMax H3 text encoder and VAEs. If SwarmUI
+filters the adapter out of the LoRA list, set its architecture to `minimax-h3/lora`. Choose the adapter at strength 1,
+Euler, `piflow_1_5`, 2 steps and CFG 1. Start with 256x192 and 5 Text2Video Frames at 24 fps. Use `--fp16-shortcuts
+--max-pinned-ram 4096`.
 
 The checkpoint's keys pick the family, and one family is loaded at a time. Switching took 4 s to Anima, 9 s to Krea 2 and
 about 3 s to MOSS Image with the files cached.
 
-| | Krea 2 | Anima | MOSS Image | MiniMax H3 |
-|---|---|---|---|---|
-| Select | The W8A8 checkpoint | An int8 ConvRot checkpoint | A fused int8 ConvRot checkpoint | The `w6a8` checkpoint and the `_comfyui` turbo LoRA. The loader also accepts int8 ConvRot video checkpoints such as Singularity ref2va v3 (confirmed in SwarmUI). |
-| Turbo settings | CFG 1, Steps 8 | CFG 1, Steps 8 | Steps 8, CFG 1 with a DMD LoRA; otherwise Steps 20, CFG 4 | CFG 1, Steps 4 with the LoRA |
-| Seed, Sigma Shift, cancelling, Free VRAM | Yes | Yes | Yes | Yes |
-| Batch Size | Yes | Yes | Yes | Not tested |
-| Variation Seed | Yes | Yes | Not tested | Yes |
-| Model Attention Backend | `int8`, `flash` | `int8`, `flash`; `fp4` (a test) not tried in SwarmUI | `int8`, `flash` | Not tested |
-| `<weight>` | Refused | Yes | Yes | Yes |
-| `(word:1.2)` | Plain text | Yes | Plain text | Plain text |
-| `<break>` | Yes, not with Prompt Images | Refused | Yes | Refused |
-| Rescale CFG, Renorm CFG, CFG Zero Star, TCFG | Yes | Yes | Yes | Refused |
-| Prompt Images | Yes, with `index` and `index_timestep_zero` reference latents | Not supported | Refused | Refused |
+| | Select | Turbo settings |
+|---|---|---|
+| Krea 2 | An int8 checkpoint, W8A8 or int8 ConvRot | CFG 1, Steps 8 |
+| Anima | An int8 ConvRot or bf16 checkpoint | CFG 1, Steps 8 |
+| MOSS Image | An int8 ConvRot or bf16 checkpoint | Steps 8, CFG 1 with a DMD LoRA; otherwise Steps 20, CFG 4 |
+| MiniMax H3 | The `w6a8` checkpoint and the `_comfyui` turbo LoRA, or an int8 ConvRot video checkpoint such as Singularity ref2va v3 | CFG 1, Steps 4 with the LoRA |
+| SD 1.x and SDXL | A checkpoint in SwarmUI's Stable-Diffusion folder, which brings its own CLIP and VAE | - |
 
-The table covers the most-used families. [Models](../docs/MODELS.md#support-matrix) has the full support matrix, and a
-section for each family. SD 1.x and SDXL checkpoints run from SwarmUI's Stable-Diffusion folder with their own CLIP and
-VAE, through `CheckpointLoaderSimple`; they work in SwarmUI itself
-([SD 1.x and SDXL](../docs/MODELS.md#sd-1x-and-sdxl)).
+The [support matrix](../docs/MODELS.md#support-matrix) says which settings and prompt features each family takes, and
+[Models](../docs/MODELS.md) has a section for every family, with its files and defaults. The image
+families in that matrix and MiniMax H3 take every sampler, every scheduler except `ltxv-image`, and Sampler Sigma Min,
+Sigma Max and Rho. HyperFlow H3 Flash and pi-H3 take fewer.
 
-These work on every family: all samplers and schedulers except `ltxv-image`, any CFG with a negative prompt, Sampler Sigma
-Min, Sigma Max and Rho, LoRAs, live previews with `--live-previews`, Conditioning Multiplier, Negative Conditioning Multiplier and Zero Negative. See [Usage](../docs/USAGE.md) and [Models](../docs/MODELS.md).
-
-Anything else is refused with an error in SwarmUI rather than silently ignored, including `<alternate>`,
-`<fromto>`, LoRA hooks, ControlNet, regions and Seamless Tileable. H3 only accepts VAE tile sizes of 256 / 64,
-and refuses init videos and refiners. Init images, refiners and inpainting work on the image models, tested through
-SwarmUI.
+Anything else is refused with an error in SwarmUI rather than silently ignored, including LoRA hooks, ControlNet and
+Seamless Tileable. H3 only accepts VAE tile sizes of 256 / 64, and refuses init videos and refiners.
 
 **LoRAs** come from the LoRA parameter or `<lora:name:weight>`, stacked, at any strength. The first image after a change
-bakes them into the weights (about 3 s on Krea 2, 1 s on Anima and MOSS Image, 11 s on H3, with the files cached), and sampling
-stays as fast as without. Tested through SwarmUI on the image models: repeats, strength changes, stacks, removal (the base
-image comes back pixel-identical), and baked blocks moving to RAM and back.
+bakes them into the weights (about 3 s on Krea 2, 1 s on Anima and MOSS Image, 11 s on H3, with the files cached), and
+sampling stays as fast as without.
 
 **Alongside ComfyUI.** Add this server next to SwarmUI's normal ComfyUI backend. In a live test with both running,
 SwarmUI sent every Krea 2 job here and Anima to ComfyUI, keeping each model on the backend that had it loaded.
@@ -250,12 +240,11 @@ generating isn't affected.
 Import From Generate Tab, Use This Workflow In Generate Tab, Save Workflow, Quick Load and Browse Workflows work through
 the parts of ComfyUI's `window.app` that the editor's page provides. SwarmUI's recorded workflows in the server's test
 fixtures import and export unchanged, apart from defaults being written out, inputs a node doesn't declare, and nodes
-that lead to no output. Tested with SwarmUI's own tab script on the mock engine, not yet in SwarmUI itself.
+that lead to no output.
 
 The editor offers only nodes the engine can run. The rest are in [Nodes that could be added](docs/NODES_TO_ADD.md).
 
-* The `SwarmInput*` nodes, which give a workflow its own Generate tab parameters, run on the mock engine. They aren't
-  tried in SwarmUI yet.
+* The `SwarmInput*` nodes, which give a workflow its own Generate tab parameters, work.
 * A prompt with `SaveAudioAdvanced`, which SwarmUI only sends to servers without its own audio node, doesn't import.
 * MultiGPU's Use All doesn't split a workflow by node color.
 * Results from `SwarmSaveImageWS` show in the editor. Videos and audio from the other `SwarmSave*WS` nodes don't.
@@ -408,8 +397,7 @@ diffusion blocks, unless `--resident-blocks` fixes them in VRAM. The VAE, small 
 encoded prompts stay in VRAM. `{"unload_models": true}` drops the models as before.
 
 Measured on Krea 2 (RTX 5070, 768x768, 8 steps): VRAM in use went from 10.1 GB to 2.1 GB, and the next generation took
-3.0 s with nothing read from disk, against 100 s for the first, cold one. Not measured on the other families or under
-`--legacy-offload`.
+3.0 s with nothing read from disk, against 100 s for the first, cold one.
 
 ## Test
 

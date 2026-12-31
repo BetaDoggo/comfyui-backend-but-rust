@@ -1,5 +1,7 @@
 # WeGen2 for SwarmUI
 
+> **Experimental.** WeGen2 isn't a support focus: problems with it may not get fixed, and new features may skip it.
+
 A SwarmUI extension that generates with WeChatCV's [WeGen2](https://huggingface.co/GrayShine/WeGen2) on the
 **comfy-rust** backend: text to image, and with prompt images an edit or a composition of them. WeGen2 is a 61B
 mixture-of-experts model (about 7B active a token) that draws in pixels with its own sampler, with no VAE or separate
@@ -58,10 +60,3 @@ not dropped:
 * Image to video, Remove Background, SeedVR and RelayVSR, because the workflow ends at the save
 
 The model preload (SwarmUI's load model action) sends `WeGen2ImageLoad`, which loads the model without generating.
-
-## Status
-
-* Not yet tested in SwarmUI. The engine itself works from the CLI: text to image and an edit at 1024x1024.
-* comfy-rust's `WeGen2ImageGenerate` and `WeGen2ImageLoad` nodes pass with the mock engine, prompt images included.
-* The C# compiles against SwarmUI's build.
-* See [Models](../../docs/MODELS.md#wegen2) for how it compares with the model's own code.

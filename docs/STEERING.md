@@ -65,7 +65,6 @@ python tools/steer_fit.py with_tokens.safetensors without_tokens.safetensors -o 
 `--steer FILE[:ALPHA[:STEPS[:BLOCKS]]]` is repeatable, so an early-step and a late-step map can run together. Ranges are
 `a-b` with `b` exclusive, and steps count from 0.
 
-Not tested: other concepts, other samplers, CFG above 1, batches above 1, LoRAs together with steering, and SwarmUI.
 A LoRA change drops `--concept`'s encoded prompts.
 
 # Style from a picture (Anima, experimental)
@@ -94,8 +93,7 @@ reference's subject leaked in:
 
 Shared attention copies the reference's subject whatever the blocks, steps or RoPE frame. Shuffling the reference stops
 that, but it also stops most of the style. AdaIN at 1.0 breaks the image. Adding `--style-steps 2-8` keeps more of the
-unstyled composition (thumbnail correlation 0.62 against 0.46). Not tested: real artwork or photos as references,
-CFG above 1, batches above 1, and SwarmUI. SnapRef and a style reference can't be combined.
+unstyled composition (thumbnail correlation 0.62 against 0.46). SnapRef and a style reference can't be combined.
 
 ## Broke Anima Style Reference (ComfyUI node, SwarmUI extension, comfy-server; Anima and Krea 2)
 
@@ -147,9 +145,8 @@ thumbnails with each model's own unstyled image:
 | Anima at 0.6, for comparison | 3.97 | 92% | 3% | 0.74 |
 
 Pixel art scores 5.2 at 0.6 and 6.7 at 0.8, and the image doesn't break at 0.8. The ink sketch scores 0 at every
-strength: the image turns pale but stays shaded. On one pixel-art image (0.6, restyle), this engine through
-comfy-server and the CLI gave identical images, 21.2 dB from ComfyUI's; unstyled, the same prompt is 18.9 dB from
-ComfyUI's. Sampling took 1.0 s per evaluation against 0.59 s unstyled. Not tested on Krea 2: CFG above 1, batches above
-1, reference latents together with a style reference, and SwarmUI itself.
+strength: the image turns pale but stays shaded. On one pixel-art image (0.6, restyle), this engine through comfy-server
+and the CLI gave identical images, 21.2 dB from ComfyUI's; unstyled, the same prompt is 18.9 dB from ComfyUI's. Sampling
+took 1.0 s per evaluation against 0.59 s unstyled.
 
 `--init-image a.png --denoise 0.6` is plain img2img for Anima: the picture is resized to `--width` x `--height`.

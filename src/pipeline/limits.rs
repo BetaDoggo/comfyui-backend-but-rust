@@ -1,4 +1,4 @@
-//! Validate byte and pixel counts before allocating or initializing CUDA.
+//! Validate byte counts and picture sizes before allocating or initializing CUDA.
 use anyhow::{bail, ensure, Result};
 
 pub(super) fn reserve_bytes(mib: usize) -> Result<usize> {
@@ -7,12 +7,14 @@ pub(super) fn reserve_bytes(mib: usize) -> Result<usize> {
     Ok(mib << 20)
 }
 
-pub(super) fn check_size(width: usize, height: usize, multiple: usize, max_pixels: usize) -> Result<()> {
+/// Any size is allowed that the kernels can count: they take `int`, so a larger area would wrap instead of running out of
+/// memory.
+pub(super) fn check_size(width: usize, height: usize, multiple: usize) -> Result<()> {
     if multiple == 0 || width == 0 || height == 0 || width % multiple != 0 || height % multiple != 0 {
         bail!("width and height must be positive multiples of {multiple}");
     }
-    if width.checked_mul(height).is_none_or(|area| area > max_pixels) {
-        bail!("{width}x{height} exceeds the {max_pixels} pixel limit");
+    if width.checked_mul(height).is_none_or(|area| area > i32::MAX as usize) {
+        bail!("{width}x{height} has more pixels than a 32-bit count holds");
     }
     Ok(())
 }
@@ -23,11 +25,12 @@ mod tests {
 
     #[test]
     fn dimensions_must_fit_without_wrapping() {
-        check_size(1024, 512, 16, 1024 * 512).unwrap();
-        assert!(check_size(1024, 512, 16, 1024 * 512 - 1).is_err());
-        assert!(check_size(usize::MAX - 15, 16, 16, usize::MAX).is_err());
-        assert!(check_size(0, 16, 16, 256).is_err());
-        assert!(check_size(17, 16, 16, 512).is_err());
+        check_size(1024, 512, 16).unwrap();
+        check_size(2912, 4256, 32).unwrap();
+        assert!(check_size(65536, 32768, 16).is_err());
+        assert!(check_size(usize::MAX - 15, 16, 16).is_err());
+        assert!(check_size(0, 16, 16).is_err());
+        assert!(check_size(17, 16, 16).is_err());
     }
 
     #[test]

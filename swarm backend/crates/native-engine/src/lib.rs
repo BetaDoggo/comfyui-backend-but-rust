@@ -755,11 +755,6 @@ mod tests {
 
     #[test]
     fn invalid_limits_are_refused_before_cuda_initialization() {
-        for max_side in [0, usize::MAX] {
-            let options = NativeOptions { max_side, ..Default::default() };
-            let e = NativeEngine::new(&options).err().unwrap();
-            assert!(e.to_string().contains("--max-side"), "{e}");
-        }
         let options = NativeOptions { reserve_vram_mb: usize::MAX, ..Default::default() };
         let e = NativeEngine::new(&options).err().unwrap();
         assert!(e.to_string().contains("--reserve-vram"), "{e}");

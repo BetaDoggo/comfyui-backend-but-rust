@@ -10,8 +10,6 @@ pub struct NativeOptions {
     /// `Some(headroom MB)`: ComfyUI's DynamicVRAM memory management, the default; `None` is the legacy planner
     /// (`--legacy-offload`).
     pub comfy_memory: Option<usize>,
-    /// Largest side (pixels, at 1:1) of a generation.
-    pub max_side: usize,
     pub threads: usize,
     /// Send latent previews while sampling.
     pub live_previews: bool,
@@ -74,7 +72,7 @@ impl SparkOptions {
 
 impl Default for NativeOptions {
     fn default() -> Self {
-        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), max_side: 2048, threads: 6, live_previews: false, int8_weights: true, override_attention: false, default_int8_attention: true, lossy: false, fp16_shortcuts: None, prune_refs: 0.0, ref_kv_refresh: 0, h3_compact: None, sol3: None, spark: None, fp4_yolo: false }
+        Self { reserve_vram_mb: 512, comfy_memory: Some(COMFY_HEADROOM_MB), threads: 6, live_previews: false, int8_weights: true, override_attention: false, default_int8_attention: true, lossy: false, fp16_shortcuts: None, prune_refs: 0.0, ref_kv_refresh: 0, h3_compact: None, sol3: None, spark: None, fp4_yolo: false }
     }
 }
 
@@ -93,8 +91,7 @@ fn sparse(method: h3::SparseMethod, min_tokens: usize) -> h3::SparseAttn {
 }
 
 impl NativeOptions {
-    pub(super) fn checked_max_pixels(&self) -> anyhow::Result<usize> {
-        anyhow::ensure!(self.max_side > 0, "--max-side must be positive");
+    pub(super) fn check(&self) -> anyhow::Result<()> {
         anyhow::ensure!(self.prune_refs.is_finite() && self.prune_refs >= 0.0, "--prune-refs must be finite and nonnegative");
         if self.sol3.is_some() || self.spark.is_some() {
             anyhow::ensure!(self.sol3.is_none() || self.spark.is_none(), "--sol3 and --spark are mutually exclusive");
@@ -104,28 +101,25 @@ impl NativeOptions {
         if let Some(s) = self.spark {
             anyhow::ensure!(s.keep > 0.0 && s.keep <= 1.0 && (0.0..=1.0).contains(&s.warmup), "invalid Spark keep or warmup fraction");
         }
-        self.max_side.checked_mul(self.max_side).ok_or_else(|| anyhow::anyhow!("--max-side is too large"))
+        Ok(())
     }
 }
 
 #[test]
 fn rejects_invalid_options_before_generator_setup() {
     let mut o = NativeOptions::default();
-    assert_eq!(o.checked_max_pixels().unwrap(), 2048 * 2048);
-    o.max_side = usize::MAX;
-    assert!(o.checked_max_pixels().is_err());
-    o.max_side = 512;
+    assert!(o.check().is_ok());
     o.spark = Some(SparkOptions { keep: 0.2, warmup: 0.2, min_tokens: 0, reblock: true, reweight: true });
-    assert!(o.checked_max_pixels().is_ok());
+    assert!(o.check().is_ok());
     o.h3_compact = Some(true);
-    assert!(o.checked_max_pixels().is_err());
+    assert!(o.check().is_err());
     o.h3_compact = None;
     o.ref_kv_refresh = 2;
-    assert!(o.checked_max_pixels().is_err());
+    assert!(o.check().is_err());
     o.ref_kv_refresh = 1;
     o.sol3 = Some(Sol3Options { dense_steps: 1, dense_first_blocks: 1, min_tokens: 0 });
-    assert!(o.checked_max_pixels().is_err());
+    assert!(o.check().is_err());
     o.sol3 = None;
     o.spark.as_mut().unwrap().keep = f64::NAN;
-    assert!(o.checked_max_pixels().is_err());
+    assert!(o.check().is_err());
 }

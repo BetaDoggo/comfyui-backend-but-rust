@@ -60,7 +60,7 @@ fn shrinking<T>(mut tile: Tile, asked: bool, (width, height): (usize, usize), st
     }
 }
 
-/// SeedVR2's size check. `--max-side` doesn't bound it: its VAE tiles what doesn't fit, as ComfyUI's does, and its DiT
+/// SeedVR2's size check. Its VAE tiles what doesn't fit, as ComfyUI's does, and its DiT
 /// attends in windows, so its memory grows only linearly with the picture.
 fn check_sides(width: usize, height: usize) -> Result<()> {
     if width % 16 != 0 || height % 16 != 0 || width == 0 || height == 0 {

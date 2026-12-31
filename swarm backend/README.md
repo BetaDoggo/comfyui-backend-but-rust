@@ -72,7 +72,6 @@ in a preset to pin a model to this one. Both share the GPU's memory.
 | `--extra-model-paths-config <file>` | A ComfyUI `extra_model_paths` file |
 | `--listen`, `--port` | The address, `127.0.0.1` and `8188` by default |
 | `--live-previews` | Show previews while sampling |
-| `--max-side 2048` | The largest picture allowed, as the side of a square |
 | `--max-frame-batch-mib 4096` | The largest batch of pictures or video frames in RAM. A bigger one is an error |
 | `--max-history 1000` | How many finished jobs to remember |
 | `--sol3`, `--spark` | [Sparse attention](../docs/MODELS.md#sparse-attention) on every MiniMax H3 video. SwarmUI's Use Sparse Attention is refused while one is on |

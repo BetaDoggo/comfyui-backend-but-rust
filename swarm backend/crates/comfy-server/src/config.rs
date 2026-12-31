@@ -83,9 +83,9 @@ pub struct Config {
     #[arg(long, hide = true, default_value_t = false, conflicts_with = "legacy_offload")]
     pub comfy_memory_mode: bool,
 
-    /// native engine: largest side (pixels, at 1:1) of a generation.
-    #[arg(long, default_value_t = 2048)]
-    pub max_side: usize,
+    /// Does nothing, as pictures have no size limit; kept so existing launch arguments still work.
+    #[arg(long, hide = true)]
+    pub max_side: Option<usize>,
 
     /// native engine: send latent previews while sampling. Off by default.
     #[arg(long, default_value_t = false)]
@@ -235,7 +235,7 @@ impl Config {
             max_pinned_ram: None,
             legacy_offload: false,
             comfy_memory_mode: false,
-            max_side: 2048,
+            max_side: None,
             live_previews: false,
             no_quant: false,
             lossy: false,

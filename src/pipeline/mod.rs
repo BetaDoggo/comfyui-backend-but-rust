@@ -71,8 +71,6 @@ pub struct LoadOptions {
     /// Size the initial residency plan is made for (it is re-planned per request).
     pub max_width: usize,
     pub max_height: usize,
-    /// Largest request accepted (width * height).
-    pub max_pixels: usize,
     pub reserve_vram_mb: usize,
     pub resident_blocks: Option<usize>,
     pub slots: usize,
@@ -544,7 +542,6 @@ fn nothing_for(loras: &[lora::Lora], what: &str) -> Result<()> {
 /// The stream and the memory settings every family plans with.
 struct Env {
     st: Stream,
-    max_pixels: usize,
     max_width: usize,
     max_height: usize,
     reserve: usize,
@@ -573,9 +570,9 @@ impl Env {
         self.check_size_of(width, height, 16)
     }
 
-    /// Sides positive multiples of `multiple`, within the pixel limit.
+    /// Sides positive multiples of `multiple`.
     fn check_size_of(&self, width: usize, height: usize, multiple: usize) -> Result<()> {
-        limits::check_size(width, height, multiple, self.max_pixels)
+        limits::check_size(width, height, multiple)
     }
 
     /// Re-plan which DiT blocks live in VRAM from the memory free right now (other applications
@@ -903,7 +900,6 @@ impl Generator {
         }
         let env = Env {
             st,
-            max_pixels: o.max_pixels,
             max_width: o.max_width,
             max_height: o.max_height,
             reserve,

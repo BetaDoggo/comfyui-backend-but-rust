@@ -118,7 +118,6 @@ fn run(args: Args) -> Result<()> {
         vae: args.vae_of(&families::KREA2),
         max_width: args.width,
         max_height: args.height,
-        max_pixels: args.width.checked_mul(args.height).context("image area is too large")?,
         reserve_vram_mb: args.reserve_vram.unwrap_or(512),
         // comfy_memory_mode is the default, so only --legacy-offload changes anything
         resident_blocks: args.resident_blocks,

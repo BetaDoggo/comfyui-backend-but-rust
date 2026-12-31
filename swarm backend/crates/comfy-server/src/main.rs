@@ -67,7 +67,6 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
             let options = native_engine::NativeOptions {
                 reserve_vram_mb: cfg.reserve_vram.unwrap_or(512),
                 comfy_memory: (!cfg.legacy_offload).then(|| cfg.reserve_vram.unwrap_or(native_engine::COMFY_HEADROOM_MB)),
-                max_side: cfg.max_side,
                 live_previews: cfg.live_previews,
                 int8_weights: !cfg.no_quant,
                 lossy: cfg.lossy,

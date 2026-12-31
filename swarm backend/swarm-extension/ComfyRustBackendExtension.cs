@@ -309,7 +309,7 @@ public class ComfyRustSelfStartBackend : ComfyUIAPIAbstractBackend
         [ConfigComment("The location of 'selfstart.bat' in the repository's 'swarm backend' folder.")]
         public string StartScript = "";
 
-        [ConfigComment("Any arguments to add to the server launch, such as '--ffmpeg <path>', '--reserve-vram 512' or '--max-side 2048'.")]
+        [ConfigComment("Any arguments to add to the server launch, such as '--ffmpeg <path>' or '--reserve-vram 512'.")]
         public string ExtraArgs = "";
 
         [ConfigComment("Whether to send latent previews while sampling.")]

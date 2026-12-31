@@ -168,7 +168,6 @@ fn wegen2_and_relayvsr_refuse_older_gpus() {
         vae: PathBuf::new(),
         max_width: 1024,
         max_height: 1024,
-        max_pixels: 1024 * 1024,
         reserve_vram_mb: 256,
         resident_blocks: None,
         slots: 2,

@@ -5,14 +5,13 @@ use super::*;
 
 impl NativeEngine {
     pub fn new(o: &NativeOptions) -> anyhow::Result<Self> {
-        let max_pixels = o.checked_max_pixels()?;
+        o.check()?;
         let load = LoadOptions {
             dit: PathBuf::new(),
             te: PathBuf::new(),
             vae: PathBuf::new(),
             max_width: 1024,
             max_height: 1024,
-            max_pixels,
             reserve_vram_mb: o.reserve_vram_mb,
             resident_blocks: None,
             slots: 2,

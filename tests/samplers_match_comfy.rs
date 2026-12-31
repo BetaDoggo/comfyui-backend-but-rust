@@ -19,7 +19,7 @@ fn model_sampling(c: &Value) -> ModelSampling {
     let shift = c["shift"].as_f64().unwrap();
     match c["kind"].as_str().unwrap() {
         "flow" => ModelSampling::Flow { shift },
-        "eps" => ModelSampling::Discrete,
+        "eps" => ModelSampling::Discrete { zsnr: false },
         _ => ModelSampling::Flux { shift },
     }
 }

@@ -81,14 +81,14 @@ pub enum ModelSampling {
     Grid(SigmaGrid),
     /// `SenseNovaModelSampling`: sigma is the shifted `1 - timestep`, over a table of 1001 sigmas from 0 to 1.
     SenseNova { shift: f64 },
-    /// The linear beta schedule from 0.00085 to 0.012 over 1000 timesteps.
-    Discrete,
+    /// The linear beta schedule from 0.00085 to 0.012 over 1000 timesteps, with `zsnr` rescaled to end in pure noise.
+    Discrete { zsnr: bool },
 }
 
 /// `ModelSamplingDiscrete`'s sigmas and their logs, in float32 from the float64 schedule.
-fn discrete_table() -> &'static (V, V) {
-    static T: std::sync::OnceLock<(V, V)> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
+fn discrete_table(zsnr: bool) -> &'static (V, V) {
+    static T: [std::sync::OnceLock<(V, V)>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    T[zsnr as usize].get_or_init(|| {
         let (a, b) = (0.00085f64.sqrt(), 0.012f64.sqrt());
         let n = 1000;
         let step = (b - a) / (n - 1) as f64;
@@ -98,8 +98,18 @@ fn discrete_table() -> &'static (V, V) {
             // torch.linspace in float64, squared
             let v = if i < n / 2 { a + step * i as f64 } else { b - step * (n - i - 1) as f64 };
             cum *= 1.0 - v * v;
-            sigmas.push(((1.0 - cum) / cum).sqrt() as f32);
+            sigmas.push(((1.0 - cum) / cum).sqrt());
         }
+        if zsnr {
+            // `rescale_zero_terminal_snr_sigmas`: the first timestep stays, and the last one's signal goes to zero
+            let signal = |s: f64| (1.0 / (s * s + 1.0)).sqrt();
+            let (first, last) = (signal(sigmas[0]), signal(sigmas[n - 1]));
+            for (i, s) in sigmas.iter_mut().enumerate() {
+                let bar = if i == n - 1 { 4.8973451890853435e-08 } else { ((signal(*s) - last) * (first / (first - last))).powi(2) };
+                *s = ((1.0 - bar) / bar).sqrt();
+            }
+        }
+        let sigmas: V = sigmas.into_iter().map(|s| s as f32).collect();
         let logs = sigmas.iter().map(|s| s.ln()).collect();
         (sigmas, logs)
     })
@@ -166,8 +176,8 @@ impl ModelSampling {
             ModelSampling::Flux { shift } => flux_shift(shift, t),
             ModelSampling::Grid(g) => g.sigma(t),
             ModelSampling::SenseNova { shift } => snr_shift(shift as f32, 1.0 - t),
-            ModelSampling::Discrete => {
-                let logs = &discrete_table().1;
+            ModelSampling::Discrete { zsnr } => {
+                let logs = &discrete_table(zsnr).1;
                 let t = t.clamp(0.0, (logs.len() - 1) as f32);
                 let (lo, hi) = (t.floor() as usize, t.ceil() as usize);
                 let w = t - t.floor();
@@ -182,13 +192,11 @@ impl ModelSampling {
             let s = shift as f32;
             return 1.0 - if s == 1.0 { sigma } else { sigma / (s - (s - 1.0) * sigma) };
         }
-        if self.is_flow() {
-            return sigma;
-        }
+        let ModelSampling::Discrete { zsnr } = self else { return sigma };
         let ls = sigma.ln();
         // argmin keeps the first of equal distances
         let mut best = (f32::INFINITY, 0usize);
-        for (i, l) in discrete_table().1.iter().enumerate() {
+        for (i, l) in discrete_table(zsnr).1.iter().enumerate() {
             let d = (ls - l).abs();
             if d < best.0 {
                 best = (d, i);
@@ -199,7 +207,7 @@ impl ModelSampling {
 
     /// False for `EPS` models.
     pub fn is_flow(self) -> bool {
-        !matches!(self, ModelSampling::Discrete)
+        !matches!(self, ModelSampling::Discrete { .. })
     }
 
     /// `sigma_to_half_log_snr`.
@@ -239,8 +247,8 @@ impl ModelSampling {
     }
 
     fn table(self) -> V {
-        if self == ModelSampling::Discrete {
-            return discrete_table().0.clone();
+        if let ModelSampling::Discrete { zsnr } = self {
+            return discrete_table(zsnr).0.clone();
         }
         if let ModelSampling::SenseNova { .. } = self {
             // linspace(1000, 0, 1001) through `sigma`, ascending
@@ -256,8 +264,8 @@ impl ModelSampling {
 
     /// `model_sampling.sigma_min`: the table's first entry.
     pub fn sigma_min(self) -> f32 {
-        if self == ModelSampling::Discrete {
-            return discrete_table().0[0];
+        if let ModelSampling::Discrete { zsnr } = self {
+            return discrete_table(zsnr).0[0];
         }
         if let ModelSampling::SenseNova { .. } = self {
             return 0.0;
@@ -280,7 +288,7 @@ impl ModelSampling {
             ModelSampling::Flow { shift } if shift == 1.0 => t,
             ModelSampling::Flow { shift } | ModelSampling::SenseNova { shift } => shift * t / (1.0 + (shift - 1.0) * t),
             ModelSampling::Flux { shift } => shift.exp() / (shift.exp() + (1.0 / t - 1.0)),
-            ModelSampling::Discrete => return self.sigma((t * 999.0) as f32),
+            ModelSampling::Discrete { .. } => return self.sigma((t * 999.0) as f32),
             ModelSampling::Grid(_) => unreachable!(),
         }) as f32
     }
@@ -2580,6 +2588,33 @@ mod tests {
             let mut t = BrownianTree::new(0.0291f32 as f64, 1.0, 42, cpu, 16 * 128 * 128, batch);
             let w = t.query(0.7f32 as f64, 0.95f32 as f64);
             assert!(w.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-5), "{:?}", &w[..3]);
+        }
+    }
+
+    #[test]
+    fn zero_terminal_snr_is_comfyuis() {
+        // ModelSamplingDiscrete(zsnr=True) and calculate_sigmas(.., 5)
+        let near = |got: f32, want: f32| assert!((got - want).abs() <= want.abs() * 2e-6, "{got}, not {want}");
+        let ms = ModelSampling::Discrete { zsnr: true };
+        let table = ms.table();
+        for (i, want) in [(0, 0.029167158529162407), (1, 0.04206756502389908), (250, 0.7298411130905151), (500, 1.7745574712753296),
+            (750, 5.430343151092529), (998, 2254.238037109375), (999, 4518.763671875)] {
+            near(table[i], want);
+        }
+        for (sigma, want) in [(0.03, 0.0), (1.0, 337.0), (14.6, 880.0), (100.0, 977.0), (3000.0, 998.0), (4518.0, 999.0)] {
+            assert_eq!(ms.timestep(sigma), want);
+        }
+        near(ms.percent_to_sigma(0.3), 4.1204705238342285);
+        for (scheduler, want) in [
+            ("normal", [4518.763671875, 5.406622409820557, 1.7713158130645752, 0.7291437983512878, 0.029167160391807556, 0.0]),
+            ("simple", [4518.763671875, 7.410702705383301, 2.6048548221588135, 1.2413748502731323, 0.5947514772415161, 0.0]),
+            ("karras", [4518.7626953125, 909.6912841796875, 113.37004089355469, 5.771888256072998, 0.029167156666517258, 0.0]),
+            ("sgm_uniform", [4518.763671875, 7.420985221862793, 2.6091878414154053, 1.2439597845077515, 0.5967738032341003, 0.0]),
+            ("beta", [4518.763671875, 14.048084259033203, 3.0661709308624268, 1.0919628143310547, 0.4113806188106537, 0.0]),
+        ] {
+            let got = sigmas(ms, "euler", scheduler, 5, (128, 128), None).unwrap();
+            assert_eq!(got.len(), want.len());
+            got.iter().zip(want).for_each(|(g, w)| near(*g, w));
         }
     }
 

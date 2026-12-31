@@ -122,7 +122,7 @@ pub const SD1: Defaults = Defaults {
     dit: "Stable-diffusion/v1-5-pruned-emaonly-fp16.safetensors",
     te: None,
     vae: None,
-    sampling: Some(ModelSampling::Discrete),
+    sampling: Some(ModelSampling::Discrete { zsnr: false }),
     takes_shift: false,
     sampler: "euler",
     steps: Some(20),
@@ -216,7 +216,7 @@ mod tests {
         assert_eq!(ANIMA.sampling_with(Some(2.0)), Some(ModelSampling::Flow { shift: 2.0 }));
         assert_eq!(KREA2.sampling_with(Some(2.0)), Some(ModelSampling::Flux { shift: 2.0 }));
         assert_eq!(KREA2.sampling_with(None), KREA2.sampling);
-        assert_eq!(SD1.sampling_with(Some(2.0)), Some(ModelSampling::Discrete));
+        assert_eq!(SD1.sampling_with(Some(2.0)), Some(ModelSampling::Discrete { zsnr: false }));
         assert_eq!(H3_IMAGE.sampling_with(Some(2.0)), None);
     }
 

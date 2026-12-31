@@ -39,26 +39,17 @@ pub fn is_h3(has: impl Fn(&str) -> bool) -> bool {
     has("video_patch_proj.weight") && has("audio_patch_proj.weight")
 }
 
-/// The prefix of a MiniMax H3 file's keys: none, or the `model.diffusion_model.` of a single-file checkpoint such as
-/// tela's NVFP4 release.
-pub fn key_prefix(has: impl Fn(&str) -> bool) -> Option<&'static str> {
-    ["", "model.diffusion_model."].into_iter().find(|p| has(&format!("{p}video_patch_proj.weight")) && has(&format!("{p}audio_patch_proj.weight")))
-}
-
 /// True for tela's SVDQuant NVFP4 MiniMax H3 (`sfumato-ai/MiniMax-H3-NVFP4`): NVFP4 block linears with SmoothQuant
 /// scales and rank-32 bf16 pairs.
 pub fn is_nvfp4(has: impl Fn(&str) -> bool) -> bool {
-    key_prefix(&has).is_some_and(|p| has(&format!("{p}blocks.0.attn.qkv_proj.smooth_scale")))
+    is_h3(&has) && has("blocks.0.attn.qkv_proj.smooth_scale")
 }
 
-/// Ready a MiniMax H3 file for [`Dit::load`]: drop a single-file prefix from its keys, and for tela's NVFP4 release add
+/// Ready a MiniMax H3 file for [`Dit::load`]: for tela's NVFP4 release, add
 /// in RAM what the kernels read in another arrangement than the file's (the file itself is only read): each linear's
 /// block scales by tiles of 128 columns, its global scale once per row, and `lora_down` with SmoothQuant's scales folded
 /// in, as tela folds them as it loads, so the pair reads the unsmoothed input.
 pub fn prepare(st: &mut SafeTensors) -> Result<()> {
-    if let Some(p) = key_prefix(|k| st.has(k)).filter(|p| !p.is_empty()) {
-        st.tensors = std::mem::take(&mut st.tensors).into_iter().map(|(k, v)| (k.strip_prefix(p).map_or_else(|| k.clone(), str::to_string), v)).collect();
-    }
     if !st.has("blocks.0.attn.qkv_proj.smooth_scale") {
         return Ok(());
     }

@@ -135,6 +135,8 @@ Whichever route the nodes take, this part is always engine work:
   `run_*` function for the family read it, so nothing there repeats a shift or a file name.
 * **CLI detection.** For a family that runs from `--dit`, add its checkpoint signature and a test in
   [`src/detect.rs`](../../src/detect.rs). Use the same key checks as the loader.
+* **Checkpoint prefixes.** Add one of the diffusion model's tensors to `MARKS` in [`src/formats.rs`](../../src/formats.rs), so
+  files that put a prefix such as `model.diffusion_model.` before the names load too.
 * **The native engine.** Add the model under `src/`, and its family to the generator as a file in
   [`src/pipeline/`](../../src/pipeline/mod.rs): its state struct with every cache it keeps, an `impl FamilyState`, and a
   `Kind` and `Family` variant. Then add it to [`native-engine`](../crates/native-engine/src/lib.rs):

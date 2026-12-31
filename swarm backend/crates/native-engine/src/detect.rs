@@ -93,9 +93,9 @@ pub(crate) fn has_float_blocks(file: &ModelFile, family: Family) -> EngineResult
         // its FP8 file is read as bf16
         return Ok(true);
     }
-    let name = match diffusion::anima::key_prefix(|k| h.get(k).is_some()) {
-        Some(p) => format!("{p}blocks.0.mlp.layer1.weight"),
-        None => format!("layers.0.proj.{}.weight", diffusion::moss::first_qkv(|k| h.get(k).is_some())),
+    let name = match diffusion::anima::is_anima(|k| h.get(k).is_some()) {
+        true => "blocks.0.mlp.layer1.weight".to_string(),
+        false => format!("layers.0.proj.{}.weight", diffusion::moss::first_qkv(|k| h.get(k).is_some())),
     };
     Ok(!matches!(h[name]["dtype"].as_str(), Some("I8" | "U8")))
 }
@@ -128,16 +128,16 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         check_format(file, &h, "SeedVR2 3B", "blocks.0.attn.proj_qkv.vid")?;
         return Ok(Family::SeedVr2);
     }
-    if let Some(p) = diffusion::relayvsr::key_prefix(|k| h.get(k).is_some()) {
-        check_format(file, &h, "RelayVSR", &format!("{p}blocks.0.self_attn.q"))?;
+    if diffusion::relayvsr::is_relayvsr(|k| h.get(k).is_some()) {
+        check_format(file, &h, "RelayVSR", "blocks.0.self_attn.q")?;
         return Ok(Family::RelayVsr);
     }
-    if let Some(p) = diffusion::qwen21::key_prefix(|k| h.get(k).is_some()) {
-        check_format(file, &h, "Qwen Image 2.1", &format!("{p}transformer_blocks.0.img_mlp.gate_up"))?;
+    if diffusion::qwen21::is_qwen21(|k| h.get(k).is_some()) {
+        check_format(file, &h, "Qwen Image 2.1", "transformer_blocks.0.img_mlp.gate_up")?;
         return Ok(Family::Qwen21);
     }
-    if let Some(p) = diffusion::sensenova::key_prefix(|k| h.get(k).is_some()) {
-        check_format(file, &h, "SenseNova U1.6", &format!("{p}language_model.model.layers.0.self_attn.q_proj_mot_gen"))?;
+    if diffusion::sensenova::is_sensenova(|k| h.get(k).is_some()) {
+        check_format(file, &h, "SenseNova U1.6", "language_model.model.layers.0.self_attn.q_proj_mot_gen")?;
         return Ok(Family::SenseNova);
     }
     if diffusion::refrain::is_refrain(|k| h.get(k).is_some()) {
@@ -147,8 +147,8 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         }
         return Ok(Family::Anima);
     }
-    if let Some(p) = diffusion::anima::key_prefix(|k| h.get(k).is_some()) {
-        check_format(file, &h, "Anima", &format!("{p}blocks.0.mlp.layer1"))?;
+    if diffusion::anima::is_anima(|k| h.get(k).is_some()) {
+        check_format(file, &h, "Anima", "blocks.0.mlp.layer1")?;
         return Ok(Family::Anima);
     }
     if diffusion::moss::is_moss(|k| h.get(k).is_some()) {
@@ -184,8 +184,8 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
     if h3::is_nvfp4(|k| h.get(k).is_some()) {
         return Ok(Family::H3);
     }
-    if let Some(p) = h3::key_prefix(|k| h.get(k).is_some()) {
-        check_format(file, &h, "MiniMax H3", &format!("{p}blocks.0.attn.qkv_proj"))?;
+    if h3::is_h3(|k| h.get(k).is_some()) {
+        check_format(file, &h, "MiniMax H3", "blocks.0.attn.qkv_proj")?;
         return Ok(Family::H3);
     }
     if wegen2_file(&file.path) {
@@ -206,18 +206,20 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
             file.name
         )));
     }
-    let Some(p) = diffusion::dit::key_prefix(|k| h.get(k).is_some()) else {
+    if !diffusion::dit::is_krea2(|k| h.get(k).is_some()) {
         return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6, SenseNova U1.6, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image models", file.name)));
-    };
-    check_format(file, &h, "Krea 2", &format!("{p}blocks.0.attn.gate"))?;
+    }
+    check_format(file, &h, "Krea 2", "blocks.0.attn.gate")?;
     Ok(Family::Krea2)
 }
 
 /// Whether an SD checkpoint is SDXL (else SD 1.x), from its header: float or fp8 weights, quantized to int8 here unless the
 /// server runs with `--no-quant`. SD 2.x, the SDXL refiner, inpainting UNets are refused.
 fn sd_is_xl(file: &ModelFile, h: &serde_json::Value) -> EngineResult<bool> {
-    let p = diffusion::unet::key_prefix(|k| h.get(k).is_some()).ok_or_else(|| unsupported(format!("{}: no SD UNet", file.name)))?;
-    let conv_in = &h[format!("{p}input_blocks.0.0.weight")];
+    if !diffusion::unet::is_unet(|k| h.get(k).is_some()) {
+        return Err(unsupported(format!("{}: no SD UNet", file.name)));
+    }
+    let conv_in = &h["input_blocks.0.0.weight"];
     let dtype = conv_in["dtype"].as_str().unwrap_or("?");
     if !matches!(dtype, "F16" | "BF16" | "F32" | "F8_E4M3" | "F8_E5M2") {
         return Err(unsupported(format!("{}: {dtype} SD weights (this backend runs fp16, bf16, fp32 or fp8 SD 1.x and SDXL checkpoints, and quantizes them to int8 itself)", file.name)));
@@ -226,8 +228,9 @@ fn sd_is_xl(file: &ModelFile, h: &serde_json::Value) -> EngineResult<bool> {
         return Err(unsupported(format!("{}: a UNet that takes {} input channels (inpainting and instruct models)", file.name, conv_in["shape"][1])));
     }
     let keys = h.as_object().map(|o| o.iter()).into_iter().flatten();
-    let context = keys.filter(|(k, _)| k.starts_with(p) && k.ends_with("attn2.to_k.weight")).find_map(|(_, t)| t["shape"][1].as_u64());
-    let adm = h.get(format!("{p}label_emb.0.0.weight")).and_then(|t| t["shape"][1].as_u64());
+    let context = keys.filter(|(k, _)| k.ends_with("attn2.to_k.weight")).find_map(|(_, t)| t["shape"][1].as_u64());
+    let adm = h.get("label_emb.0.0.weight").and_then(|t| t["shape"][1].as_u64());
+    diffusion::unet::prediction(|k| h.get(k).is_some()).map_err(|why| unsupported(format!("{}: {why}", file.name)))?;
     match (context, adm) {
         (Some(768), None) => Ok(false),
         (Some(2048), Some(2816)) => Ok(true),
@@ -238,6 +241,12 @@ fn sd_is_xl(file: &ModelFile, h: &serde_json::Value) -> EngineResult<bool> {
 /// [`sd_is_xl`] of a file.
 pub(crate) fn sd_file_is_xl(file: &ModelFile) -> EngineResult<bool> {
     sd_is_xl(file, &*read_header(&file.path).map_err(internal)?)
+}
+
+/// Whether an SD checkpoint's schedule has a zero terminal SNR.
+pub(crate) fn sd_file_is_zsnr(file: &ModelFile) -> EngineResult<bool> {
+    let h = read_header(&file.path).map_err(internal)?;
+    Ok(diffusion::unet::prediction(|k| h.get(k).is_some()).map_err(unsupported)?.zsnr)
 }
 
 /// An SD 1.x or SDXL VAE, alone or in a checkpoint: the 4-channel latent's decoder.

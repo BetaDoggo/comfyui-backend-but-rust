@@ -57,9 +57,9 @@ pub fn latent_size(height: usize, width: usize, latent_stride: usize) -> (usize,
     (height.div_ceil(s) * 2, width.div_ceil(s) * 2)
 }
 
-/// The keyframe model's key prefix, if `has` names its tensors.
-pub fn key_prefix(has: impl Fn(&str) -> bool) -> Option<&'static str> {
-    ["model.diffusion_model.", ""].into_iter().find(|p| has(&format!("{p}lq_proj_in.conv1.weight")) && has(&format!("{p}patch_embedding.weight")))
+/// True if `has` finds the keys of RelayVSR's keyframe model.
+pub fn is_relayvsr(has: impl Fn(&str) -> bool) -> bool {
+    has("lq_proj_in.conv1.weight") && has("patch_embedding.weight")
 }
 
 /// The Flash decoder, as ComfyUI's VAE loader tells it apart.
@@ -123,8 +123,10 @@ struct Lin {
 /// A file as [`Dit::load`] reads it: its quantized layers in int8 ConvRot, and its float ones as they are.
 pub fn open(path: &std::path::Path, s0: &Stream) -> Result<SafeTensors> {
     let mut st = SafeTensors::open(path)?;
-    let p = key_prefix(|k| st.has(k)).context("not a RelayVSR model")?;
-    let mut names = crate::formats::layers(&st, &format!("{p}blocks."), &["self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o",
+    if !is_relayvsr(|k| st.has(k)) {
+        bail!("not a RelayVSR model");
+    }
+    let mut names = crate::formats::layers(&st, "blocks.", &["self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o",
         "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o", "ffn.0", "ffn.2"]);
     names.retain(|n| st.info(&format!("{n}.weight")).is_ok_and(|i| !matches!(i.dtype, Dt::F64 | Dt::F32 | Dt::F16 | Dt::BF16)));
     crate::formats::at(path, crate::formats::int8_model(&mut st, "relayvsr", &names, s0))?;
@@ -258,8 +260,10 @@ impl Dit {
     }
 
     pub fn load(st: &SafeTensors, block_budget: usize, slots: usize, threads: usize, s0: &Stream) -> Result<Self> {
-        let p = key_prefix(|k| st.has(k)).context("not a RelayVSR model")?;
-        let n = |x: &str| format!("{p}{x}");
+        if !is_relayvsr(|k| st.has(k)) {
+            bail!("not a RelayVSR model");
+        }
+        let n = |x: &str| x.to_string();
         let pe = st.info(&n("patch_embedding.weight"))?.shape.clone();
         if pe.len() != 5 || pe[1] != CH || pe[2..] != [1, 2, 2] {
             bail!("RelayVSR patch embedding of shape {pe:?}");
@@ -372,7 +376,7 @@ impl Dit {
             int8_attn: true,
             probes: None,
         };
-        dit.ctx_kv = dit.prompt_kv(st, p, txt_dim, s0)?;
+        dit.ctx_kv = dit.prompt_kv(st, txt_dim, s0)?;
         s0.sync()?;
         Ok(dit)
     }
@@ -393,7 +397,7 @@ impl Dit {
     }
 
     /// The stored prompt through `text_embedding`, then each block's cross-attention keys (normalized) and values.
-    fn prompt_kv(&self, st: &SafeTensors, p: &str, txt_dim: usize, s0: &Stream) -> Result<DevBuf> {
+    fn prompt_kv(&self, st: &SafeTensors, txt_dim: usize, s0: &Stream) -> Result<DevBuf> {
         let (d, lt) = (self.dim, self.text_len);
         let h = DevBuf::alloc(lt * d * 2)?;
         let ctx = DevBuf::alloc(lt * d * 2)?;
@@ -402,7 +406,7 @@ impl Dit {
         let nb = self.blocks.len();
         let out = DevBuf::alloc(nb * 2 * lt * d * 2)?;
         for b in 0..nb {
-            let name = |x: &str| format!("{p}blocks.{b}.cross_attn.{x}");
+            let name = |x: &str| format!("blocks.{b}.cross_attn.{x}");
             let mut l = Layout::new();
             let lk = add_lin(&mut l, st, "k", &[name("k")])?;
             let lv = add_lin(&mut l, st, "v", &[name("v")])?;

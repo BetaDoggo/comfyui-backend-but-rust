@@ -32,13 +32,13 @@ pub(super) fn resolve(matches: ArgMatches) -> Result<Args> {
 // of the mapping, leaving weight format checks to the selected loader as for explicit flags.
 fn detect(st: &SafeTensors, args: &mut Args) -> Result<&'static str> {
     let has = |k: &str| st.has(k);
-    let (selected, flag) = if refrain::is_refrain(has) || anima::key_prefix(has).is_some() {
+    let (selected, flag) = if refrain::is_refrain(has) || anima::is_anima(has) {
         (&mut args.anima, "--anima")
     } else if moss::is_moss(has) {
         (&mut args.moss, "--moss")
-    } else if dit::key_prefix(has).is_some() {
+    } else if dit::is_krea2(has) {
         (&mut args.krea2, "--krea2")
-    } else if qwen21::key_prefix(has).is_some() {
+    } else if qwen21::is_qwen21(has) {
         (&mut args.qwen21, "--qwen21")
     } else if ming::is_ming(|k| st.tensors.get(k)?.shape.first().copied()) {
         (&mut args.ming, "--ming")
@@ -49,17 +49,17 @@ fn detect(st: &SafeTensors, args: &mut Args) -> Result<&'static str> {
         (&mut args.ideogram, "--ideogram")
     } else if h3::is_h3_image(has) {
         (&mut args.h3_image, "--h3-image")
-    } else if h3::key_prefix(has).is_some() || (h3::is_hyperflow(has) && st.metadata.contains_key("hyperflow")) {
+    } else if h3::is_h3(has) || (h3::is_hyperflow(has) && st.metadata.contains_key("hyperflow")) {
         (&mut args.h3, "--h3")
-    } else if let Some(p) = unet::key_prefix(has) {
+    } else if unet::is_unet(has) {
         // SD 2.x and the refiner share the UNet prefix. Check cross-attention width
         // and size conditioning as in the native server's sd_is_xl.
-        if st.info(&format!("{p}input_blocks.0.0.weight"))?.shape.get(1) != Some(&4) {
+        if st.info("input_blocks.0.0.weight")?.shape.get(1) != Some(&4) {
             bail!("expected SD 1.x or SDXL base with four input channels");
         }
-        let context = st.tensors.iter().filter(|(k, _)| k.starts_with(p) && k.ends_with("attn2.to_k.weight"))
+        let context = st.tensors.iter().filter(|(k, _)| k.ends_with("attn2.to_k.weight"))
             .find_map(|(_, t)| t.shape.get(1).copied());
-        let adm = st.tensors.get(&format!("{p}label_emb.0.0.weight")).and_then(|t| t.shape.get(1)).copied();
+        let adm = st.tensors.get("label_emb.0.0.weight").and_then(|t| t.shape.get(1)).copied();
         match (context, adm) {
             (Some(768), None) => (&mut args.sd, "--sd"),
             (Some(2048), Some(2816)) => (&mut args.sdxl, "--sdxl"),
@@ -160,9 +160,9 @@ mod tests {
     #[test]
     fn checkpoint_signatures() {
         for (flag, keys) in [
-            ("--anima", &["net.llm_adapter.blocks.0.cross_attn.q_proj.weight"][..]),
+            ("--anima", &["llm_adapter.blocks.0.cross_attn.q_proj.weight"][..]),
             ("--krea2", &["txtfusion.projector.weight", "blocks.0.attn.gate.weight", "blocks.0.mod.lin"]),
-            ("--h3", &["model.diffusion_model.video_patch_proj.weight", "model.diffusion_model.audio_patch_proj.weight"]),
+            ("--h3", &["video_patch_proj.weight", "audio_patch_proj.weight"]),
             ("--h3-image", &["video_patch_proj.weight", "condition_proj.weight"]),
             ("--ideogram", &["embed_image_indicator.weight", "llm_cond_proj.weight", "final_layer.linear.weight", "ref_latent_proj.weight",
                 "reference_latent_indicator.weight"]),

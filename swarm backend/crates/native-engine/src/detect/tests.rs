@@ -214,7 +214,12 @@ fn families() -> Vec<(Family, &'static str, Tensors)> {
 
 /// `tensors` with their keys under ComfyUI's checkpoint prefix.
 fn prefixed(files: &Files, name: &str, tensors: &Tensors) -> ModelFile {
-    let keys: Vec<String> = tensors.iter().map(|(k, ..)| format!("model.diffusion_model.{k}")).collect();
+    under(files, name, "model.diffusion_model.", tensors)
+}
+
+/// `tensors` with their keys under `prefix`.
+fn under(files: &Files, name: &str, prefix: &str, tensors: &Tensors) -> ModelFile {
+    let keys: Vec<String> = tensors.iter().map(|(k, ..)| format!("{prefix}{k}")).collect();
     let tensors: Vec<(&str, &str, &[usize])> = keys.iter().zip(tensors).map(|(k, (_, d, s))| (k.as_str(), *d, *s)).collect();
     files.file(name, &tensors)
 }
@@ -276,7 +281,9 @@ fn a_prefixed_checkpoint_is_the_same_family() {
     for (family, name, tensors) in families() {
         // some of the fixtures have a prefix already
         if !tensors.iter().any(|(k, ..)| k.starts_with("model.diffusion_model.") || k.starts_with("net.")) {
-            assert_eq!(check_dit(&prefixed(&files, name, &tensors)).unwrap(), family, "{name}");
+            for prefix in ["model.diffusion_model.", "model.model.", "net.", "model."] {
+                assert_eq!(check_dit(&under(&files, name, prefix, &tensors)).unwrap(), family, "{prefix}{name}");
+            }
         }
     }
 }
@@ -383,6 +390,25 @@ fn sd_checkpoints_are_sd1_or_sdxl() {
     assert!(m.contains("9 input channels"), "{m}");
     let m = refusal(&files.file("sd2", &unet(&[320, 4, 3, 3], &[320, 1024])));
     assert!(m.contains("not SD 2.x"), "{m}");
+}
+
+#[test]
+fn sdxl_marker_keys_pick_the_schedule() {
+    let files = Files::new("sdxl_markers");
+    let (_, _, sdxl) = families().into_iter().find(|(_, name, _)| *name == "sdxl").unwrap();
+    let with = |name: &str, keys: &[&'static str]| {
+        let mut tensors = sdxl.clone();
+        // markers are often empty tensors
+        tensors.extend(keys.iter().map(|k| (*k, "F32", &[0usize][..])));
+        files.file(name, &tensors)
+    };
+    assert!(!sd_file_is_zsnr(&with("eps", &[])).unwrap());
+    assert!(!sd_file_is_zsnr(&with("v", &["v_pred"])).unwrap());
+    let zsnr = with("zsnr", &["v_pred", "ztsnr"]);
+    assert_eq!(check_dit(&zsnr).unwrap(), Family::Sd);
+    assert!(sd_file_is_zsnr(&zsnr).unwrap());
+    assert!(refusal(&with("edm", &["v_pred", "edm_vpred.sigma_max"])).contains("EDM"));
+    assert!(refusal(&with("playground", &["edm_mean", "edm_std"])).contains("Playground"));
 }
 
 #[test]

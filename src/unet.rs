@@ -24,9 +24,9 @@ const LN_EPS: f32 = 1e-5;
 /// SDXL's size conditioning: each of six numbers embedded this wide.
 const ADM_EMBED: usize = 256;
 
-/// The prefix of the UNet's keys in `st`, if it has one.
-pub fn key_prefix(has: impl Fn(&str) -> bool) -> Option<&'static str> {
-    ["model.diffusion_model.", ""].into_iter().find(|p| has(&format!("{p}input_blocks.0.0.weight")) && has(&format!("{p}time_embed.0.weight")))
+/// True if `has` finds the keys of an SD UNet.
+pub fn is_unet(has: impl Fn(&str) -> bool) -> bool {
+    has("input_blocks.0.0.weight") && has("time_embed.0.weight")
 }
 
 #[derive(Clone, Debug)]
@@ -177,39 +177,35 @@ pub fn sdxl_adm(pooled: &[f32], width: f32, height: f32, crop_w: f32, crop_h: f3
 
 struct Builder<'a> {
     st: &'a SafeTensors,
-    p: &'a str,
     main: Layout,
     lin: Layout,
     lins: Vec<(String, usize, usize)>,
 }
 
 impl Builder<'_> {
-    fn name(&self, x: &str) -> String {
-        format!("{}{x}", self.p)
-    }
     fn conv(&mut self, key: &str, name: &str, cin_pad: usize, cout_pad: usize) -> Result<(usize, usize)> {
-        let (w, cop, cip, _) = conv_krsc_f16(self.st, &self.name(&format!("{name}.weight")), cin_pad, cout_pad)?;
+        let (w, cop, cip, _) = conv_krsc_f16(self.st, &format!("{name}.weight"), cin_pad, cout_pad)?;
         self.main.bytes(&format!("{key}.w"), w);
-        self.main.bytes(&format!("{key}.b"), vec_f16(self.st, &self.name(&format!("{name}.bias")), cop)?);
+        self.main.bytes(&format!("{key}.b"), vec_f16(self.st, &format!("{name}.bias"), cop)?);
         Ok((cip, cop))
     }
     fn norm(&mut self, key: &str, name: &str) -> Result<()> {
-        self.main.bytes(&format!("{key}.w"), vec_f32(self.st, &self.name(&format!("{name}.weight")), 0)?);
-        self.main.bytes(&format!("{key}.b"), vec_f32(self.st, &self.name(&format!("{name}.bias")), 0)?);
+        self.main.bytes(&format!("{key}.w"), vec_f32(self.st, &format!("{name}.weight"), 0)?);
+        self.main.bytes(&format!("{key}.b"), vec_f32(self.st, &format!("{name}.bias"), 0)?);
         Ok(())
     }
     /// A linear kept fp16 in `main` (small ones, and those run once per prompt).
     fn dense(&mut self, key: &str, names: &[String], bias: Option<&str>) -> Result<()> {
-        let names: Vec<String> = names.iter().map(|n| self.name(n)).collect();
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         self.main.bytes(&format!("{key}.w"), mat_f16(self.st, &names)?);
         if let Some(b) = bias {
-            self.main.bytes(&format!("{key}.b"), vec_f16(self.st, &self.name(b), 0)?);
+            self.main.bytes(&format!("{key}.b"), vec_f16(self.st, b, 0)?);
         }
         Ok(())
     }
     /// A transformer linear: `lin` holds its weight, `main` its bias.
     fn linear(&mut self, key: &str, names: &[String], bias: Option<&str>) -> Result<()> {
-        let names: Vec<String> = names.iter().map(|n| self.name(n)).collect();
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         let mut n = 0;
         let mut kk = 0;
         for name in &names {
@@ -219,7 +215,7 @@ impl Builder<'_> {
         }
         self.lin.bytes(&format!("{key}.w"), mat_f16(self.st, &names)?);
         if let Some(b) = bias {
-            self.main.bytes(&format!("{key}.b"), vec_f16(self.st, &self.name(b), 0)?);
+            self.main.bytes(&format!("{key}.b"), vec_f16(self.st, b, 0)?);
         }
         self.lins.push((key.to_string(), n, kk));
         Ok(())
@@ -228,9 +224,11 @@ impl Builder<'_> {
 
 impl Unet {
     pub fn load(st: &SafeTensors, int8: bool, s0: &Stream) -> Result<Self> {
-        let p = key_prefix(|k| st.has(k)).context("no UNet in this file")?;
-        let has = |x: &str| st.has(&format!("{p}{x}"));
-        let shape = |x: &str| st.info(&format!("{p}{x}")).map(|i| i.shape.clone());
+        if !is_unet(|k| st.has(k)) {
+            bail!("no UNet in this file");
+        }
+        let has = |x: &str| st.has(x);
+        let shape = |x: &str| st.info(x).map(|i| i.shape.clone());
         let model_channels = shape("time_embed.0.weight")?[1];
         let adm = if has("label_emb.0.0.weight") { shape("label_emb.0.0.weight")?[1] } else { 0 };
         let mut context_dim = 0;
@@ -299,7 +297,7 @@ impl Unet {
             .chain(output.iter().enumerate().map(|(i, o)| (format!("output_blocks.{i}"), o.clone())))
             .collect();
         for (index, (_, ops)) in all.iter().enumerate() {
-            let mut b = Builder { st, p, main: Layout::new(), lin: Layout::new(), lins: Vec::new() };
+            let mut b = Builder { st, main: Layout::new(), lin: Layout::new(), lins: Vec::new() };
             if index == 0 {
                 b.dense("t0", &["time_embed.0.weight".into()], Some("time_embed.0.bias"))?;
                 b.dense("t2", &["time_embed.2.weight".into()], Some("time_embed.2.bias"))?;
@@ -837,7 +835,40 @@ impl Unet {
     }
 }
 
-/// True for a ComfyUI `v_pred` marker key in a checkpoint (v-prediction SDXL and SD 2 models carry it).
-pub fn is_v_pred(st: &SafeTensors) -> bool {
-    st.has("v_pred")
+/// How a checkpoint's UNet is sampled.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Prediction {
+    /// v-prediction, else eps
+    pub v: bool,
+    /// a schedule with a zero terminal SNR
+    pub zsnr: bool,
+}
+
+/// How to sample a checkpoint, by the marker keys that ComfyUI's `SDXL.model_type` reads, or why it can't be sampled here.
+pub fn prediction(has: impl Fn(&str) -> bool) -> Result<Prediction, &'static str> {
+    if has("edm_mean") && has("edm_std") {
+        return Err("an EDM model (Playground v2.5), whose sampling isn't implemented");
+    }
+    if has("edm_vpred.sigma_max") {
+        return Err("an EDM v-prediction model (its edm_vpred.sigma_max key), whose sampling isn't implemented");
+    }
+    let v = has("v_pred");
+    Ok(Prediction { v, zsnr: v && has("ztsnr") })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_keys_pick_the_sampling() {
+        let of = |keys: &[&str]| prediction(|k| keys.contains(&k));
+        assert_eq!(of(&[]), Ok(Prediction::default()));
+        assert_eq!(of(&["v_pred"]), Ok(Prediction { v: true, zsnr: false }));
+        assert_eq!(of(&["v_pred", "ztsnr"]), Ok(Prediction { v: true, zsnr: true }));
+        // ComfyUI reads ztsnr on v-prediction files only
+        assert_eq!(of(&["ztsnr"]), Ok(Prediction::default()));
+        assert!(of(&["edm_vpred.sigma_max", "v_pred", "ztsnr"]).is_err());
+        assert!(of(&["edm_mean", "edm_std"]).is_err());
+    }
 }

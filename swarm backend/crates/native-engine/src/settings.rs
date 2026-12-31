@@ -6,7 +6,7 @@ use diffusion::lora::Lora;
 use diffusion::samplers::{CfgFunction, CfgTweaks, ModelSampling};
 use swarm_engine_api::*;
 
-use crate::detect::Family;
+use crate::detect::{sd_file_is_zsnr, Family};
 use crate::families::h3::h3_image_sampling;
 use crate::unsupported;
 
@@ -81,7 +81,7 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
         Family::SeedVr2 => ModelSampling::Flow { shift: 1.0 },
         // WAN22_RelayVSR keeps WAN21_T2V's sampling_settings
         Family::RelayVsr => ModelSampling::Flow { shift: 8.0 },
-        Family::Sd => default_sampling(&diffusion::families::SD1),
+        Family::Sd => ModelSampling::Discrete { zsnr: model.source.as_ref().map_or(Ok(false), sd_file_is_zsnr)? },
         Family::SenseNova => ModelSampling::SenseNova { shift: diffusion::sensenova::SHIFT as f64 },
     };
     let mut s = ModelSettings { model_sampling, int8_attention: true, fp4_attention: false, attention_chosen: false, loras: Vec::new(), audio_shift: h3::SHIFT_AUDIO, tweaks: CfgTweaks::default(), differential: None, sparse: None, windows: None, riflex: None, refrain: RefrainSettings::default(), snapref: None, snapref_moss: None, moss_tard: None, skip_layers: None, style: None, v_pred: None, attn_token_weights: None };
@@ -96,9 +96,8 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
                 s.model_sampling = ModelSampling::Flow { shift: *shift }
             }
             ModelPatch::SamplingDiscrete { sampling, zsnr } if family == Family::Sd => {
-                if *zsnr {
-                    return Err(unsupported("ModelSamplingDiscrete's zsnr"));
-                }
+                // the node's own schedule, in place of the checkpoint's
+                s.model_sampling = ModelSampling::Discrete { zsnr: *zsnr };
                 s.v_pred = Some(match sampling.as_str() {
                     "eps" => false,
                     "v_prediction" => true,

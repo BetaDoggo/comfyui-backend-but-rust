@@ -193,6 +193,13 @@ pub fn first_shard(path: &Path) -> PathBuf {
 pub fn header_len(first: [u8; 8], file_len: u64) -> Result<usize> {
     const MAX: u64 = 100_000_000;
     let n = u64::from_le_bytes(first);
+    if first.starts_with(b"PK\x03\x04") || first[0] == 0x80 && first[1] <= 5 && n > MAX {
+        bail!("a PyTorch pickle file (.ckpt, .pt, .pth or .bin), which this backend doesn't read, as one can run code: use the model's \
+            .safetensors file, or convert it");
+    }
+    if first.starts_with(b"GGUF") {
+        bail!("a GGUF file, which this backend doesn't read: use a .safetensors file");
+    }
     if file_len < 8 || n > MAX || n > file_len - 8 {
         bail!("a header of {n} bytes in a file of {file_len}: damaged, or not a safetensors file");
     }
@@ -335,14 +342,6 @@ impl SafeTensors {
         shape[0] = rows;
         self.tensors.insert(as_name.to_string(), TensorInfo { shape, start: i.start + first * row, len: rows * row, ..i });
         Ok(())
-    }
-
-    /// Name every tensor that starts with `prefix` without it. The others keep their names.
-    pub fn strip_prefix(&mut self, prefix: &str) {
-        self.tensors = std::mem::take(&mut self.tensors).into_iter()
-            .map(|(k, i)| (k.strip_prefix(prefix).map(String::from).unwrap_or(k), i)).collect();
-        self.quant = std::mem::take(&mut self.quant).into_iter()
-            .map(|(k, q)| (k.strip_prefix(prefix).map(String::from).unwrap_or(k), q)).collect();
     }
 
     /// Add tensors held in RAM rather than in a file, each `(name, dtype, shape)`, replacing any of the same name once
@@ -555,6 +554,11 @@ mod tests {
         assert!(parse_header(b"[]").is_err());
         assert!(parse_header(b"{}   ").unwrap().is_empty());
         assert!(header_len([0; 8], 7).is_err());
+        for (first, name) in [(*b"PK\x03\x04\0\0\x08\x08", "pickle"), (*b"\x80\x02\x8a\x0al\xfc\x9cF", "pickle"), (*b"GGUF\x03\0\0\0", "GGUF")] {
+            assert!(header_len(first, 1 << 30).unwrap_err().to_string().contains(name));
+        }
+        // a header of 640 bytes starts with 0x80 too
+        assert_eq!(header_len(640u64.to_le_bytes(), 1 << 20).unwrap(), 640);
     }
 
     #[test]
@@ -635,12 +639,17 @@ mod tests {
     #[test]
     fn a_prefix_is_taken_off() {
         let path = std::env::temp_dir().join(format!("st_prefix_{}.safetensors", std::process::id()));
-        std::fs::write(&path, file(r#"{"dtype": "F32", "shape": [4], "data_offsets": [0, 16]}"#, 16)).unwrap();
-        let mut st = SafeTensors::open(&path).unwrap();
-        st.alias_rows("x", "model.x.y", 1, 2).unwrap();
-        st.strip_prefix("model.");
-        assert!(st.has("x") && st.has("x.y") && !st.has("model.x.y"));
-        assert_eq!(st.info("x.y").unwrap().shape, [2]);
+        let f = |at: usize| serde_json::json!({"dtype": "F32", "shape": [4], "data_offsets": [at, at + 16]});
+        let layers = r#"{"layers": {"net.shared_block_modulation": {"format": "a"}, "x": {"format": "b"}}}"#;
+        let header = serde_json::json!({"net.shared_block_modulation.weight": f(0), "net.x.weight": f(16), "vae.x.weight": f(32),
+            "__metadata__": {"_quantization_metadata": layers}}).to_string();
+        std::fs::write(&path, [(header.len() as u64).to_le_bytes().as_slice(), header.as_bytes(), &[0; 48]].concat()).unwrap();
+        let st = SafeTensors::open(&path).unwrap();
+        let mut names: Vec<&str> = st.tensors.keys().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, ["shared_block_modulation.weight", "vae.x.weight", "x.weight"]);
+        // the layers' formats follow, named with the prefix or without
+        assert_eq!((&st.quant["shared_block_modulation"]["format"], &st.quant["x"]["format"]), (&"a".into(), &"b".into()));
         drop(st);
         std::fs::remove_file(&path).unwrap();
     }

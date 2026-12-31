@@ -24,17 +24,12 @@ const TDIM: usize = 256;
 const EPS: f32 = 1e-6;
 const THETA: f64 = 10_000.0;
 const AXES: [usize; 3] = [16, 56, 56];
-/// Where the weights sit in the file, with or without ComfyUI's prefix.
-const PREFIXES: [&str; 2] = ["model.diffusion_model.", ""];
 
-/// The key prefix of a Qwen Image 2.1 diffusion model in `has`' file.
-pub fn key_prefix(has: impl Fn(&str) -> bool) -> Option<&'static str> {
-    PREFIXES.into_iter().find(|p| {
-        ["txt_in.text_norm.weight", "modulation.1.weight", "transformer_blocks.0.attn.norm_q.weight", "img_in.weight", "proj_out.weight"]
-            .iter()
-            .all(|k| has(&format!("{p}{k}")))
-            && (has(&format!("{p}transformer_blocks.0.img_mlp.gate_up.weight")) || has(&format!("{p}transformer_blocks.0.img_mlp.proj.weight")))
-    })
+/// True if `has` finds the keys of a Qwen Image 2.1 diffusion model.
+pub fn is_qwen21(has: impl Fn(&str) -> bool) -> bool {
+    ["txt_in.text_norm.weight", "modulation.1.weight", "transformer_blocks.0.attn.norm_q.weight", "img_in.weight", "proj_out.weight"]
+        .into_iter().all(&has)
+        && (has("transformer_blocks.0.img_mlp.gate_up.weight") || has("transformer_blocks.0.img_mlp.proj.weight"))
 }
 
 thread_local! {
@@ -194,8 +189,8 @@ struct Mod {
 /// The block projections, as the file names them after `transformer_blocks.{i}.`; all run in int8.
 pub const PROJ: [&str; 6] = ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "img_mlp.gate_up", "img_mlp.out"];
 
-pub fn block_layout(st: &SafeTensors, pre: &str, i: usize) -> Result<Layout> {
-    let n = |x: &str| format!("{pre}transformer_blocks.{i}.{x}");
+pub fn block_layout(st: &SafeTensors, i: usize) -> Result<Layout> {
+    let n = |x: &str| format!("transformer_blocks.{i}.{x}");
     let mut l = Layout::new();
     l.raw(st, "wqkv", &[n("attn.to_q.weight"), n("attn.to_k.weight"), n("attn.to_v.weight")])?;
     l.raw(st, "sqkv", &[n("attn.to_q.weight_scale"), n("attn.to_k.weight_scale"), n("attn.to_v.weight_scale")])?;
@@ -210,23 +205,23 @@ pub fn block_layout(st: &SafeTensors, pre: &str, i: usize) -> Result<Layout> {
     Ok(l)
 }
 
-pub fn globals_layout(st: &SafeTensors, pre: &str) -> Result<Layout> {
+pub fn globals_layout(st: &SafeTensors) -> Result<Layout> {
     let mut g = Layout::new();
     for (key, name) in [("img_in", "img_in.weight"), ("t1", "time_text_embed.timestep_embedder.linear_1.weight"),
         ("t2", "time_text_embed.timestep_embedder.linear_2.weight"), ("modulation", "modulation.1.weight"),
         ("norm_out", "norm_out.linear.weight"), ("proj_out", "proj_out.weight"), ("txt_in", "txt_in.in_layer.weight"),
         ("txt_out", "txt_in.out_layer.weight")]
     {
-        g.bf16(st, key, &[format!("{pre}{name}")])?;
+        g.bf16(st, key, &[name.to_string()])?;
     }
     // ZeroCenteredRMSNorm stores its scale minus one
-    g.f32(st, "text_norm", &format!("{pre}txt_in.text_norm.weight"), 1.0)?;
+    g.f32(st, "text_norm", "txt_in.text_norm.weight", 1.0)?;
     g.bytes("zero", vec![0u8; F * 2]);
     Ok(g)
 }
 
-pub fn n_blocks(st: &SafeTensors, pre: &str) -> usize {
-    (0..).take_while(|i| st.has(&format!("{pre}transformer_blocks.{i}.attn.to_q.weight"))).count()
+pub fn n_blocks(st: &SafeTensors) -> usize {
+    (0..).take_while(|i| st.has(&format!("transformer_blocks.{i}.attn.to_q.weight"))).count()
 }
 
 /// Rough activation footprint of one denoising step (bytes) for `l` image rows against `keys` keys.
@@ -235,17 +230,17 @@ pub fn step_activation_bytes(l: usize, keys: usize) -> usize {
 }
 
 impl Dit {
-    pub fn load(st: &SafeTensors, pre: &str, block_budget: usize, slots: usize, threads: usize, s0: &Stream) -> Result<Self> {
-        if !st.has(&format!("{pre}transformer_blocks.0.img_mlp.gate_up.weight_scale")) {
+    pub fn load(st: &SafeTensors, block_budget: usize, slots: usize, threads: usize, s0: &Stream) -> Result<Self> {
+        if !st.has("transformer_blocks.0.img_mlp.gate_up.weight_scale") {
             bail!("only W8A8 (ConvRot int8) Qwen Image 2.1 checkpoints with a fused gate and up projection");
         }
-        let gl = globals_layout(st, pre)?;
+        let gl = globals_layout(st)?;
         let mut host = vec![0u8; gl.size];
         gl.pack(st, &mut host)?;
         let globals = DevBuf::alloc(gl.size)?;
         globals.upload(0, &host, s0)?;
         s0.sync()?;
-        let layouts = (0..n_blocks(st, pre)).map(|i| block_layout(st, pre, i)).collect::<Result<Vec<_>>>()?;
+        let layouts = (0..n_blocks(st)).map(|i| block_layout(st, i)).collect::<Result<Vec<_>>>()?;
         let p = plan(&layouts, block_budget, slots);
         let blocks = WeightSet::load("qwen image 2.1 blocks", st, layouts, p, threads)?;
         Ok(Dit { globals, gl, blocks, attn_variant: 0, int8_attn: true, prof: std::cell::RefCell::new(crate::prof::Prof::new()) })

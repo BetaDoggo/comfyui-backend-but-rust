@@ -119,3 +119,28 @@ fn quantized_blocks_refuse_no_quant_only_with_floats_among_them() {
     assert!(blocks(&mut golden(), "test", &mixed[..1], false, &s0).unwrap());
     assert!(blocks(&mut golden(), "test", &mixed, true, &s0).unwrap());
 }
+
+#[test]
+fn prefixes_come_off_diffusion_models_only() {
+    let bare = |names: &[&str]| {
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let mut found: Vec<String> = unprefixed(names.iter()).into_iter().map(|(_, b)| b).collect();
+        found.sort();
+        found
+    };
+    for p in PREFIXES {
+        for mark in MARKS {
+            // what isn't the diffusion model's keeps its name
+            assert_eq!(bare(&[&format!("{p}{mark}"), &format!("{p}x.weight"), "first_stage_model.x"]), {
+                let mut want = vec![mark.to_string(), "x.weight".to_string()];
+                want.sort();
+                want
+            });
+        }
+    }
+    // text encoders, LoRAs, a model without a prefix, and a file with both names of a tensor
+    assert!(bare(&["model.layers.0.self_attn.q_proj.weight", "model.embed_tokens.weight", "model.visual.x"]).is_empty());
+    assert!(bare(&["model.diffusion_model.blocks.0.lora_A.weight", "net.blocks.0.lora_A.weight"]).is_empty());
+    assert!(bare(&[MARKS[0], "model.x"]).is_empty());
+    assert!(bare(&["net.x", "x", &format!("net.{}", MARKS[1])]).is_empty());
+}

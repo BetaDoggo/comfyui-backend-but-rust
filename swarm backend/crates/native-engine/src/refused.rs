@@ -35,7 +35,6 @@ pub(crate) fn option_reason(class: &str, input: &str, option: &str, cc: i32) -> 
         ("SwarmKSampler", "scheduler", "ltxv-image") => "this scheduler isn't implemented",
         ("SwarmKSampler", "tile_sample", "true") => "tiled sampling isn't implemented",
         ("ModelSamplingDiscrete", "sampling", "lcm" | "x0" | "img_to_img" | "img_to_img_flow") => DISCRETE,
-        ("ModelSamplingDiscrete", "zsnr", "true") => "zsnr isn't implemented",
         ("ModelSamplingAuraFlow", "sampling", "img_to_img_velocity") => "only flow is implemented",
         ("ConditioningSetMask", "set_cond_area", "mask bounds") => "only the default area is implemented",
         ("ModelAttentionBackend", "attention", "fp4") if cc < 120 => "fp4 attention needs an RTX 50-series GPU",

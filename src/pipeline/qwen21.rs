@@ -44,8 +44,6 @@ struct Model {
     path: PathBuf,
     dit: qwen21::Dit,
     st: st::SafeTensors,
-    /// the file's key prefix
-    prefix: &'static str,
     lora: lora::State,
 }
 
@@ -108,7 +106,7 @@ pub(super) struct Qwen21 {
 impl FamilyState for Qwen21 {
     fn set_loras(&mut self, loras: &[lora::Lora], st: &Stream) -> Result<()> {
         let Some(m) = &mut self.model else { return nothing_for(loras, "diffusion model") };
-        if lora::apply(lora::Arch::Qwen21, &m.st, m.prefix, m.dit.stores(), &mut m.lora, loras, st)? {
+        if lora::apply(lora::Arch::Qwen21, &m.st, "", m.dit.stores(), &mut m.lora, loras, st)? {
             self.clear_prompts();
         }
         Ok(())
@@ -247,17 +245,19 @@ impl Generator {
         f.model = None;
         let t0 = Instant::now();
         let mut dst = st::SafeTensors::open(path)?;
-        let pre = qwen21::key_prefix(|k| dst.has(k)).context("not a Qwen Image 2.1 checkpoint")?;
-        let names = formats::layers(&dst, &format!("{pre}transformer_blocks."), &qwen21::PROJ);
+        if !qwen21::is_qwen21(|k| dst.has(k)) {
+            bail!("not a Qwen Image 2.1 checkpoint");
+        }
+        let names = formats::layers(&dst, "transformer_blocks.", &qwen21::PROJ);
         formats::at(path, formats::int8_model(&mut dst, "qwen image 2.1", &names, &env.st))?;
-        let globals = qwen21::globals_layout(&dst, pre)?.size;
+        let globals = qwen21::globals_layout(&dst)?.size;
         let free = cuda::device_free()?;
         let budget = free.saturating_sub(env.reserve + globals + qwen21_need(env.max_width, env.max_height, 0, 1));
-        let mut dit = qwen21::Dit::load(&dst, pre, budget, env.slots, env.threads, &env.st)?;
+        let mut dit = qwen21::Dit::load(&dst, budget, env.slots, env.threads, &env.st)?;
         dit.attn_variant = env.attn_variant;
         dit.int8_attn = env.int8_attn;
         eprintln!("Qwen Image 2.1 ready in {:.1}s", t0.elapsed().as_secs_f64());
-        f.model = Some(Model { path: path.to_path_buf(), dit, st: dst, prefix: pre, lora: lora::State::default() });
+        f.model = Some(Model { path: path.to_path_buf(), dit, st: dst, lora: lora::State::default() });
         Ok(())
     }
 

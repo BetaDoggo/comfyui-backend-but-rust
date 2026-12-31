@@ -87,7 +87,7 @@ Diffusion models and text encoders load from any format that ComfyUI itself read
 * int8, with or without ConvRot
 * `w3a8`, `w4a8`, `w5a8`, `w6a8`, `convrot_w4a4`, NVFP4 and MXFP8
 
-Files saved as a full checkpoint, with ComfyUI's `model.diffusion_model.` prefix on their tensor names, load too.
+Files whose tensor names have a prefix, as in a full checkpoint (`model.diffusion_model.`, `model.model.`, `net.` or `model.`), load too.
 
 An int8 ConvRot file (groups of 256) runs as it is and loads fastest. Other formats are turned into int8 ConvRot in RAM as
 they load, which takes a few seconds and about a byte of RAM for each weight, so a smaller file such as `w4a8` runs at int8's
@@ -96,7 +96,7 @@ speed but saves only disk space. The file itself is only read. When RAM is too s
 `--no-quant` (No Quant in the SwarmUI backend's settings) runs float and fp8 files of Anima and MOSS Image in bf16 instead,
 and SD's UNet in fp16. It refuses blocks that mix float and quantized weights.
 
-Refused: GGUF, and formats ComfyUI has no name for. MiniMax H3's and Ming-Image's own text encoders, HyperFlow H3 Flash and the
+Refused: GGUF, PyTorch pickle files (`.ckpt`, `.pt`, `.pth`, `.bin`), and formats ComfyUI has no name for. MiniMax H3's and Ming-Image's own text encoders, HyperFlow H3 Flash and the
 [experimental models](#experimental-models) take only the files their sections name. Refrain takes its BF16 and FP8 files.
 
 ### Shared features
@@ -355,7 +355,7 @@ Refused: prompt weights, `<break>`, init images, text encoder LoRAs, and SenseNo
 ## SD 1.x and SDXL
 
 Runs SD 1.x and SDXL base checkpoints with the CLIP and VAE inside them. Fp16, bf16, fp32 and fp8 files work, including
-v-prediction ones. The UNet's transformer layers are quantized to int8 as the file loads; `--no-quant` keeps them in fp16.
+v-prediction ones, with or without zero terminal SNR (`ztsnr`). The UNet's transformer layers are quantized to int8 as the file loads; `--no-quant` keeps them in fp16.
 Sides can be any multiple of 8.
 
 ```bash
@@ -366,7 +366,7 @@ target/release/diffusion.exe --sdxl --clip-layer -2 --scheduler normal -p "no hu
 Twenty steps at CFG 7 take 0.76 s on SD 1.5 at 512x512 (ComfyUI: 1.01 s) and 3.79 s on SDXL at 1024x1024 (ComfyUI:
 5.72 s). On an RTX 2060 a 20-step SDXL picture takes 12 s.
 
-Refused: LoRAs, embeddings, SD 2.x, the SDXL refiner, inpainting and instruct models, files whose UNet input layer is int8, CLIP from
+Refused: LoRAs, embeddings, SD 2.x, the SDXL refiner, EDM models such as Playground v2.5, inpainting and instruct models, files whose UNet input layer is int8, CLIP from
 another file, different `text_g` and `text_l` prompts, and Rescale CFG.
 
 ## MiniMax H3

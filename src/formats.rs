@@ -572,19 +572,27 @@ pub fn layers(st: &SafeTensors, pre: &str, of: &[&str]) -> Vec<String> {
     found.into_iter().map(|(_, _, n)| n).collect()
 }
 
-/// The prefix of a diffusion model's tensors in a ComfyUI checkpoint.
-const CHECKPOINT: &str = "model.diffusion_model.";
+/// What a file can put before the names of a diffusion model's tensors, in ComfyUI's order (`unet_prefix_from_state_dict`).
+const PREFIXES: [&str; 4] = ["model.diffusion_model.", "model.model.", "net.", "model."];
+/// A tensor of each family of diffusion models. A prefix is only one if it is before one of these: text encoders, VAEs and
+/// LoRAs, whose own names can start alike, stay as they are. A new family adds its own.
+const MARKS: [&str; 12] = ["shared_block_modulation.weight", "llm_adapter.blocks.0.cross_attn.q_proj.weight", "txtfusion.projector.weight",
+    "video_patch_proj.weight", "transformer_blocks.0.attn.norm_q.weight", "llm_cond_proj.weight", "cap_embedder.1.weight",
+    "fm_modules.fm_head.conv1.weight", "blocks.0.attn.proj_qkv.vid.weight", "lq_proj_in.conv1.weight", "input_blocks.0.0.weight",
+    "shared.net.blocks.0.mlp.layer1.weight"];
 
-/// The name a model's code reads each prefixed tensor of a checkpoint by: without the prefix, as ComfyUI strips it for
-/// every model (`unet_prefix_from_state_dict`). Empty for a file without the prefix, for one that holds both names, and
-/// for SD and SDXL, whose code reads the checkpoint's own layout.
-pub fn unprefixed<'a>(names: impl Iterator<Item = &'a String> + Clone) -> Vec<(String, String)> {
-    let found: Vec<(String, String)> = names.clone().filter_map(|k| Some((k.clone(), k.strip_prefix(CHECKPOINT)?.to_string()))).collect();
-    let bare: std::collections::HashSet<&str> = found.iter().map(|(_, b)| b.as_str()).collect();
-    if bare.contains("input_blocks.0.0.weight") || names.into_iter().any(|k| bare.contains(k.as_str())) {
+/// The tensors that a file names with a prefix, and the names the models' code reads them by: without it, as ComfyUI strips
+/// it for every model. The rest of a checkpoint, such as its VAE, isn't among them.
+pub fn unprefixed<'a>(names: impl Iterator<Item = &'a String>) -> Vec<(String, String)> {
+    let names: HashSet<&str> = names.map(String::as_str).collect();
+    let model = |p: &str| MARKS.iter().any(|m| names.contains(format!("{p}{m}").as_str()));
+    let Some(prefix) = PREFIXES.into_iter().find(|p| model(p)).filter(|_| !model("")) else { return Vec::new() };
+    let found: Vec<(&str, &str)> = names.iter().filter_map(|k| Some((*k, k.strip_prefix(prefix)?))).collect();
+    if found.iter().any(|(_, bare)| names.contains(bare)) {
+        // which of the two is meant can't be told
         return Vec::new();
     }
-    found
+    found.into_iter().map(|(k, bare)| (k.to_string(), bare.to_string())).collect()
 }
 
 /// Name a file's tensors as the models' code does ([`unprefixed`]), and its quantization as ComfyUI's newer files do (`convert_old_quants`): the `scaled_fp8` files' scales, and the
@@ -597,9 +605,9 @@ pub(crate) fn canonical(st: &mut SafeTensors) {
     let metadata = st.metadata.get("_quantization_metadata").and_then(|m| serde_json::from_str::<Value>(m).ok());
     if let Some(layers) = metadata.as_ref().and_then(|m| m["layers"].as_object()) {
         st.quant = layers.iter().map(|(k, v)| {
-            // with or without the checkpoint's prefix, whichever the tensors now have
-            let bare = k.strip_prefix(CHECKPOINT).unwrap_or(k);
-            let name = ["", CHECKPOINT].iter().map(|p| format!("{p}{bare}")).find(|n| st.has(&format!("{n}.weight")));
+            // some name the layers with the tensors' prefix and some without, whichever the tensors now have
+            let bare = PREFIXES.into_iter().filter_map(|p| k.strip_prefix(p)).map(str::to_string);
+            let name = std::iter::once(k.clone()).chain(bare).chain(PREFIXES.map(|p| format!("{p}{k}"))).find(|n| st.has(&format!("{n}.weight")));
             (name.unwrap_or_else(|| k.clone()), v.clone())
         }).collect();
     }

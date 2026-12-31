@@ -59,8 +59,8 @@ pub struct SdRequest {
 struct Model {
     path: PathBuf,
     unet: Unet,
-    /// From the checkpoint: ComfyUI's `v_pred` key.
-    v_pred: bool,
+    /// From the checkpoint's marker keys.
+    prediction: unet::Prediction,
 }
 
 /// One encoded prompt.
@@ -356,7 +356,7 @@ impl Sd {
 
 /// True for a checkpoint of either family: its UNet's keys.
 pub fn is_sd(has: impl Fn(&str) -> bool) -> bool {
-    unet::key_prefix(has).is_some()
+    unet::is_unet(has)
 }
 
 impl Generator {
@@ -374,14 +374,14 @@ impl Generator {
         f.model = None;
         let t0 = Instant::now();
         let mut st = st::SafeTensors::open(path)?;
+        let prediction = unet::prediction(|k| st.has(k)).map_err(|why| anyhow::anyhow!("{}: {why}", path.display()))?;
         formats::at(path, formats::rest_to_bf16(&mut st, "sd", |_| true, &[], &env.st))?;
         let mut unet = Unet::load(&st, env.int8_weights, &env.st)?;
         unet.int8_attn = env.int8_attn;
         let xl = unet.adm > 0;
         eprintln!("{} UNet ready in {:.1}s ({})", if xl { "SDXL" } else { "SD 1.x" }, t0.elapsed().as_secs_f64(),
             if env.int8_weights { "int8 linears" } else { "fp16" });
-        let v_pred = unet::is_v_pred(&st);
-        f.model = Some(Model { path: path.to_path_buf(), unet, v_pred });
+        f.model = Some(Model { path: path.to_path_buf(), unet, prediction });
         if clip::has_clip_l(&st) && f.te.as_ref().map_or(true, |t| t.0 != path) {
             let t1 = Instant::now();
             f.te = None;
@@ -424,6 +424,11 @@ impl Generator {
     /// True when the loaded SD checkpoint is SDXL.
     pub fn sd_is_xl(&mut self) -> bool {
         self.family.sd().and_then(|f| f.model.as_ref()).is_some_and(|m| m.unet.adm > 0)
+    }
+
+    /// How the loaded SD checkpoint is sampled.
+    pub fn sd_prediction(&mut self) -> unet::Prediction {
+        self.family.sd().and_then(|f| f.model.as_ref()).map(|m| m.prediction).unwrap_or_default()
     }
 
     /// SD 1.x or SDXL latents, sampled as ComfyUI's KSampler does.
@@ -477,7 +482,7 @@ impl Generator {
             }
         }
         let ms = r.sampling.model_sampling;
-        let v_pred = r.v_pred.unwrap_or(m.v_pred);
+        let v_pred = r.v_pred.unwrap_or(m.prediction.v);
         let mut model = |x: &crate::cuda::DevBuf, out: &crate::cuda::DevBuf, sigma: f32, side: Side, eval: usize, k: usize| -> Result<()> {
             let (e, adm) = if side.negative { &neg[side.entry] } else { &pos[side.entry] };
             m.unet.predict(x, k, lh, lw, &e.ctx, adm.as_deref(), sigma, ms.timestep(sigma), v_pred, out, st)?;

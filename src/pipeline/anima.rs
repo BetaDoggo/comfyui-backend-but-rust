@@ -262,8 +262,7 @@ impl FamilyState for Anima {
             return Err(lora::Unsupported("LoRAs on Anima's FP4 weights".into()).into());
         }
         let Some(m) = &mut self.model else { return nothing_for(loras, "diffusion model") };
-        let prefix = m.dit.prefix();
-        let changed = lora::apply_changes(lora::Arch::Anima, &m.st, &prefix, m.dit.stores(), &mut m.lora, loras, &|_| false, st)?;
+        let changed = lora::apply_changes(lora::Arch::Anima, &m.st, "", m.dit.stores(), &mut m.lora, loras, &|_| false, st)?;
         let invalidate = cache::Invalidation::for_weights(changed.names());
         if invalidate.modulations {
             m.dit.clear_mods();

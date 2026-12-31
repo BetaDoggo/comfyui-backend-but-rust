@@ -4,6 +4,7 @@ use crate::apply_loras;
 use anyhow::{bail, Context, Result};
 use diffusion::pipeline;
 use diffusion::pipeline::Prompt;
+use diffusion::samplers::ModelSampling;
 use std::time::Instant;
 
 pub(crate) fn run_sd(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> Result<()> {
@@ -18,6 +19,10 @@ pub(crate) fn run_sd(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> R
     if gen.sd_is_xl() != args.sdxl {
         bail!("{} is {}", dit.display(), if gen.sd_is_xl() { "SDXL: use --sdxl" } else { "not SDXL: use --sd" });
     }
+    let ms = match ms {
+        ModelSampling::Discrete { .. } => ModelSampling::Discrete { zsnr: gen.sd_prediction().zsnr },
+        other => other,
+    };
     apply_loras(&mut gen, args)?;
     let (lw, lh) = (args.width / 8, args.height / 8);
     let n = 4 * lh * lw;

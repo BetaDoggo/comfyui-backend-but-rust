@@ -216,7 +216,7 @@ fn fp8_scales(st: &SafeTensors, key: &str) -> Result<Vec<f32>> {
     Ok(s)
 }
 
-/// Name the backbone as Anima's files do (`net.blocks.0` to `27`), an FP8 file's weights read as bf16. The routes keep
+/// Name the backbone as Anima's files do (`blocks.0` to `27`), an FP8 file's weights read as bf16. The routes keep
 /// their names.
 pub fn prepare(st: &mut SafeTensors) -> Result<()> {
     let fp8: Vec<(String, Dt, Vec<usize>)> = st.tensors.iter().filter(|(k, i)| k.starts_with("shared.net.") && i.dtype == Dt::F8)
@@ -247,9 +247,9 @@ pub fn prepare(st: &mut SafeTensors) -> Result<()> {
                     if slot >= 40 || INSERTED.contains(&slot) {
                         bail!("{key}: not one of the blocks Refrain keeps");
                     }
-                    format!("net.blocks.{}.{module}", main_block(slot))
+                    format!("blocks.{}.{module}", main_block(slot))
                 }
-                None => format!("net.{rest}"),
+                None => rest.to_string(),
             },
             None => key,
         };

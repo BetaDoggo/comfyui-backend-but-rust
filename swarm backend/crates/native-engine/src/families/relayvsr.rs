@@ -105,8 +105,7 @@ impl NativeEngine {
             return Err(unsupported(format!("RelayVSRConditioning on {}, which isn't a RelayVSR model", file.name)));
         }
         let h = read_header(&file.path).map_err(internal)?;
-        let p = diffusion::relayvsr::key_prefix(|k| h.get(k).is_some()).ok_or_else(|| unsupported("not a RelayVSR model"))?;
-        let cin = h[format!("{p}lq_proj_in.conv1.weight")]["shape"][1].as_u64().ok_or_else(|| unsupported("RelayVSR without lq_proj_in.conv1"))?;
+        let cin = h["lq_proj_in.conv1.weight"]["shape"][1].as_u64().ok_or_else(|| unsupported("RelayVSR without lq_proj_in.conv1"))?;
         let factor = diffusion::relayvsr::factor_of(cin as usize).map_err(|e| unsupported(e.to_string()))?;
         Ok((16 / factor) as u32)
     }

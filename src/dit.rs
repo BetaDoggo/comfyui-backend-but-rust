@@ -62,19 +62,15 @@ fn pad_circular(latent: &[f32], h: usize, w: usize) -> (Vec<f32>, usize, usize) 
     (out, ph, pw)
 }
 
-/// The prefix of a Krea 2 file's keys: none, or ComfyUI's for a checkpoint. By the keys SwarmUI's `isKrea2` tests.
-pub fn key_prefix(has: impl Fn(&str) -> bool) -> Option<&'static str> {
-    ["", "model.diffusion_model."].into_iter()
-        .find(|p| ["txtfusion.projector.weight", "blocks.0.attn.gate.weight", "blocks.0.mod.lin"].iter().all(|k| has(&format!("{p}{k}"))))
+/// True if `has` finds the keys of a Krea 2 diffusion model, those SwarmUI's `isKrea2` tests.
+pub fn is_krea2(has: impl Fn(&str) -> bool) -> bool {
+    ["txtfusion.projector.weight", "blocks.0.attn.gate.weight", "blocks.0.mod.lin"].into_iter().all(has)
 }
 
-/// A Krea 2 file as the rest of this module reads it: its keys without a prefix, the blocks in int8 ConvRot and everything
+/// A Krea 2 file as the rest of this module reads it: the blocks in int8 ConvRot and everything
 /// else in floats, such as the text fusion, which some converters quantize with the blocks.
 pub fn open(path: &std::path::Path, s0: &Stream) -> Result<SafeTensors> {
     let mut st = SafeTensors::open(path)?;
-    if let Some(p) = key_prefix(|k| st.has(k)).filter(|p| !p.is_empty()) {
-        st.strip_prefix(p);
-    }
     let names = formats::layers(&st, "blocks.", &["attn.wq", "attn.wk", "attn.wv", "attn.gate", "attn.wo", "mlp.gate", "mlp.up", "mlp.down"]);
     formats::at(path, formats::int8_model(&mut st, "krea 2", &names, s0))?;
     Ok(st)

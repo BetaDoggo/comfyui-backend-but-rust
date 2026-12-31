@@ -16,7 +16,7 @@ use crate::ffi::{k, null, off, s, DT_BF16, DT_F32, P, PM, PRO_PLAIN, PRO_RMS, PR
 use crate::offload::{plan, Layout, Store, WeightSet};
 use crate::st::{bf16_bytes, f32_bytes, SafeTensors};
 use crate::tokenizer::Tokenizer;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use std::path::Path;
 
 pub const F: usize = 4096;
@@ -170,17 +170,11 @@ fn positions(ids: &[u32], runs: &[(usize, usize)], grids: &[(usize, usize)]) -> 
     (pos, (t + 1) as usize)
 }
 
-/// Where the weights sit in the file: the release's own names, or ComfyUI's prefix on them.
-const PREFIXES: [&str; 2] = ["", "model.diffusion_model."];
-
-/// The key prefix of a SenseNova checkpoint, by the keys ComfyUI's `convert_checkpoint` tests.
-pub fn key_prefix(has: impl Fn(&str) -> bool) -> Option<&'static str> {
-    PREFIXES.into_iter().find(|p| {
-        ["fm_modules.vision_model_mot_gen.embeddings.patch_embedding.weight", "fm_modules.fm_head.conv1.weight",
-            "language_model.model.layers.0.self_attn.q_proj_mot_gen.weight", "language_model.model.embed_tokens.weight", "language_model.model.norm.weight"]
-            .iter()
-            .all(|k| has(&format!("{p}{k}")))
-    })
+/// True if `has` finds the keys of a SenseNova checkpoint, those ComfyUI's `convert_checkpoint` tests.
+pub fn is_sensenova(has: impl Fn(&str) -> bool) -> bool {
+    ["fm_modules.vision_model_mot_gen.embeddings.patch_embedding.weight", "fm_modules.fm_head.conv1.weight",
+        "language_model.model.layers.0.self_attn.q_proj_mot_gen.weight", "language_model.model.embed_tokens.weight", "language_model.model.norm.weight"]
+        .into_iter().all(has)
 }
 
 include!("sensenova_system.rs");
@@ -346,16 +340,15 @@ impl Prefix {
 pub struct TextTower {
     st: SafeTensors,
     ws: WeightSet,
-    pre: &'static str,
     tok: Tokenizer,
     /// The patch embedding of reference pictures (`vision_model`), in VRAM.
     vision: DevBuf,
     vl: Layout,
 }
 
-fn layer_layout(st: &SafeTensors, pre: &str, i: usize, gen: bool) -> Result<Layout> {
+fn layer_layout(st: &SafeTensors, i: usize, gen: bool) -> Result<Layout> {
     let g = if gen { "_mot_gen" } else { "" };
-    let n = |x: &str| format!("{pre}language_model.model.layers.{i}.{x}");
+    let n = |x: &str| format!("language_model.model.layers.{i}.{x}");
     let mut l = Layout::new();
     let attn = |p: &str| n(&format!("self_attn.{p}{g}.weight"));
     let attn_s = |p: &str| n(&format!("self_attn.{p}{g}.weight_scale"));
@@ -378,9 +371,9 @@ fn layer_layout(st: &SafeTensors, pre: &str, i: usize, gen: bool) -> Result<Layo
 }
 
 /// Refuses checkpoints this engine can't run: only int8 ConvRot weights, with 256-wide rotation groups.
-pub fn check(st: &SafeTensors, pre: &str) -> Result<()> {
-    let layers = (0..).take_while(|i| st.has(&format!("{pre}language_model.model.layers.{i}.input_layernorm.weight"))).count();
-    if layers != LAYERS || st.info(&format!("{pre}language_model.model.layers.0.input_layernorm.weight"))?.shape != [F] {
+pub fn check(st: &SafeTensors) -> Result<()> {
+    let layers = (0..).take_while(|i| st.has(&format!("language_model.model.layers.{i}.input_layernorm.weight"))).count();
+    if layers != LAYERS || st.info("language_model.model.layers.0.input_layernorm.weight")?.shape != [F] {
         bail!("a SenseNova checkpoint of {layers} layers (expected {LAYERS} of width {F})");
     }
     Ok(())
@@ -391,9 +384,8 @@ pub fn check(st: &SafeTensors, pre: &str) -> Result<()> {
 pub fn open(path: &Path, image: bool, s0: &Stream) -> Result<SafeTensors> {
     const LAYER: &str = "language_model.model.layers.";
     let mut st = SafeTensors::open(path)?;
-    let pre = key_prefix(|k| st.has(k)).context("not a SenseNova checkpoint")?;
-    if !pre.is_empty() {
-        st.strip_prefix(pre);
+    if !is_sensenova(|k| st.has(k)) {
+        bail!("not a SenseNova checkpoint");
     }
     let g = if image { "_mot_gen" } else { "" };
     let of: Vec<String> = ["q", "k", "v", "o"].iter().map(|x| format!("self_attn.{x}_proj{g}"))
@@ -414,21 +406,20 @@ pub fn open(path: &Path, image: bool, s0: &Stream) -> Result<SafeTensors> {
 impl TextTower {
     pub fn load(path: &Path, threads: usize, s0: &Stream) -> Result<Self> {
         let st = open(path, false, s0)?;
-        let pre = "";
-        check(&st, pre)?;
-        let layouts = (0..LAYERS).map(|i| layer_layout(&st, pre, i, false)).collect::<Result<Vec<_>>>()?;
+        check(&st)?;
+        let layouts = (0..LAYERS).map(|i| layer_layout(&st, i, false)).collect::<Result<Vec<_>>>()?;
         let p = plan(&layouts, 0, 2);
         let ws = WeightSet::load("sensenova text tower", &st, layouts, p, threads)?;
         ws.once_per_prompt();
         let mut vl = Layout::new();
-        embedding_layout(&st, &mut vl, |n| format!("{pre}vision_model.embeddings.{n}"))?;
+        embedding_layout(&st, &mut vl, |n| format!("vision_model.embeddings.{n}"))?;
         let mut host = vec![0u8; vl.size];
         vl.pack(&st, &mut host)?;
         let vision = DevBuf::alloc(vl.size)?;
         let s0 = Stream::new()?;
         vision.upload(0, &host, &s0)?;
         s0.sync()?;
-        Ok(TextTower { st, ws, pre, tok: Tokenizer::sensenova()?, vision, vl })
+        Ok(TextTower { st, ws, tok: Tokenizer::sensenova()?, vision, vl })
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
@@ -449,10 +440,9 @@ impl TextTower {
             bail!("the prompt's image blocks don't match its {} reference pictures", refs.len());
         }
         let (pos, time) = positions(ids, &runs, &grids);
-        let pre = self.pre;
         // embedding rows: int8 rows and their scales gathered on the host, dequantized and un-rotated on the device
-        let emb = self.st.bytes(&format!("{pre}language_model.model.embed_tokens.weight"))?;
-        let emb_s = self.st.bytes(&format!("{pre}language_model.model.embed_tokens.weight_scale"))?;
+        let emb = self.st.bytes("language_model.model.embed_tokens.weight")?;
+        let emb_s = self.st.bytes("language_model.model.embed_tokens.weight_scale")?;
         let vocab = emb_s.len() / 4;
         let (mut q, mut sc) = (Vec::with_capacity(l * F), Vec::with_capacity(l * 4));
         for &t in ids {
@@ -571,8 +561,8 @@ pub struct Gen {
     rope: std::cell::RefCell<Option<((usize, usize, usize), DevBuf)>>,
 }
 
-pub fn globals_layout(st: &SafeTensors, pre: &str) -> Result<Layout> {
-    let fm = |x: &str| format!("{pre}fm_modules.{x}");
+pub fn globals_layout(st: &SafeTensors) -> Result<Layout> {
+    let fm = |x: &str| format!("fm_modules.{x}");
     let mut g = Layout::new();
     embedding_layout(st, &mut g, |n| fm(&format!("vision_model_mot_gen.embeddings.{n}")))?;
     for (key, name) in [("t1_w", "timestep_embedder.mlp.0.weight"), ("t1_b", "timestep_embedder.mlp.0.bias"), ("t2_w", "timestep_embedder.mlp.2.weight"),
@@ -582,7 +572,7 @@ pub fn globals_layout(st: &SafeTensors, pre: &str) -> Result<Layout> {
     {
         g.bf16(st, key, &[fm(name)])?;
     }
-    g.f32(st, "norm", &format!("{pre}language_model.model.norm_mot_gen.weight"), 0.0)?;
+    g.f32(st, "norm", "language_model.model.norm_mot_gen.weight", 0.0)?;
     g.bytes("c1_w", crate::vae::conv_krsc(st, &fm("fm_head.conv1.weight"), 0)?.0);
     g.bytes("c2_w", crate::vae::conv_krsc(st, &fm("fm_head.conv2.weight"), 0)?.0);
     // the residual GEMMs' row scale: the block adds its outputs as they are
@@ -596,15 +586,15 @@ pub fn step_activation_bytes(l: usize, prefix: usize) -> usize {
 }
 
 impl Gen {
-    pub fn load(st: &SafeTensors, pre: &str, block_budget: usize, slots: usize, threads: usize, s0: &Stream) -> Result<Self> {
-        check(st, pre)?;
-        let gl = globals_layout(st, pre)?;
+    pub fn load(st: &SafeTensors, block_budget: usize, slots: usize, threads: usize, s0: &Stream) -> Result<Self> {
+        check(st)?;
+        let gl = globals_layout(st)?;
         let mut host = vec![0u8; gl.size];
         gl.pack(st, &mut host)?;
         let globals = DevBuf::alloc(gl.size)?;
         globals.upload(0, &host, s0)?;
         s0.sync()?;
-        let layouts = (0..LAYERS).map(|i| layer_layout(st, pre, i, true)).collect::<Result<Vec<_>>>()?;
+        let layouts = (0..LAYERS).map(|i| layer_layout(st, i, true)).collect::<Result<Vec<_>>>()?;
         let p = plan(&layouts, block_budget, slots);
         let blocks = WeightSet::load("sensenova generation tower", st, layouts, p, threads)?;
         Ok(Gen { globals, gl, blocks, int8_attn: true, attn_variant: 0, rope: Default::default() })

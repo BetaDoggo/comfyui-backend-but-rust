@@ -163,11 +163,10 @@ impl Generator {
         f.model = None;
         let t0 = Instant::now();
         let dst = sensenova::open(path, true, &env.st)?;
-        let pre = "";
-        let globals = sensenova::globals_layout(&dst, pre)?.size;
+        let globals = sensenova::globals_layout(&dst)?.size;
         let free = cuda::device_free()?;
         let budget = free.saturating_sub(env.reserve + globals + step_need(env.max_width, env.max_height, 0) + text_need(PROMPT_TOKENS));
-        let mut gen = Gen::load(&dst, pre, budget, env.slots, env.threads, &env.st)?;
+        let mut gen = Gen::load(&dst, budget, env.slots, env.threads, &env.st)?;
         gen.attn_variant = env.attn_variant;
         gen.int8_attn = env.int8_attn;
         eprintln!("SenseNova generation tower ready in {:.1}s", t0.elapsed().as_secs_f64());

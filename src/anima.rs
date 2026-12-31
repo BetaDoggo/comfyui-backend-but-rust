@@ -42,7 +42,6 @@ const ROPE_EXTRAPOLATION: f64 = 4.0;
 const MOD_CACHE: usize = 64;
 
 pub struct Dit {
-    prefix: String,
     globals: DevBuf,
     gl: Layout,
     pub blocks: WeightSet,
@@ -183,16 +182,9 @@ struct TimeEmb {
     ast: DevBuf,
 }
 
-/// File prefix of the diffusion model's keys, if `st` looks like Anima.
-pub fn key_prefix(has: impl Fn(&str) -> bool) -> Option<&'static str> {
-    ["model.diffusion_model.", "net.", ""].into_iter().find(|p| has(&format!("{p}llm_adapter.blocks.0.cross_attn.q_proj.weight")))
-}
-
-fn prefix(st: &SafeTensors) -> Result<&'static str> {
-    match key_prefix(|k| st.has(k)) {
-        Some(p) => Ok(p),
-        None => bail!("not an Anima model"),
-    }
+/// True if `has` finds the keys of an Anima diffusion model.
+pub fn is_anima(has: impl Fn(&str) -> bool) -> bool {
+    has("llm_adapter.blocks.0.cross_attn.q_proj.weight")
 }
 
 /// How the block projections are held, after [`prepare`] or [`prepare_fp4`].
@@ -220,14 +212,13 @@ const FP4_PROJ: [&str; 8] = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.
 
 /// How the block projections are held; `None` for anything [`prepare`] doesn't leave.
 pub fn format(st: &SafeTensors) -> Result<Option<Format>> {
-    let p = prefix(st)?;
     let nb = n_blocks(st)?;
     let is = |name: &str, dt: Dt, scaled: bool| st.info(name).is_ok_and(|t| t.dtype == dt) && st.has(&format!("{name}_scale")) == scaled;
-    let all = |dt: Dt, scaled: bool| (0..nb).all(|i| PROJ.iter().all(|m| is(&format!("{p}blocks.{i}.{m}.weight"), dt, scaled)));
+    let all = |dt: Dt, scaled: bool| (0..nb).all(|i| PROJ.iter().all(|m| is(&format!("blocks.{i}.{m}.weight"), dt, scaled)));
     let fp4 = || {
         (0..nb).all(|i| {
             PROJ.iter().all(|m| {
-                let name = format!("{p}blocks.{i}.{m}.weight");
+                let name = format!("blocks.{i}.{m}.weight");
                 if FP4_PROJ.contains(m) { is(&name, Dt::U8, true) && st.has(&format!("{name}_block_scale")) } else { is(&name, Dt::I8, true) }
             })
         })
@@ -235,7 +226,7 @@ pub fn format(st: &SafeTensors) -> Result<Option<Format>> {
     let bf16_mod = || {
         (0..nb).all(|i| {
             PROJ.iter().all(|m| {
-                let name = format!("{p}blocks.{i}.{m}.weight");
+                let name = format!("blocks.{i}.{m}.weight");
                 if m.starts_with("adaln_modulation_") { is(&name, Dt::BF16, false) } else { is(&name, Dt::I8, true) }
             })
         })
@@ -259,8 +250,7 @@ pub fn format(st: &SafeTensors) -> Result<Option<Format>> {
 /// floats, and the rest in floats. The modulations stay in bf16 when only they are floats, as in ComfyUI, and with
 /// `bf16_mod`: Refrain's repeated visits have their own in bf16.
 pub fn prepare(st: &mut SafeTensors, int8_weights: bool, bf16_mod: bool, s0: &Stream) -> Result<()> {
-    let p = prefix(st)?;
-    let (mods, others): (Vec<_>, Vec<_>) = (0..n_blocks(st)?).flat_map(|i| PROJ.map(|m| format!("{p}blocks.{i}.{m}")))
+    let (mods, others): (Vec<_>, Vec<_>) = (0..n_blocks(st)?).flat_map(|i| PROJ.map(|m| format!("blocks.{i}.{m}")))
         .partition(|n| n.contains(".adaln_modulation_"));
     let names = [others.clone(), mods.clone()].concat();
     if !int8_weights {
@@ -281,17 +271,16 @@ pub fn prepare(st: &mut SafeTensors, int8_weights: bool, bf16_mod: bool, s0: &St
 
 /// What is outside the block projections `names` in floats, with the prompt adapter's table in bf16.
 fn globals_to_bf16(st: &mut SafeTensors, names: &[String], s0: &Stream) -> Result<()> {
-    formats::to_bf16(st, "anima", &[format!("{}llm_adapter.embed.weight", prefix(st)?)], s0)?;
+    formats::to_bf16(st, "anima", &["llm_adapter.embed.weight".to_string()], s0)?;
     formats::rest_to_bf16(st, "anima", |_| true, names, s0)
 }
 
 /// Hold the block projections of a float file in RAM with [`FP4_PROJ`] in NVFP4 ([`crate::quantize::to_fp4`]) and the rest in
 /// int8 ConvRot.
 pub fn prepare_fp4(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
-    let p = prefix(st)?;
     let nb = n_blocks(st)?;
     let names = |fp4: bool| -> Vec<String> {
-        (0..nb).flat_map(|i| PROJ.iter().filter(|m| FP4_PROJ.contains(m) == fp4).map(move |m| format!("{p}blocks.{i}.{m}")).collect::<Vec<_>>())
+        (0..nb).flat_map(|i| PROJ.iter().filter(|m| FP4_PROJ.contains(m) == fp4).map(move |m| format!("blocks.{i}.{m}")).collect::<Vec<_>>())
             .collect()
     };
     let (fp4, int8) = (names(true), names(false));
@@ -308,8 +297,7 @@ pub fn prepare_fp4(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
 }
 
 pub fn block_layout(st: &SafeTensors, i: usize, int8: bool) -> Result<Layout> {
-    let p = prefix(st)?;
-    let n = |x: &str| format!("{p}blocks.{i}.{x}");
+    let n = |x: &str| format!("blocks.{i}.{x}");
     let mut l = Layout::new();
     // these modules' weights one after another, and their row scales in int8; in NVFP4 each module's own, as `{w}#{j}`,
     // `{w}#{j}_sf` (block scales) and `{sc}#{j}`, since the block scales are stored by tiles of k
@@ -353,8 +341,7 @@ pub fn block_layout(st: &SafeTensors, i: usize, int8: bool) -> Result<Layout> {
 
 /// Everything outside the blocks (the LLM adapter too): small enough to always stay in VRAM.
 pub fn globals_layout(st: &SafeTensors) -> Result<Layout> {
-    let p = prefix(st)?;
-    let n = |x: &str| format!("{p}{x}");
+    let n = |x: &str| x.to_string();
     let mut g = Layout::new();
     for (key, name) in [("x_w", "x_embedder.proj.1.weight"), ("t1", "t_embedder.1.linear_1.weight"), ("t2", "t_embedder.1.linear_2.weight"),
         ("fm1", "final_layer.adaln_modulation.1.weight"), ("fm2", "final_layer.adaln_modulation.2.weight"), ("fl", "final_layer.linear.weight"),
@@ -387,8 +374,10 @@ pub fn globals_layout(st: &SafeTensors) -> Result<Layout> {
 }
 
 pub fn n_blocks(st: &SafeTensors) -> Result<usize> {
-    let p = prefix(st)?;
-    Ok((0..).take_while(|i| st.has(&format!("{p}blocks.{i}.mlp.layer1.weight"))).count())
+    if !is_anima(|k| st.has(k)) {
+        bail!("not an Anima model");
+    }
+    Ok((0..).take_while(|i| st.has(&format!("blocks.{i}.mlp.layer1.weight"))).count())
 }
 
 /// Rough activation footprint of one denoising step (bytes) for `l` image tokens.
@@ -472,7 +461,7 @@ impl Dit {
         let layouts = (0..n_blocks(st)?).map(|i| block_layout(st, i, int8)).collect::<Result<Vec<_>>>()?;
         let p = plan(&layouts, block_budget, slots);
         let blocks = WeightSet::load("anima blocks", st, layouts, p, threads)?;
-        Ok(Dit { prefix: prefix(st)?.to_string(), globals, gl, blocks, int8, mod_int8, fp4, attn_variant: 0, int8_attn: true, fp4_attn: false, lossy: false, mods: HashMap::new(), prof: crate::prof::Prof::new(),
+        Ok(Dit { globals, gl, blocks, int8, mod_int8, fp4, attn_variant: 0, int8_attn: true, fp4_attn: false, lossy: false, mods: HashMap::new(), prof: crate::prof::Prof::new(),
             step: None, negative: false, recorder: None, sampler: None, steer: Vec::new(), concept: None, ref_blocks: (0, usize::MAX), adain: None })
     }
 
@@ -483,11 +472,6 @@ impl Dit {
     /// Everywhere this model keeps weights.
     pub fn stores(&mut self) -> Vec<Store<'_>> {
         vec![Store::Set(&mut self.blocks), Store::Buf(&self.globals, &self.gl)]
-    }
-
-    /// The file's key prefix.
-    pub fn prefix(&self) -> String {
-        self.prefix.clone()
     }
 
     /// Whether the blocks hold int8 weights (FP4 ones too: their small projections are int8).
@@ -509,7 +493,7 @@ impl Dit {
     fn adapter(&self, st_file: &SafeTensors, qwen: &DevBuf, lq: usize, ids: &[u32], st: &Stream) -> Result<DevBuf> {
         let l = ids.len();
         let (d, m, lqi) = (CTX as i64, l as i32, lq as i32);
-        let table = st_file.bytes(&format!("{}llm_adapter.embed.weight", self.prefix))?;
+        let table = st_file.bytes("llm_adapter.embed.weight")?;
         let mut emb = Vec::with_capacity(l * CTX * 2);
         for &t in ids {
             if t as usize >= VOCAB {
@@ -1458,14 +1442,14 @@ mod tests {
 
     /// Two blocks whose projections have the types `dt` gives, without row scales for bf16 ones.
     fn file(dt: impl Fn(usize, &str) -> Dt) -> SafeTensors {
-        let mut tensors = vec![("net.llm_adapter.blocks.0.cross_attn.q_proj.weight".to_string(), Dt::BF16, vec![1, 1]),
-            ("net.llm_adapter.embed.weight".to_string(), Dt::BF16, vec![1, 1])];
+        let mut tensors = vec![("llm_adapter.blocks.0.cross_attn.q_proj.weight".to_string(), Dt::BF16, vec![1, 1]),
+            ("llm_adapter.embed.weight".to_string(), Dt::BF16, vec![1, 1])];
         for i in 0..2 {
             for m in PROJ {
                 let d = dt(i, m);
-                tensors.push((format!("net.blocks.{i}.{m}.weight"), d, vec![1, 256]));
+                tensors.push((format!("blocks.{i}.{m}.weight"), d, vec![1, 256]));
                 if d == Dt::I8 {
-                    tensors.push((format!("net.blocks.{i}.{m}.weight_scale"), Dt::F32, vec![1]));
+                    tensors.push((format!("blocks.{i}.{m}.weight_scale"), Dt::F32, vec![1]));
                 }
             }
         }

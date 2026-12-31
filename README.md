@@ -47,16 +47,21 @@ changes:
   ./build.sh
   ```
 
-The script says what's missing if it can't find a tool, downloads the CUTLASS and FlashAttention-2 sources into `ref/`
+The script also works by itself: outside the repository, it clones it into a folder beside the script and builds there.
+It says what's missing if it can't find a tool, downloads the CUTLASS and FlashAttention-2 sources into `ref/`
 the first time, and builds into `target/release`. The first build takes several minutes. It finds CUDA by itself in the
-usual places; set `CUDA_PATH` if yours is elsewhere. The kernels are built for the GPU in the computer, as
+usual places; set `CUDA_PATH` if yours is elsewhere. If there is no CUDA 13 toolkit, the script offers to download the
+parts it needs from NVIDIA into `ref/cuda` (890 MB on Linux, 490 MB on Windows); `--download-cuda` does it without
+asking, and accepts [NVIDIA's license](https://docs.nvidia.com/cuda/eula/index.html). The programs use that folder too,
+so keep it after building. The kernels are built for the GPU in the computer, as
 `nvcc -arch=native` would pick it. `CUDA_ARCH` compiles for others instead: `120`, or several such as `75,120`.
 
 Not every model and option runs on every GPU: [Supported models](docs/per-gpu-support.md) says what does on yours.
 
 On Windows, the toolkit's `bin` folder must be on `PATH` at run time, because the programs load `cublasLt64_13.dll` from
-it. On Linux, `comfy-server` needs the toolkit's `lib64` folder in `LD_LIBRARY_PATH`, which
-[`selfstart.sh`](swarm%20backend/selfstart.sh) sets from `CUDA_HOME`.
+it; for a toolkit in `ref/cuda` that is `ref\cuda\bin\x64`, which the start scripts add. On Linux,
+`comfy-server` needs the toolkit's `lib64` folder in `LD_LIBRARY_PATH`, which
+[`selfstart.sh`](swarm%20backend/selfstart.sh) sets from `CUDA_HOME`, or finds in `ref/cuda`.
 
 For quick CPU checks, run `cargo test-cpu` from the repository root. No CUDA toolkit or checkpoints are needed.
 These tests use recorded outputs and the mock server. See [Testing](docs/TESTING.md) for the GPU checks, and for

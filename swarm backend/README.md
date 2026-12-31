@@ -32,7 +32,8 @@ starts and stops by itself, with SwarmUI's own model folders.
 
 [Server flags](#flags) go in ExtraArgs. Restart the backend after changing them. The backend's settings also have Enable Previews, No Quant and Lossy.
 
-On Linux the script looks for CUDA's libraries in `$CUDA_HOME/lib64`, `$CUDA_PATH/lib64` and `/usr/local/cuda/lib64`.
+On Linux the script looks for CUDA's libraries in `$CUDA_HOME/lib64`, `$CUDA_PATH/lib64`,
+`/usr/local/cuda/lib64` and the repository's `ref/cuda/lib64`, where `build.sh` can download them.
 
 The extension also adds RIFLEx Frequency for MiniMax H3 and [Ideogram Magic Prompt](../docs/MODELS.md#ideogram-46), and
 picks the right text encoder for Ming-Image models with `0.2` in their name.

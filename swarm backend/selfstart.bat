@@ -5,6 +5,8 @@ rem It doesn't build, so SwarmUI isn't held up: build first with build.bat in th
 cd /D "%~dp0"
 
 set "CUDA_BIN=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin"
+rem Without that toolkit, the one build.bat downloaded. Its libraries are in bin\x64.
+if not exist "%CUDA_BIN%" if exist "..\ref\cuda\bin\x64" for %%d in ("..\ref\cuda") do set "CUDA_BIN=%%~fd\bin\x64"
 rem The repository is one Cargo workspace, so the server is built into the root's target folder.
 set "SERVER=..\target\release\comfy-server.exe"
 

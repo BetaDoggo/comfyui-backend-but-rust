@@ -41,7 +41,7 @@ models folder instead of downloading checkpoints.
 
 | Path | What it is |
 |---|---|
-| `build.bat`, `build.sh` | One-step builds for users: check the tools, fetch `ref/comfy-kitchen` at the commit in `build.rs`, build the CLI and the native server. Keep the two alike |
+| `build.bat`, `build.sh` | One-step builds for users: check the tools, fetch `ref/comfy-kitchen` at the commit in `build.rs`, offer to download CUDA into `ref/cuda` if there is none, build the CLI and the native server. Keep the two alike |
 | `src/`, `csrc/`, `build.rs` | The `diffusion` library and CLI, and the CUDA kernels |
 | `tests/` | Sampler, latent and prompt checks against ComfyUI's recorded output, with their golden files, and kernel checks (Sol³ and sparse attention, text generation GEMV) |
 | `examples/` | Benchmarks and kernel checks, run with `cargo run --release --example <name>` |
@@ -68,6 +68,7 @@ models folder instead of downloading checkpoints.
 | `swarm backend/docs/` | Server documentation: input mapping, compatibility, adding models, nodes that could be added |
 | `swarm backend/tools/` | Node catalog and COMPATIBILITY.md generators; `snapshot_simple_nodes.py` records ComfyUI's simple nodes, and what they give, for the server and its tests |
 | `ref/comfy-kitchen` | Gitignored, but the build needs it: CUTLASS and FlashAttention-2 at the pinned commit, fetched by the build scripts, or by hand, see the [README](README.md#quick-start). Set `CUTLASS_DIR` and `FLASH_ATTN_DIR` to use checkouts elsewhere |
+| `ref/cuda` | Gitignored and optional: the parts of NVIDIA's CUDA toolkit that the build scripts download when none is installed. The programs load cuBLASLt from it |
 | `ref/comfy-canvas` | Gitignored and optional: the node editor for SwarmUI's Comfy Workflow tab, its own repository. The start scripts serve its `web` folder. Never copy its files into this repository |
 | `ref/` (the rest), `refout/`, `prof/`, `data/`, `swarm backend/reference/`, `swarm backend/scratch/`, `swarm backend/data/` | Local and gitignored; may not exist |
 

@@ -91,7 +91,7 @@ blocks of the model used longest ago go first. Blocks that don't fit are copied 
 
 | Library | How it arrives | Used for |
 |---|---|---|
-| CUDA 13 toolkit | Installed | `nvcc`, the CUDA runtime, cuBLASLt |
+| CUDA 13 toolkit | Installed, or downloaded into `ref/cuda` by the build scripts | `nvcc`, the CUDA runtime, cuBLASLt |
 | [CUTLASS](https://github.com/NVIDIA/cutlass) | Build-time checkout, BSD-3-Clause | Int8 matrix multiplies and convolutions |
 | [FlashAttention-2](https://github.com/Dao-AILab/flash-attention) | Build-time checkout, BSD-3-Clause | bf16 attention |
 | [comfy-kitchen](https://github.com/Comfy-Org/comfy-kitchen) | Copied into `csrc/vendor/`, Apache-2.0 | Int8 matrix multiplies, int8 attention (from [SageAttention](https://github.com/thu-ml/SageAttention)) and Sol-Attn |

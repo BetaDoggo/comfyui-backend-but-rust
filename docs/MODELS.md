@@ -45,7 +45,7 @@ means the engine returns an error that SwarmUI shows, and never drops the settin
 | | Krea 2 Turbo | Anima | MOSS Image | Qwen Image 2.1 | SD 1.x and SDXL | MiniMax H3 | Pixal3D |
 |---|---|---|---|---|---|---|---|
 | Makes | Images | Images | Images | Images with alpha | Images | Video with audio | A mesh from one image |
-| Checkpoint | int8 (W8A8 or int8 ConvRot) | int8 ConvRot or bf16 | int8 ConvRot or bf16 | int8 ConvRot | fp16 with its CLIP and VAE, linears quantized to int8 at load | `w6a8`, int8 ConvRot or NVFP4 | int8 ConvRot |
+| Checkpoint | int8 (W8A8 or int8 ConvRot) | int8 ConvRot, bf16 or a mix of the two | int8 ConvRot or bf16 | int8 ConvRot | fp16 with its CLIP and VAE, linears quantized to int8 at load | `w6a8`, int8 ConvRot or NVFP4 | int8 ConvRot |
 | Other file formats | Refused | Refused | Refused | Refused | bf16 and fp32 run; int8 and fp8 refused | Refused | Refused |
 | Every sampler and scheduler | Yes | Yes | Yes | Yes | Yes | Yes | Fixed to the example's four `euler` |
 | CFG and negative prompts | Yes | Yes | Yes | Yes | Yes | Yes | - |
@@ -140,7 +140,9 @@ target/release/diffusion.exe --anima -p "no humans, scenery, mountain lake at su
 ```
 
 A bf16 file is quantized to int8 in RAM as it loads, unless `--no-quant` (No Quant in the SwarmUI backend's settings) is
-given. The file itself is only read. Files that mix formats are refused, except int8 blocks with bf16 modulation layers.
+given. The file itself is only read. An int8 file that keeps some layers in bf16 loads too: those are quantized as well,
+where ComfyUI runs them in bf16, except modulation layers, which stay bf16 when all of them are. `--no-quant` refuses
+such a mix.
 
 Eight steps at 1024x1024 take 0.87 s to sample (ComfyUI: 1.59 s), and a whole image about 1.0 s. On an RTX 2060 a
 6-step image takes 2.93 s.

@@ -589,7 +589,7 @@ impl Generator {
             refrain::prepare(&mut dst)?;
         }
         let int8 = match anima::format(&dst)? {
-            Some(anima::Format::Int8 | anima::Format::Int8Bf16Mod | anima::Format::Fp4) if env.fp4_weights => {
+            Some(anima::Format::Int8 | anima::Format::Int8Bf16Mod | anima::Format::Fp4 | anima::Format::Mixed) if env.fp4_weights => {
                 return Err(lora::Unsupported(format!("{}: FP4 weights (--fp4-weights, or the server's --fp4-yolo) are quantized from a bf16 Anima file: load a bf16 one, or turn FP4 off", path.display())).into());
             }
             Some(anima::Format::Int8 | anima::Format::Int8Bf16Mod | anima::Format::Fp4) => true,
@@ -608,6 +608,13 @@ impl Generator {
                     anima::quantize_blocks(&mut dst, &env.st)?;
                 }
                 env.int8_weights
+            }
+            Some(anima::Format::Mixed) if !env.int8_weights => {
+                return Err(lora::Unsupported(format!("{}: --no-quant (No Quant) on Anima blocks that mix int8 ConvRot and bf16, which run with the bf16 ones quantized to int8: turn it off, or load an all-bf16 file", path.display())).into());
+            }
+            Some(anima::Format::Mixed) => {
+                anima::quantize_rest(&mut dst, &env.st)?;
+                true
             }
             None => return Err(lora::Unsupported(format!("{}: Anima blocks that are neither int8 ConvRot nor bf16", path.display())).into()),
         };

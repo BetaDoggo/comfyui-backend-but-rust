@@ -205,6 +205,9 @@ pub enum Format {
     Fp4,
     /// Run as stored, or quantized at load ([`quantize_blocks`])
     Bf16,
+    /// int8 ConvRot with some projections left in bf16, such as whole first and last blocks. The blocks run in one
+    /// format, so [`quantize_rest`] makes it one of the int8 ones at load
+    Mixed,
 }
 
 /// The block projections, as the file names them after `blocks.{i}.`.
@@ -218,7 +221,7 @@ const PROJ: [&str; 16] = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_p
 const FP4_PROJ: [&str; 8] = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.output_proj", "cross_attn.q_proj",
     "cross_attn.output_proj", "mlp.layer1", "mlp.layer2"];
 
-/// The format every block projection has; `None` for another one or a mix.
+/// How the block projections are stored; `None` for one that is neither int8 ConvRot, NVFP4 nor bf16.
 pub fn format(st: &SafeTensors) -> Result<Option<Format>> {
     let p = prefix(st)?;
     let nb = n_blocks(st)?;
@@ -248,9 +251,29 @@ pub fn format(st: &SafeTensors) -> Result<Option<Format>> {
         Some(Format::Int8Bf16Mod)
     } else if fp4() {
         Some(Format::Fp4)
+    } else if all(Dt::BF16, false) {
+        Some(Format::Bf16)
     } else {
-        all(Dt::BF16, false).then_some(Format::Bf16)
+        let either = |name: String| is(&name, Dt::I8, true) || is(&name, Dt::BF16, false);
+        (0..nb).all(|i| PROJ.iter().all(|m| either(format!("{p}blocks.{i}.{m}.weight")))).then_some(Format::Mixed)
     })
+}
+
+/// The bf16 projections [`quantize_rest`] quantizes. The modulations stay bf16 if all of them are, as in
+/// [`Format::Int8Bf16Mod`].
+fn rest(st: &SafeTensors) -> Result<Vec<String>> {
+    let p = prefix(st)?;
+    let (mods, others): (Vec<_>, Vec<_>) = (0..n_blocks(st)?).flat_map(|i| PROJ.map(|m| (m, format!("{p}blocks.{i}.{m}"))))
+        .partition(|(m, _)| m.starts_with("adaln_modulation_"));
+    let bf16 = |(_, n): &(&str, String)| st.info(&format!("{n}.weight")).is_ok_and(|t| t.dtype == Dt::BF16);
+    let keep_mods = mods.iter().all(bf16);
+    Ok(others.into_iter().chain(mods.into_iter().filter(|_| !keep_mods)).filter(bf16).map(|(_, n)| n).collect())
+}
+
+/// Quantize what a [`Format::Mixed`] file left in bf16 to int8 ConvRot in RAM, as [`quantize_blocks`] does a bf16 file.
+pub fn quantize_rest(st: &mut SafeTensors, s0: &Stream) -> Result<()> {
+    let names = rest(st)?;
+    crate::quantize::to_int8(st, "anima", &names, s0)
 }
 
 /// Quantize the block projections of a bf16 file to int8 ConvRot in RAM ([`crate::quantize`]).
@@ -442,6 +465,7 @@ impl Dit {
         globals.upload(0, &host, s0)?;
         s0.sync()?;
         let (int8, mod_int8, fp4) = match format(st)? {
+            Some(Format::Mixed) => bail!("Anima blocks that mix int8 ConvRot and bf16 weren't quantized at load"),
             Some(f) => (f != Format::Bf16, !matches!(f, Format::Bf16 | Format::Int8Bf16Mod), f == Format::Fp4),
             None => bail!("Anima blocks that are neither int8 ConvRot nor bf16"),
         };
@@ -1427,3 +1451,54 @@ pub fn ref_kv_bytes(blocks: usize, rows: usize) -> usize {
 
 /// Bytes of one reference row of [`RefKv`].
 pub const REF_ROW_BYTES: usize = KV * 2;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two blocks whose projections have the types `dt` gives, without row scales for bf16 ones.
+    fn file(dt: impl Fn(usize, &str) -> Dt) -> SafeTensors {
+        let mut tensors = vec![("net.llm_adapter.blocks.0.cross_attn.q_proj.weight".to_string(), Dt::BF16, vec![1, 1])];
+        for i in 0..2 {
+            for m in PROJ {
+                let d = dt(i, m);
+                tensors.push((format!("net.blocks.{i}.{m}.weight"), d, vec![1, 256]));
+                if d == Dt::I8 {
+                    tensors.push((format!("net.blocks.{i}.{m}.weight_scale"), Dt::F32, vec![1]));
+                }
+            }
+        }
+        let mut st = SafeTensors::default();
+        st.add_memory(tensors, |_, _, _| Ok(())).unwrap();
+        st
+    }
+
+    fn is_mod(m: &str) -> bool {
+        m.starts_with("adaln_modulation_")
+    }
+
+    #[test]
+    fn formats_of_whole_files() {
+        assert_eq!(format(&file(|_, _| Dt::I8)).unwrap(), Some(Format::Int8));
+        assert_eq!(format(&file(|_, _| Dt::BF16)).unwrap(), Some(Format::Bf16));
+        assert_eq!(format(&file(|_, m| if is_mod(m) { Dt::BF16 } else { Dt::I8 })).unwrap(), Some(Format::Int8Bf16Mod));
+        assert_eq!(format(&file(|i, _| if i == 0 { Dt::F32 } else { Dt::I8 })).unwrap(), None);
+    }
+
+    #[test]
+    fn mixed_file_keeps_bf16_modulations() {
+        // block 0 whole in bf16, and every modulation
+        let st = file(|i, m| if i == 0 || is_mod(m) { Dt::BF16 } else { Dt::I8 });
+        assert_eq!(format(&st).unwrap(), Some(Format::Mixed));
+        let names = rest(&st).unwrap();
+        assert_eq!(names.len(), PROJ.iter().filter(|m| !is_mod(m)).count());
+        assert!(names.iter().all(|n| n.starts_with("net.blocks.0.") && !n.contains("adaln_modulation_")));
+    }
+
+    #[test]
+    fn mixed_file_with_some_int8_modulations_quantizes_the_others() {
+        let st = file(|i, _| if i == 0 { Dt::BF16 } else { Dt::I8 });
+        assert_eq!(format(&st).unwrap(), Some(Format::Mixed));
+        assert_eq!(rest(&st).unwrap().len(), PROJ.len());
+    }
+}

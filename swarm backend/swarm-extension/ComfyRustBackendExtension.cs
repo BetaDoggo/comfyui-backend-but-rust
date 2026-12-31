@@ -23,9 +23,19 @@ public class ComfyRustBackendExtension : Extension
         License = "GPL-3.0";
     }
 
+    const string BackendID = "comfy_rust_selfstart";
+    internal static string DefaultScript;
+
     public override void OnInit()
     {
-        Program.Backends.RegisterBackendType<ComfyRustSelfStartBackend>("comfy_rust_selfstart", "comfy-rust Self-Starting", "The native Rust engine, automatically launched and managed by this UI server.", isStandard: true);
+        // FilePath points into src/Extensions. Resolve the junction or symlink before
+        // walking up to the scripts. A copied extension still accepts a manual path.
+        var folder = new DirectoryInfo(Path.TrimEndingDirectorySeparator(Path.GetFullPath(FilePath)));
+        if (folder.ResolveLinkTarget(true) is DirectoryInfo target)
+        {
+            DefaultScript = Path.Combine(target.Parent.FullName, OperatingSystem.IsWindows() ? "selfstart.bat" : "selfstart.sh");
+        }
+        Program.Backends.RegisterBackendType<ComfyRustSelfStartBackend>(BackendID, "comfy-rust Self-Starting", "The native Rust engine, automatically launched and managed by this UI server.", isStandard: true);
         // HyperFlow H3 Flash drops blocks, so SwarmUI's own MiniMax H3 check (which needs block 49) misses it.
         // As MiniMax H3's compat class it gets H3's workflow, references included.
         T2IModelClassSorter.Register(new() { ID = "minimax-h3/hyperflow", CompatClass = T2IModelClassSorter.CompatMiniMaxH3, Name = "HyperFlow H3 Flash", StandardWidth = 960, StandardHeight = 960, IsThisModelOfClass = (m, h) =>
@@ -37,6 +47,52 @@ public class ComfyRustBackendExtension : Extension
         RegisterRiflex();
         RegisterIdeogram();
         Program.ModelPathsChangedEvent += OnModelPathsChanged;
+    }
+
+    // Backends.Load runs between OnInit and OnPreLaunch. Only the installer requests
+    // creation. Removing a backend later, or disabling an existing one, must stick.
+    public override void OnPreLaunch()
+    {
+        string request = Path.Combine(Program.DataDir, ".comfy-rust-add-backend");
+        var handler = Program.Backends;
+        if (!File.Exists(request) || !Path.GetFullPath(handler.SaveFilePath).Equals(
+            Path.GetFullPath(Path.Combine(Program.DataDir, "Backends.fds")), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        {
+            return;
+        }
+        try
+        {
+            if (!handler.AllBackends.Values.Any(b => b.AbstractBackend is ComfyRustSelfStartBackend))
+            {
+                if (!File.Exists(DefaultScript))
+                {
+                    Logs.Warning("Cannot find the comfy-rust launcher. Add comfy-rust Self-Starting under Server > Backends and set Start Script.");
+                    return;
+                }
+                // Save serializes loaded backends only. Never lose entries skipped by
+                // SwarmUI (e.g. a missing extension) when creating the first backend.
+                if (File.Exists(handler.SaveFilePath))
+                {
+                    var saved = FDSUtility.ReadFile(handler.SaveFilePath);
+                    if (saved is null || saved.GetRootKeys().Any(key => !int.TryParse(key, out int id)
+                        || !handler.AllBackends.TryGetValue(id, out var entry)
+                        || entry.BackType.ID != saved.GetSection(key).GetString("type")))
+                    {
+                        Logs.Warning("Some saved SwarmUI backends did not load. Skipping automatic comfy-rust setup to preserve them.");
+                        return;
+                    }
+                }
+                var added = handler.AddNewOfType(handler.BackendTypes[BackendID]);
+                added.AbstractBackend.Title = "comfy-rust";
+                handler.Save();
+                Logs.Info($"Added comfy-rust Self-Starting backend #{added.ID}.");
+            }
+            File.Delete(request);
+        }
+        catch (Exception ex)
+        {
+            Logs.Error($"Could not finish comfy-rust setup. Check Server > Backends. {ex.ReadableString()}");
+        }
     }
 
     /// <summary>The feature a backend has when it lists the MiniMaxH3RIFLEx node: comfy-rust, not ComfyUI. It also marks
@@ -306,7 +362,7 @@ public class ComfyRustSelfStartBackend : ComfyUIAPIAbstractBackend
 {
     public class ComfyRustSelfStartSettings : AutoConfiguration
     {
-        [ConfigComment("The location of 'selfstart.bat' in the repository's 'swarm backend' folder.")]
+        [ConfigComment("Leave blank to use the linked extension's launcher. For a copy, set the full path to selfstart.bat or selfstart.sh in the repository's 'swarm backend' folder.")]
         public string StartScript = "";
 
         [ConfigComment("Any arguments to add to the server launch, such as '--ffmpeg <path>' or '--reserve-vram 512'.")]
@@ -350,11 +406,15 @@ public class ComfyRustSelfStartBackend : ComfyUIAPIAbstractBackend
         AddLoadStatus("Starting init...");
         // The same model paths file SwarmUI gives ComfyUI, covering every model root and folder setting.
         new ComfyUISelfStartBackend() { AbstractBackendData = AbstractBackendData }.EnsureComfyFile();
-        Settings.StartScript = Settings.StartScript.Trim(' ', '"', '\'', '\n', '\r', '\t');
-        if (string.IsNullOrWhiteSpace(Settings.StartScript))
+        string script = Settings.StartScript.Trim().Trim('"', '\'');
+        if (string.IsNullOrWhiteSpace(script))
         {
-            AddLoadStatus("Start script is empty, cannot load.");
-            Status = BackendStatus.DISABLED;
+            script = ComfyRustBackendExtension.DefaultScript;
+        }
+        if (!File.Exists(script))
+        {
+            AddLoadStatus($"Cannot find launcher '{script}'. Set Start Script to the full path of selfstart.bat or selfstart.sh in the repository's 'swarm backend' folder.");
+            Status = BackendStatus.ERRORED;
             return;
         }
         string modelPaths = Path.GetFullPath($"{Program.DataDir}/comfy-auto-model.yaml");
@@ -372,7 +432,7 @@ public class ComfyRustSelfStartBackend : ComfyUIAPIAbstractBackend
             args += " --lossy";
         }
         AddLoadStatus("Starting self-start comfy-rust process...");
-        await NetworkBackendUtils.DoSelfStart(Settings.StartScript, this, $"ComfyRust-{BackendData.ID}", $"backend-{BackendData.ID}", Settings.GPU_ID, args, InitInternal, (p, r) => { Port = p; RunningProcess = r; }, Settings.AutoRestart);
+        await NetworkBackendUtils.DoSelfStart(script, this, $"ComfyRust-{BackendData.ID}", $"backend-{BackendData.ID}", Settings.GPU_ID, args, InitInternal, (p, r) => { Port = p; RunningProcess = r; }, Settings.AutoRestart);
     }
 
     public override async Task Shutdown()

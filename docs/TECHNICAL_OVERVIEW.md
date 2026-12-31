@@ -10,7 +10,7 @@ x64 with NVIDIA GPUs are supported.
 ## How the pieces fit
 
 ```
-SwarmUI (unchanged, "ComfyUI API By URL" backend)
+SwarmUI (comfy-rust Self-Starting or ComfyUI API By URL)
    |  HTTP and websocket, ComfyUI's protocol
    v
 comfy-server            axum + tokio: routes, node graph validation, execution, queue
@@ -57,6 +57,7 @@ blocks of the model used longest ago go first. Blocks that don't fit are copied 
 
 | Path | What it is |
 |---|---|
+| `install-swarm.bat`, `install-swarm.sh`, `swarm backend/tools/install/` | [SwarmUI setup](../swarm%20backend/README.md#let-swarmui-start-it) with the .NET SDK |
 | `src/cli/`, `src/detect.rs`, `src/runners/`, `src/main.rs` | Command line flags, checkpoint detection, validation and one runner per family |
 | `src/families.rs` | Each family's default files, sampler, steps and CFG |
 | `src/pipeline/` | The loaded models and every cache they keep, one file per family |

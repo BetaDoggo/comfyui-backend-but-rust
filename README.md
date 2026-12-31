@@ -37,8 +37,19 @@ works and what's left, in priority order.
 
 You need Windows x64 or Linux x64, an NVIDIA GPU, git, [Rust](https://rustup.rs) and the
 [CUDA 13 toolkit](https://developer.nvidia.com/cuda-downloads); on Windows also MSVC Build Tools 2022, on Linux g++ and
-binutils. Then build the command line program and the SwarmUI server with one script, and run it again after pulling
-changes:
+binutils. The build can install CUDA locally if you don't already have it.
+
+### Install for SwarmUI
+
+Stop SwarmUI. From this checkout, run [install-swarm.bat](install-swarm.bat) on Windows or
+[`./install-swarm.sh`](install-swarm.sh) on Linux. The installer uses SwarmUI's .NET SDK, builds the programs and links the
+extension. Start SwarmUI and look for **comfy-rust Self-Starting** under **Server → Backends**. It uses your existing model
+folders. See the [setup guide](swarm%20backend/README.md#let-swarmui-start-it) for optional extensions, existing copies,
+updates and removal.
+
+### Build only
+
+To build the command line program and server without installing anything into SwarmUI, or to rebuild after pulling changes:
 
 * **Windows:** double-click [`build.bat`](build.bat).
 * **Linux:** run [`build.sh`](build.sh):
@@ -47,7 +58,7 @@ changes:
   ./build.sh
   ```
 
-The script also works by itself: outside the repository, it clones it into a folder beside the script and builds there.
+The build script also works by itself: outside the repository, it clones it into a folder beside the script and builds there.
 It says what's missing if it can't find a tool, downloads the CUTLASS and FlashAttention-2 sources into `ref/`
 the first time, and builds into `target/release`. The first build takes several minutes. It finds CUDA by itself in the
 usual places; set `CUDA_PATH` if yours is elsewhere. If there is no CUDA 13 toolkit, the script offers to download the
@@ -59,9 +70,8 @@ so keep it after building. The kernels are built for the GPU in the computer, as
 Not every model and option runs on every GPU: [Supported models](docs/per-gpu-support.md) says what does on yours.
 
 On Windows, the toolkit's `bin` folder must be on `PATH` at run time, because the programs load `cublasLt64_13.dll` from
-it; for a toolkit in `ref/cuda` that is `ref\cuda\bin\x64`, which the start scripts add. On Linux,
-`comfy-server` needs the toolkit's `lib64` folder in `LD_LIBRARY_PATH`, which
-[`selfstart.sh`](swarm%20backend/selfstart.sh) sets from `CUDA_HOME`, or finds in `ref/cuda`.
+it; for a toolkit in `ref/cuda` that is `ref\cuda\bin\x64`, which the start scripts add. On Linux the programs look for cuBLASLt in the
+toolkit used for the build. See [launcher settings](swarm%20backend/README.md#launcher-settings) to use another toolkit.
 
 For quick CPU checks, run `cargo test-cpu` from the repository root. No CUDA toolkit or checkpoints are needed.
 These tests use recorded outputs and the mock server. See [Testing](docs/TESTING.md) for the GPU checks, and for
@@ -102,7 +112,7 @@ cargo build --release -p comfy-server --features native
 ### Models
 
 Put your models in one folder, keeping these subfolders, and point `MODELS_ROOT` at it (or pass `--models`, or `--dit`,
-`--te` and `--vae` for any other file). Files are read in place, and nothing is copied or converted.
+`--te` and `--vae` for any other file). Files are read in place, and nothing is copied or converted. Both `Stable-Diffusion` and `Stable-diffusion` are accepted on Linux.
 
 | Model | `Stable-diffusion/` | `clip/` | `VAE/` |
 |---|---|---|---|

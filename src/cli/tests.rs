@@ -50,6 +50,20 @@ fn model_defaults_and_overrides() {
 }
 
 #[test]
+fn default_checkpoint_accepts_swarm_capitalization_but_explicit_paths_are_literal() {
+    let root = std::env::temp_dir().join(format!("cli-model-case-{}", std::process::id()));
+    let dir = root.join("Stable-Diffusion");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("test.bin"), b"").unwrap();
+    let args = parse(&["--models", root.to_str().unwrap()]);
+    let default = "Stable-diffusion/test.bin";
+    assert!(args.model(&None, default).is_file());
+    let explicit = root.join(default);
+    assert_eq!(args.model(&Some(explicit.clone()), default), explicit);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn modes_accept_their_own_options_without_files() {
     for flags in [
         &["--generate-text", "--drafts", "3"][..],

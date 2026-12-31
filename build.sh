@@ -147,10 +147,4 @@ echo
 echo "Done. The programs are in ${CARGO_TARGET_DIR:-$PWD/target}/release:"
 echo "  diffusion      makes images from the command line"
 echo "  comfy-server   the SwarmUI backend"
-echo "README.md has the next steps: \"Models\", then \"Generate from the command line\" or \"Generate from SwarmUI\"."
-# diffusion remembers where the toolkit is, but comfy-server doesn't: selfstart.sh finds it in /usr/local/cuda or ref/cuda
-if [ "$CUDA_PATH" != /usr/local/cuda ] && [ "$CUDA_PATH" != "$PWD/ref/cuda" ]; then
-    echo
-    echo "SwarmUI's start script needs to know where CUDA is. Set this in the environment SwarmUI starts from:"
-    echo "  CUDA_HOME=\"$CUDA_PATH\""
-fi
+echo "For SwarmUI run ./install-swarm.sh --skip-build or see README.md for command line generation."

@@ -172,13 +172,13 @@ echo.
 echo Done. The programs are in %OUT%\release:
 echo   diffusion.exe      makes images from the command line
 echo   comfy-server.exe   the SwarmUI backend
-echo README.md has the next steps: "Models", then "Generate from the command line" or "Generate from SwarmUI".
+echo For SwarmUI run install-swarm.bat --skip-build or see README.md for command line generation.
 if /i not "%CUDA_PATH%"=="%CD%\ref\cuda" goto finished
 echo.
 echo The start scripts find CUDA in ref\cuda. To run the programs yourself, put its libraries on PATH first:
 echo   set "PATH=%CUDA_PATH%\bin\x64;%%PATH%%"
 :finished
-pause
+if not defined COMFY_RUST_INSTALLING pause
 exit /b 0
 
 :try_cuda
@@ -214,5 +214,5 @@ exit /b
 :failed
 echo.
 echo Build stopped: %ERR%
-pause
+if not defined COMFY_RUST_INSTALLING pause
 exit /b 1

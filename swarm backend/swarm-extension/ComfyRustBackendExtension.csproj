@@ -6,4 +6,5 @@
 
   <Import Project="..\..\SwarmUI.extension.props" />
 
+  <Import Project="LinkedProject.targets" Condition="'$(OS)' != 'Windows_NT'" />
 </Project>

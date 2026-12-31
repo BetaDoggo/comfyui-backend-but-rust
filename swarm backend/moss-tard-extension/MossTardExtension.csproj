@@ -3,4 +3,5 @@
     <AssemblyName>MossTardExtension</AssemblyName>
   </PropertyGroup>
   <Import Project="..\..\SwarmUI.extension.props" />
+  <Import Project="../ComfyRustBackend/LinkedProject.targets" Condition="'$(OS)' != 'Windows_NT' and Exists('../ComfyRustBackend/LinkedProject.targets')" />
 </Project>

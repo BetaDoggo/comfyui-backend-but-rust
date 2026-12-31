@@ -12,28 +12,74 @@ ignored.
 The comfy-rust extension in [`swarm-extension/`](swarm-extension) adds a **comfy-rust Self-Starting** backend, which SwarmUI
 starts and stops by itself, with SwarmUI's own model folders.
 
-1. Build the server with [`build.bat`](../build.bat), or [`build.sh`](../build.sh) on Linux. SwarmUI doesn't build it, so
-   run it again after pulling changes.
-2. Stop SwarmUI, then link the extension into it, from the SwarmUI folder. On Windows, in `cmd`:
+Stop SwarmUI and run the installer from the repository root. It needs the [build tools](../README.md#quick-start)
+and SwarmUI's .NET SDK. Give the folder containing `src/SwarmUI.csproj`.
 
-   ```bat
-   mklink /J src\Extensions\ComfyRustBackend "C:\path\to\repo\swarm backend\swarm-extension"
-   ```
+**Windows** (or double-click [install-swarm.bat](../install-swarm.bat))
 
-   On Linux:
+```bat
+install-swarm.bat --swarm-dir "C:\path\to\SwarmUI"
+```
 
-   ```bash
-   ln -s "/path/to/repo/swarm backend/swarm-extension" src/Extensions/ComfyRustBackend
-   ```
+**Linux**
 
-3. Start SwarmUI, which builds the extension.
-4. In Server, Backends, add **comfy-rust Self-Starting**. Set Start Script to the full path of
-   [`selfstart.bat`](selfstart.bat), or [`selfstart.sh`](selfstart.sh) on Linux.
+```bash
+./install-swarm.sh --swarm-dir "/path/to/SwarmUI"
+```
 
-[Server flags](#flags) go in ExtraArgs. Restart the backend after changing them. The backend's settings also have Enable Previews, No Quant and Lossy.
+Without `--swarm-dir`, setup uses `SWARM_DIR`, looks for a nearby SwarmUI checkout, then asks for the folder if needed.
+It builds the programs, checks that the launcher can run the server's help command and links the extension into
+`src/Extensions/ComfyRustBackend`. Keep the repository in place.
 
-On Linux the script looks for CUDA's libraries in `$CUDA_HOME/lib64`, `$CUDA_PATH/lib64`,
-`/usr/local/cuda/lib64` and the repository's `ref/cuda/lib64`, where `build.sh` can download them.
+Start SwarmUI and check **Server → Backends**. On the first start after installation the extension adds the backend if
+missing. An existing self-starting backend keeps its settings, including a disabled state. For a custom data folder
+or backends file, add the backend manually. See [Using it with ComfyUI](#using-it-with-comfyui) to choose which backend
+gets your first job.
+
+| Installer option | Effect |
+|---|---|
+| `--dry-run` | Show intended changes without building the server or changing SwarmUI |
+| `--skip-build` | Use the existing server under `target/release` |
+| `--extension steppe` | Also link Steppe. Repeat for other extensions. `--help` lists their names |
+| `--manual-backend` | Skip automatic creation. Add **comfy-rust Self-Starting** under **Server → Backends** yourself |
+
+**Existing copies.** Setup refuses to overwrite another copy or link. With SwarmUI stopped, use `--backup-copy` to
+move a standard copy of `ComfyRustBackend` to `SwarmUI/ComfyRustBackend.backup` before linking. An existing backup,
+unrecognized files or a link to a different checkout stop migration. Move other conflicting extension folders
+outside `src/Extensions` yourself. If SwarmUI still loads an older build, move the corresponding
+`src/bin/extensions/SwarmExtensionComfyRustBackend` cache folder aside while SwarmUI is stopped and restart it.
+
+**Updates.** Stop SwarmUI, pull changes, run [build.bat](../build.bat) or [build.sh](../build.sh) and restart.
+Rerun the installer to restore a missing link or request backend creation again.
+
+**Removal.** Remove the backend in **Server → Backends** first, stop SwarmUI, then run the installer with
+`--uninstall`. This removes the core and optional extension links pointing to this checkout. It leaves copies,
+other backends and model files alone.
+
+### Manual installation
+
+Build with [build.bat](../build.bat) or [build.sh](../build.sh). Stop SwarmUI and run the command for your system
+from the SwarmUI folder.
+
+```bat
+mklink /J src\Extensions\ComfyRustBackend "C:\path\to\repo\swarm backend\swarm-extension"
+```
+
+```bash
+ln -s "/path/to/repo/swarm backend/swarm-extension" src/Extensions/ComfyRustBackend
+```
+
+Start SwarmUI and add **comfy-rust Self-Starting** under **Server → Backends**.
+
+### Launcher settings
+
+Leave **Start Script** blank to use the linked repository's launcher. A copied extension needs the full path of
+[selfstart.bat](selfstart.bat) or [selfstart.sh](selfstart.sh). A path you set takes precedence over discovery.
+[Server flags](#flags) go in **ExtraArgs**. Restart the backend after changing them. The settings also have Enable
+Previews, No Quant and Lossy.
+
+The launchers look for CUDA 13's cuBLASLt in `CUDA_PATH`, `CUDA_HOME`, standard toolkit locations and `ref/cuda`.
+For a custom toolkit, set `CUDA_PATH` in the environment SwarmUI starts from.
 
 The extension also adds RIFLEx Frequency for MiniMax H3 and [Ideogram Magic Prompt](../docs/MODELS.md#ideogram-46), and
 picks the right text encoder for Ming-Image models with `0.2` in their name.

@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableDelayedExpansion
+setlocal DisableDelayedExpansion
 rem Starts the native SwarmUI backend. Pass extra comfy-server flags as arguments.
 cd /D "%~dp0"
 
@@ -10,17 +10,11 @@ if not defined MODELS (
     echo   set MODELS_ROOT=C:\SwarmUI\Models
     goto failed
 )
-set "CUDA_BIN=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin"
-rem Without that toolkit, the one build.bat downloaded. Its libraries are in bin\x64.
-if not exist "%CUDA_BIN%" if exist "..\ref\cuda\bin\nvcc.exe" for %%d in ("..\ref\cuda") do (
-    set "CUDA_PATH=%%~fd"
-    set "CUDA_BIN=%%~fd\bin\x64"
-)
+call cuda-path.bat
+if errorlevel 1 goto failed
 rem The repository is one Cargo workspace, so the server is built into the root's target folder.
 set "SERVER=..\target\release\comfy-server.exe"
 
-rem A stray quote in PATH hides every later entry from cmd, including cargo, so drop quotes here.
-set "PATH=%CUDA_BIN%;!PATH:"=!"
 set ROOTS=--models-root "%MODELS%"
 
 rem cargo only rebuilds what changed, and the engine only exists in a --features native build.

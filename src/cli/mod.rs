@@ -750,7 +750,15 @@ impl Args {
     pub(super) fn model(&self, path: &Option<PathBuf>, default: &str) -> PathBuf {
         path.clone().unwrap_or_else(|| {
             let root = self.models.clone().or_else(|| std::env::var_os("MODELS_ROOT").map(PathBuf::from));
-            root.unwrap_or_else(|| PathBuf::from("models")).join(default)
+            let root = root.unwrap_or_else(|| PathBuf::from("models"));
+            let file = root.join(default);
+            if let Some(name) = default.strip_prefix("Stable-diffusion/") {
+                let swarm = root.join("Stable-Diffusion").join(name);
+                if !file.exists() && swarm.exists() {
+                    return swarm;
+                }
+            }
+            file
         })
     }
 

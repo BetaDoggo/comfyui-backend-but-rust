@@ -15,10 +15,10 @@ const MODEL_EXTENSIONS: &[&str] = &["safetensors", "sft", "ckpt", "pt", "pth", "
 /// the `extra_model_paths` mapping SwarmUI writes for its self-started ComfyUI.
 fn subfolders(folder: ModelFolder) -> &'static [&'static str] {
     match folder {
-        ModelFolder::Checkpoints => &["checkpoints", "Stable-Diffusion"],
+        ModelFolder::Checkpoints => &["checkpoints", "Stable-Diffusion", "Stable-diffusion"],
         // SwarmUI lists `Stable-Diffusion;tensorrt;diffusion_models;unet` as one model set and
         // sends diffusion-format models from any of them to `UNETLoader`.
-        ModelFolder::DiffusionModels => &["diffusion_models", "unet", "Stable-Diffusion"],
+        ModelFolder::DiffusionModels => &["diffusion_models", "unet", "Stable-Diffusion", "Stable-diffusion"],
         ModelFolder::TextEncoders => &["text_encoders", "clip", "CLIP"],
         ModelFolder::Vae => &["vae", "VAE"],
         ModelFolder::Loras => &["loras", "Lora", "LyCORIS"],
@@ -238,8 +238,18 @@ impl ModelPaths {
     pub fn dirs(&self, folder: ModelFolder) -> Vec<PathBuf> {
         let mut out = Vec::new();
         for (_, p) in self.configured.iter().filter(|(f, _)| *f == folder) {
-            if p.is_dir() && !out.iter().any(|o: &PathBuf| same_dir(o, p)) {
-                out.push(p.clone());
+            // SwarmUI's YAML may name the other spelling on a case-sensitive filesystem.
+            // Keep explicit directories first and don't expand an existing mapping.
+            let mut dir = p.clone();
+            if matches!(folder, ModelFolder::Checkpoints | ModelFolder::DiffusionModels) && !dir.is_dir() {
+                match p.file_name().and_then(|s| s.to_str()) {
+                    Some("Stable-Diffusion") => dir.set_file_name("Stable-diffusion"),
+                    Some("Stable-diffusion") => dir.set_file_name("Stable-Diffusion"),
+                    _ => {}
+                }
+            }
+            if dir.is_dir() && !out.iter().any(|o: &PathBuf| same_dir(o, &dir)) {
+                out.push(dir);
             }
         }
         for root in &self.roots {
@@ -349,6 +359,32 @@ mod tests {
         assert_eq!(files.0.lock().unwrap().entries.len(), MAX_LOOKUPS);
         files.clear();
         assert!(!files.changed(&paths));
+    }
+
+    #[test]
+    fn checkpoint_spellings_in_roots_and_swarm_yaml() {
+        let root = std::env::temp_dir().join(format!("model-case-{}", uuid::Uuid::new_v4()));
+        let lower = root.join("Stable-diffusion");
+        let upper = root.join("Stable-Diffusion");
+        std::fs::create_dir_all(&lower).unwrap();
+        std::fs::write(lower.join("lower.bin"), b"").unwrap();
+        let yaml = root.join("models.yaml");
+        std::fs::write(&yaml, "swarm:\n  checkpoints: Stable-Diffusion\n").unwrap();
+        let configured = ModelPaths::with_configs(vec![], &[yaml]).unwrap();
+        let paths = ModelPaths::new(vec![root.clone()]);
+        for folder in [ModelFolder::Checkpoints, ModelFolder::DiffusionModels] {
+            for source in [&configured, &paths] {
+                assert_eq!(source.list(folder), ["lower.bin"]);
+                assert!(source.resolve(folder, "lower.bin").is_some());
+            }
+        }
+        std::fs::create_dir_all(&upper).unwrap();
+        std::fs::write(upper.join("upper.bin"), b"").unwrap();
+        for folder in [ModelFolder::Checkpoints, ModelFolder::DiffusionModels] {
+            assert_eq!(paths.list(folder), ["lower.bin", "upper.bin"]);
+            assert_eq!(paths.dirs(folder).len(), if same_dir(&upper, &lower) { 1 } else { 2 });
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

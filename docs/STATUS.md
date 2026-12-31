@@ -28,7 +28,7 @@ parameter. Its "Works" only means the server does, and this page is what counts.
 | P1 | [Automatic checkpoint detection on the CLI](USAGE.md#model-family) | |
 | P0 | Running beside a real ComfyUI backend | The first job isn't pinned without Exact Backend ID |
 | P0 | Start script | [Server README](../swarm%20backend/README.md) |
-| P1 | [Self-starting backend](../swarm%20backend/README.md#let-swarmui-start-it) (the comfy-rust extension) | |
+| P0 | [SwarmUI installer and self-starting backend](../swarm%20backend/README.md#let-swarmui-start-it) | |
 | P0 | Cancelling and Free VRAM | |
 | P0 | Low-memory block streaming | |
 | P1 | [ComfyUI memory management](TECHNICAL_OVERVIEW.md#comfyui-memory-management) | |

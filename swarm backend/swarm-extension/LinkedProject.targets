@@ -1,0 +1,14 @@
+<Project>
+  <!-- On Linux the compiler resolves ../../ relative to the physical working
+       directory of a symlinked project. Resolve SwarmUI's paths in MSBuild first. -->
+  <PropertyGroup>
+    <SwarmSource>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..', '..'))</SwarmSource>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="../../GlobalSuppressions.cs;../../GlobalUsings.cs" />
+    <Compile Include="$(SwarmSource)GlobalSuppressions.cs;$(SwarmSource)GlobalUsings.cs" />
+    <Reference Update="SwarmUI">
+      <HintPath>$(SwarmSource)bin/live_release/SwarmUI.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>

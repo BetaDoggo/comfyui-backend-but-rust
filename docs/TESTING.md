@@ -9,6 +9,7 @@ Every test image must be safe: scenery or objects with no people. See [AGENTS.md
 |---|---|---|
 | Everything on the CPU, with the mock server | Rust | `cargo test-cpu` |
 | The same, with audio, video and WebP round trips | FFmpeg with libx264, AAC and `libwebp_anim` | `cargo test-cpu -- --include-ignored` |
+| SwarmUI installer in temporary folders | Python and the .NET SDK | `python "swarm backend/tools/test_install.py"` |
 | The server on the mock engine | Rust | `cargo test -p comfy-server -p swarm-engine-api` |
 | Native request mapping, without a GPU | The CUDA build. Set `CUDA_ARCH` | `cargo test --release --locked -p native-engine --lib -- --skip tests::a_panic_unloads_and_unpoisons_the_generator` |
 | Everything, kernels included | The CUDA build and a GPU | `cargo test --release` |

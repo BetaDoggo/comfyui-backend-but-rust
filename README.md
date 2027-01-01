@@ -1,14 +1,13 @@
 # ComfyUI backend, but Rust
 
-> [!CAUTION]
-> # VIBECODED WIP. Tailored to my hardware specifically (rtx 5070, 64GB ddr4), though it might have some things that you can use.
+# Overview
 
-> [!WARNING]
-> Testing hasn't been as thorough as it could be. The docs list a feature as working without saying how far it was
-> tested, so expect some combinations of model, setting and GPU to have bugs. The cards used are an RTX 5070 on Windows
-> and an RTX 2060 on Linux.
+This is a heavily vibecoded backend replacement for SwarmUI which aims to be as fast as possible on the hardware I own (An rtx 2060 and an rtx 5070). All model implementations used ComfyUI as a reference, and many of the kernels used are ripped directly from comfy-kitchen. I and my llm claim no ownership over any of the ideas used here. Compared to raw comfyui you can expect anywhere from **1.3-1.9X faster gens** depending on your hardware, though I make no promises. See [the benchmarks](docs/SPEED.md) for some actual numbers.
 
-It mimics the comfyui api that SwarmUI uses so that it can be used as a drop-in replacement. It starts in ~4 seconds vs the 1 minute+ that comfy tends to take. Smaller models also initialize faster (larger ones are closer because you can't beat hardware limits). It will never have feature parity, it will only support the things I actually use.
+This backend mimics the comfyui api that SwarmUI uses so that it can be used as a drop-in replacement. It starts in ~4 seconds vs the 1 minute+ that comfy tends to take on slower drives. Smaller models also initialize faster (larger ones are closer because you can't beat hardware limits). It will never have feature parity, it will only support the things I actually use. Things I use most often tend to be the most heavily optimized, and least broken.
+
+# Why it's faster (Generally)
+This backend make heavy use of merged and ~~hand~~ llm tuned kernels per model to maximize performance. Comfyui cannot use this same approach because it requires generations to be hookable for many custom nodes to function. In this engine new paths have to be slopped up for every custom features that would normally be done with hooks in Comfyui. As such, this backend will never be anywhere near as flexible.
 
 ## Quick start
 
@@ -18,7 +17,7 @@ binutils. The build can install CUDA locally if you don't already have it.
 
 ### Install for SwarmUI
 
-1. Stop SwarmUI. In this checkout run [install-swarm.bat](install-swarm.bat) on Windows or
+1. Clone the repo and run [install-swarm.bat](install-swarm.bat) on Windows or
    [`./install-swarm.sh`](install-swarm.sh) on Linux. Setup uses SwarmUI's .NET SDK to build and link the extension.
    If asked, select the SwarmUI folder containing `src/SwarmUI.csproj`.
 2. Start SwarmUI. Under **Server → Backends**, find **comfy-rust Self-Starting** and note its ID.
@@ -29,58 +28,12 @@ See the [SwarmUI guide](swarm%20backend/README.md#let-swarmui-start-it) for exis
 [unattended setup](swarm%20backend/README.md#unattended-installation-and-updates) and
 [updates and rollback](swarm%20backend/README.md#updating-from-swarmui).
 
-## 1.5 to 1.9 times as fast as ComfyUI
-
-| Model | ComfyUI | This backend | Speedup |
-|---|---:|---:|---:|
-| **Anima Turbo**, 1024×1024, 6 steps | 4.40 s | 2.90 s | **1.52×** |
-| **MOSS Image**, 768×768, 8 steps | 9.77 s | 5.20 s | **1.88×** |
-| **Ideogram 4.6**, 1024×1024, 12 steps | 33.39 s | 22.93 s | **1.46×** |
-
-Whole images on an RTX 2060 (6 GB) under Linux, with int8 models on both sides, ComfyUI's `--fast` and Comfy Kitchen
-attention on, and the median of ten warm images each. The pictures are close but not identical: some of Anima's differ
-in composition, and Ideogram's are bluer and more saturated. **[Speed compared with ComfyUI](docs/SPEED.md)** has the
-settings, sampling speeds, picture differences and how to repeat it.
-
-## What it does
-
-It makes images, video with audio, and 3D models, and upscales pictures and video.
-**[Supported models](docs/per-gpu-support.md)** lists every model family and which GPUs it runs on, and
-[Models](docs/MODELS.md) has how to use each one, its speed and its limits.
-
-ControlNet and other model families don't work yet. The server accepts far more of SwarmUI's features than the engine
-has, but they only reach a mock engine, so run this beside a normal ComfyUI backend. [Status](docs/STATUS.md) lists what
-works and what's left, in priority order.
-
 ## Build only
 
 To build the command line program and server without installing anything into SwarmUI, or to rebuild after pulling changes:
 
 * **Windows:** double-click [`build.bat`](build.bat).
 * **Linux:** run [`build.sh`](build.sh):
-
-  ```bash
-  ./build.sh
-  ```
-
-The build script also works by itself: outside the repository, it clones it into a folder beside the script and builds there.
-It says what's missing if it can't find a tool, downloads the CUTLASS and FlashAttention-2 sources into `ref/`
-the first time, and builds into `target/release`. The first build takes several minutes. It finds CUDA by itself in the
-usual places; set `CUDA_PATH` if yours is elsewhere. If there is no CUDA 13 toolkit, the script offers to download the
-parts it needs from NVIDIA into `ref/cuda` (890 MB on Linux, 490 MB on Windows); `--download-cuda` does it without
-asking, and accepts [NVIDIA's license](https://docs.nvidia.com/cuda/eula/index.html). The programs use that folder too,
-so keep it after building. The kernels are built for the GPU in the computer, as
-`nvcc -arch=native` would pick it. `CUDA_ARCH` compiles for others instead: `120`, or several such as `75,120`.
-
-Not every model and option runs on every GPU: [Supported models](docs/per-gpu-support.md) says what does on yours.
-
-On Windows, the toolkit's `bin` folder must be on `PATH` at run time, because the programs load `cublasLt64_13.dll` from
-it; for a toolkit in `ref/cuda` that is `ref\cuda\bin\x64`, which the start scripts add. On Linux the programs look for cuBLASLt in the
-toolkit used for the build. See [launcher settings](swarm%20backend/README.md#launcher-settings) to use another toolkit.
-
-For quick CPU checks, run `cargo test-cpu` from the repository root. No CUDA toolkit or checkpoints are needed.
-These tests use recorded outputs and the mock server. See [Testing](docs/TESTING.md) for the GPU checks, and for
-[comparing the speed of two builds](docs/TESTING.md#benchmarking-the-rust-cli).
 
 ### Build by hand
 

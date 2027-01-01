@@ -73,6 +73,7 @@ pub mod tokenizer;
 pub mod trellis;
 pub mod trellis_vae;
 pub mod triposplat;
+pub mod esrgan;
 pub mod unet;
 pub mod vae;
 pub mod vae21;

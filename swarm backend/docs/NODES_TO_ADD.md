@@ -60,7 +60,7 @@ with.
 
 | Nodes | What they need |
 |---|---|
-| `ImageUpscaleWithModel`, `UpscaleModelLoader` (hidden except on Windows) | ESRGAN-type networks. The easiest new model here, and it helps every image workflow |
+| `ImageUpscaleWithModel`, `UpscaleModelLoader` | Other networks such as SwinIR and compact SRVGG |
 | `CreateHookLora`, `SetClipHooks` (hidden), the other `CreateHook*`, `CombineHooks*`, `SetHookKeyframes` | LoRAs are baked into the weights, so one that changes between steps or regions needs baking again, or a second copy |
 | `AnimaLLLiteApply`, `ModelPatchLoader`, `QwenImageDiffsynthControlnet` (hidden), `ZImageFunControlnet`, `MOSSImageControl`, `MiniMaxH3FunControlNetApply` | A control network, and a way into that family's blocks, which are fused for speed |
 | `ControlNetLoader`, `ControlNetApplyAdvanced`, `SetUnionControlNetType`, `ControlNetInpaintingAliMamaApply` (hidden), `ControlNetApply`, `ControlNetApplySD3`, `DiffControlNetLoader` | SDXL's ControlNets are the likely first target, as the UNet is there. Other families need their own |

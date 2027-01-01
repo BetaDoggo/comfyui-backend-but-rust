@@ -141,6 +141,7 @@ parameter. Its "Works" only means the server does, and this page is what counts.
 | P1 | [SeedVR2](MODELS.md#seedvr2) 3B: pictures, clips and Split Latent | |
 | P1 | [RelayVSR](MODELS.md#relayvsr) x2 and x4 | |
 | P1 | [Steppe](MODELS.md#steppe) latent upscaling and translation | The video upscalers are refused |
+| P1 | [ESRGAN](MODELS.md#esrgan) | RGB RRDBNet safetensors only |
 | P1 | [RTX Video Super Resolution](MODELS.md#rtx-video-super-resolution) | TrueHDR and frame generation aren't ported |
 
 ## Experimental
@@ -166,7 +167,6 @@ features may skip them.
 
 | Priority | Feature | Notes |
 |---|---|---|
-| P1 | Model upscalers | ESRGAN-family networks are refused; only RTX Video Super Resolution runs |
 | P1 | ControlNet One, Two and Three | |
 | P1 | `<segment:text>` | Needs a CLIPSeg model |
 | P1 | `<segment:yolo-...>` | Needs YOLOv8 inference |

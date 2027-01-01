@@ -169,6 +169,7 @@ Models come through `UNETLoader`, or `CheckpointLoaderSimple` for any file in `S
 | SeedVR | `SeedVR2Preprocess`, `VAEEncode`, `SeedVR2Conditioning`, `SwarmKSampler`, `VAEDecode`, `SeedVR2PostProcessing`. Split Latent adds `SeedVR2TemporalChunk` and `SeedVR2TemporalMerge` around the sampler |
 | [RelayVSR extension](../relayvsr-extension/README.md) | `UNETLoader`, `RelayVSRConditioning`, `KSampler`, `VAELoader`, `VSRDecode` |
 | [Steppe extension](../steppe-extension/README.md) | `SteppeAyVAEEncode` or `SteppeTranslateLatent`, `SteppeUpscaleLatent`, `SteppeAyVAEDecode`, and their loaders |
+| [ESRGAN](../../docs/MODELS.md#esrgan) | `UpscaleModelLoader` and `ImageUpscaleWithModel`, then `ImageScale` for the requested refiner size |
 | RTX Video Super Resolution | `RTXVideoSuperResolution` from the RTXVSRExtension, or `UpscaleModelLoader` and `ImageUpscaleWithModel` with `nvngx_vsr.dll` |
 
 Seeds are offset so stages differ: SeedVR takes Seed + 9, RelayVSR + 10 and Steppe + 11.

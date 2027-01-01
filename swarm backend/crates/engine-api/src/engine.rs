@@ -255,6 +255,11 @@ pub trait Engine: Send + Sync + 'static {
         Err(EngineError::Unsupported("image to gaussian splat (TripoSplatImageToSplat)".into()))
     }
 
+    /// Fixed factor for float RGB upscalers, so the server can check the output size before inference.
+    fn rgb_upscale_factor(&self, _model: &AddonHandle) -> Option<u32> {
+        None
+    }
+
     /// See [`UpscaleImageRequest`]. Default: unsupported.
     fn upscale_image(&self, _req: &UpscaleImageRequest) -> EngineResult<ImageBatch> {
         Err(EngineError::Unsupported("model upscaling (ImageUpscaleWithModel)".into()))

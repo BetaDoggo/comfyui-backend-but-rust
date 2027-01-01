@@ -25,6 +25,7 @@ models, stochastic samplers and high CFG magnify the difference.
 | SeedVR2 3B | A restored copy of a picture (SwarmUI's SeedVR stage) | `euler`, `simple`, 1 step, CFG 1 | [any ComfyUI format](#file-formats), such as `seedvr2_3b_int8_convrot` |
 | RelayVSR | A video upscaled x2 or x4 (the RelayVSR extension's stage) | `euler`, `simple`, 1 step, CFG 1 | keyframe models in [any ComfyUI format](#file-formats), fp32 Flash decoders |
 | Steppe, with AyVAE | A picture upscaled 2x, 4x or 8x in latent space, and latents translated between VAEs | its own: 1 step, or more on base models | the released files (AyVAE and FLUX.2 upscalers, translators); not the video upscalers |
+| [ESRGAN](#esrgan) | RGB pictures upscaled in tiles | none | RRDBNet safetensors |
 | RTX Video Super Resolution | A picture or video upscaled up to x4, or deblurred | none: no sampling | NVIDIA's `nvngx_vsr.dll`, with its runtime |
 | Ideogram 4.6 | Images, and edits | `euler`, `ideogram46`, 12 steps, CFG 1 | [any ComfyUI format](#file-formats) |
 | Z-Image | Images | Turbo: `euler`, `simple`, 8 steps, CFG 1. Base: 25 steps, CFG 4 | [any ComfyUI format](#file-formats) |
@@ -74,7 +75,7 @@ means the engine returns an error that SwarmUI shows, and never drops the settin
 | Seamless Tileable | Refused | Refused | Refused | Refused | Refused | Refused | - |
 | Background removal | - | - | - | - | - | - | Yes (BiRefNet) |
 
-HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Ideogram 4.6, Z-Image, FLUX, Chroma, Qwen-Image, Stable Diffusion 3.5, Idol, SeedVR2, RelayVSR, Steppe, RTX Video Super Resolution, Nemotron-Labs-Image, Beers-CPT, DreamLite2 and WeGen2 aren't in this matrix; their own sections below say what they
+HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Ideogram 4.6, Z-Image, FLUX, Chroma, Qwen-Image, Stable Diffusion 3.5, Idol, SeedVR2, RelayVSR, Steppe, ESRGAN, RTX Video Super Resolution, Nemotron-Labs-Image, Beers-CPT, DreamLite2 and WeGen2 aren't in this matrix; their own sections below say what they
 take. ControlNet, IP-Adapter, style models, GLIGEN, LoRA hooks and embeddings are refused on every family. Anima
 takes both `(word:1.2)` and `<weight>`; Qwen Image 2.1's encoder reads `(word:1.2)` as plain text. SD 1.x and SDXL take
 `(word:1.2)` in a plain prompt and `<weight>` through SwarmUI's text node, which reads parentheses literally, as
@@ -719,7 +720,7 @@ These are refused:
 
 * The 7B models
 * Variation Seed or a noise mask on a clip
-* The `model-*` upscale methods, except [RTX Video Super Resolution](#rtx-video-super-resolution), and `pidmodel-*`
+* `pidmodel-*` and `model-*` methods other than [ESRGAN](#esrgan) and [RTX Video Super Resolution](#rtx-video-super-resolution)
 * LoRAs that patch SeedVR2
 
 ## RelayVSR
@@ -745,6 +746,17 @@ On an RTX 2060, 1024x1024 to 2048x2048 takes 4.2 to 4.6 s with 500M and 0.6 s wi
 
 Refused: the Wan 2.1 and MiniMax H3 video upscalers, `float32`, and a latent from another VAE than the model's. Nothing is
 downloaded.
+
+## ESRGAN
+
+Put an RGB RRDBNet `.safetensors` file such as [RealESRGAN_x4plus](https://huggingface.co/Comfy-Org/Real-ESRGAN)
+in `upscale_models/`. Refresh SwarmUI's model list. Under **Refiner**, set **Refiner Upscale** above 1
+and select the file under **Refiner Upscale Method → Model**. SwarmUI resizes the model's output to the requested size.
+
+In a workflow, connect **Load Upscale Model** and an RGB image to **Upscale Image (using Model)**.
+The model sets the output scale. The engine supports 2×, 4× and 8× RRDBNet with nearest-neighbor upsampling.
+Keep alpha separate and rejoin it after resizing. PyTorch pickle files (`.pth`), ESRGAN+, compact SRVGG and
+SwinIR are refused.
 
 ## RTX Video Super Resolution
 

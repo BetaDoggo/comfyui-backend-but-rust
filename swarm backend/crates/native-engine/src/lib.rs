@@ -755,6 +755,21 @@ impl Engine for NativeEngine {
         self.upscale_nvidia(req, progress)
     }
 
+    fn load_addon(&self, req: &LoadAddon) -> EngineResult<AddonHandle> {
+        let weights = if req.kind == AddonKind::UpscaleModel && !nvvfx::is_model(&req.file.path) {
+            let model = diffusion::esrgan::Checkpoint::open(&req.file.path).map_err(|e| unsupported(format!(
+                "{}: expected an ESRGAN RRDBNet safetensors file such as RealESRGAN_x4plus.safetensors ({e:#})", req.file.name)))?;
+            Opaque::new(model)
+        } else {
+            Opaque::none()
+        };
+        Ok(AddonHandle::new(req.kind, req.file.clone(), weights))
+    }
+
+    fn rgb_upscale_factor(&self, model: &AddonHandle) -> Option<u32> {
+        model.engine.downcast_ref::<diffusion::esrgan::Checkpoint>().map(|c| c.scale() as u32)
+    }
+
     fn upscale_image(&self, req: &UpscaleImageRequest) -> EngineResult<ImageBatch> {
         self.upscale_with_model(req)
     }

@@ -385,6 +385,7 @@ extern "C" {
         -> i32;
     pub fn gpu_sd_layer_norm(dtype: i32, x: P, x_stride: i64, out: PM, out_stride: i64, w: P, b: P, m: i32, k: i32, eps: f32, s: PM) -> i32;
     pub fn gpu_sd_geglu(inp: P, out: PM, m: i64, i: i32, s: PM) -> i32;
+    pub fn gpu_rrdb_activate(x: PM, skip: P, n: i64, s: PM) -> i32;
     pub fn gpu_sd_add(x: PM, y: P, n: i64, s: PM) -> i32;
     pub fn gpu_sd_upsample(x: P, out: PM, n: i32, h: i32, w: i32, oh: i32, ow: i32, c: i32, s: PM) -> i32;
     pub fn gpu_sd_add_emb(x: PM, emb: P, n: i32, p: i64, c: i32, s: PM) -> i32;

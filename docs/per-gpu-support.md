@@ -53,6 +53,7 @@ don't exist for that GPU, so it returns an error.
 | Idol (TripoSplat) | A 3D gaussian splat from an image | Yes | Yes | |
 | RelayVSR | Video upscaled x2 or x4 | Blocked | Yes |  |
 | Steppe, with AyVAE | Pictures upscaled 2x, 4x or 8x, and latents translated between VAEs | Yes | Yes | Its video upscalers are refused on every GPU |
+| [ESRGAN](MODELS.md#esrgan) | RGB upscaling | Yes | Yes | RRDBNet safetensors |
 | RTX Video Super Resolution | Pictures and video upscaled up to x4 | Yes | Yes | Windows only |
 
 ### Experimental

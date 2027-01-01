@@ -110,7 +110,7 @@ fn int8_head(hd: usize) -> Option<usize> {
 }
 
 /// Conv weight [Cout, Cin, R, R] -> fp16 [cout_pad, R, R, cin_pad], zero padded.
-fn conv_krsc_f16(st: &SafeTensors, name: &str, cin_pad: usize, cout_pad: usize) -> Result<(Vec<u8>, usize, usize, usize)> {
+pub(crate) fn conv_krsc_f16(st: &SafeTensors, name: &str, cin_pad: usize, cout_pad: usize) -> Result<(Vec<u8>, usize, usize, usize)> {
     let info = st.info(name)?.clone();
     if info.shape.len() != 4 || info.shape[2] != info.shape[3] {
         bail!("{name}: conv weight of shape {:?}", info.shape);
@@ -139,7 +139,7 @@ fn vec_f32(st: &SafeTensors, name: &str, pad: usize) -> Result<Vec<u8>> {
 }
 
 /// fp16 bytes of a vector, zero padded to `pad`.
-fn vec_f16(st: &SafeTensors, name: &str, pad: usize) -> Result<Vec<u8>> {
+pub(crate) fn vec_f16(st: &SafeTensors, name: &str, pad: usize) -> Result<Vec<u8>> {
     let mut v = st.f32_vec(name, false)?;
     v.resize(pad.max(v.len()), 0.0);
     Ok(f16_bytes(&v))

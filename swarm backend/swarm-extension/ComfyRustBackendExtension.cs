@@ -511,6 +511,7 @@ public class ComfyRustSelfStartBackend : ComfyUIAPIAbstractBackend
         "load_model" or "CheckpointLoaderSimple" or "UNETLoader" => "Loading model",
         "load_text_encoder" or "CLIPLoader" or "DualCLIPLoader" => "Loading encoder",
         "VAELoader" => "Loading VAE",
+        "upscale" or "ImageUpscaleWithModel" => "Upscaling",
         "apply_loras" or "LoraLoader" or "LoraLoaderModelOnly" => "Applying LoRAs",
         "encode_prompt" or "CLIPTextEncode" or "SwarmTextEncodeAdvanced" => "Encoding prompt",
         "encode_image" or "encode_pictures" or "VAEEncode" or "VAEEncodeTiled" => "Encoding image",

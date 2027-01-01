@@ -195,6 +195,11 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         },
         |i, ctx| {
             let req = UpscaleImageRequest { model: i.addon("upscale_model", AddonKind::UpscaleModel)?.clone(), image: i.image("image")?.clone() };
+            if let Some(factor) = ctx.engine.rgb_upscale_factor(&req.model) {
+                let scaled = |n: u32| n.checked_mul(factor).ok_or_else(|| input_err("upscaled image dimension overflow"));
+                let shape = [req.image.count as usize, scaled(req.image.height)? as usize, scaled(req.image.width)? as usize, 3];
+                ctx.env.frame_limit.elements::<f32>(shape).map_err(input_err)?;
+            }
             Ok(NodeOutput::one(Value::Image(ctx.engine.upscale_image(&req)?)))
         },
     );

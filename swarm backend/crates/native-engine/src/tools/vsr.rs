@@ -1,8 +1,8 @@
-//! NVIDIA's RTX Video Super Resolution.
+//! Pixel upscalers for ImageUpscaleWithModel and NVIDIA's RTX Video Super Resolution.
 
 use std::path::Path;
 
-use diffusion::nvvfx;
+use diffusion::{esrgan, nvvfx};
 use swarm_engine_api::*;
 
 use crate::{internal, unsupported, NativeEngine};
@@ -100,10 +100,38 @@ impl NativeEngine {
         self.run_vsr(&req.model.path, vsr_mode(req.mode), &req.images, (req.width, req.height), progress)
     }
 
+    fn upscale_rrdb(&self, weights: &esrgan::Checkpoint, img: &ImageBatch) -> EngineResult<ImageBatch> {
+        if img.channels != 3 {
+            return Err(unsupported("ESRGAN takes RGB images. Separate the alpha channel before upscaling."));
+        }
+        if img.count == 0 || img.width == 0 || img.height == 0 {
+            return Err(EngineError::InvalidInput("ESRGAN needs a nonempty image".into()));
+        }
+        let mut gen = self.gen();
+        let run = || -> anyhow::Result<ImageBatch> {
+            let model = weights.load()?;
+            let scale = model.scale() as u32;
+            let mut rgb = Vec::new();
+            for i in 0..img.count {
+                let frame = model.frame(&img.frame_f32(i), img.height as usize, img.width as usize)?;
+                if i == 0 { rgb = frame; } else { rgb.extend_from_slice(&frame); }
+            }
+            Ok(ImageBatch::from_f32(img.count, img.height * scale, img.width * scale, 3, rgb))
+        };
+        match run() {
+            Err(e) if diffusion::cuda::is_out_of_memory(&e) => {
+                gen.release_vram().map_err(internal)?;
+                run().map_err(internal)
+            }
+            result => result.map_err(internal),
+        }
+    }
+
     pub(crate) fn upscale_with_model(&self, req: &UpscaleImageRequest) -> EngineResult<ImageBatch> {
         let file = &req.model.source;
         if !nvvfx::is_model(&file.path) {
-            return Err(unsupported(format!("model upscaling with {}: the engine only runs NVIDIA's RTX Video Super Resolution ({})", file.name, nvvfx::MODEL)));
+            let weights = req.model.engine.downcast_ref::<esrgan::Checkpoint>().ok_or_else(|| unsupported("missing ESRGAN weights"))?;
+            return self.upscale_rrdb(weights, &req.image);
         }
         let img = &req.image;
         let size = (img.width * VSR_MODEL_SCALE, img.height * VSR_MODEL_SCALE);

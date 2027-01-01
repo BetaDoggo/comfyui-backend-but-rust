@@ -20,7 +20,7 @@ const AUDIO_INPUT: &str = "encoding audio into a latent isn't implemented";
 const EMBEDDING_MATH: &str = "combining prompt embeddings isn't implemented";
 const TILEABLE: &str = "seamless tiling isn't implemented";
 const DETECTION: &str = "this detection model isn't implemented";
-const VSR: &str = "the only upscale model that runs is NVIDIA's RTX Video Super Resolution, which needs Windows";
+const VSR: &str = "NVIDIA's RTX Video Super Resolution needs Windows";
 
 const REFERENCES: &str = "no model here takes this: Krea 2 and Qwen-Image take index and index_timestep_zero, Qwen-Image offset and uxo/uno too, FLUX.1 and FLUX.2 offset, index and uxo/uno";
 const DISCRETE: &str = "only eps and v_prediction are implemented";
@@ -75,7 +75,7 @@ pub(crate) fn reason(class: &str, cc: i32, windows: bool) -> Option<&'static str
         "ImageOnlyCheckpointLoader" => "no image-only checkpoint runs here",
         "LatentUpscaleModelLoader" => "no node here takes these models; Steppe's have their own loader",
         "SwarmSam2BBoxFromJson" => "no node here takes its boxes (SAM2 isn't implemented)",
-        "UpscaleModelLoader" | "ImageUpscaleWithModel" | "RTXVideoSuperResolution" if !windows => VSR,
+        "RTXVideoSuperResolution" if !windows => VSR,
         "WeGen2ImageLoad" | "WeGen2ImageGenerate" if cc < 80 => "WeGen2 needs an RTX 30-series GPU or newer",
         "RelayVSRConditioning" | "VSRDecode" if cc < 80 => "RelayVSR needs an RTX 30-series GPU or newer",
         "BlockSparseAttention" if cc < 80 => "sparse attention needs an RTX 30-series GPU or newer",
@@ -95,7 +95,10 @@ mod tests {
     #[test]
     fn gpu_and_system_limits() {
         assert!(reason("WeGen2ImageLoad", 75, false).is_some() && reason("WeGen2ImageLoad", 80, false).is_none());
-        assert!(reason("ImageUpscaleWithModel", 120, false).is_some() && reason("ImageUpscaleWithModel", 120, true).is_none());
+        for class in ["UpscaleModelLoader", "ImageUpscaleWithModel"] {
+            assert!(reason(class, 75, false).is_none() && reason(class, 120, true).is_none());
+        }
+        assert!(reason("RTXVideoSuperResolution", 120, false).is_some());
         assert!(reason("SwarmKSampler", 75, false).is_none());
     }
 

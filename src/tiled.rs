@@ -67,10 +67,16 @@ fn ramp(n: usize, feather: usize) -> Vec<f32> {
 /// One pass over an `h` x `w` input: `run(y, x, h, w)` is a tile's output, [h][w][c] interleaved. Adds the blend to `sum`.
 fn pass(h: usize, w: usize, (th, tw): (usize, usize), overlap: usize, scale: Scale, c: usize, sum: &mut [f32],
     run: &mut dyn FnMut(usize, usize, usize, usize) -> Result<Vec<f32>>) -> Result<()> {
+    let px = blended(h, w, (th, tw), overlap, scale, c, run)?;
+    sum.iter_mut().zip(&px).for_each(|(a, b)| *a += b);
+    Ok(())
+}
+
+// Single-pass pixel upscalers can return this buffer directly, without a second full-resolution RGB allocation.
+fn blended(h: usize, w: usize, (th, tw): (usize, usize), overlap: usize, scale: Scale, c: usize,
+    run: &mut dyn FnMut(usize, usize, usize, usize) -> Result<Vec<f32>>) -> Result<Vec<f32>> {
     if h <= th && w <= tw {
-        let px = run(0, 0, h, w)?;
-        sum.iter_mut().zip(&px).for_each(|(a, b)| *a += b);
-        return Ok(());
+        return run(0, 0, h, w);
     }
     let (oh, ow) = (scale.of(h), scale.of(w));
     let mut out = vec![0f32; oh * ow * c];
@@ -94,10 +100,22 @@ fn pass(h: usize, w: usize, (th, tw): (usize, usize), overlap: usize, scale: Sca
             }
         }
     }
-    for ((s, o), d) in sum.chunks_exact_mut(c).zip(out.chunks_exact(c)).zip(&div) {
-        s.iter_mut().zip(o).for_each(|(s, o)| *s += o / d);
+    for (pixel, d) in out.chunks_exact_mut(c).zip(div) {
+        pixel.iter_mut().for_each(|v| *v /= d);
     }
-    Ok(())
+    Ok(out)
+}
+
+const UPSCALE_OVERLAP: usize = 32;
+
+pub(crate) fn upscale_tiles(h: usize, w: usize, tile: usize) -> usize {
+    starts(h, tile, UPSCALE_OVERLAP).len() * starts(w, tile, UPSCALE_OVERLAP).len()
+}
+
+/// Interleaved RGB, clamped by the upscaler only after blending.
+pub(crate) fn upscale(h: usize, w: usize, factor: usize, tile: usize,
+    run: &mut dyn FnMut(usize, usize, usize, usize) -> Result<Vec<f32>>) -> Result<Vec<f32>> {
+    blended(h, w, (tile, tile), UPSCALE_OVERLAP, Scale::Up(factor), 3, run)
 }
 
 /// The tile size and overlap ComfyUI's nodes and VAE use for `t`, in input units, or an error for tiles its passes

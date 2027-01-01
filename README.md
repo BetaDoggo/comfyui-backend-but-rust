@@ -106,6 +106,7 @@ These use other folders too:
 | [SeedVR2](docs/MODELS.md#seedvr2) | `diffusion_models/SeedVR2/seedvr2_3b_int8_convrot.safetensors`<br>`VAE/SeedVR2/seedvr2_ema_vae_fp16.safetensors` | [Comfy-Org/SeedVR2](https://huggingface.co/Comfy-Org/SeedVR2) |
 | [RelayVSR](docs/MODELS.md#relayvsr) x2 or x4 | `diffusion_models/relayvsr_x2_lightx2v_int8_convrot.safetensors` or `relayvsr_x4_int8_convrot.safetensors`<br>`VAE/relayvsr_flash_vae_x2_fp32.safetensors` or `relayvsr_flash_vae_x4_fp32.safetensors` | [Comfy-Org/RelayVSR](https://huggingface.co/Comfy-Org/RelayVSR) |
 | [Steppe](docs/MODELS.md#steppe) | `VAE/ayvae_2d.safetensors`<br>an upscaler in `latent_upscale_models/`, such as `steppe_ayvae_recursive_500M_1step.safetensors`<br>optional translators in `latent_translate_models/` | [TensorForger](https://huggingface.co/TensorForger) |
+| [ESRGAN](docs/MODELS.md#esrgan) | `upscale_models/RealESRGAN_x4plus.safetensors` | [Comfy-Org](https://huggingface.co/Comfy-Org/Real-ESRGAN) |
 | [RTX Video Super Resolution](docs/MODELS.md#rtx-video-super-resolution) | `upscale_models/nvidia-vfx/nvngx_vsr.dll` and its runtime | NVIDIA's `nvidia-vfx` wheel |
 
 #### Experimental models

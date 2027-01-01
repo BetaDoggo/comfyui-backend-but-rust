@@ -437,6 +437,19 @@ GPU_API int gpu_sd_geglu(const void* in, void* out, int64_t M, int I, void* stre
 }
 
 // x = x + y, in half
+// RRDBNet: LeakyReLU for each dense feature, or the scaled residual at either block boundary.
+__global__ void rrdb_activate_kernel(half* x, const half* skip, int64_t n) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = __half2float(x[i]);
+    x[i] = __float2half_rn(skip ? __half2float(skip[i]) + 0.2f * v : (v < 0.f ? 0.2f * v : v));
+}
+GPU_API int gpu_rrdb_activate(void* x, const void* skip, int64_t n, void* stream) {
+    rrdb_activate_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((half*)x, (const half*)skip, n);
+    KCHECK();
+    return 0;
+}
+
 __global__ void sd_add_kernel(half* x, const half* y, int64_t n) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = __float2half_rn(__half2float(x[i]) + __half2float(y[i]));

@@ -139,11 +139,11 @@ fn activation_need(width: usize, height: usize, extra: usize, images: usize) -> 
 
 /// What SwarmTextEncodeAdvanced does with one chunk's weights on a tokenizer without any (`use_attn_token_weights`).
 #[derive(Debug, PartialEq)]
-struct ChunkWeights {
+pub(super) struct ChunkWeights {
     /// Conditioning rows multiplied by their token's weight (`multiply_cond_by_token_weights`).
-    rows: Vec<(usize, f32)>,
+    pub(super) rows: Vec<(usize, f32)>,
     /// Every row's factor: the one weight of every leaf, when no row took it.
-    whole: f32,
+    pub(super) whole: f32,
     /// `attn_token_weights`, when the leaves' weights differ.
     pairs: Vec<(usize, f32)>,
 }
@@ -157,7 +157,7 @@ fn uniform_weight(segments: &[(String, f32)]) -> Option<f32> {
 
 /// [`ChunkWeights`] of a chunk's `segments`, tokenized to `factors` (one per token), with a conditioning of `cond_len`
 /// rows: as `token_weights_from_tokens`, the token at `i` weights row `cond_len - len(tokens) + i`.
-fn chunk_weights(segments: &[(String, f32)], factors: &[f32], cond_len: usize) -> ChunkWeights {
+pub(super) fn chunk_weights(segments: &[(String, f32)], factors: &[f32], cond_len: usize) -> ChunkWeights {
     if segments.iter().all(|(_, w)| *w == 1.0) {
         return ChunkWeights { rows: Vec::new(), whole: 1.0, pairs: Vec::new() };
     }
@@ -196,6 +196,9 @@ fn ensure_context(contexts: &mut Vec<Encoded>, dit: &mut dit::Dit, te: &mut te::
     st: &Stream) -> Result<()> {
     if touch(contexts, |c| c.key == *key) {
         return Ok(());
+    }
+    if !te.spec.is_vl() {
+        bail!("this text encoder is a Qwen3 4B or 8B, not the Qwen3-VL 4B Krea 2 needs");
     }
     let t0 = Instant::now();
     let tokens: Vec<usize> = embeds.iter().map(|e| e.tokens).collect();

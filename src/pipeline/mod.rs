@@ -10,6 +10,7 @@
 
 mod anima;
 pub mod feedback;
+mod flux;
 mod h3;
 mod ideogram;
 mod input;
@@ -22,15 +23,18 @@ mod beers;
 mod dreamlite2;
 mod wegen2;
 mod qwen21;
+mod qwenimage;
 mod relayvsr;
 mod steppe;
 mod sd;
+mod sd3;
 mod seedvr;
 mod sensenova;
 mod text;
 mod tokens;
 
 pub use anima::{AnimaRequest, RefrainPictures, RefrainRequest, SnapRefRequest, StyleRequest};
+pub use flux::{FluxArch, FluxEntry, FluxRequest};
 pub use h3::{adapt_canvas, h3_clip_frames, h3_presentation, image_pictures, ref2va_pictures, ref2va_size, ref2va_video, resize as h3_resize, size_short_edge, H3Audio, H3Conds, H3Picture, H3Request, H3Stage, H3Video, ReferenceVideo, VideoFrames};
 pub use ideogram::IdeogramRequest;
 pub use input::{Prompt, Reference};
@@ -42,9 +46,11 @@ pub use beers::{BeersRequest, Probe as BeersProbe};
 pub use dreamlite2::{DreamLite2Picture, DreamLite2Request, Probe as DreamLite2Probe};
 pub use wegen2::WegenRequest;
 pub use qwen21::Qwen21Request;
+pub use qwenimage::{picture as qwen_picture, QwenImageEntry, QwenImageRequest, QwenPicture, QwenTemplate};
 pub use relayvsr::{Frames as RelayVsrFrames, RelayVsrRequest};
 pub use steppe::{Latents as SteppeLatents, SteppeOutput};
 pub use sd::{is_sd, SdRequest, SizeCond};
+pub use sd3::sd3_encoders;
 pub use seedvr::SeedVrRequest;
 pub use sensenova::SenseNovaRequest;
 pub use text::{TextReply, TextRequest};
@@ -623,6 +629,7 @@ impl Env {
             // ComfyUI never splits a latent batch: what doesn't fit pushes weights out, then runs out of memory
             return Ok(batch);
         }
+        let fixed = fixed.saturating_add(blocks.patch_scratch());
         self.st.sync()?;
         cuda::trim_pool()?;
         let free = cuda::device_free()?;
@@ -647,7 +654,7 @@ impl Env {
             return blocks.prioritize();
         }
         if self.dynamic {
-            self.rebalance(blocks, dst, need, false)?;
+            self.rebalance(blocks, dst, need.saturating_add(blocks.patch_scratch()), false)?;
         }
         Ok(())
     }
@@ -659,7 +666,7 @@ impl Env {
             eprintln!("VRAM pressure: free {} MB < {} MB", cuda::device_free()? / MB, self.reserve / 2 / MB);
             // NVML clamps free at 0 when oversubscribed, hiding the real shortfall: ask for an
             // extra reserve each time so blocks keep moving out until pressure clears
-            self.rebalance(blocks, dst, step.saturating_add(self.reserve), true)?;
+            self.rebalance(blocks, dst, step.saturating_add(self.reserve).saturating_add(blocks.patch_scratch()), true)?;
         }
         Ok(())
     }
@@ -754,6 +761,7 @@ enum Kind {
     Anima,
     Moss,
     Qwen21,
+    QwenImage,
     Ming,
     H3,
     Sd,
@@ -763,12 +771,13 @@ enum Kind {
     DreamLite2,
     Wegen,
     Ideogram,
+    Flux,
 }
 
 impl Kind {
-    /// Krea 2, Qwen Image 2.1 and Ideogram 4.6 share [`SharedTe`].
+    /// Krea 2, Qwen Image 2.1, Ideogram 4.6, and FLUX.2, FLUX.3 and Z-Image share [`SharedTe`].
     fn uses_shared_te(self) -> bool {
-        matches!(self, Kind::Krea | Kind::Qwen21 | Kind::Ideogram)
+        matches!(self, Kind::Krea | Kind::Qwen21 | Kind::Ideogram | Kind::Flux)
     }
 }
 
@@ -795,6 +804,7 @@ enum Family {
     Anima(anima::Anima),
     Moss(moss::Moss),
     Qwen21(qwen21::Qwen21),
+    QwenImage(qwenimage::QwenImage),
     Ming(ming::Ming),
     H3(h3::H3),
     Sd(sd::Sd),
@@ -804,6 +814,7 @@ enum Family {
     DreamLite2(dreamlite2::DreamLite2),
     Wegen(wegen2::Wegen),
     Ideogram(ideogram::Ideogram),
+    Flux(flux::Flux),
 }
 
 impl Family {
@@ -813,6 +824,7 @@ impl Family {
             Kind::Anima => Family::Anima(Default::default()),
             Kind::Moss => Family::Moss(Default::default()),
             Kind::Qwen21 => Family::Qwen21(Default::default()),
+            Kind::QwenImage => Family::QwenImage(Default::default()),
             Kind::Ming => Family::Ming(Default::default()),
             Kind::H3 => Family::H3(Default::default()),
             Kind::Sd => Family::Sd(Default::default()),
@@ -822,6 +834,7 @@ impl Family {
             Kind::DreamLite2 => Family::DreamLite2(Default::default()),
             Kind::Wegen => Family::Wegen(Default::default()),
             Kind::Ideogram => Family::Ideogram(Default::default()),
+            Kind::Flux => Family::Flux(Default::default()),
         }
     }
 
@@ -832,6 +845,7 @@ impl Family {
             Family::Anima(_) => Kind::Anima,
             Family::Moss(_) => Kind::Moss,
             Family::Qwen21(_) => Kind::Qwen21,
+            Family::QwenImage(_) => Kind::QwenImage,
             Family::Ming(_) => Kind::Ming,
             Family::H3(_) => Kind::H3,
             Family::Sd(_) => Kind::Sd,
@@ -841,6 +855,7 @@ impl Family {
             Family::DreamLite2(_) => Kind::DreamLite2,
             Family::Wegen(_) => Kind::Wegen,
             Family::Ideogram(_) => Kind::Ideogram,
+            Family::Flux(_) => Kind::Flux,
         })
     }
 
@@ -851,6 +866,7 @@ impl Family {
             Family::Anima(f) => f,
             Family::Moss(f) => f,
             Family::Qwen21(f) => f,
+            Family::QwenImage(f) => f,
             Family::Ming(f) => f,
             Family::H3(f) => f,
             Family::Sd(f) => f,
@@ -860,6 +876,7 @@ impl Family {
             Family::DreamLite2(f) => f,
             Family::Wegen(f) => f,
             Family::Ideogram(f) => f,
+            Family::Flux(f) => f,
         })
     }
 }
@@ -870,7 +887,7 @@ pub struct Generator {
     /// MOSS Image's text encoder, writing text beside another family; MOSS Image keeps its own (see [`text`]).
     te35: Option<moss::Te>,
     vae: Option<(PathBuf, vae::Vae)>,
-    /// The Flux 2 VAE, which MOSS Image and Ideogram 4.6 share.
+    /// The Flux 2 VAE, which MOSS Image, Ideogram 4.6, FLUX.2 and FLUX.3 share.
     flux2_vae: Option<(PathBuf, crate::flux2vae::Vae)>,
     family: Family,
     /// SeedVR2, which restores any family's pictures: kept beside the family (see [`seedvr`]).
@@ -948,7 +965,7 @@ impl Generator {
         cuda::trim_pool()
     }
 
-    /// Load the 16-channel VAE (Krea 2 and Anima) unless `path` is already loaded.
+    /// Load the 16-channel VAE (Krea 2, Anima and Qwen-Image) unless `path` is already loaded.
     pub fn ensure_vae(&mut self, path: &Path) -> Result<()> {
         if self.vae.as_ref().is_some_and(|(p, _)| p == path) {
             return Ok(());

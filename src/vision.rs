@@ -105,7 +105,7 @@ pub fn patch_grid(height: usize, width: usize) -> (usize, usize) {
 }
 
 /// `F.interpolate(mode="bilinear", align_corners=False)` of `[h, w, 3]`.
-fn bilinear(img: &PromptImage, oh: usize, ow: usize) -> Vec<f32> {
+pub(crate) fn bilinear(img: &PromptImage, oh: usize, ow: usize) -> Vec<f32> {
     if (oh, ow) == (img.height, img.width) {
         return img.rgb.clone();
     }

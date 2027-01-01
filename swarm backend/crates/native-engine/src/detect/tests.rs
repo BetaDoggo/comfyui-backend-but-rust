@@ -76,6 +76,48 @@ fn model_file(name: &str, path: PathBuf) -> ModelFile {
 
 type Tensors = Vec<(&'static str, &'static str, &'static [usize])>;
 
+/// FLUX.1's keys, dev's with the guidance embedding.
+fn flux(guidance: bool) -> Tensors {
+    let mut t: Tensors = vec![
+        ("double_blocks.0.img_attn.norm.key_norm.scale", "BF16", &[128]),
+        ("double_blocks.0.img_attn.qkv.weight", "I8", &[1]),
+        ("double_blocks.0.img_attn.qkv.weight_scale", "F32", &[1]),
+        ("single_blocks.0.linear1.weight", "BF16", &[1]),
+        ("vector_in.in_layer.weight", "BF16", &[1]),
+        ("img_in.weight", "BF16", &[3072, 64]),
+        ("txt_in.weight", "BF16", &[3072, 4096]),
+    ];
+    if guidance {
+        t.push(("guidance_in.in_layer.weight", "BF16", &[1]));
+    }
+    t
+}
+
+/// FLUX.1's blocks, all of them, with the network that makes their modulation.
+fn chroma() -> Tensors {
+    let mut t = flux(false);
+    t.retain(|(k, ..)| !k.starts_with("vector_in"));
+    t.extend([("distilled_guidance_layer.in_proj.weight", "BF16", &[5120, 64][..]), ("distilled_guidance_layer.layers.0.in_layer.weight", "BF16", &[1])]);
+    let blocks = (1..19).map(|i| format!("double_blocks.{i}.img_attn.qkv.weight")).chain((1..38).map(|i| format!("single_blocks.{i}.linear1.weight")));
+    t.extend(blocks.map(|k| (&*k.leak(), "I8", &[1][..])));
+    t
+}
+
+/// SD 3.5's blocks `width` wide: Medium's are 1536, Large's 2432.
+fn sd3(width: usize) -> Tensors {
+    let shape = |s: Vec<usize>| -> &'static [usize] { s.leak() };
+    let mut t: Tensors = vec![
+        ("model.diffusion_model.pos_embed", "F16", shape(vec![1, 147456, width])),
+        ("model.diffusion_model.x_embedder.proj.weight", "F16", shape(vec![width, 16, 2, 2])),
+        ("model.diffusion_model.context_embedder.weight", "F16", shape(vec![width, 4096])),
+        ("model.diffusion_model.y_embedder.mlp.0.weight", "F16", shape(vec![width, 2048])),
+        ("model.diffusion_model.joint_blocks.0.context_block.attn.qkv.weight", "F16", shape(vec![3 * width, width])),
+        ("model.diffusion_model.final_layer.linear.weight", "F16", shape(vec![64, width])),
+    ];
+    t.extend((0..width / 64).map(|i| (&*format!("model.diffusion_model.joint_blocks.{i}.x_block.attn.qkv.weight").leak(), "F16", shape(vec![3 * width, width]))));
+    t
+}
+
 /// The tensors that tell each family's supported releases apart.
 fn families() -> Vec<(Family, &'static str, Tensors)> {
     vec![
@@ -163,12 +205,59 @@ fn families() -> Vec<(Family, &'static str, Tensors)> {
             ("transformer_blocks.0.img_mlp.gate_up.weight", "I8", &[1]),
             ("transformer_blocks.0.img_mlp.gate_up.weight_scale", "F32", &[1]),
         ]),
+        (Family::QwenImage, "qwen-image-edit", vec![
+            ("txt_norm.weight", "BF16", &[3584]),
+            ("img_in.weight", "BF16", &[3072, 64]),
+            ("proj_out.weight", "BF16", &[64, 3072]),
+            ("transformer_blocks.0.attn.norm_q.weight", "BF16", &[128]),
+            ("transformer_blocks.0.attn.norm_added_q.weight", "BF16", &[128]),
+            ("transformer_blocks.0.img_mod.1.weight", "I8", &[1]),
+            ("transformer_blocks.0.attn.to_q.weight", "I8", &[1]),
+            ("transformer_blocks.0.attn.to_q.weight_scale", "F32", &[1]),
+        ]),
         (Family::Ming, "ming", vec![
             ("cap_embedder.1.weight", "BF16", &[diffusion::ming::F, 1]),
             ("noise_refiner.0.attention.k_norm.weight", "BF16", &[1]),
             ("layers.0.attention.qkv.weight", "I8", &[1]),
             ("layers.0.attention.qkv.weight_scale", "F32", &[1]),
         ]),
+        (Family::Flux(FluxArch::ZImage), "z-image", vec![
+            ("cap_embedder.1.weight", "BF16", &[diffusion::ming::F, 2560]),
+            ("noise_refiner.0.attention.k_norm.weight", "BF16", &[1]),
+            ("cap_pad_token", "BF16", &[1]),
+            ("x_pad_token", "BF16", &[1]),
+            ("layers.0.attention.qkv.weight", "I8", &[1]),
+            ("layers.0.attention.qkv.weight_scale", "F32", &[1]),
+        ]),
+        (Family::Flux(FluxArch::Flux1), "flux1-dev", flux(true)),
+        (Family::Flux(FluxArch::Schnell), "flux1-schnell", flux(false)),
+        (Family::Flux(FluxArch::Chroma), "chroma", chroma()),
+        (Family::Flux(FluxArch::Klein), "flux2-klein", vec![
+            ("double_blocks.0.img_attn.norm.key_norm.scale", "BF16", &[128]),
+            ("double_blocks.0.img_attn.qkv.weight", "I8", &[1]),
+            ("double_blocks.0.img_attn.qkv.weight_scale", "F32", &[1]),
+            ("single_blocks.0.linear1.weight", "BF16", &[1]),
+            ("double_stream_modulation_img.lin.weight", "BF16", &[1]),
+            ("img_in.weight", "BF16", &[3072, 128]),
+            ("txt_in.weight", "BF16", &[3072, 7680]),
+        ]),
+        (Family::Flux(FluxArch::Flux2Dev), "flux2-dev", vec![
+            ("double_blocks.0.img_attn.norm.key_norm.scale", "BF16", &[128]),
+            ("double_blocks.0.img_attn.qkv.weight", "I8", &[1]),
+            ("double_blocks.0.img_attn.qkv.weight_scale", "F32", &[1]),
+            ("single_blocks.0.linear1.weight", "BF16", &[1]),
+            ("double_stream_modulation_img.lin.weight", "BF16", &[1]),
+            ("guidance_in.in_layer.weight", "BF16", &[1]),
+            ("img_in.weight", "BF16", &[6144, 128]),
+            ("txt_in.weight", "BF16", &[6144, 15360]),
+        ]),
+        (Family::Flux(FluxArch::Flux3), "flux3", vec![
+            ("content_mode_blocks.image.0.attn_out.weight", "BF16", &[1]),
+            ("single_stream_modulations.txt.lin.weight", "BF16", &[1]),
+            ("single_blocks.0.attn_out.weight", "I8", &[1]),
+            ("single_blocks.0.attn_out.weight_scale", "F32", &[1]),
+        ]),
+        (Family::Flux(FluxArch::Sd3), "sd3.5-medium", sd3(1536)),
         (Family::Ideogram, "ideogram", vec![
             ("embed_image_indicator.weight", "BF16", &[1]),
             ("llm_cond_proj.weight", "BF16", &[1]),
@@ -349,6 +438,16 @@ fn unsupported_models_are_refused() {
             assert!(m.contains("Ideogram 4.0"), "{m}");
         }
     }
+    // klein has no guidance, and Fill's input has the picture beside the noise
+    let mut dev: Tensors = families().into_iter().find(|f| f.1 == "flux2-klein").unwrap().2;
+    dev.push(("guidance_in.in_layer.weight", "BF16", &[1]));
+    assert!(refusal(&files.file("flux2-other", &dev)).contains("FLUX.2 model"));
+    let fill: Tensors = flux(true).into_iter().map(|(k, d, s)| (k, d, if k == "img_in.weight" { &[3072, 384][..] } else { s })).collect();
+    assert!(refusal(&files.file("flux1-fill", &fill)).contains("Fill"));
+    assert!(refusal(&files.file("sd3.5-large", &sd3(2432))).contains("Large"));
+    let mut radiance = chroma();
+    radiance.push(("nerf_image_embedder.embedder.0.weight", "BF16", &[1]));
+    assert!(refusal(&files.file("chroma-radiance", &radiance)).contains("Radiance"));
     // the first 8 bytes of any other file are a header length far past its end
     for bytes in ["short", "not a safetensors file"] {
         let path = files.0.join("broken.safetensors");
@@ -494,7 +593,53 @@ fn text_encoders_that_share_a_type_are_told_apart() {
     assert_eq!(found(files.file("ming", &[("thinker.layers.1.mlp.image_gate.proj.weight", "BF16", &[1])])), (false, false, true));
     // neither's: another width, and a text model as wide as the 8B
     assert_eq!(found(files.file("width", &[("model.layers.0.input_layernorm.weight", "BF16", &[3584])])), (false, false, false));
+    let qwen25 = files.file("qwen2.5-vl", &[
+        ("model.layers.0.input_layernorm.weight", "BF16", &[3584]),
+        ("model.layers.0.self_attn.q_proj.bias", "BF16", &[3584]),
+        ("model.layers.27.input_layernorm.weight", "BF16", &[3584]),
+        ("model.layers.0.self_attn.q_proj.weight", "F8_E4M3", &[1]),
+    ]);
+    assert!(is_qwen25vl(&qwen25) && check_qwen25vl(&qwen25).is_ok());
+    assert_eq!(found(qwen25), (false, false, false));
     assert_eq!(found(files.file("no-vision", &[("model.layers.0.input_layernorm.weight", "BF16", &[4096])])), (false, false, false));
+}
+
+#[test]
+fn qwen3_encoders_fit_their_models() {
+    let files = Files::new("qwen3-encoders");
+    let te = |name: &str, width: &'static [usize], vision: bool| {
+        let mut t: Tensors = vec![
+            ("model.layers.0.self_attn.q_norm.weight", "BF16", &[128]),
+            ("model.layers.0.input_layernorm.weight", "BF16", width),
+            ("model.layers.0.self_attn.q_proj.weight", "BF16", &[1]),
+        ];
+        if vision {
+            t.push(("model.visual.deepstack_merger_list.0.linear_fc1.weight", "BF16", &[1]));
+        }
+        files.file(name, &t)
+    };
+    let (b4, b8, vl, b14) = (te("4b", &[2560], false), te("8b", &[4096], false), te("vl", &[2560], true), te("14b", &[5120], false));
+    let mut tensors: Tensors = vec![("model.layers.0.post_attention_layernorm.weight", "BF16", &[5120]), ("model.layers.0.self_attn.q_proj.weight", "BF16", &[1])];
+    let bare = files.file("mistral-bare", &tensors);
+    tensors.push(("tekken_model", "U8", &[1]));
+    let mistral = files.file("mistral", &tensors);
+    let fits = |f: &ModelFile| [FluxArch::ZImage, FluxArch::Klein, FluxArch::Flux3, FluxArch::Flux2Dev].map(|a| check_qwen3(f, a).is_ok());
+    assert_eq!(fits(&b4), [true, true, false, false]);
+    assert_eq!(fits(&b8), [false, true, false, false]);
+    assert_eq!(fits(&vl), [false, false, true, false]);
+    assert_eq!(fits(&b14), [false; 4]);
+    assert_eq!(fits(&mistral), [false, false, false, true]);
+    assert!(check_qwen3(&bare, FluxArch::Flux2Dev).unwrap_err().to_string().contains("tekken_model"));
+    assert_eq!([&b4, &b8, &mistral].map(flux2_encoder), [FluxArch::Klein, FluxArch::Klein, FluxArch::Flux2Dev]);
+}
+
+#[test]
+fn sd_and_flux1_vaes_differ_in_their_channels() {
+    let files = Files::new("flux1-vae");
+    let vae = |name: &str, conv_in: &'static [usize]| files.file(name, &[("decoder.conv_in.weight", "F32", conv_in), ("decoder.conv_out.weight", "F32", &[3, 128, 3, 3])]);
+    let (flux, sd) = (vae("ae", &[512, 16, 3, 3]), vae("sdxl", &[512, 4, 3, 3]));
+    assert!(is_flux1_vae(&flux) && !is_sd_vae(&flux));
+    assert!(is_sd_vae(&sd) && !is_flux1_vae(&sd));
 }
 
 #[test]

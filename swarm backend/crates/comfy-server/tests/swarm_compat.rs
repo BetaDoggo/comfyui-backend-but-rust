@@ -34,6 +34,8 @@ const MODEL_FILES: &[&str] = &[
     "Stable-Diffusion/sensenova_u1.6_8b_mot_int8_convrot.safetensors",
     "Lora/sensenova_8step.safetensors",
     "diffusion_models/qwen_image_2.1_fp8.safetensors",
+    "diffusion_models/qwen_image_edit_2511_int8_convrot.safetensors",
+    "text_encoders/qwen_2.5_vl_7b_fp8_scaled.safetensors",
     "text_encoders/qwen3.5_9b_int8_convrot.safetensors",
     "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
     "text_encoders/TIPO-v2.1-1B-A200M/model.safetensors",
@@ -602,6 +604,36 @@ async fn qwen21_edit_with_two_reference_images() {
     assert_eq!(png_dims(&r.outputs[0].bytes), (1024, 1024));
 }
 
+/// Qwen-Image-Edit's own nodes: a 300x200 picture in the second input keeps its number, and is sized once for the text
+/// encoder and once for the VAE. The first Edit model's node uses one size for both.
+#[tokio::test(flavor = "multi_thread")]
+async fn qwen_image_edit_nodes_size_and_number_their_pictures() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    let mut wf = fixture("qwen21_edit_two_images.json");
+    for unused in ["103", "104", "105", "106", "107", "108", "109", "110"] {
+        wf.as_object_mut().unwrap().remove(unused);
+    }
+    wf["4"]["inputs"]["unet_name"] = json!("qwen_image_edit_2511_int8_convrot.safetensors");
+    wf["100"]["inputs"]["clip_name"] = json!("qwen_2.5_vl_7b_fp8_scaled.safetensors");
+    wf["101"]["inputs"]["vae_name"] = json!("qwen_image_vae.safetensors");
+    wf["5"] = json!({"class_type": "EmptySD3LatentImage", "inputs": {"batch_size": 1, "height": 1024, "width": 1024}});
+    wf["6"] = json!({"class_type": "TextEncodeQwenImageEditPlus", "inputs": {"clip": ["100", 0], "prompt": "snow on the hills", "vae": ["101", 0], "image2": ["102", 0]}});
+    wf["7"] = json!({"class_type": "TextEncodeQwenImageEdit", "inputs": {"clip": ["100", 0], "prompt": "", "vae": ["101", 0], "image": ["102", 0]}});
+    wf["10"]["inputs"]["positive"] = json!(["6", 0]);
+    wf["10"]["inputs"]["negative"] = json!(["7", 0]);
+    let r = run_like_swarm(&s, wf, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    assert_eq!(png_dims(&r.outputs[0].bytes), (1024, 1024));
+    let seen = engine.seen.lock().unwrap();
+    let mut edits = seen.qwen_edits.clone();
+    edits.sort();
+    assert_eq!(edits, [(false, vec![(1, 1254, 836)]), (true, vec![(2, 470, 314)])]);
+    let size = |side: &[CondMeta]| side[0].reference_latents.iter().map(|l| (l.pixel.width, l.pixel.height)).collect::<Vec<_>>();
+    assert_eq!(size(&seen.positive), [(1256, 840)]);
+    assert_eq!(seen.negative[0].reference_latents.len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn qwen21_refiner_upscale_keeps_alpha() {
     let s = TestServer::start(0).await;
@@ -712,6 +744,8 @@ struct Recorded {
     sample_shapes: Vec<Vec<usize>>,
     /// The text of every plain `encode_text`, in order.
     plain_texts: Vec<String>,
+    /// Qwen-Image-Edit's text encodes: whether from the Plus node, and each picture's number, width and height.
+    qwen_edits: Vec<(bool, Vec<(usize, u32, u32)>)>,
 }
 
 struct RecordingEngine {
@@ -767,6 +801,9 @@ impl Engine for RecordingEngine {
         self.seen.lock().unwrap().text_encoder_patches = r.text_encoder.patches.iter().map(|p| format!("{p:?}")).collect();
         if let TextEncodeMode::Plain { text } = &r.mode {
             self.seen.lock().unwrap().plain_texts.push(text.clone());
+        }
+        if let TextEncodeMode::QwenImageEdit { images, plus, .. } = &r.mode {
+            self.seen.lock().unwrap().qwen_edits.push((*plus, images.iter().map(|(n, b)| (*n, b.width, b.height)).collect()));
         }
         self.inner.encode_text(r)
     }

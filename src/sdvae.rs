@@ -1,4 +1,5 @@
-//! The KL-f8 VAE of SD 1.x and SDXL (4-channel latents at /8), NHWC bf16 as ComfyUI runs it: the decoder, and the encoder
+//! The KL-f8 VAE of SD 1.x and SDXL (4-channel latents at /8) and of FLUX.1 (16 channels, without the 1x1 convolutions on
+//! either side of the latent, which Z-Image shares), NHWC bf16 as ComfyUI runs it: the decoder, and the encoder
 //! when the file has one. It is the Flux 2 VAE's architecture with a 4-channel latent and no batch norm, so this follows
 //! [`crate::flux2vae`].
 
@@ -12,18 +13,31 @@ use half::bf16;
 use std::path::Path;
 
 const OUT_PAD: usize = 8;
-/// The latent's channels, padded for the convolutions.
-const Z_PAD: usize = 8;
 const GROUPS: usize = 32;
 const EPS: f32 = 1e-6;
 const LEVELS: usize = 4;
 const BLOCKS: usize = 3;
 pub const Z: usize = 4;
+/// FLUX.1's latent channels.
+pub const FLUX_Z: usize = 16;
 /// `SD15.scale_factor` and `SDXL.scale_factor`: the sampler's latent is the VAE's times this.
 pub const SD1_SCALE: f32 = 0.18215;
 pub const SDXL_SCALE: f32 = 0.13025;
 
+/// FLUX.1's latent format (`process_latent_in`): the sampler's latent is the VAE's less this, times [`FLUX_SCALE`].
+pub const FLUX_SHIFT: f32 = 0.1159;
+pub const FLUX_SCALE: f32 = 0.3611;
+/// SD 3's latent format, for a VAE whose layers are FLUX.1's.
+pub const SD3_SHIFT: f32 = 0.0609;
+pub const SD3_SCALE: f32 = 1.5305;
+
 pub struct Vae {
+    /// The latent's channels
+    pub z: usize,
+    /// [`Self::z`] padded for the convolutions
+    z_pad: usize,
+    /// Whether the file has `quant_conv` and `post_quant_conv`
+    quant: bool,
     buf: DevBuf,
     lay: Layout,
     /// (out channels, in channels of the first block) of each level
@@ -75,8 +89,14 @@ impl Vae {
 
     pub fn from(st: &SafeTensors, scale: f32, s0: &Stream) -> Result<Self> {
         let p = key_prefix(|k| st.has(k)).context("no SD VAE in this file")?;
-        if st.info(&format!("{p}decoder.conv_in.weight"))?.shape[1] != Z {
-            bail!("the VAE's latent isn't {Z} channels");
+        let z = st.info(&format!("{p}decoder.conv_in.weight"))?.shape[1];
+        if z != Z && z != FLUX_Z {
+            bail!("a VAE with a latent of {z} channels, not SD's {Z} or FLUX.1's {FLUX_Z}");
+        }
+        let z_pad = z.next_multiple_of(8);
+        let quant = st.has(&format!("{p}post_quant_conv.weight"));
+        if z == Z && !quant {
+            bail!("an SD VAE without its post_quant_conv");
         }
         let n = |x: &str| format!("{p}{x}");
         let mut lay = Layout::new();
@@ -116,8 +136,10 @@ impl Vae {
         let mid = |side: &str, i: usize| if diffusers { format!("{side}.mid_block.resnets.{i}") } else { format!("{side}.mid.block_{}", i + 1) };
         let up = |i: usize| if diffusers { format!("decoder.up_blocks.{}", LEVELS - 1 - i) } else { format!("decoder.up.{i}") };
         let up_block = |i: usize, b: usize| if diffusers { format!("{}.resnets.{b}", up(i)) } else { format!("{}.block.{b}", up(i)) };
-        conv(&mut lay, "pq", "post_quant_conv", Z_PAD, Z_PAD)?;
-        conv(&mut lay, "in", "decoder.conv_in", Z_PAD, 0)?;
+        if quant {
+            conv(&mut lay, "pq", "post_quant_conv", z_pad, z_pad)?;
+        }
+        conv(&mut lay, "in", "decoder.conv_in", z_pad, 0)?;
         res(&mut lay, "m1", &mid("decoder", 0))?;
         res(&mut lay, "m2", &mid("decoder", 1))?;
         attention(&mut lay, "attn", "decoder", diffusers)?;
@@ -163,9 +185,11 @@ impl Vae {
             attention(&mut lay, "eattn", "encoder", diffusers)?;
             norm(&mut lay, "eout.n", if diffusers { "encoder.conv_norm_out" } else { "encoder.norm_out" })?;
             conv(&mut lay, "eout", "encoder.conv_out", 0, 0)?;
-            conv(&mut lay, "equant", "quant_conv", 0, 0)?;
-            if st.info(&n("encoder.conv_out.weight"))?.shape[0] != 2 * Z {
-                bail!("the encoder doesn't output {} channels", 2 * Z);
+            if quant {
+                conv(&mut lay, "equant", "quant_conv", 0, 0)?;
+            }
+            if st.info(&n("encoder.conv_out.weight"))?.shape[0] != 2 * z {
+                bail!("the encoder doesn't output {} channels", 2 * z);
             }
             Some(Encoder { levels, block_in })
         } else {
@@ -176,7 +200,7 @@ impl Vae {
         let buf = DevBuf::alloc(lay.size)?;
         buf.upload(0, &host, s0)?;
         s0.sync()?;
-        Ok(Vae { buf, lay, levels, block_in, encoder, scale })
+        Ok(Vae { z, z_pad, quant, buf, lay, levels, block_in, encoder, scale })
     }
 
     pub fn has_encoder(&self) -> bool {
@@ -242,7 +266,7 @@ impl Vae {
         single_head_attention(x, &n, p, c, [w("qkv.w"), w("qkv.b"), w("proj.w"), w("proj.b")], st)
     }
 
-    /// RGB f32 [h, w, 3] (0 to 1, both sides multiples of 8) -> the sampler's latent f32 [4, h/8, w/8]: the encoder's
+    /// RGB f32 [h, w, 3] (0 to 1, both sides multiples of 8) -> the sampler's latent f32 [z, h/8, w/8]: the encoder's
     /// mean times the scale factor (`process_latent_in`).
     pub fn encode(&self, rgb: &[f32], h: usize, w: usize, st: &Stream) -> Result<Vec<f32>> {
         let Some(e) = &self.encoder else { bail!("this VAE file has no encoder") };
@@ -290,36 +314,44 @@ impl Vae {
         x = self.res("em2", x, hh, ww, c, c, sp, st)?;
         let t = alloc(c, hh, ww)?;
         self.norm("eout.n", x.ptr(), t.ptr(), sp, p, c, true, st)?;
-        let moments = alloc(2 * Z, hh, ww)?;
-        self.conv("eout", t.ptr(), moments.ptr(), hh, ww, c, 2 * Z, 3, st)?;
-        let q = alloc(2 * Z, hh, ww)?;
-        self.conv("equant", moments.ptr(), q.ptr(), hh, ww, 2 * Z, 2 * Z, 1, st)?;
-        let mut bytes = vec![0u8; p * 2 * Z * 2];
-        q.download(0, &mut bytes, st)?;
-        // the mean is the first Z channels
-        let mut out = vec![0f32; Z * p];
-        for (i, px) in bytes.chunks_exact(2 * Z * 2).enumerate() {
-            for ch in 0..Z {
+        let zc = self.z;
+        let mut moments = alloc(2 * zc, hh, ww)?;
+        self.conv("eout", t.ptr(), moments.ptr(), hh, ww, c, 2 * zc, 3, st)?;
+        if self.quant {
+            let q = alloc(2 * zc, hh, ww)?;
+            self.conv("equant", moments.ptr(), q.ptr(), hh, ww, 2 * zc, 2 * zc, 1, st)?;
+            moments = q;
+        }
+        let mut bytes = vec![0u8; p * 2 * zc * 2];
+        moments.download(0, &mut bytes, st)?;
+        // the mean is the first half of the channels
+        let mut out = vec![0f32; zc * p];
+        for (i, px) in bytes.chunks_exact(2 * zc * 2).enumerate() {
+            for ch in 0..zc {
                 out[ch * p + i] = bf16::from_le_bytes([px[ch * 2], px[ch * 2 + 1]]).to_f32() * self.scale;
             }
         }
         Ok(out)
     }
 
-    /// The sampler's latent f32 [4, h, w] -> RGB8 [8h, 8w, 3]
+    /// The sampler's latent f32 [z, h, w] -> RGB8 [8h, 8w, 3]
     pub fn decode(&self, latent: &DevBuf, h: usize, w: usize, st: &Stream) -> Result<Vec<u8>> {
         let (mut hh, mut ww) = (h, w);
         let alloc = |c: usize, a: usize, b: usize| DevBuf::alloc_async(a * b * c * 2, st);
         let stats = DevBuf::alloc_async(GROUPS * 8, st)?;
         let sp = stats.ptr();
-        let z = alloc(Z_PAD, hh, ww)?;
-        k!(gpu_sd_vae_in(latent.ptr(), z.ptr(), Z as i32, (h * w) as i64, Z_PAD as i32, self.scale, s(st)))?;
-        let z2 = alloc(Z_PAD, hh, ww)?;
-        self.conv("pq", z.ptr(), z2.ptr(), hh, ww, Z_PAD, Z_PAD, 1, st)?;
+        let pad = self.z_pad;
+        let mut z = alloc(pad, hh, ww)?;
+        k!(gpu_sd_vae_in(latent.ptr(), z.ptr(), self.z as i32, (h * w) as i64, pad as i32, self.scale, s(st)))?;
+        if self.quant {
+            let z2 = alloc(pad, hh, ww)?;
+            self.conv("pq", z.ptr(), z2.ptr(), hh, ww, pad, pad, 1, st)?;
+            z = z2;
+        }
         let mut c = self.block_in;
         let mut x = alloc(c, hh, ww)?;
-        self.conv("in", z2.ptr(), x.ptr(), hh, ww, Z_PAD, c, 3, st)?;
-        drop((z, z2));
+        self.conv("in", z.ptr(), x.ptr(), hh, ww, pad, c, 3, st)?;
+        drop(z);
         x = self.res("m1", x, hh, ww, c, c, sp, st)?;
         self.attention("attn", &x, hh * ww, c, sp, st)?;
         x = self.res("m2", x, hh, ww, c, c, sp, st)?;

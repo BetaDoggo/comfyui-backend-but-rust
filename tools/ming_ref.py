@@ -5,7 +5,7 @@ Run with SwarmUI's ComfyUI and its Python (ref/ComfyUI predates Ming-Image). The
 graph does it, with SwarmTextEncodeAdvanced. Files default to the 0.2 Design ones under MODELS_ROOT.
 
 usage: python_embeded/python.exe ming_ref.py <out_dir> [--prompt "..."] [--size W H] [--steps N] [--seed N]
-           [--cond dump.safetensors] [--no-image] [--vae-only]
+           [--cond dump.safetensors] [--no-image] [--vae-only] [--lora file[:strength] ...] [--capture MODULE ...]
 
 --cond     sample with the engine's conditioning (cap and direct of its --dump) instead, to compare the DiT alone
 --no-image stop after the text encoder
@@ -31,6 +31,7 @@ ap.add_argument("--cond", default=None)
 ap.add_argument("--no-image", action="store_true")
 ap.add_argument("--vae-only", action="store_true")
 ap.add_argument("--repeat", type=int, default=1)
+comfy_env.lora_options(ap)
 args, _ = ap.parse_known_args()
 sys.argv = [sys.argv[0]]
 
@@ -125,7 +126,9 @@ else:
     if args.no_image:
         finish()
 
+comfy_env.capture_requantized(args.capture, dump)
 model = comfy.sd.load_diffusion_model(DIT)
+model, _ = comfy_env.add_loras(model, None, args)
 dm = model.model.diffusion_model
 ms = model.get_model_object("model_sampling")
 print("model sampling", type(ms).__name__, "shift", getattr(ms, "shift", None), "dtype", model.model.get_dtype())

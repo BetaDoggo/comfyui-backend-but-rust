@@ -1,6 +1,6 @@
 //! Generator construction, panic recovery and checkpoint loading.
 use std::path::PathBuf;
-use diffusion::pipeline::LoadOptions;
+use diffusion::pipeline::{FluxArch, LoadOptions};
 use super::*;
 
 impl NativeEngine {
@@ -74,8 +74,18 @@ impl NativeEngine {
             Family::H3 => (self.gen().ensure_h3(&file.path), "minimax-h3"),
             Family::H3Image => (self.gen().ensure_h3(&file.path), "minimax-h3-image"),
             Family::Qwen21 => (self.gen().ensure_qwen21(&file.path), "qwen-image-2.1"),
+            Family::QwenImage => (self.gen().ensure_qwen_image(&file.path), "qwen-image"),
             Family::Ming => (self.gen().ensure_ming(&file.path), "ming-image"),
             Family::Ideogram => (self.gen().ensure_ideogram(&file.path), "ideogram-4.6"),
+            Family::Flux(arch) => (self.gen().ensure_flux(&file.path).map(|_| ()), match arch {
+                FluxArch::ZImage => "z-image",
+                FluxArch::Flux1 => "flux-1",
+                FluxArch::Schnell => "flux-1-schnell",
+                FluxArch::Chroma => "chroma",
+                FluxArch::Klein | FluxArch::Flux2Dev => "flux-2",
+                FluxArch::Flux3 => "flux-3",
+                FluxArch::Sd3 => "stable-diffusion-3",
+            }),
             Family::SenseNova => (self.gen().ensure_sensenova(&file.path), "sensenova-u1.5"),
             Family::SeedVr2 => (self.gen().ensure_seedvr(&file.path), "seedvr2"),
             Family::RelayVsr => (self.gen().ensure_relayvsr(&file.path), "relayvsr"),

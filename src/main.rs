@@ -165,8 +165,14 @@ fn run(args: Args) -> Result<()> {
     if args.qwen21 {
         return runners::run_qwen21(&args, &jobs, load);
     }
+    if args.qwen_image {
+        return runners::run_qwen_image(&args, &jobs, load);
+    }
     if args.ming {
         return runners::run_ming(&args, &jobs, load);
+    }
+    if args.flux_family() {
+        return runners::run_flux(&args, &jobs, load);
     }
     if args.ideogram {
         return runners::run_ideogram(&args, &jobs, load);

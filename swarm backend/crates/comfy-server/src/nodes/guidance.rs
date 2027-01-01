@@ -357,4 +357,18 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         },
         |i, _| Ok(NodeOutput::one(Value::Clip(i.clip("clip")?.with_patch(TextEncoderPatch::StopAtLayer { layer: i.int("stop_at_clip_layer")? as i32 })))),
     );
+    r.add(
+        env,
+        |_| {
+            NodeSchema::new("T5TokenizerOptions", "T5 Tokenizer Options", "model/conditioning")
+                .input(link("clip", "CLIP"))
+                .input(int_step("min_padding", 0, 0, 10000, 1))
+                .input(int_step("min_length", 0, 0, 10000, 1))
+                .output("CLIP", "CLIP")
+        },
+        |i, _| {
+            let patch = TextEncoderPatch::T5Length { min_padding: i.int("min_padding")? as u32, min_length: i.int("min_length")? as u32 };
+            Ok(NodeOutput::one(Value::Clip(i.clip("clip")?.with_patch(patch))))
+        },
+    );
 }

@@ -215,7 +215,7 @@ impl TextEncoder {
             }
             x
         };
-        let rope = rope_table(&position_ids(l, &spans));
+        let rope = rope_table(&position_ids(l, &spans), crate::te::VL_THETA);
         let rope_d = DevBuf::alloc_async(rope.len() * 4, st)?;
         rope_d.upload(0, &crate::st::f32_bytes(&rope), st)?;
         let rope_rows = off(rope_d.ptr(), kept * HD * 4);

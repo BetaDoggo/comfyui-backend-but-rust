@@ -54,8 +54,8 @@ impl Args {
         if self.riflex.is_some_and(|k| k >= 16) {
             bail!("--riflex takes a frequency of H3's RoPE, 0 to 15");
         }
-        if !self.prompt_image.is_empty() && !self.ideogram {
-            bail!("--prompt-image is for Ideogram 4.6 (--ideogram); other models take prompt pictures with --image");
+        if !self.prompt_image.is_empty() && !(self.ideogram || self.flux3) {
+            bail!("--prompt-image is for Ideogram 4.6 (--ideogram) and FLUX.3 (--flux3); other models take prompt pictures with --image");
         }
         self.fp4_weights()?;
         if self.generate_text || self.tipo {
@@ -82,8 +82,17 @@ impl Args {
     /// have their own input checks below.
     fn check_image_inputs(&self) -> Result<()> {
         let krea = self.family().dit == families::KREA2.dit;
-        if self.ideogram && !self.lora.is_empty() {
-            bail!("Ideogram 4.6 doesn't take --lora");
+        if self.guidance.is_some_and(|g| !g.is_finite() || g < 0.0) {
+            bail!("--guidance takes a finite number of 0 or more");
+        }
+        if self.guidance.is_some() && !(self.flux || self.flux2 || self.chroma) {
+            bail!("--guidance requires FLUX.1 (--flux), FLUX.2 dev (--flux2) or Chroma (--chroma)");
+        }
+        if self.te2.is_some() && !(self.flux || self.sd3) {
+            bail!("--te2 requires FLUX.1 (--flux) or SD 3 (--sd3)");
+        }
+        if (self.te3.is_some() || !self.sd3_te.is_empty()) && !self.sd3 {
+            bail!("--te3 and --sd3-te require SD 3 (--sd3)");
         }
         if self.init_image.is_some() && !self.anima {
             bail!("--init-image requires --anima");
@@ -107,7 +116,7 @@ impl Args {
             if self.moss && self.snapref.is_none() {
                 bail!("--image on MOSS Image requires --snapref");
             }
-            if self.sd || self.sdxl || self.ming {
+            if self.sd || self.sdxl || self.ming || self.zimage || self.chroma || self.sd3 {
                 bail!("{} doesn't take --image", self.family().name);
             }
         }

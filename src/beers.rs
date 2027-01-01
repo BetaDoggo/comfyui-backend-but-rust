@@ -860,7 +860,7 @@ impl Model {
             let (merged, _) = self.vision(&px, 1, pic.gh, pic.gw, st)?;
             memcpy_d2d(off(x.ptr(), first * D * 2), merged.ptr(), rows * D * 2, st)?;
         }
-        let rope = upload(&f32_bytes(&crate::te::rope_table(&pos)), st)?;
+        let rope = upload(&f32_bytes(&crate::te::rope_table(&pos, crate::te::VL_THETA)), st)?;
         let kv = DevBuf::alloc(Prefix::bytes(l))?;
         let a8 = DevBuf::alloc_async(l * FF, st)?;
         let asc = DevBuf::alloc_async(l * 4, st)?;
@@ -1007,7 +1007,7 @@ impl Model {
         }
         let mut pos = vec![[pf.next as f32; 3]];
         pos.extend(image_positions(pf.next + 1, hc, wc).0);
-        let rope = upload(&f32_bytes(&crate::te::rope_table(&pos)), st)?;
+        let rope = upload(&f32_bytes(&crate::te::rope_table(&pos, crate::te::VL_THETA)), st)?;
         let a8 = DevBuf::alloc_async(rows * FF, st)?;
         let asc = DevBuf::alloc_async(rows * 4, st)?;
         let qkv = DevBuf::alloc_async(rows * QKV * 2, st)?;

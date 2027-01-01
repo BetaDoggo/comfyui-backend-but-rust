@@ -279,3 +279,93 @@ fn turing_query_tiles_cover_unaligned_rows_and_a_partial_tile() {
         assert!(run(&unaligned, stride, 1) == reference, "head width {d}");
     }
 }
+
+/// Values past fp16's 65504 in v, which has no norm: Turing's attention reads it in fp16.
+#[test]
+fn attention_takes_values_past_fp16() {
+    cuda::init(0).unwrap();
+    let st = Stream::new().unwrap();
+    for d in [64usize, 128, 256] {
+        let (l, di) = (80usize, d as i64);
+        let mut seed = 23;
+        let qk = upload(&bf16_bytes(&random(2 * l * d, &mut seed)), &st);
+        let v = random(l * d, &mut seed);
+        let run = |scale: f32| {
+            let v = upload(&bf16_bytes(&v.iter().map(|x| x * scale).collect::<Vec<_>>()), &st);
+            let (out, lse) = (DevBuf::alloc(l * d * 2).unwrap(), DevBuf::alloc(l * 4).unwrap());
+            assert_eq!(unsafe { gpu_flash_attn_d(qk.ptr(), qk.at(l * d * 2), v.ptr(), out.ptr(), lse.ptr(), 1, l as i32, l as i32, 1, 1, d as i32, 0, di, di,
+                0, di, di, 0, di, di, 0, di, di, 1.0 / (d as f32).sqrt(), 0, st.raw()) }, 0);
+            bf16s(&read(&out, &st))
+        };
+        let (small, large) = (run(1.0), run(262144.0));
+        for (s, g) in small.iter().zip(&large) {
+            assert!((g / 262144.0 - s).abs() < 0.01, "{g} for {s} at head width {d}");
+        }
+    }
+}
+
+/// Qwen-Image's spikes: a channel at hundreds in q and k whose small shortfalls choose the keys. Flash attention over
+/// `gpu_qk_norm_rope_spikes` against the attention worked out here in f64, which q and k in bf16 miss by half.
+#[test]
+fn flash_attention_keeps_what_spiked_channels_say() {
+    cuda::init(0).unwrap();
+    let st = Stream::new().unwrap();
+    let (l, h, d) = (1100usize, 2usize, 128usize);
+    let (row, mut seed) = (3 * h * d, 7);
+    let x: Vec<f32> = random(l * row, &mut seed);
+    // text rows first, next to nothing in that channel, then image rows where it holds nearly all of the row, to a varying degree
+    let x: Vec<f32> = x.iter().enumerate().map(|(i, v)| {
+        let (t, c) = (i / row, i % row);
+        if c < 2 * h * d && c % d == 10 { if t < 100 { v * 0.0001 } else if (c / d) % h == 0 { 40.0 } else { -40.0 } } else { v * (0.2 + (t % 7) as f32 * 0.1) }
+    }).collect();
+    let x: Vec<f32> = x.iter().map(|&v| bf16::from_f32(v).to_f32()).collect();
+    let weight = |spike: f32| -> Vec<f32> { (0..d).map(|c| if c == 10 { spike } else { 1.0 }).collect() };
+    let (qw, kw) = (weight(64.0), weight(51.0));
+    let rope: Vec<f32> = (0..l * d / 2).flat_map(|i| { let a = if i % (d / 2) < 8 { 0.0 } else { (i / (d / 2)) as f32 * 0.01 }; [a.cos(), a.sin()] }).collect();
+    let f32s = |x: &[f32]| -> Vec<u8> { x.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let buf = upload(&bf16_bytes(&x), &st);
+    let (dq, dk, dr) = (upload(&f32s(&qw), &st), upload(&f32s(&kw), &st), upload(&f32s(&rope), &st));
+    let (ext, out, lse) = (DevBuf::alloc(2 * h * d * 8).unwrap(), DevBuf::alloc(l * h * d * 2).unwrap(), DevBuf::alloc(l * h * 4).unwrap());
+    let (rs, hs, li, hi, scale) = (row as i64, d as i64, l as i32, h as i32, 1.0 / (d as f32).sqrt());
+    let (kv, or) = ((h * d * 2), (h * d) as i64);
+    unsafe {
+        // in two parts, as a model with two streams
+        for (from, n) in [(0usize, 100usize), (100, l - 100)] {
+            assert_eq!(gpu_qk_extremes(buf.at(from * row * 2), rs, 0, or as i32, hi, dq.ptr(), dk.ptr(), 1e-6, dr.at(from * d * 4), n as i32, ext.ptr(),
+                (from == 0) as i32, st.raw()), 0);
+        }
+        assert_eq!(gpu_qk_norm_rope_spikes(buf.ptr(), rs, 0, or as i32, hi, dq.ptr(), dk.ptr(), 1e-6, dr.ptr(), li, ext.ptr(), scale, st.raw()), 0);
+        assert_eq!(gpu_flash_attn(buf.ptr(), buf.at(kv), buf.at(2 * kv), out.ptr(), lse.ptr(), 1, li, li, hi, hi, 0, rs, hs, 0, rs, hs, 0, rs, hs, 0, or, hs,
+            scale, 0, st.raw()), 0);
+    }
+    let got = bf16s(&read(&out, &st));
+    let normed = |t: usize, at: usize, w: &[f32]| -> Vec<f64> {
+        let r: Vec<f64> = x[t * row + at..][..d].iter().map(|&v| v as f64).collect();
+        let s = (r.iter().map(|v| v * v).sum::<f64>() / d as f64 + 1e-6).sqrt();
+        let v: Vec<f64> = r.iter().zip(w).map(|(v, &w)| v / s * w as f64).collect();
+        (0..d).map(|c| {
+            let (p, o) = (c & !1, t * d);
+            let (co, si) = (rope[o + p] as f64, rope[o + p + 1] as f64);
+            if c % 2 == 0 { co * v[p] - si * v[p + 1] } else { si * v[p] + co * v[p + 1] }
+        }).collect()
+    };
+    let (mut error, mut power) = (0f64, 0f64);
+    for head in 0..h {
+        let keys: Vec<Vec<f64>> = (0..l).map(|t| normed(t, (h + head) * d, &kw)).collect();
+        for t in (0..l).step_by(13) {
+            let q = normed(t, head * d, &qw);
+            let logits: Vec<f64> = keys.iter().map(|k| k.iter().zip(&q).map(|(a, b)| a * b).sum::<f64>() * scale as f64).collect();
+            let top = logits.iter().cloned().fold(f64::MIN, f64::max);
+            let p: Vec<f64> = logits.iter().map(|v| (v - top).exp()).collect();
+            let sum: f64 = p.iter().sum();
+            for c in 0..d {
+                let want = p.iter().enumerate().map(|(j, p)| p * x[j * row + (2 * h + head) * d + c] as f64).sum::<f64>() / sum;
+                error += (got[(t * h + head) * d + c] as f64 - want).powi(2);
+                power += want * want;
+            }
+        }
+    }
+    let rel = (error / power).sqrt();
+    eprintln!("spiked channels: {:.2}% from exact attention", rel * 100.0);
+    assert!(rel < 0.03, "{rel}");
+}

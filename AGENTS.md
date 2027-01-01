@@ -151,8 +151,9 @@ and [Testing](docs/TESTING.md#which-comfyui-each-script-uses) says which ComfyUI
 * On Windows, pages read through a mapping stay in the working set. Don't evict tensors that are re-read every step,
   because each page then costs a soft fault.
 * Attention defaults to `int8` for every model, H3 included. Flash is only an explicit choice. The exceptions are
-  Ming-Image, which follows its checkpoint's per-block marks unless `--override-attention` is given, and WeGen2, which
-  takes flash unless `--attention int8` is given, because its edits amplify int8's rounding.
+  Ming-Image, which follows its checkpoint's per-block marks unless `--override-attention` is given, and WeGen2 and
+  Qwen-Image, which take flash unless `--attention int8` is given: WeGen2's edits amplify int8's rounding, and int8 can't hold
+  the spikes in Qwen-Image's q and k.
 * The engine keeps latents at the sampler's scale, but ComfyUI's `LATENT` values are the VAE's raw output: Krea 2, Anima
   and Qwen Image 2.1 normalize per channel only inside the sampler (`process_latent_in`). Any new op that does arithmetic
   on latents converts to ComfyUI's scale first, as `swarm backend/crates/native-engine/src/latent.rs` does.

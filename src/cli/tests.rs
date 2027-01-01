@@ -41,6 +41,17 @@ fn model_defaults_and_overrides() {
     assert_eq!(default.steps(), 8);
     assert_eq!(default.scheduler(), "simple");
     assert_eq!(parse(&["--ideogram"]).scheduler(), "ideogram46");
+    let flux2 = parse(&["--flux2", "--guidance", "4"]);
+    assert_eq!((flux2.scheduler(), flux2.steps()), ("flux2", 4));
+    flux2.validate_generation().unwrap();
+    // the file turned out to be FLUX.2 dev
+    flux2.model_steps.set(families::FLUX2_DEV.steps);
+    assert_eq!(flux2.steps(), 20);
+    assert_eq!((parse(&["--chroma"]).scheduler(), parse(&["--chroma"]).cfg()), ("beta", 4.0));
+    assert_eq!(parse(&["--flux3"]).family().sampler, "er_sde");
+    assert_eq!((parse(&["--qwen-image"]).steps(), parse(&["--qwen-image"]).cfg()), (40, 4.0));
+    let sd3 = parse(&["--sd3", "--sd3-te", "clip_l,clip_g"]);
+    assert_eq!((sd3.steps(), sd3.cfg(), &sd3.sd3_te[..]), (40, 4.5, &["clip_l".to_string(), "clip_g".to_string()][..]));
     let args = parse(&["--anima", "--steps", "7", "--cfg", "2.5", "--models", "root", "--te", "custom"]);
     assert_eq!((args.steps(), args.cfg()), (7, 2.5));
     assert_eq!(args.te_of(args.family()), PathBuf::from("custom"));
@@ -173,7 +184,14 @@ fn incompatible_inputs_are_refused_before_accessing_a_file() {
         (&["--moss", "--image", "lake.png"][..], "--snapref"),
         (&["--ming", "--image", "lake.png"], "--image"),
         (&["--qwen21", "--init-image", "lake.png"], "--init-image"),
-        (&["--ideogram", "--lora", "abc"], "--lora"),
+        (&["--zimage", "--image", "lake.png"], "--image"),
+        (&["--chroma", "--image", "lake.png"], "--image"),
+        (&["--chroma", "--te2", "other"], "--te2"),
+        (&["--sd3", "--image", "lake.png"], "--image"),
+        (&["--sd3", "--guidance", "3"], "--guidance"),
+        (&["--qwen-image", "--ref-image", "lake.png"], "--ref-image"),
+        (&["--flux", "--sd3-te", "t5"], "--sd3-te"),
+        (&["--flux", "--prompt-image", "lake.png"], "--prompt-image"),
         (&["--sdxl", "--te", "other"], "--te"),
         (&["--h3-image", "--frames", "5"], "--frames"),
         (&["--h3-image", "--ref-video", "sea.mp4"], "--ref-video"),
@@ -198,6 +216,8 @@ fn incompatible_inputs_are_refused_before_accessing_a_file() {
         &["--moss", "--snapref", "adapter", "--image", "lake.png"][..],
         &["--anima", "--init-image", "lake.png", "--denoise", "0.5"],
         &["--h3-image", "--image", "lake.png"],
+        &["--qwen-image", "--image", "lake.png", "--image", "forest.png"],
+        &["--qwen-image", "--lora", "abc"],
         &["--ref-image", "lake.png", "--style-image", "forest.png"],
         &["--legacy-offload", "--resident-blocks", "0"],
     ] {

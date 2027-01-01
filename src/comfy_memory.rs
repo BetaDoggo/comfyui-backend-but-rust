@@ -445,6 +445,17 @@ pub fn mark_valid(id: u64, u: usize) -> Result<()> {
     })
 }
 
+/// The unit's buffer, if it has one, no longer holds what the unit should: the next fault copies it again. Nothing may be
+/// using it.
+pub fn mark_stale(id: u64, u: usize) -> Result<()> {
+    with(|st| {
+        let i = st.index(id)?;
+        let u = st.vbars[i].pos[u];
+        st.vbars[i].units[u].valid = false;
+        Ok(())
+    })
+}
+
 /// Unpin a faulted unit; one above the watermark leaves VRAM (aimdo's `vbar_unpin`).
 pub fn unpin(id: u64, u: usize) -> Result<()> {
     with(|st| {

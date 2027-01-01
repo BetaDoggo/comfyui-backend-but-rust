@@ -48,11 +48,11 @@ pub(super) struct Args {
     pub(super) width: usize,
     #[arg(long, default_value_t = 1024)]
     pub(super) height: usize,
-    /// Steps (default 8; 12 on Ming-Image and Ideogram 4.6; 20 on SD 1.x and SDXL; the distilled grid's own on MiniMax-H3-Image)
+    /// Steps (default 8; 4 on FLUX.2 klein and FLUX.1 schnell; 12 on Ming-Image and Ideogram 4.6; 16 on FLUX.3; 20 on FLUX.1 and FLUX.2 dev; 26 on Chroma; 40 on SD 3.5; 20 on SD 1.x and SDXL; the distilled grid's own on MiniMax-H3-Image)
     #[arg(long)]
     pub(super) steps: Option<usize>,
     /// Sampling shift (default the family's: 1.15 on Krea 2, 3 on Anima, 5 on MOSS Image, 0.69 on Qwen Image 2.1, 3.16 on
-    /// Ming-Image).
+    /// Ming-Image, 3 on Z-Image, 1.15 on FLUX.1 and Chroma, 2.02 on FLUX.2, 1.93586 on FLUX.3, 3 on SD 3.5).
     /// Refused where the model fixes its own, as on MiniMax H3
     #[arg(long)]
     pub(super) shift: Option<f64>,
@@ -78,6 +78,13 @@ pub(super) struct Args {
     /// Text encoder, instead of the default file in the models folder
     #[arg(long)]
     pub(super) te: Option<PathBuf>,
+    /// FLUX.1's and SD 3's CLIP-L, instead of the default file in the models folder (--te is their T5-XXL; a checkpoint that
+    /// holds both can be given to each)
+    #[arg(long)]
+    pub(super) te2: Option<PathBuf>,
+    /// SD 3's CLIP-G, instead of the default file in the models folder
+    #[arg(long)]
+    pub(super) te3: Option<PathBuf>,
     /// VAE, instead of the default file in the models folder
     #[arg(long)]
     pub(super) vae: Option<PathBuf>,
@@ -228,6 +235,45 @@ pub(super) struct Args {
     /// to ideogram46). --image: pictures to edit, the first the one being edited
     #[arg(long, group = "mode")]
     pub(super) ideogram: bool,
+    /// Run Z-Image Turbo instead of Krea 2 (--dit, --te and --vae then default to its files, --shift to 3)
+    #[arg(long, group = "mode")]
+    pub(super) zimage: bool,
+    /// Run FLUX.1 dev, Kontext or schnell instead of Krea 2 (--dit, --te, --te2 and --vae then default to Kontext's files,
+    /// --steps to 20). --image: pictures to edit
+    #[arg(long, group = "mode")]
+    pub(super) flux: bool,
+    /// Run Stable Diffusion 3.5 Medium or 3 Medium instead of Krea 2 (--dit, --te, --te2, --te3 and --vae then default to 3.5
+    /// Medium's files, or to the checkpoint where it holds them, --steps to 40, --cfg to 4.5 and --shift to 3)
+    #[arg(long, group = "mode")]
+    pub(super) sd3: bool,
+    /// Which of SD 3's text encoders to use, separated by commas: clip_l, clip_g and t5. The default is all three, or the ones
+    /// its checkpoint holds
+    #[arg(long, value_delimiter = ',', value_parser = ["clip_l", "clip_g", "t5"])]
+    pub(super) sd3_te: Vec<String>,
+    /// Run Chroma instead of Krea 2 (--dit, --te and --vae then default to its files, --steps to 26, --cfg to 4 and --scheduler
+    /// to beta)
+    #[arg(long, group = "mode")]
+    pub(super) chroma: bool,
+    /// Run FLUX.2 klein instead of Krea 2 (--dit, --te and --vae then default to its files, --steps to 4 and --scheduler to
+    /// flux2), or FLUX.2 dev where --dit is its file (--te then defaults to its Mistral file and --steps to 20). --image:
+    /// pictures to edit or refer to
+    #[arg(long, group = "mode")]
+    pub(super) flux2: bool,
+    /// Run Qwen-Image or Qwen-Image-Edit instead of Krea 2 (--dit, --te and --vae then default to Edit 2511's files, --steps
+    /// to 40 and --cfg to 4). --image: pictures to edit, prepared as ComfyUI's TextEncodeQwenImageEditPlus does
+    #[arg(long, group = "mode")]
+    pub(super) qwen_image: bool,
+    /// Run FLUX.3 Image instead of Krea 2 (--dit, --te and --vae then default to its files, --steps to 16 and --sampler to
+    /// er_sde). --image: pictures to edit or refer to
+    #[arg(long, group = "mode")]
+    pub(super) flux3: bool,
+    /// FLUX.1 dev, Kontext and FLUX.2 dev: the guidance the model was distilled with (default 3.5). Chroma takes one too
+    /// (default 0)
+    #[arg(long)]
+    pub(super) guidance: Option<f32>,
+    /// The steps of the model that --dit turned out to be, where a flag runs several (schnell, FLUX.2 dev).
+    #[arg(skip)]
+    pub(super) model_steps: std::cell::Cell<Option<usize>>,
     /// Run an SD 1.x checkpoint (--dit defaults to SD 1.5; its text encoder and VAE come from the same file unless
     /// --vae is given). --steps defaults to 20 and --cfg to 7
     #[arg(long, group = "mode")]
@@ -522,7 +568,7 @@ pub(super) struct Args {
     /// Krea 2: PNG for a reference latent, for edit LoRAs (repeatable)
     #[arg(long)]
     pub(super) ref_image: Vec<PathBuf>,
-    /// Ideogram 4.6: PNG for the text encoder's vision tower, in front of the prompt, as SwarmUI's prompt images reach
+    /// Ideogram 4.6 and FLUX.3: PNG for the text encoder's vision tower, in front of the prompt, as SwarmUI's prompt images reach
     /// ComfyUI (repeatable; --image gives the pictures to edit)
     #[arg(long)]
     pub(super) prompt_image: Vec<PathBuf>,
@@ -690,10 +736,24 @@ impl Args {
             &families::MOSS
         } else if self.qwen21 {
             &families::QWEN21
+        } else if self.qwen_image {
+            &families::QWEN_IMAGE
         } else if self.ming {
             &families::MING
         } else if self.ideogram {
             &families::IDEOGRAM
+        } else if self.zimage {
+            &families::ZIMAGE
+        } else if self.flux {
+            &families::FLUX1
+        } else if self.chroma {
+            &families::CHROMA
+        } else if self.sd3 {
+            &families::SD3
+        } else if self.flux2 {
+            &families::FLUX2
+        } else if self.flux3 {
+            &families::FLUX3
         } else if self.sd {
             &families::SD1
         } else if self.sdxl {
@@ -707,14 +767,27 @@ impl Args {
         }
     }
 
+    /// The models that [`FluxArch`](diffusion::pipeline::FluxArch) tells apart.
+    pub(super) fn flux_family(&self) -> bool {
+        self.zimage || self.flux || self.chroma || self.sd3 || self.flux2 || self.flux3
+    }
+
     /// `--scheduler`, else the family's default.
     pub(super) fn scheduler(&self) -> &str {
-        self.scheduler.as_deref().unwrap_or(if self.ideogram { "ideogram46" } else { "simple" })
+        self.scheduler.as_deref().unwrap_or(if self.ideogram {
+            "ideogram46"
+        } else if self.flux2 {
+            "flux2"
+        } else if self.chroma {
+            "beta"
+        } else {
+            "simple"
+        })
     }
 
     /// `--steps`, else the family's default. MiniMax-H3-Image takes its own from the checkpoint's grid instead.
     pub(super) fn steps(&self) -> usize {
-        self.steps.or(self.family().steps).expect("a family whose steps come from its checkpoint")
+        self.steps.or(self.model_steps.get()).or(self.family().steps).expect("a family whose steps come from its checkpoint")
     }
 
     /// `--cfg`, else the family's default.

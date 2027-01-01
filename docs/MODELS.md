@@ -27,6 +27,14 @@ models, stochastic samplers and high CFG magnify the difference.
 | Steppe, with AyVAE | A picture upscaled 2x, 4x or 8x in latent space, and latents translated between VAEs | its own: 1 step, or more on base models | the released files (AyVAE and FLUX.2 upscalers, translators); not the video upscalers |
 | RTX Video Super Resolution | A picture or video upscaled up to x4, or deblurred | none: no sampling | NVIDIA's `nvngx_vsr.dll`, with its runtime |
 | Ideogram 4.6 | Images, and edits | `euler`, `ideogram46`, 12 steps, CFG 1 | [any ComfyUI format](#file-formats) |
+| Z-Image | Images | Turbo: `euler`, `simple`, 8 steps, CFG 1. Base: 25 steps, CFG 4 | [any ComfyUI format](#file-formats) |
+| FLUX.1 dev, Kontext and schnell | Images, and edits with Kontext | `euler`, `simple`, 20 steps (schnell 4), CFG 1 | [any ComfyUI format](#file-formats), alone or with the text encoders and VAE inside |
+| Chroma | Images | `euler`, `beta`, 26 steps, CFG 4 | [any ComfyUI format](#file-formats) |
+| FLUX.2 klein | Images, and edits | `euler`, `flux2`, 4 steps, CFG 1 | [any ComfyUI format](#file-formats) |
+| FLUX.2 dev | Images, and edits | `euler`, `flux2`, 20 steps, CFG 1 | [any ComfyUI format](#file-formats) |
+| Qwen-Image and Qwen-Image-Edit | Images, and edits | `euler`, `simple`, 40 steps, CFG 4; 4 steps at CFG 1 with a Lightning LoRA | [any ComfyUI format](#file-formats) |
+| Stable Diffusion 3.5 Medium | Images | `euler`, `simple`, 40 steps, CFG 4.5 | [any ComfyUI format](#file-formats), alone or with the text encoders and VAE inside |
+| FLUX.3 Image klein | Images, and edits | `er_sde`, `simple`, 16 steps, CFG 1 | [any ComfyUI format](#file-formats) |
 
 [Experimental](#experimental-models), and not a support focus:
 
@@ -54,8 +62,8 @@ means the engine returns an error that SwarmUI shows, and never drops the settin
 | Batch size (sampled together) | Yes | Yes | Yes | Yes | Yes | Refused above 1 | First image only |
 | Variation seed | Yes | Yes | Yes | Yes | Yes | Yes | - |
 | Live previews | Yes | Yes | Yes | Yes | Yes | First frame only | - |
-| LoRAs | Yes | Yes | Yes | Yes | Refused | Yes (the turbo LoRA's ComfyUI file) | - |
-| Text encoder LoRAs | Yes | Yes | Yes | Yes | Refused | Yes | - |
+| LoRAs | Yes | Yes | Yes | Yes | Yes | Yes (the turbo LoRA's ComfyUI file) | - |
+| Text encoder LoRAs | Yes | Yes | Yes | Yes | Yes | Yes | - |
 | Prompt Images and reference images | Yes | Refused, but for SnapRef and Refrain | Refused, but for SnapRef Moss | Yes | Refused | Yes (pictures, keyframes and videos) | The input itself |
 | Prompt weights | `<weight>`: yes | Yes | Yes | `<weight>`: yes | Yes | Yes | - |
 | `<break>` | Yes | Yes; weights after it refused | Yes | Yes | Yes | Refused | - |
@@ -66,7 +74,7 @@ means the engine returns an error that SwarmUI shows, and never drops the settin
 | Seamless Tileable | Refused | Refused | Refused | Refused | Refused | Refused | - |
 | Background removal | - | - | - | - | - | - | Yes (BiRefNet) |
 
-HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Ideogram 4.6, Idol, SeedVR2, RelayVSR, Steppe, RTX Video Super Resolution, Nemotron-Labs-Image, Beers-CPT, DreamLite2 and WeGen2 aren't in this matrix; their own sections below say what they
+HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Ideogram 4.6, Z-Image, FLUX, Chroma, Qwen-Image, Stable Diffusion 3.5, Idol, SeedVR2, RelayVSR, Steppe, RTX Video Super Resolution, Nemotron-Labs-Image, Beers-CPT, DreamLite2 and WeGen2 aren't in this matrix; their own sections below say what they
 take. ControlNet, IP-Adapter, style models, GLIGEN, LoRA hooks and embeddings are refused on every family. Anima
 takes both `(word:1.2)` and `<weight>`; Qwen Image 2.1's encoder reads `(word:1.2)` as plain text. SD 1.x and SDXL take
 `(word:1.2)` in a plain prompt and `<weight>` through SwarmUI's text node, which reads parentheses literally, as
@@ -91,7 +99,8 @@ Files whose tensor names have a prefix, as in a full checkpoint (`model.diffusio
 
 An int8 ConvRot file (groups of 256) runs as it is and loads fastest. Other formats are turned into int8 ConvRot in RAM as
 they load, which takes a few seconds and about a byte of RAM for each weight, so a smaller file such as `w4a8` runs at int8's
-speed but saves only disk space. The file itself is only read. When RAM is too short for that, the load is refused.
+speed but saves only disk space. The file itself is only read. When RAM is too short for that, FLUX
+models and the Qwen3 and Mistral text encoders convert each layer every time it's read, which is slower. Other models refuse to load.
 
 `--no-quant` (No Quant in the SwarmUI backend's settings) runs float and fp8 files of Anima and MOSS Image in bf16 instead,
 and SD's UNet in fp16. It refuses blocks that mix float and quantized weights.
@@ -103,7 +112,8 @@ Refused: GGUF, PyTorch pickle files (`.ckpt`, `.pt`, `.pth`, `.bin`), and format
 
 * **Partial sampling** (init images, refiners, inpainting): a batch of different masks is refused except on MOSS Image.
 * **VAE tiling**: a picture that runs out of VRAM whole is tried again in tiles.
-* **LoRAs** are baked into the weights before sampling, so they cost no time per step. See [LoRAs](USAGE.md#loras).
+* **LoRAs** are baked into the weights before sampling, so they cost no time per step, unless RAM can't hold the changed
+  weights. See [LoRAs](USAGE.md#loras).
 * **`<break>`** is refused with Prompt Images on Krea 2.
 * **Latent operations** are refused on video and audio latents.
 * **Model Attention Backend** takes `int8` and `flash` on Krea 2, Anima and MOSS Image, and `fp4`, a test, on Anima.
@@ -320,7 +330,7 @@ contains `0.2`. Leave attention at its default, because int8 on every block (`--
 
 Twelve steps take 3.92 to 3.98 s at 1024x1024 (ComfyUI: 4.86 s) and 20.4 s at 2048x2048.
 
-Refused: Prompt Images and reference latents, LoRAs, prompt weights and `<break>`.
+Refused: Prompt Images and reference latents, text encoder LoRAs, prompt weights and `<break>`.
 
 ## Ideogram 4.6
 
@@ -339,7 +349,140 @@ target/release/diffusion.exe --ideogram -p "no humans, scenery, a stone lighthou
 
 On an RTX 2060 a 1024x1024 picture samples in 22.6 s. The model and text encoder need about 16 GB of page-locked RAM.
 
-Refused: Ideogram 4.0, LoRAs on the diffusion model, prompt weights and `<break>`.
+Refused: Ideogram 4.0, prompt weights and `<break>`.
+
+## Z-Image
+
+Runs [Z-Image Turbo](https://huggingface.co/Comfy-Org/Z-Image-Turbo) and the base [Z-Image](https://huggingface.co/Comfy-Org/Z-Image) with the Qwen3 4B text encoder and FLUX.1's VAE.
+
+```bash
+target/release/diffusion.exe --zimage -p "no humans, scenery, a wooden sailboat on a mountain lake at sunrise" -o lake.png
+```
+
+The base model isn't distilled: give it `--steps 25 --cfg 4` and a `--negative` prompt.
+
+On an RTX 2060 a step at 1024x1024 takes 1.2 s, and Turbo's eight steps 9.6 s. The base model takes 2.6 s a step at CFG 4.
+
+Refused: reference images, and the Omni and pixel-space variants.
+
+## FLUX.1 and Kontext
+
+Runs FLUX.1 dev, Kontext and schnell with T5-XXL and CLIP-L. In SwarmUI, put an all-in-one file, with its text encoders and
+VAE inside, in `Stable-diffusion/`, and a file of the diffusion model alone in `diffusion_models/`.
+
+```bash
+target/release/diffusion.exe --flux --dit flux1-dev-kontext_fp8_scaled.safetensors --image lake.png --guidance 2.5 -p "Change the season to winter with snow on the trees" -o winter.png
+```
+
+* **Edits:** `--image`, or Prompt Images in SwarmUI, with Kontext. Several pictures are placed beside each other.
+* **Guidance:** `--guidance`, or Flux Guidance Scale in SwarmUI, 3.5 by default. schnell has none.
+* **All-in-one files on the CLI:** give the same file to `--dit`, `--te`, `--te2` and `--vae`.
+* **RAM:** an fp8 file takes about 12 GB of RAM once it is converted to int8. A LoRA then often doesn't fit beside it and is
+  applied at every step instead, which adds about 1.8 s to each on an RTX 2060.
+
+On an RTX 2060 a step at 1024x1024 takes 1.6 s, and 3.6 s on Kontext with one picture of that size.
+
+Refused: embeddings, CLIP Stop At Layer, the Fill, Canny, Depth and Redux models, and the Canny and Depth LoRAs.
+
+## Chroma
+
+Runs Chroma1-HD, and other Chroma models of its shape, with T5-XXL alone and FLUX.1's VAE. It takes a negative prompt.
+
+```bash
+target/release/diffusion.exe --chroma --negative "low quality, blurry" -p "no humans, scenery, a stone lighthouse on a rocky coast at sunset, photograph" -o lighthouse.png
+```
+
+* **RAM:** the fp8 file takes about 9 GB of RAM once it is converted to int8.
+* **Shift:** SwarmUI samples it with a shift of 1. The CLI takes ComfyUI's default, FLUX.1's 1.15.
+
+On an RTX 2060 a step at 1024x1024 takes 3.5 s at CFG 4, and a whole picture 90 s.
+
+Refused: reference images, embeddings, and Chroma Radiance and Zeta Chroma, which make pixels without a VAE.
+
+## FLUX.2 klein
+
+Runs FLUX.2 klein 4B with the Qwen3 4B text encoder, and klein 9B with the Qwen3 8B. It uses the Flux 2 VAE.
+
+```bash
+target/release/diffusion.exe --flux2 -p "no humans, scenery, a wooden sailboat on a mountain lake, a sign reads \"RUST LAKE\"" -o lake.png
+```
+
+* **Edits:** `--image` (repeatable), or Prompt Images in SwarmUI.
+
+On an RTX 2060 a step of the 4B at 1024x1024 takes 1 s, and a whole picture 5.4 s.
+
+Refused: klein 9B's key-value cache (`FluxKVCache`, which SwarmUI
+adds to files with `9b-kv` in their name), and Flux Guidance Scale.
+
+## FLUX.2 dev
+
+Runs FLUX.2 dev with its Mistral Small 3 text encoder and the Flux 2 VAE.
+
+```bash
+target/release/diffusion.exe --flux2 --dit flux2-dev-nvfp4.safetensors -p "no humans, scenery, a stone lighthouse on a rocky coast at sunset, photograph" -o lighthouse.png
+```
+
+* **Edits:** `--image` (repeatable), or Prompt Images in SwarmUI.
+* **Guidance:** `--guidance`, or Flux Guidance Scale in SwarmUI, 3.5 by default.
+* **Text encoder:** use a file with the tokenizer inside, such as `mistral_3_small_flux2_fp4_mixed.safetensors`.
+* **RAM:** it runs with 24 GB, but then converts the whole model again at every step, which is very slow.
+
+On an RTX 2060 with 24 GB of RAM a step takes 62 s at 768x768, and 20 steps take over 20 minutes.
+
+Refused: klein's text encoders, and Mistral files without the tokenizer.
+
+## FLUX.3 Image klein
+
+Runs FLUX.3 Image klein, distilled or base, with the Qwen3-VL 4B text encoder and the Flux 2 VAE. Its repository asks you to
+accept a licence before downloading. The distilled file takes 8 to 16 steps at CFG 1. For the base file use 20 steps or more at
+CFG 3.5.
+
+```bash
+target/release/diffusion.exe --flux3 --steps 8 --image lake.png -p "Change the season to winter with snow on the trees" -o winter.png
+```
+
+* **Edits:** `--image`, or Prompt Images in SwarmUI, which also shows them to the text encoder (`--prompt-image` on the CLI).
+  Large changes, such as another season, can come out weak when the text encoder sees the picture, as in ComfyUI.
+
+On an RTX 2060 a step at 1024x1024 takes 1 s, and 2.4 s with one picture of that size to edit.
+
+Refused: reference methods other than `index`, `<break>` with Prompt Images, and Flux Guidance Scale.
+
+## Qwen-Image and Qwen-Image-Edit
+
+Runs Qwen-Image-Edit 2511, 2509 and the first Qwen-Image-Edit, and Qwen-Image, with the Qwen2.5-VL 7B text encoder and the
+Qwen-Image VAE. [Qwen Image 2.1](#qwen-image-21) is another model.
+
+```bash
+target/release/diffusion.exe --qwen-image --lora Qwen-Image-Edit-2511-Lightning-4steps-V1.0-bf16.safetensors --steps 4 --cfg 1 --image lake.png -p "make it winter, snow on the hills" -o winter.png
+```
+
+* **Edits:** `--image` (repeatable), or Prompt Images in SwarmUI. Leave the prompt's template at `qwen_image_edit_plus`.
+* **Lightning:** the [4-step LoRA](https://huggingface.co/lightx2v/Qwen-Image-Edit-2511-Lightning) is the practical way to run it on a small card.
+  It is applied at every step, as the patched weights don't fit in RAM.
+* **RAM:** the int8 file is 20.5 GB and is read in place, so it runs with 24 GB of RAM.
+* **Attention:** full attention is the default, as int8 attention loses detail this model needs. `--attention int8` still chooses it.
+* **Shift:** SwarmUI samples it with a shift of 3, which is `--shift 1.0986` on the CLI.
+
+On an RTX 2060 a 1024x1024 step takes 12.5 s, and an edit with the 4-step LoRA 77 s in all.
+
+Refused: Qwen-Image-Layered, its ControlNets, text encoder LoRAs, embeddings, and prompt weights inside attention.
+
+## Stable Diffusion 3.5 Medium
+
+Runs Stable Diffusion 3.5 Medium with CLIP-L, CLIP-G and T5-XXL, or only some of them. In SwarmUI, SD3 TextEncs chooses
+which. Stable Diffusion 3 Medium has the same shape and loads too.
+
+```bash
+target/release/diffusion.exe --sd3 --dit sd3.5_medium_incl_clips_t5xxlfp8scaled.safetensors --steps 20 -p "no humans, scenery, a stone lighthouse on a rocky coast at sunset, calm sea, photograph" -o lighthouse.png
+```
+
+* **Text encoders:** taken from the checkpoint when it has them. Otherwise `--te` is T5, `--te2` CLIP-L and `--te3` CLIP-G.
+  `--sd3-te clip_l,clip_g` leaves T5 out.
+
+On an RTX 2060 a step at 1024x1024 takes 0.7 s at CFG 4.5, and a 20-step picture 14 s.
+
+Refused: SD 3.5 Large, reference images, embeddings, CLIP Stop At Layer, and sides over 6144 pixels.
 
 ## SenseNova U1.6
 
@@ -366,7 +509,7 @@ target/release/diffusion.exe --sdxl --clip-layer -2 --scheduler normal -p "no hu
 Twenty steps at CFG 7 take 0.76 s on SD 1.5 at 512x512 (ComfyUI: 1.01 s) and 3.79 s on SDXL at 1024x1024 (ComfyUI:
 5.72 s). On an RTX 2060 a 20-step SDXL picture takes 12 s.
 
-Refused: LoRAs, embeddings, SD 2.x, the SDXL refiner, EDM models such as Playground v2.5, inpainting and instruct models, files whose UNet input layer is int8, CLIP from
+Refused: embeddings, GLoRA on convolutions, SD 2.x, the SDXL refiner, EDM models such as Playground v2.5, inpainting and instruct models, files whose UNet input layer is int8, CLIP from
 another file, different `text_g` and `text_l` prompts, and Rescale CFG.
 
 ## MiniMax H3

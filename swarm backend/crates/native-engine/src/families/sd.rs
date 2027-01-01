@@ -157,7 +157,7 @@ mod tests {
     /// SwarmTextEncodeAdvanced's conditioning of `prompt` at 10 steps from `text_encoder`, as `encode_text` gives it.
     fn swarm_cond(prompt: &str, text_encoder: &str, family: Family, sdxl_size: Option<SdxlSize>) -> Conditioning {
         let prompt = prompt_pieces(&ParsedPrompt::parse(prompt), 10, family);
-        let cond = DeferredCond { text_encoder: text_encoder.into(), prompt, images: Vec::new(), loras: Vec::new(), minimax: None, clip_layer: None, sdxl_size, leaves: true };
+        let cond = DeferredCond { text_encoder: text_encoder.into(), clip_l: None, sd3: Default::default(), encoder: Family::Sd, prompt, images: Vec::new(), template: Default::default(), numbers: Vec::new(), loras: Vec::new(), minimax: None, clip_layer: None, sdxl_size, leaves: true };
         Conditioning::single(Opaque::new(cond), CondMeta::default())
     }
 

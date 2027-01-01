@@ -29,6 +29,122 @@ pub struct Tokenizer {
     byte_enc: [char; 256],
 }
 
+/// The tokenizer inside a Mistral text encoder's file (`tekken_model`, a JSON of its own), read as ComfyUI's
+/// `from_tekken_json` does: words split by LLaMA's pattern, whatever pattern the file names, and no Unicode normalization.
+pub struct Tekken {
+    vocab: HashMap<Vec<u8>, u32>,
+    special: Vec<(String, u32)>,
+    re: Regex,
+}
+
+/// Mistral's `<s>`, which starts every prompt, and its `<pad>`.
+pub const MISTRAL_START: u32 = 1;
+pub const MISTRAL_PAD: u32 = 11;
+const PRETOKENIZE_LLAMA: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+impl Tekken {
+    pub fn new(json: &[u8]) -> Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Config {
+            default_vocab_size: u32,
+            default_num_special_tokens: u32,
+        }
+        #[derive(serde::Deserialize)]
+        struct Word {
+            rank: u32,
+            token_bytes: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Special {
+            rank: u32,
+            token_str: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct File {
+            config: Config,
+            vocab: Vec<Word>,
+            special_tokens: Vec<Special>,
+        }
+        let f: File = serde_json::from_slice(json).map_err(|e| anyhow!("the text encoder's tekken_model: {e}"))?;
+        let first = f.config.default_num_special_tokens;
+        let count = f.config.default_vocab_size.checked_sub(first).ok_or_else(|| anyhow!("tekken_model: fewer tokens than special ones"))?;
+        let mut vocab = HashMap::with_capacity(count as usize);
+        for w in f.vocab.iter().filter(|w| w.rank < count) {
+            vocab.insert(base64(&w.token_bytes).ok_or_else(|| anyhow!("tekken_model: token {} isn't base64", w.rank))?, w.rank + first);
+        }
+        let mut special: Vec<(String, u32)> = f.special_tokens.into_iter().map(|s| (s.token_str, s.rank)).collect();
+        special.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        Ok(Tekken { vocab, special, re: Regex::new(PRETOKENIZE_LLAMA)? })
+    }
+
+    /// The tokens of `text`, without the one that starts a prompt.
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            // the earliest special token, the longest of those that start there
+            let next = self.special.iter().filter_map(|(s, id)| Some((rest.find(s.as_str())?, s.len(), *id))).min_by_key(|&(p, len, _)| (p, std::cmp::Reverse(len)));
+            let plain = next.map_or(rest, |(p, ..)| &rest[..p]);
+            for m in self.re.find_iter(plain) {
+                self.word(m?.as_str().as_bytes(), &mut out)?;
+            }
+            let Some((p, len, id)) = next else { break };
+            out.push(id);
+            rest = &rest[p + len..];
+        }
+        Ok(out)
+    }
+
+    /// ComfyUI ranks a merge by the token it makes, then by its two halves.
+    fn word(&self, word: &[u8], out: &mut Vec<u32>) -> Result<()> {
+        // each part's end, the first starting at 0
+        let mut ends: Vec<usize> = (0..=word.len()).collect();
+        let id = |a: usize, b: usize| self.vocab.get(&word[a..b]).copied();
+        loop {
+            let best = ends.windows(3).filter_map(|w| Some(((id(w[0], w[2])?, id(w[0], w[1])?, id(w[1], w[2])?), [w[0], w[1], w[2]]))).min_by_key(|b| b.0);
+            let Some((_, [a, b, c])) = best else { break };
+            // every occurrence of the pair, left to right
+            let mut i = 0;
+            while i + 2 < ends.len() {
+                if word[ends[i]..ends[i + 1]] == word[a..b] && word[ends[i + 1]..ends[i + 2]] == word[b..c] {
+                    ends.remove(i + 1);
+                }
+                i += 1;
+            }
+        }
+        for w in ends.windows(2) {
+            out.push(id(w[0], w[1]).ok_or_else(|| anyhow!("bytes {:?} not in the vocabulary", &word[w[0]..w[1]]))?);
+        }
+        Ok(())
+    }
+}
+
+/// Standard base64, padded; None for anything else.
+fn base64(text: &str) -> Option<Vec<u8>> {
+    let body = text.trim_end_matches('=');
+    if text.len() % 4 != 0 || text.len() - body.len() > 2 {
+        return None;
+    }
+    let (mut out, mut bits, mut held) = (Vec::with_capacity(body.len() * 3 / 4), 0u32, 0);
+    for c in body.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | v as u32;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// Tokens back to the bytes of the text: [`Tokenizer::decoder`].
 pub struct Decoder {
     bytes: HashMap<u32, Vec<u8>>,
@@ -298,7 +414,7 @@ impl ClipTokenizer {
 
 /// True when ComfyUI would read `text` as naming a textual inversion embedding: `embedding:` at its start or after
 /// whitespace.
-fn names_embedding(text: &str) -> bool {
+pub(crate) fn names_embedding(text: &str) -> bool {
     text.starts_with("embedding:") || text.char_indices().any(|(i, c)| c.is_whitespace() && text[i + c.len_utf8()..].starts_with("embedding:"))
 }
 
@@ -344,7 +460,7 @@ pub fn clip_chunks(t: &ClipTokenizer, segments: &[(String, f32)], pad: u32) -> R
 
 const T5_JSON: &[u8] = include_bytes!("../assets/t5_tokenizer/tokenizer.json");
 pub(crate) const QWEN_PAD: u32 = 151643;
-const T5_END: u32 = 1;
+pub const T5_END: u32 = 1;
 
 /// T5 tokenizer (ids only: Anima's adapter embeds them itself).
 pub struct T5Tokenizer(tokenizers::Tokenizer);
@@ -354,7 +470,8 @@ impl T5Tokenizer {
         Ok(T5Tokenizer(tokenizers::Tokenizer::from_bytes(T5_JSON).map_err(|e| anyhow!("T5 tokenizer: {e}"))?))
     }
 
-    fn encode(&self, text: &str) -> Result<Vec<u32>> {
+    /// The ids of `text` alone, without the end token.
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         Ok(self.0.encode(text, false).map_err(|e| anyhow!("T5 tokenizer: {e}"))?.get_ids().to_vec())
     }
 }
@@ -460,6 +577,39 @@ mod tests {
         // the turn markers are left out
         assert_eq!(d.text(&t.encode("fog<|im_end|>").unwrap()), "fog");
         assert!(d.token(151_900).is_empty());
+    }
+
+    /// A small tekken file, with the ids ComfyUI's `from_tekken_json` gives on it.
+    #[test]
+    fn tekken_merges_by_the_token_made() {
+        let encode = |b: &[u8]| {
+            const DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            b.chunks(3).map(|c| {
+                let v = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+                (0..4).map(|i| if i <= c.len() { DIGITS[(v >> (18 - 6 * i) & 63) as usize] as char } else { '=' }).collect::<String>()
+            }).collect::<String>()
+        };
+        for b in [&b"a"[..], b"ab", b"abc", b"\xff\x00\xfe\x01"] {
+            assert_eq!(base64(&encode(b)).unwrap(), b);
+        }
+        assert!(base64("a").is_none() && base64("a*==").is_none());
+        let mut words: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+        // the last is past the vocabulary
+        words.extend(["bc", "ab", " a", "abc", "aa", "12", "123", "zz"].map(|w| w.as_bytes().to_vec()));
+        let vocab: Vec<_> = words.iter().enumerate().map(|(i, w)| serde_json::json!({"rank": i, "token_bytes": encode(w), "token_str": null})).collect();
+        let special: Vec<_> = ["<unk>", "<s>", "[INST]", "[/INST]"].iter().enumerate().map(|(i, s)| serde_json::json!({"rank": i, "token_str": s, "is_control": true})).collect();
+        let json = serde_json::json!({"config": {"pattern": "", "default_vocab_size": 4 + 263, "default_num_special_tokens": 4}, "vocab": vocab, "special_tokens": special});
+        let t = Tekken::new(json.to_string().as_bytes()).unwrap();
+        let byte = |b: u8| 4 + b as u32;
+        // `bc` was learned before `ab`, and `abc` is then made of a and bc
+        assert_eq!(t.encode("abc").unwrap(), [4 + 259]);
+        assert_eq!(t.encode("abab").unwrap(), [4 + 257, 4 + 257]);
+        assert_eq!(t.encode("aaa").unwrap(), [4 + 260, byte(b'a')]);
+        // digits go in threes, and the space belongs to the word after it
+        assert_eq!(t.encode("1231 a").unwrap(), [4 + 262, byte(b'1'), 4 + 258]);
+        assert_eq!(t.encode("zz").unwrap(), [byte(b'z'); 2]);
+        assert_eq!(t.encode("[INST]ab[/INST]").unwrap(), [2, 4 + 257, 3]);
+        assert!(t.encode("").unwrap().is_empty());
     }
 
     #[test]

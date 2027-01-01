@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use diffusion::lora::Lora;
-use diffusion::pipeline::{Cond, Prompt, Reference, Region};
+use diffusion::pipeline::{Cond, FluxArch, Prompt, QwenTemplate, Reference, Region};
 use diffusion::vision::PromptImage;
 use swarm_engine_api::*;
 
@@ -15,10 +15,19 @@ use crate::{internal, unsupported, HostLatent};
 /// really needed: at CFG 1 the negative is never read.
 pub(crate) struct DeferredCond {
     pub(crate) text_encoder: PathBuf,
+    /// FLUX.1's CLIP-L, beside the T5 in `text_encoder`.
+    pub(crate) clip_l: Option<PathBuf>,
+    /// SD 3: the files of its CLIP-L, CLIP-G and T5-XXL, as many as there are.
+    pub(crate) sd3: [Option<PathBuf>; 3],
+    /// The family its text encoder was loaded for.
+    pub(crate) encoder: Family,
     /// The prompt's pieces over sampling progress (one, unless it has `<alternate>` or `<fromto>`).
     pub(crate) prompt: Result<Vec<Piece>, String>,
-    /// Krea 2, Qwen Image 2.1 and MiniMax H3: prompt images for the vision tower.
+    /// Krea 2, Qwen-Image, Qwen Image 2.1 and MiniMax H3: prompt images for the vision tower.
     pub(crate) images: Vec<PromptImage>,
+    /// Qwen-Image: the turns around the prompt, and the number each of `images` goes by in them.
+    pub(crate) template: QwenTemplate,
+    pub(crate) numbers: Vec<usize>,
     /// `LoraLoader`'s clip half.
     pub(crate) loras: Vec<Lora>,
     /// MiniMax H3: reference pictures, sized and encoded when the model they're for samples.
@@ -29,6 +38,21 @@ pub(crate) struct DeferredCond {
     pub(crate) sdxl_size: Option<SdxlSize>,
     /// SwarmTextEncodeAdvanced's prompt, which it tokenizes leaf by leaf (`combine_leaves(per_leaf=True)`).
     pub(crate) leaves: bool,
+}
+
+/// Refuses what only some of the FLUX models take: guidance, and a prompt for another model's text encoder, whose template
+/// differs even where the file is the same.
+fn check_flux(cond: &DeferredCond, m: &CondMeta, family: Family) -> EngineResult<()> {
+    if m.guidance.is_some() && !family.guidance() {
+        return Err(unsupported("Flux Guidance Scale on this model (only FLUX.1 dev, Kontext, FLUX.2 dev and Chroma take it)"));
+    }
+    // schnell's encoders are FLUX.1's
+    let of = |f| if f == Family::Flux(FluxArch::Schnell) { Family::Flux(FluxArch::Flux1) } else { f };
+    let (encoder, family) = (of(cond.encoder), of(family));
+    if encoder != family && [encoder, family].iter().any(|f| matches!(f, Family::Flux(_) | Family::QwenImage)) {
+        return Err(unsupported("a prompt from another model's text encoder: choose this model's type, and its file, in the CLIP loader"));
+    }
+    Ok(())
 }
 
 /// The one plain prompt of a conditioning: anything regional or image-based is refused, except
@@ -52,6 +76,7 @@ pub(crate) fn single_prompt(c: &Conditioning, family: Family) -> EngineResult<(&
         return Err(unsupported("conditioning features (regions, references, ControlNet, style models, ...)"));
     }
     let cond = e.embedding.downcast_ref::<DeferredCond>().ok_or_else(|| unsupported("conditioning from another text encoder"))?;
+    check_flux(cond, m, family)?;
     let chunks = match cond.prompt.clone().map_err(unsupported)?.as_slice() {
         [p] if p.start_percent == 0.0 && p.end_percent == 1.0 => p.chunks.clone(),
         _ => return Err(unsupported("<alternate> and <fromto> prompts on this model")),
@@ -80,6 +105,7 @@ pub(crate) fn conds(c: &Conditioning, family: Family, (lh, lw): (usize, usize)) 
             return Err(unsupported("conditioning features (references, ControlNet, style models, GLIGEN, ...)"));
         }
         let cond = e.embedding.downcast_ref::<DeferredCond>().ok_or_else(|| unsupported("conditioning from another text encoder"))?;
+        check_flux(cond, m, family)?;
         let pieces = cond.prompt.clone().map_err(unsupported)?;
         let mask = m.mask.as_ref().map(|cm| region_mask(cm, lh, lw)).transpose()?;
         let scale = if m.zeroed { 0.0 } else { m.multiplier as f32 };
@@ -119,8 +145,8 @@ pub(crate) fn entry_references(m: &CondMeta, family: Family) -> EngineResult<Vec
         let &[1, channels, height, width] = t.shape.as_slice() else {
             return Err(unsupported(format!("reference latent of shape {:?}", t.shape)));
         };
-        if channels != family.latent().0 {
-            return Err(unsupported(format!("reference latent of shape {:?}", t.shape)));
+        if channels != family.latent().0 || (t.format == LatentFormat::Flux1) != family.flux1_latent() {
+            return Err(unsupported(format!("a {:?} reference latent of shape {:?} on this model", t.format, t.shape)));
         }
         let latent = t.data.downcast_ref::<HostLatent>().ok_or_else(|| unsupported("a reference latent this engine didn't encode"))?;
         out.push(Reference { latent: latent.data.clone(), height, width });

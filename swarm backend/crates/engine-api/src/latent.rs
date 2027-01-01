@@ -21,6 +21,8 @@ pub enum LatentFormat {
     /// Ming-Image's RGBA VAE: `[B, 16, H/8, W/8]`. SwarmUI sends `EmptySD3LatentImage`'s zeros, which have
     /// [`Self::Image16Ch`]'s shape and become this as they are sampled.
     MingImage,
+    /// FLUX.1's VAE, Z-Image's too: `[B, 16, H/8, W/8]`. Like Ming-Image's, SwarmUI sends it as `EmptySD3LatentImage`'s zeros.
+    Flux1,
     /// MiniMax H3 video half of the joint latent: `[B, 24, T, H/16, W/16]`,
     /// `T = 2` for <= 5 frames else `((frames - 5) / 17) * 5 + 2`.
     MiniMaxH3Video,

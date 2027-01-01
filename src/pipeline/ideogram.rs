@@ -37,6 +37,7 @@ struct Model {
     path: PathBuf,
     dit: ideogram::Dit,
     st: st::SafeTensors,
+    lora: ideogram::LoraState,
 }
 
 /// A prompt as the text encoder saw it: its tokens, its pictures and `ConditioningMultiply`'s factor.
@@ -55,12 +56,11 @@ pub(super) struct Ideogram {
 }
 
 impl FamilyState for Ideogram {
-    fn set_loras(&mut self, loras: &[lora::Lora], _: &Stream) -> Result<()> {
-        if self.model.is_none() {
-            return nothing_for(loras, "diffusion model");
-        }
-        if !loras.is_empty() {
-            return Err(lora::Unsupported("LoRAs on Ideogram 4.6's diffusion model".into()).into());
+    fn set_loras(&mut self, loras: &[lora::Lora], st: &Stream) -> Result<()> {
+        let Some(m) = &mut self.model else { return nothing_for(loras, "diffusion model") };
+        if m.dit.apply_loras(&m.st, &mut m.lora, loras, st)? {
+            // the prompts have been through the model's projection
+            self.clear_prompts();
         }
         Ok(())
     }
@@ -135,6 +135,9 @@ impl Ideogram {
             return Ok(());
         }
         ideogram::check_encoder(te.enc.spec.d)?;
+        if !te.enc.spec.is_vl() {
+            bail!("this text encoder is a Qwen3 8B, not the Qwen3-VL 8B Ideogram 4.6 needs");
+        }
         let st = &env.st;
         let m = self.model.as_mut().context("no diffusion model loaded")?;
         let embeds = te.vision_embeds(&key.images, env, dump.as_deref_mut())?;
@@ -212,7 +215,7 @@ impl Generator {
         let marks = dit.int8_marks();
         eprintln!("Ideogram 4.6 ready in {:.1}s; {} of {} blocks marked for int8 attention", t0.elapsed().as_secs_f64(),
             marks.iter().filter(|m| **m).count(), marks.len());
-        f.model = Some(Model { path: path.to_path_buf(), dit, st: dst });
+        f.model = Some(Model { path: path.to_path_buf(), dit, st: dst, lora: ideogram::LoraState::default() });
         Ok(())
     }
 

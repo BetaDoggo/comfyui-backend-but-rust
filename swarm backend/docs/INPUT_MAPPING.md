@@ -39,6 +39,7 @@ Nodes the server has no version of go through `Engine::custom_node`, if `Engine:
 | Guidance options (Rescale, Renorm, Zero Star, TCFG, SAG, PAG, NAG, FreeU) | One patch node each | A `ModelPatch` of the same name, in graph order |
 | Model Attention Backend | `ModelAttentionBackend` | `ModelPatch::AttentionBackend`, one of `EngineInfo::attention_backends` |
 | CLIP Stop At Layer | `CLIPSetLastLayer` | `TextEncoderPatch::StopAtLayer` |
+| Nothing: always set on Chroma | `T5TokenizerOptions` | `TextEncoderPatch::T5Length` |
 | `<region:>`, `<object:>` | Mask nodes, `ConditioningSetMask` | A `CondEntry` per region with `CondMeta.mask` |
 | Mask Image and its options | `SwarmMask*`, `SetLatentNoiseMask` | `Latent.noise_mask` |
 | Use Inpainting Encode | `InpaintModelConditioning` | `CondMeta.inpaint` |
@@ -60,8 +61,16 @@ Nodes the server has no version of go through `Engine::custom_node`, if `Engine:
 | Qwen Image 2.1 | `qwen3vl_8b_int8_convrot`, `qwen_image` | Qwen Image 2.1, RGBA | `EmptyLatentImage` at half size | `euler`, `simple` |
 | Ming-Image | `ming_image_0.1_ling_mini_2.0_int8_convrot`, `qwen_image` | Ming-Image, RGBA | `EmptySD3LatentImage` | `euler`, `simple` |
 | Ideogram 4.6 | `qwen3vl_8b`, `ideogram4` | Flux 2 | `EmptyFlux2LatentImage` | `euler`, `ideogram4` |
+| Z-Image | `qwen_3_4b`, `lumina2` | FLUX.1 | `EmptySD3LatentImage` | `euler`, `simple` |
+| FLUX.1, Kontext | `t5xxl` and `clip_l`, `DualCLIPLoader` type `flux` | FLUX.1 | `EmptySD3LatentImage` | `euler`, `simple` |
+| Chroma | `t5xxl`, `chroma`, then `T5TokenizerOptions` | FLUX.1 | `EmptySD3LatentImage` | `euler`, `beta` |
+| FLUX.2 klein | `qwen_3_4b` or `qwen_3_8b`, `flux2` | Flux 2 | `EmptyFlux2LatentImage` | `euler`, `flux2` |
+| FLUX.2 dev | `mistral_3_small_flux2`, `flux2` | Flux 2 | `EmptyFlux2LatentImage` | `euler`, `flux2` |
+| FLUX.3 | `qwen3vl_4b`, `flux3` | Flux 2 | `EmptyFlux2LatentImage` | `er_sde`, `simple` |
 | MiniMax H3 | `qwen3vl_32b_minimax_h3_nvfp4_awq`, `minimax` | Two: video and audio | `SwarmEmptyMiniMaxH3LatentAV` | `res_multistep`, `simple` |
 | SenseNova U1.6 | In the checkpoint | `pixel_space` | `EmptyHiDreamO1LatentImage` | `euler`, `normal` |
+| Qwen-Image, Qwen-Image-Edit | `qwen_2.5_vl_7b_fp8_scaled`, `qwen_image` | Qwen-Image | `EmptySD3LatentImage` | `euler`, `simple` |
+| SD 3.5 | `TripleCLIPLoader`, or in the checkpoint | SD 3.5, or in the checkpoint | `EmptySD3LatentImage` | `euler`, `normal` |
 | SD 1.x, SDXL | In the checkpoint | In the checkpoint | `EmptyLatentImage` | - |
 
 Models come through `UNETLoader`, or `CheckpointLoaderSimple` for any file in `Stable-diffusion/`.
@@ -104,6 +113,28 @@ Models come through `UNETLoader`, or `CheckpointLoaderSimple` for any file in `S
   comfy-rust extension takes the pictures off the text encodes unless Text Encoded Image is Small or Large.
 * Ideogram Magic Prompt adds `LoraLoader` and `Ideogram46MagicPrompt` in front of the positive text encode.
 * `ideogram4` on a 4.6 model means the 4.6 schedule.
+
+### FLUX and Z-Image
+
+* `EmptySD3LatentImage`'s zeros become `LatentFormat::Flux1` in `sample`, as its shape is Krea 2's too.
+* Flux Guidance Scale is `SwarmTextEncodeAdvanced`'s `guidance`, kept as `CondMeta.guidance`. FLUX.1 dev, Kontext, Chroma and
+  FLUX.2 dev take it.
+* Prompt Images are a `ReferenceLatent` each on the positive prompt. FLUX.3 gets them on the negative too, and as `images` on
+  both text encodes.
+* Sigma Shift is `ModelSamplingAuraFlow` on Z-Image and on Chroma, which always gets it, 1 by default, and `ModelSamplingFlux` on the others, with `base_shift` 0.5, or the same
+  as `max_shift` on FLUX.3.
+
+### Qwen-Image
+
+* Sigma Shift is `ModelSamplingAuraFlow`, which is always present, 3 by default.
+* Edits arrive as `SwarmTextEncodeAdvanced` with unresized pictures and `llama_template = "qwen_image_edit_plus"`, or as
+  `TextEncodeQwenImageEdit` or `TextEncodeQwenImageEditPlus`, with a `ReferenceLatent` for each picture.
+
+### Stable Diffusion 3.5
+
+* `ModelSamplingSD3` is always present, 3 by default.
+* SD3 TextEncs chooses the loader: `TripleCLIPLoader` for all three, `DualCLIPLoader` with type `sd3` for the CLIPs, `CLIPLoader` with
+  type `sd3` for T5. A checkpoint with its own encoders uses those.
 
 ### MiniMax H3
 

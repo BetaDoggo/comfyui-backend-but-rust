@@ -12,8 +12,14 @@ pub(super) use sd::run_sd;
 mod qwen21;
 pub(super) use qwen21::run_qwen21;
 
+mod qwenimage;
+pub(super) use qwenimage::run_qwen_image;
+
 mod ming;
 pub(super) use ming::run_ming;
+
+mod flux;
+pub(super) use flux::run_flux;
 
 mod ideogram;
 pub(super) use ideogram::run_ideogram;

@@ -1,6 +1,7 @@
 use crate::cli::{Args, Jobs};
 use crate::cli::dump::write_safetensors;
 use crate::cli_io::read_png;
+use crate::apply_loras;
 use anyhow::{Context, Result};
 use diffusion::{pipeline, families};
 use diffusion::pipeline::Prompt;
@@ -14,6 +15,7 @@ pub(crate) fn run_ideogram(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions
     gen.ensure_ideogram(&dit)?;
     gen.ensure_te(&te)?;
     gen.ensure_flux2_vae(&vae)?;
+    apply_loras(&mut gen, args)?;
     // the pictures to edit, VAE-encoded at their own size (to a multiple of 16) as ReferenceLatent takes them
     let mut references = Vec::new();
     for p in &args.image {

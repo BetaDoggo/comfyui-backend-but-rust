@@ -72,9 +72,11 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
         Family::H3Image => h3_image_sampling(&model.source.as_ref().ok_or_else(|| unsupported("a model without a source file"))?.path)?,
         Family::Krea2 => default_sampling(&diffusion::families::KREA2),
         Family::Qwen21 => default_sampling(&diffusion::families::QWEN21),
+        Family::QwenImage => default_sampling(&diffusion::families::QWEN_IMAGE),
         Family::Anima => default_sampling(&diffusion::families::ANIMA),
         Family::Ming => default_sampling(&diffusion::families::MING),
         Family::Ideogram => default_sampling(&diffusion::families::IDEOGRAM),
+        Family::Flux(arch) => default_sampling(arch.defaults()),
         Family::Moss => default_sampling(&diffusion::families::MOSS),
         Family::H3 => default_sampling(&diffusion::families::H3),
         // ComfyUI's SeedVR2 sampling_settings
@@ -88,11 +90,13 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
     let mut sparse = None;
     for p in &model.patches {
         match p {
-            ModelPatch::SamplingFlux { max_shift, base_shift, width, height } if matches!(family, Family::Krea2 | Family::Qwen21) => {
+            ModelPatch::SamplingFlux { max_shift, base_shift, width, height } if matches!(family, Family::Krea2 | Family::Qwen21 | Family::QwenImage) || family.flux_shift() => {
                 s.model_sampling = ModelSampling::Flux { shift: flux_shift(*max_shift, *base_shift, *width, *height) }
             }
             ModelPatch::SenseNovaSampling { shift } if family == Family::SenseNova => s.model_sampling = ModelSampling::SenseNova { shift: *shift },
-            ModelPatch::SamplingAuraFlow { shift, sampling } if !matches!(family, Family::Krea2 | Family::Sd | Family::SenseNova) && sampling == "flow" => {
+            ModelPatch::SamplingSd3 { shift } if family.is_sd3() => s.model_sampling = ModelSampling::Flow { shift: *shift },
+            // AuraFlow's times run to 1, not to SD 3's 1000
+            ModelPatch::SamplingAuraFlow { shift, sampling } if !matches!(family, Family::Krea2 | Family::Sd | Family::SenseNova) && !family.is_sd3() && (!family.flux_shift() || family.flow_shift()) && sampling == "flow" => {
                 s.model_sampling = ModelSampling::Flow { shift: *shift }
             }
             ModelPatch::SamplingDiscrete { sampling, zsnr } if family == Family::Sd => {
@@ -159,6 +163,7 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
             // only read with a noise mask, which H3 refuses
             ModelPatch::DifferentialDiffusion { strength } => s.differential = Some(*strength as f32),
             // Weighted prompts are refused in encode_text; with none this patch has no effect.
+            ModelPatch::AttnTokenWeights { .. } if matches!(family, Family::Flux(_) | Family::QwenImage) => return Err(unsupported("SwarmAttnTokenWeights on this model")),
             ModelPatch::AttnTokenWeights { conditioning } => s.attn_token_weights = Some((**conditioning).clone()),
             ModelPatch::Compile { .. } => {}
             ModelPatch::Lora { file, strength } => s.loras.push(Lora { path: file.path.clone(), strength: *strength }),

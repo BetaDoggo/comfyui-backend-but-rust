@@ -149,6 +149,8 @@ pub struct SafeTensors {
     pinned: Mutex<HashSet<(usize, usize)>>,
     /// The mappings [`SafeTensors::add_memory`] made, which no file backs: letting go of their pages loses them on Linux.
     in_memory: HashSet<usize>,
+    /// The tensors that are converted each time they are read ([`crate::formats::int8_within`]).
+    made: HashMap<String, crate::formats::Made>,
 }
 
 impl Drop for SafeTensors {
@@ -242,8 +244,13 @@ impl SafeTensors {
     /// copied. Under a pin limit neither view registers file pages, so no registrations are shared.
     pub(crate) fn streaming_view(&self) -> Self {
         debug_assert!(crate::cuda::pinned_remaining().is_some());
+        self.overlaid()
+    }
+
+    /// The same mappings under a list of tensors of its own, for [`Self::add_memory`] to replace some: no tensor is copied.
+    pub(crate) fn overlaid(&self) -> Self {
         Self { mmaps: self.mmaps.clone(), tensors: self.tensors.clone(), metadata: self.metadata.clone(), quant: self.quant.clone(),
-            pinned: Default::default(), in_memory: self.in_memory.clone() }
+            pinned: Default::default(), in_memory: self.in_memory.clone(), made: self.made.clone() }
     }
 
     /// One safetensors file.
@@ -332,6 +339,7 @@ impl SafeTensors {
 
     /// Name rows `first..first + rows` of `name` (along its first axis) as the tensor `as_name`, without copying.
     pub fn alias_rows(&mut self, name: &str, as_name: &str, first: usize, rows: usize) -> Result<()> {
+        self.bytes(name)?;
         let i = self.info(name)?.clone();
         let count = i.shape.first().copied().filter(|&d| d != 0).with_context(|| format!("{name}: no rows"))?;
         if first > count || rows > count - first {
@@ -362,8 +370,40 @@ impl SafeTensors {
         }
         self.in_memory.insert(self.mmaps.len());
         self.mmaps.push(Arc::new(m.make_read_only()?));
+        for (name, _) in &infos {
+            self.made.remove(name);
+        }
         self.tensors.extend(infos);
         Ok(())
+    }
+
+    /// Have the tensor `name` be what `made` gives each time it is read, which takes no RAM between two reads.
+    pub(crate) fn make(&mut self, name: String, dtype: Dt, shape: Vec<usize>, made: crate::formats::Made) -> Result<()> {
+        let len = storage_bytes(&shape, dtype)?;
+        // no mapping holds it
+        self.tensors.insert(name.clone(), TensorInfo { dtype, shape, file: usize::MAX, start: 0, len });
+        self.made.insert(name, made);
+        Ok(())
+    }
+
+    /// Whether a tensor is converted each time it is read, so that [`Self::bytes`] can't give it.
+    pub(crate) fn is_made(&self, name: &str) -> bool {
+        self.made.contains_key(name)
+    }
+
+    /// A tensor's bytes written to `dst`, converted if it is one of [`Self::make`]'s.
+    pub fn read_into(&self, name: &str, dst: &mut [u8]) -> Result<()> {
+        let len = self.info(name)?.len;
+        if dst.len() != len {
+            bail!("{name}: {} bytes for a tensor of {len}", dst.len());
+        }
+        match self.made.get(name) {
+            Some(m) => m.read_into(dst),
+            None => {
+                dst.copy_from_slice(self.bytes(name)?);
+                Ok(())
+            }
+        }
     }
 
     pub fn info(&self, name: &str) -> Result<&TensorInfo> {
@@ -376,6 +416,10 @@ impl SafeTensors {
 
     pub fn bytes(&self, name: &str) -> Result<&[u8]> {
         let i = self.info(name)?;
+        if self.is_made(name) {
+            return Err(crate::lora::Unsupported(format!("patching {name}: its model doesn't fit in RAM as int8, so its weights are converted each time \
+                they are read. Use an int8 ConvRot file, or a machine with more RAM")).into());
+        }
         Ok(&self.mmaps[i.file][i.start..i.start + i.len])
     }
 
@@ -383,6 +427,9 @@ impl SafeTensors {
     /// a soft fault per page rather than a disk read: not for tensors read again on every step. Tensors held in RAM
     /// ([`SafeTensors::add_memory`]) stay, except on Windows, which can page them out.
     pub fn evict(&self, name: &str) {
+        if let Some(m) = self.made.get(name) {
+            return m.evict();
+        }
         if let Ok(i) = self.info(name) {
             if cfg!(not(windows)) && self.in_memory.contains(&i.file) {
                 return;
@@ -405,6 +452,9 @@ impl SafeTensors {
     /// next. None when the driver refuses, which leaves what was locked before as it was.
     pub fn pin(&self, name: &str) -> Option<Vec<(usize, usize)>> {
         let i = self.info(name).ok()?;
+        if self.is_made(name) {
+            return None;
+        }
         if i.len == 0 {
             return Some(Vec::new());
         }

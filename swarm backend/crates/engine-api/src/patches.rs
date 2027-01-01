@@ -16,7 +16,7 @@ pub enum ModelPatch {
     SamplingFlux { max_shift: f64, base_shift: f64, width: u32, height: u32 },
     /// `ModelSamplingAuraFlow`. SwarmUI emits this for Anima only when the user sets Sigma Shift.
     SamplingAuraFlow { shift: f64, sampling: String },
-    /// `ModelSamplingSD3` (not used by the three target models; kept for custom workflows).
+    /// `ModelSamplingSD3`: SD 3's shift.
     SamplingSd3 { shift: f64 },
     /// `SenseNovaSamplingOptions`: SenseNova's flow shift. SwarmUI emits it only when the user sets Sigma Shift.
     SenseNovaSampling { shift: f64 },
@@ -324,4 +324,6 @@ pub enum TextEncoderPatch {
     /// `CLIPSetLastLayer` (CLIP Stop At Layer): use the output of this layer, counted from the
     /// end (`-1` = last, `-2` = penultimate, ...).
     StopAtLayer { layer: i32 },
+    /// `T5TokenizerOptions`: pad tokens after a T5 prompt, and the length it is padded to.
+    T5Length { min_padding: u32, min_length: u32 },
 }

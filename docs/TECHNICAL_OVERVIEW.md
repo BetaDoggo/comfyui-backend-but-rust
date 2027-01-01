@@ -86,7 +86,7 @@ blocks of the model used longest ago go first. Blocks that don't fit are copied 
 | `memmap2` | Reading `.safetensors` files in place |
 | `half` | bf16 and fp16 on the CPU |
 | `fancy-regex`, `unicode-normalization` | The Qwen tokenizer |
-| `tokenizers` | Anima's T5 tokenizer |
+| `tokenizers` | Anima's and FLUX.1's T5 tokenizer |
 | `image`, `png`, `base64` | Image encoding and decoding |
 | `clap`, `anyhow` | Command line, errors |
 | `cc` (build only) | Finds MSVC |

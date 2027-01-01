@@ -54,7 +54,7 @@ fn denoise_mask(m: &Mask, format: LatentFormat, (batch, channels, lh, lw): (usiz
         return Err(EngineError::InvalidInput(format!("a noise mask of {} values for {count}x{h}x{w}", m.data.len())));
     }
     // ComfyUI's image latents of these models are 5D, where a batch of masks is resized across the batch
-    if count > 1 && format != LatentFormat::Flux2 {
+    if count > 1 && !matches!(format, LatentFormat::Flux1 | LatentFormat::Flux2) {
         return Err(unsupported("a batch of different noise masks on this model's latents"));
     }
     let resized = diffusion::latent_ops::interpolate(&m.data, [count, 1, h, w], lh, lw, "bilinear").map_err(internal)?;

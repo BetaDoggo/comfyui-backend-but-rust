@@ -85,12 +85,12 @@ Each needs its own model code, kernels, text encoder and VAE. The nodes themselv
 
 | Nodes | Family |
 |---|---|
-| `FluxGuidance`, `FluxDisableGuidance`, `FluxKVCache`, `CLIPTextEncodeFlux`, `USOStyleReference`, `UltraTexConditioning` | Flux and Flux 2. The most requested in SwarmUI, and MOSS Image already uses Flux 2's VAE |
+| `FluxDisableGuidance`, `FluxKVCache`, `CLIPTextEncodeFlux`, `USOStyleReference`, `UltraTexConditioning` | The rest of FLUX's nodes |
 | `Wan*`, `wanBlockSwap`, `SCAIL2ColoredMask`, `GenerateTracks`, `Bernini*`, `VOID*` | Wan and models built on it. RelayVSR already runs a Wan 2.2 model |
 | `LTX*`, `ModelSamplingLTXV`, `EmptyLTXVLatentVideo`, `TextGenerateLTX2Prompt`, `GetICLoRAParameters` | LTX-V |
 | `*Hunyuan*` | Hunyuan image, video and 3D |
-| `TextEncodeQwenImageEdit`, `TextEncodeQwenImageEditPlus`, `EmptyQwenImageLayeredLatentImage`, `TextEncodeZImageOmni` | Qwen Image before 2.1, and Z-Image |
-| `CLIPTextEncodeSD3`, `TripleCLIPLoader`, `QuadrupleCLIPLoader`, `CLIPTextEncodeHiDream`, `HiDreamO1PatchSeamSmoothing`, `CLIPTextEncodeLumina2`, `CLIPTextEncodePixArtAlpha`, `CLIPTextEncodeKandinsky5`, `Kandinsky5ImageToVideo`, `*Cosmos*`, `EmptyMochiLatentVideo`, `*Chroma*`, `StableCascade_*`, `ModelSamplingStableCascade`, `TextEncodeBooguEdit`, `TextEncodeFibo2`, `TextEncodeJoyImageEdit`, `TextEncodeMageFlowEdit`, `PiDConditioning`, `SUPIRApply`, `PhotoMaker*`, `*ARVideo*` | Other image and video families |
+| `EmptyQwenImageLayeredLatentImage`, `TextEncodeZImageOmni` | Qwen-Image-Layered and Z-Image Omni |
+| `CLIPTextEncodeSD3`, `QuadrupleCLIPLoader`, `CLIPTextEncodeHiDream`, `HiDreamO1PatchSeamSmoothing`, `CLIPTextEncodeLumina2`, `CLIPTextEncodePixArtAlpha`, `CLIPTextEncodeKandinsky5`, `Kandinsky5ImageToVideo`, `*Cosmos*`, `EmptyMochiLatentVideo`, `*Chroma*`, `StableCascade_*`, `ModelSamplingStableCascade`, `TextEncodeBooguEdit`, `TextEncodeFibo2`, `TextEncodeJoyImageEdit`, `TextEncodeMageFlowEdit`, `PiDConditioning`, `SUPIRApply`, `PhotoMaker*`, `*ARVideo*` | Other image and video families |
 | `ImageOnlyCheckpointLoader` (hidden), `SVD_img2vid_Conditioning`, `SV3D_Conditioning`, `StableZero123_*`, `SD_4XUpscale_Conditioning`, `ModelSamplingContinuous*`, `CLIPTextEncodeControlnet` | Older Stable Diffusion variants |
 | `Trellis2*`, `EmptyTrellis2LatentStructure`, `VaeDecode*Trellis*`, `Direct3DV3*`, `Pixal3DConditioning`, `Pixal3DMultiViewConditioning`, `TripoSplat*`, `VAEDecodeTripoSplat` | 3D. Pixal3D and TripoSplat already run whole, through one node each |
 | `*AceMusicFlash*`, `*AceStep*`, `*YuE2*`, `*MiniMaxMusic3*`, `ConditioningStableAudio`, `EmptyLatentAudio`, `GetAudioLatentSize`, `AudioEncoder*`, `ReferenceTimbreAudio`, `SheetSage2AudioToABC` | Music and speech |
@@ -102,8 +102,8 @@ Each needs its own model code, kernels, text encoder and VAE. The nodes themselv
 | Third-party custom nodes in general | They are Python that changes PyTorch models. Each needs its own port |
 | `TrainLoraNode`, `SaveLoRA`, `LoraSave`, `LossGraphNode` | The engine only generates, it can't train |
 | `ModelSave`, `CheckpointSave`, `CLIPSave`, `VAESave`, `ImageOnlyCheckpointSave` | Nothing can change a model, so there is nothing to save |
-| `ModelComputeDtype`, `VAEComputeDtype`, `Select*Device`, `MultiGPU_WorkUnits`, `T5TokenizerOptions`, `DiffusersLoader`, `LoraLoaderBypass*` | PyTorch settings, or loaders for layouts the engine doesn't read |
-| `TorchCompileModel`, `DualCLIPLoader` (hidden) | The kernels are compiled already, and no model here takes two text encoder files |
+| `ModelComputeDtype`, `VAEComputeDtype`, `Select*Device`, `MultiGPU_WorkUnits`, `DiffusersLoader`, `LoraLoaderBypass*` | PyTorch settings, or loaders for layouts the engine doesn't read |
+| `TorchCompileModel` | The kernels are compiled already |
 | `ModelNoiseScale` (hidden), `LatentApplyOperation`, `LatentApplyOperationCFG`, `LatentOperation*`, `SamplerLCMUpscale` | Rarely used, or for one model that doesn't run here |
 | `SenseNovaInterleaveDecode` | Text and pictures in one answer, which the engine's SenseNova doesn't produce |
 

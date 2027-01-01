@@ -26,7 +26,7 @@ NO_EFFECT = {
     'textaudiostyle': (OTHER_ARCH, 'Text-to-audio models.'), 'textaudiobpm': (OTHER_ARCH, 'ACE-Step.'),
     'textaudiotimesignature': (OTHER_ARCH, 'ACE-Step.'), 'textaudiolanguage': (OTHER_ARCH, 'ACE-Step.'),
     'textaudiokeyscale': (OTHER_ARCH, 'ACE-Step.'), 'audioformat': (OTHER_ARCH, 'Audio-only outputs (text-to-audio models).'),
-    'cascadelatentcompression': (OTHER_ARCH, 'Stable Cascade.'), 'sdtextencs': (OTHER_ARCH, 'SD3.'),
+    'cascadelatentcompression': (OTHER_ARCH, 'Stable Cascade.'), 'sdtextencs': (NOT_PROBED, 'SD3.'),
     'videomincfg': (OTHER_ARCH, 'Stable Video Diffusion (VideoLinearCFGGuidance).'),
     'videomotionbucket': (OTHER_ARCH, 'Stable Video Diffusion.'), 'videoaugmentationlevel': (OTHER_ARCH, 'Stable Video Diffusion.'),
     'ippcfg': (OTHER_ARCH, 'InstructPix2Pix (DualCFGGuider).'), 'overridepredictiontype': (OTHER_ARCH, 'SD-family checkpoints (ModelSamplingDiscrete).'),

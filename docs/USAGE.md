@@ -30,6 +30,13 @@ matching flag. With neither a family nor a checkpoint, the CLI runs Krea 2. Text
 | `--qwen21` | [Qwen Image 2.1](MODELS.md#qwen-image-21) |
 | `--ming` | [Ming-Image](MODELS.md#ming-image) |
 | `--ideogram` | [Ideogram 4.6](MODELS.md#ideogram-46) |
+| `--zimage` | [Z-Image](MODELS.md#z-image) |
+| `--flux` | [FLUX.1 and Kontext](MODELS.md#flux1-and-kontext) |
+| `--chroma` | [Chroma](MODELS.md#chroma) |
+| `--flux2` | [FLUX.2 klein](MODELS.md#flux2-klein) and [FLUX.2 dev](MODELS.md#flux2-dev) |
+| `--flux3` | [FLUX.3 Image klein](MODELS.md#flux3-image-klein) |
+| `--qwen-image` | [Qwen-Image and Qwen-Image-Edit](MODELS.md#qwen-image-and-qwen-image-edit) |
+| `--sd3` | [Stable Diffusion 3.5 Medium](MODELS.md#stable-diffusion-35-medium) |
 | `--sd`, `--sdxl` | [SD 1.x and SDXL](MODELS.md#sd-1x-and-sdxl) |
 | `--h3` | [MiniMax H3](MODELS.md#minimax-h3) video |
 | `--h3-image` | [MiniMax-H3-Image](MODELS.md#minimax-h3-image) |
@@ -55,6 +62,8 @@ matching flag. With neither a family nor a checkpoint, the CLI runs Krea 2. Text
 | `--lora path[:strength[:clip_strength]]` | Repeatable, see [LoRAs](#loras) |
 | `--models` | The models folder, instead of `MODELS_ROOT` |
 | `--dit`, `--te`, `--vae` | The diffusion model, text encoder and VAE files |
+| `--te2` | FLUX.1's second text encoder, CLIP-L |
+| `--guidance` | FLUX.1 dev and Kontext: the distilled guidance, 3.5 by default. Chroma: 0 by default. FLUX.2 dev: 3.5 |
 
 H3's output file must be a type that holds H.264 and AAC, such as mp4. In prompts for MOSS Image, H3 and Ideogram, write
 `\(` and `\)` for plain parentheses. MOSS Image and Qwen Image 2.1 prompts that start with `<|im_start|>` supply their own
@@ -64,7 +73,7 @@ chat turns.
 
 | Flag | Meaning |
 |---|---|
-| `--image a.png` | A picture to edit or refer to (repeatable): Krea 2, Qwen Image 2.1, Ideogram 4.6, MiniMax H3, MiniMax-H3-Image, Beers-CPT, DreamLite2, WeGen2, and SnapRef and Refrain on their models |
+| `--image a.png` | A picture to edit or refer to (repeatable): Krea 2, Qwen Image 2.1, Ideogram 4.6, FLUX.1 Kontext, FLUX.2 klein, FLUX.3, MiniMax H3, MiniMax-H3-Image, Beers-CPT, DreamLite2, WeGen2, and SnapRef and Refrain on their models |
 | `--ref-image`, `--ref-method` | Krea 2: [reference latents](MODELS.md#reference-images) |
 | `--init-image a.png`, `--denoise` | Anima: start from a picture |
 | `--ref-video`, `--ref-video-sound`, `--ref-audio`, `--first-frame`, `--last-frame` | MiniMax H3: [references and keyframes](MODELS.md#reference-pictures-and-keyframes) |
@@ -120,7 +129,8 @@ target/release/diffusion.exe --moss --lora moss-dmdv1.safetensors --steps 8 --cf
 ```
 
 LoRAs are baked into the weights in RAM before the first image, as ComfyUI does for quantized models. That takes a few
-seconds after a change, about 11 on H3, and sampling is then as fast as without. The model file never changes.
+seconds after a change, about 11 on H3, and sampling is then as fast as without. When RAM can't hold the changed weights,
+each block is patched on the GPU every time it's copied there, which makes every step slower. The model file never changes.
 
 Every format ComfyUI reads works: plain LoRA, LoCon, DoRA, LoHa, LoKr, GLoRA, OFT, BOFT, `diff` and `set`. As in ComfyUI,
 keys that match nothing in the model are logged and skipped, so a LoRA for another model changes nothing.
@@ -129,7 +139,8 @@ keys that match nothing in the model are logged and skipped, so a LoRA for anoth
 * Large LoHa and LoKr files bake slowly.
 * LoRA hooks are refused, and so are different LoRAs on the positive and negative prompts.
 * SnapRef files go to `--snapref`, not `--lora`. pi-H3 adapters go to `--lora`, one at a time.
-* Ming-Image, Ideogram 4.6's diffusion model, SD 1.x, SDXL and the experimental models take no LoRAs.
+* MiniMax-H3-Image, HyperFlow H3 Flash, SeedVR2, RelayVSR and the experimental models take no LoRAs. Nor do the text encoders of
+  MiniMax H3, Ming-Image, Qwen-Image and SenseNova U1.6.
 
 ## Samplers
 

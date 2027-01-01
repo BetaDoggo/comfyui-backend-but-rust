@@ -73,6 +73,35 @@ fn to_bf16_keeps_the_values() {
     }
 }
 
+/// What doesn't fit in RAM is converted on every read, to what [`to_int8`] holds.
+#[test]
+fn weights_convert_as_they_are_read() {
+    let (mut held, mut read) = (golden(), golden());
+    let s0 = Stream::new().unwrap();
+    let names = stems(&held);
+    to_int8(&mut held, "test", &names, &s0).unwrap();
+    int8_within(&mut read, "test", &names, 0, &s0).unwrap();
+    for n in &names {
+        let (w, sc) = (format!("{n}.weight"), format!("{n}.weight_scale"));
+        assert_eq!(read.info(&w).unwrap().shape, held.info(&w).unwrap().shape, "{n}");
+        let get = |st: &SafeTensors, k: &str| {
+            let mut b = vec![0; st.info(k).unwrap().len];
+            st.read_into(k, &mut b).unwrap();
+            b
+        };
+        let floats = |b: Vec<u8>| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>();
+        // the scales can be asked for first
+        let (a, b) = (floats(get(&read, &sc)), floats(get(&held, &sc)));
+        assert!(a.iter().zip(&b).all(|(a, b)| (a - b).abs() <= b.abs() * 1e-5), "{n}");
+        // a value halfway between two steps can round either way
+        assert!(get(&read, &w).iter().zip(get(&held, &w)).all(|(&a, b)| (a as i8 as i32 - b as i8 as i32).abs() <= 1), "{n}");
+        if read.is_made(&w) {
+            assert!(read.bytes(&w).unwrap_err().is::<Unsupported>() && read.pin(&w).is_none(), "{n}");
+        }
+    }
+    assert!(names.iter().any(|n| read.is_made(&format!("{n}.weight"))));
+}
+
 fn layer(dtype: Dt, cols: usize, scales: usize, config: &str) -> SafeTensors {
     let mut st = SafeTensors::default();
     let mut tensors = vec![("a.weight".to_string(), dtype, vec![2, cols])];
@@ -143,4 +172,30 @@ fn prefixes_come_off_diffusion_models_only() {
     assert!(bare(&["model.diffusion_model.blocks.0.lora_A.weight", "net.blocks.0.lora_A.weight"]).is_empty());
     assert!(bare(&[MARKS[0], "model.x"]).is_empty());
     assert!(bare(&["net.x", "x", &format!("net.{}", MARKS[1])]).is_empty());
+}
+
+/// Rows up to 16384 wide, FLUX.2 klein 9B's widest, as the same steps on the CPU quantize them.
+#[test]
+fn wide_rows_become_int8_convrot() {
+    let st = &Stream::new().unwrap();
+    for cols in [256, 4096, 12288, 16384] {
+        let rows = 3;
+        // the largest value is at a different place in each row, the first ones included
+        let x: Vec<f32> = (0..rows * cols).map(|i| ((i * 7919 % 10007) as f32 / 5003.5 - 1.0) * (1.0 + (i / cols) as f32)).collect();
+        let (xb, q, sc) = (DevBuf::alloc(x.len() * 4).unwrap(), DevBuf::alloc(x.len()).unwrap(), DevBuf::alloc(rows * 4).unwrap());
+        xb.upload(0, &crate::st::f32_bytes(&x), st).unwrap();
+        k!(gpu_convrot_requant(DT_F32, xb.ptr(), q.ptr(), sc.ptr(), rows as i64, cols as i32, 0, s(st))).unwrap();
+        let (mut got, mut scales) = (vec![0u8; x.len()], vec![0u8; rows * 4]);
+        q.download(0, &mut got, st).unwrap();
+        sc.download(0, &mut scales, st).unwrap();
+        for r in 0..rows {
+            let mut row = x[r * cols..][..cols].to_vec();
+            rotate(&mut row, 256);
+            let want = row.iter().fold(0f32, |a, v| a.max(v.abs())) / 127.0;
+            let scale = f32::from_le_bytes(scales[r * 4..][..4].try_into().unwrap());
+            assert!((scale - want).abs() <= want * 1e-5, "{cols} wide, row {r}: scale {scale}, not {want}");
+            let off = (0..cols).filter(|&c| (got[r * cols + c] as i8 as f32 - row[c] / want).abs() > 0.51).count();
+            assert_eq!(off, 0, "{cols} wide, row {r}");
+        }
+    }
 }

@@ -56,8 +56,8 @@ parameter. Its "Works" only means the server does, and this page is what counts.
 | P0 | CFG and negative prompts | |
 | P0 | [Batch size](MODELS.md#batches) | |
 | P0 | [Init images, refiners and inpainting](MODELS.md#shared-features) | Refused on MiniMax H3 |
-| P0 | [LoRAs](MODELS.md#shared-features) in ComfyUI's formats | Refused on SD 1.x and SDXL |
-| P0 | Text encoder LoRAs | Refused on SD 1.x and SDXL |
+| P0 | [LoRAs](USAGE.md#loras) in ComfyUI's formats | [Which models refuse them](USAGE.md#loras) |
+| P0 | Text encoder LoRAs | [Which models refuse them](USAGE.md#loras) |
 | P1 | [VAE tiling](MODELS.md#shared-features) | |
 | P1 | Live previews | Need `--live-previews`. H3 shows its first frame only |
 | P1 | Conditioning multipliers, Zero Negative | |
@@ -94,6 +94,14 @@ parameter. Its "Works" only means the server does, and this page is what counts.
 | P1 | [MiniMax-H3-Image](MODELS.md#minimax-h3-image) text to image | |
 | P1 | MiniMax-H3-Image edits | |
 | P1 | [Ideogram 4.6](MODELS.md#ideogram-46): text to image, edits, Magic Prompt | |
+| P1 | [Z-Image](MODELS.md#z-image), Turbo and base | |
+| P1 | [FLUX.1 dev and Kontext](MODELS.md#flux1-and-kontext): text to image and edits | |
+| P1 | [Chroma](MODELS.md#chroma) | |
+| P1 | [FLUX.2 klein](MODELS.md#flux2-klein): text to image and edits | |
+| P1 | [FLUX.2 dev](MODELS.md#flux2-dev) | Slow |
+| P1 | [Qwen-Image and Qwen-Image-Edit](MODELS.md#qwen-image-and-qwen-image-edit) | |
+| P1 | [Stable Diffusion 3.5 Medium](MODELS.md#stable-diffusion-35-medium) | |
+| P1 | [FLUX.3 Image klein](MODELS.md#flux3-image-klein): text to image and edits | |
 | P3 | Anima [FP4 weights](MODELS.md#fp4-weights-test) (test) | RTX 50-series only. Clearly worse pictures than int8 |
 | P3 | Anima [FP4 attention](MODELS.md#fp4-attention-test) (test) | RTX 50-series only |
 
@@ -184,14 +192,15 @@ features may skip them.
 | P1 | LoRA hooks, and `<embed>` in prompts | Refused |
 | P2 | GGUF files | Refused |
 | P1 | MOSS Image reference images | Need Qwen3.5's vision encoder and reference tokens. The edit LoRA loads but has no image input |
-| P1 | Ming-Image edits and LoRAs | Refused |
-| P1 | SD 1.x and SDXL: LoRAs, embeddings, other checkpoints | [What is refused](MODELS.md#sd-1x-and-sdxl) |
+| P1 | Ming-Image edits | Refused |
+| P1 | SD 1.x and SDXL: embeddings, other checkpoints | [What is refused](MODELS.md#sd-1x-and-sdxl) |
 | P2 | RescaleCFG on SD 1.x and SDXL | Only its flow branch is ported |
 | P1 | Anima's and MOSS Image's small output gaps to ComfyUI | bf16 rounding |
 | P2 | SeedVR2: 7B models, `pidmodel-*` upscaling | [What is missing](MODELS.md#what-seedvr2-is-missing-here) |
 | P2 | Steppe's video upscalers | Refused. They run on ComfyUI through the same extension |
 | P2 | Tiled sampling | SwarmUI's Tile Sample and refiner tiling |
-| P2 | Flux and Flux 2 | Very common in SwarmUI |
+| P2 | Stable Diffusion 3.5 Large, Qwen-Image-Layered | Refused |
+| P2 | FLUX.1 Fill, Canny, Depth and Redux | Refused |
 | P2 | Anima LLLite ControlNet | Needs patch hooks inside the blocks |
 | P3 | Wan, LTX-V, Hunyuan and other video models | Their stock nodes only reach the mock |
 | P3 | Text to audio: ACE-Step, YuE and MiniMax Music | |

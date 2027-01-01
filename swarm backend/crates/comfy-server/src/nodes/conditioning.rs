@@ -3,14 +3,25 @@
 use swarm_engine_api::requests::minimax_h3;
 use swarm_engine_api::{
     AddonKind, CondMask, EmptyLatentKind, EmptyLatentRequest, GligenBox, MiniMaxKeyframe, MiniMaxRefStyle, MiniMaxReferences, ParsedPrompt, SdxlSize,
-    SwarmTextEncode, TextEncodeMode, TextEncodeRequest, VaeEncodeRequest,
+    ImageBatch, SwarmTextEncode, TextEncodeMode, TextEncodeRequest, VaeEncodeRequest,
 };
 
-use super::{NodeOutput, NodeRegistry};
+use super::{NodeError, NodeOutput, NodeRegistry};
 use crate::encode;
 use crate::env::ServerEnv;
 use crate::schema::*;
 use crate::value::Value;
+
+/// A picture at about `side` x `side` pixels, its sides multiples of `multiple`, as Qwen-Image-Edit's nodes resize theirs.
+fn qwen_edit_size(img: &ImageBatch, side: u32, multiple: u32) -> Result<ImageBatch, NodeError> {
+    let by = ((side as f64).powi(2) / (img.width as f64 * img.height as f64)).sqrt();
+    let to = |n: u32| (n as f64 * by / multiple as f64).round_ties_even() as u32 * multiple;
+    let (w, h) = (to(img.width), to(img.height));
+    if w == 0 || h == 0 {
+        return Err(super::input_err(format!("a {}x{} picture is too narrow to edit", img.width, img.height)));
+    }
+    Ok(encode::resize(img, w, h, "area", "disabled")?)
+}
 
 pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
     r.add(
@@ -172,6 +183,41 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         },
     );
 
+    // Edit 2509's and 2511's node takes three pictures, each small for the text encoder and larger as a reference latent;
+    // the first Edit model's gives both the same picture.
+    for (class, display, plus, names) in [
+        ("TextEncodeQwenImageEdit", "Text Encode Qwen Image Edit", false, &["image"][..]),
+        ("TextEncodeQwenImageEditPlus", "Text Encode Qwen Image Edit Plus", true, &["image1", "image2", "image3"]),
+    ] {
+    r.add(
+        env,
+        move |_| {
+            let s = NodeSchema::new(class, display, "model/conditioning/qwen image")
+                .input(link("clip", "CLIP"))
+                .input(string("prompt", "", true).no_default())
+                .input(link("vae", "VAE").optional());
+            names.iter().fold(s, |s, n| s.input(link(n, "IMAGE").optional())).output("CONDITIONING", "CONDITIONING")
+        },
+        move |i, ctx| {
+            let vae = i.opt_vae("vae")?;
+            let (mut images, mut latents) = (Vec::new(), Vec::new());
+            for (n, name) in names.iter().enumerate() {
+                let Some(img) = i.opt_image(name)? else { continue };
+                let img = img.to_rgb();
+                let seen = if plus { qwen_edit_size(&img, 384, 1)? } else { qwen_edit_size(&img, 1024, 1)? };
+                if let Some(vae) = vae {
+                    let pixels = if plus { qwen_edit_size(&img, 1024, 8)? } else { seen.clone() };
+                    latents.push(ctx.engine.vae_encode(&VaeEncodeRequest { vae: vae.clone(), pixels, tiling: None })?);
+                }
+                images.push((n + 1, seen));
+            }
+            let req = TextEncodeRequest { text_encoder: i.clip("clip")?.clone(), mode: TextEncodeMode::QwenImageEdit { text: i.string("prompt")?.to_string(), images, plus } };
+            let cond = ctx.engine.encode_text(&req)?;
+            Ok(NodeOutput::one(Value::Conditioning(cond.map_meta(|m| m.reference_latents.extend(latents.iter().cloned())))))
+        },
+    );
+    }
+
     // SwarmClipTextEncodeAdvanced is the older name (no LoRA hooks); SwarmUI no longer emits it.
     for (class, display, with_hooks) in [("SwarmTextEncodeAdvanced", "Swarm Text Encode Advanced", true), ("SwarmClipTextEncodeAdvanced", "SwarmClipTextEncodeAdvanced", false)] {
     r.add(
@@ -320,6 +366,20 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
                 None => cond.clone(),
             };
             Ok(NodeOutput::one(Value::Conditioning(out)))
+        },
+    );
+
+    r.add(
+        env,
+        |_| {
+            NodeSchema::new("FluxGuidance", "FluxGuidance", "model/conditioning/flux")
+                .input(link("conditioning", "CONDITIONING"))
+                .input(float("guidance", 3.5, 0.0, 100.0, 0.1))
+                .output("CONDITIONING", "CONDITIONING")
+        },
+        |i, _| {
+            let guidance = i.float("guidance")?;
+            Ok(NodeOutput::one(Value::Conditioning(i.conditioning("conditioning")?.map_meta(|m| m.guidance = Some(guidance)))))
         },
     );
 

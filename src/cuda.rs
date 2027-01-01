@@ -744,6 +744,19 @@ impl Weights {
         self.dev = None;
         Ok(())
     }
+    /// Put `bytes` in place of the weights, wherever they are.
+    pub fn rewrite(&mut self, bytes: &[u8], s: &Stream) -> Result<()> {
+        check_range(0, bytes.len(), self.size())?;
+        // a park or a restore may still be copying
+        s.sync()?;
+        if let Some(h) = &mut self.host {
+            h.as_mut_slice()[..bytes.len()].copy_from_slice(bytes);
+        }
+        match &self.dev {
+            Some(d) => d.upload(0, bytes, s),
+            None => Ok(()),
+        }
+    }
     /// Back into VRAM. The copy is issued on `s`, which everything that reads the weights runs on.
     pub fn restore(&mut self, s: &Stream) -> Result<()> {
         if let (None, Some(h)) = (&self.dev, &self.host) {

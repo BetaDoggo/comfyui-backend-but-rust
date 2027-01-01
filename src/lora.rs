@@ -1,19 +1,36 @@
 //! LoRAs, baked into the weights the way ComfyUI patches a quantized model: each patched int8 weight
 //! is dequantized to bf16, the patches are added in bf16, and it is requantized with fresh row scales
 //! and stochastic rounding seeded by the module's name. Sampling then runs the normal int8 kernels.
+//!
+//! Every family goes through here. What one needs of its own is an [`Arch`] with its LoRA names ([`names`]: the generic ones
+//! come from its tensors' names, diffusers' and others from a list of modules), and then either
+//! * [`apply`], where its weights sit in [`Store`]s as the file has them: they are patched in place, one tensor at a time; or
+//! * [`rebuild`], where loading changes them (a UNet's kernels, a CLIP's packed q, k and v): the loader runs again over the
+//!   parts that changed, from an [`Patches::overlay`] of the file; or
+//! * [`Patches::add_to`], where they are read from the file each time they are used (T5).
+//!
+//! Where RAM can't hold the patched weights of a model that streams from its file, [`apply`] leaves them as they are and has
+//! each block patched in VRAM whenever it is copied there ([`streamed`]), with the same result.
+//!
+//! Each returns whether a weight changed, and then the family drops what it derived from them: modulations and prompts.
 
-use crate::cuda::{memcpy_h2d, DevBuf, Stream};
-use crate::ffi::{k, null, off, s, DT_BF16, DT_F32};
+use crate::cuda::{memcpy_d2d, memcpy_h2d, DevBuf, Stream};
+use crate::ffi::{k, null, off, s, DT_BF16, DT_F16, DT_F32, PM};
 use crate::lora_adapters::{self as adapters, Tensor, Work};
 use crate::offload::{Placed, Store, Stored};
-use crate::st::{f32_bytes, SafeTensors};
+use crate::st::{f16_bytes, f32_bytes, Dt, SafeTensors};
 use anyhow::{anyhow, Context, Result};
-use half::bf16;
+use half::{bf16, f16};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod names;
+mod patches;
 mod state;
+mod streamed;
+pub use patches::{names_text_encoder, rebuild, Patches};
 pub use state::{Lora, State, Unsupported};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +49,22 @@ pub enum Arch {
     TextEncoder { comfy: &'static str, vision: bool },
     /// A Qwen3-VL text encoder's vision tower, which ComfyUI names `{comfy}.transformer.visual`.
     Vision { comfy: &'static str },
+    /// Z-Image and Ming-Image, one model in two sizes of context.
+    ZImage,
+    /// FLUX.1, Chroma and FLUX.2.
+    Flux,
+    Flux3,
+    /// SD 3 and 3.5.
+    Sd3,
+    /// Qwen-Image and Qwen-Image-Edit.
+    QwenImage,
+    Ideogram,
+    /// The UNet of SD 1.x and SDXL.
+    Unet,
+    /// A CLIP text encoder, `clip_l` or `clip_g`, in transformers' naming or OpenCLIP's. bigG without CLIP-L is the `first`.
+    Clip { comfy: &'static str, first: bool },
+    /// T5-XXL, whose place in the names depends on the CLIPs beside it.
+    T5 { clip_l: bool, clip_g: bool },
 }
 
 impl Arch {
@@ -47,7 +80,20 @@ impl Arch {
 
     /// The dtype ComfyUI patches in: its compute dtype, float32 for text encoders (`full_precision_mm`).
     fn dtype(self) -> i32 {
-        if matches!(self, Arch::TextEncoder { .. } | Arch::Vision { .. }) { DT_F32 } else { DT_BF16 }
+        match self {
+            Arch::TextEncoder { .. } | Arch::Vision { .. } | Arch::Clip { .. } | Arch::T5 { .. } => DT_F32,
+            Arch::Unet => DT_F16,
+            _ => DT_BF16,
+        }
+    }
+
+    /// The dtype ComfyUI holds the float weights in, which patched ones are rounded to.
+    fn held(self) -> i32 {
+        if matches!(self, Arch::Unet | Arch::Clip { .. }) { DT_F16 } else { DT_BF16 }
+    }
+
+    fn is_text_encoder(self) -> bool {
+        matches!(self, Arch::TextEncoder { .. } | Arch::Vision { .. } | Arch::Clip { .. } | Arch::T5 { .. })
     }
 }
 
@@ -60,21 +106,51 @@ fn encode(dt: i32, v: &[f32]) -> Vec<u8> {
         return f32_bytes(v).to_vec();
     }
     let mut out = vec![0u8; v.len() * 2];
-    adapters::par_items(&mut out, 2, |i, o| o.copy_from_slice(&bf16::from_f32(v[i]).to_le_bytes()));
+    if dt == DT_F16 {
+        adapters::par_items(&mut out, 2, |i, o| o.copy_from_slice(&f16::from_f32(v[i]).to_le_bytes()));
+    } else {
+        adapters::par_items(&mut out, 2, |i, o| o.copy_from_slice(&bf16::from_f32(v[i]).to_le_bytes()));
+    }
     out
 }
 
 fn decode(dt: i32, b: &[u8]) -> Vec<f32> {
     let mut out = vec![0.0; b.len() / elem(dt)];
     adapters::par_items(&mut out, 1, |i, o| {
-        o[0] = if dt == DT_F32 { f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()) } else { bf16::from_le_bytes([b[i * 2], b[i * 2 + 1]]).to_f32() };
+        o[0] = match dt {
+            DT_F32 => f32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()),
+            DT_F16 => f16::from_le_bytes([b[i * 2], b[i * 2 + 1]]).to_f32(),
+            _ => bf16::from_le_bytes([b[i * 2], b[i * 2 + 1]]).to_f32(),
+        };
     });
     out
 }
 
 /// A tensor of a LoRA file as device bytes in `dt`.
 fn bytes_of(f: &SafeTensors, name: &str, dt: i32) -> Result<Vec<u8>> {
-    if dt == DT_F32 { Ok(f32_bytes(&f.f32_vec(name, false)?).to_vec()) } else { f.bf16_bytes(name) }
+    match dt {
+        DT_F32 => Ok(f32_bytes(&f.f32_vec(name, false)?).to_vec()),
+        DT_F16 => Ok(f16_bytes(&f.f32_vec(name, false)?)),
+        _ => f.bf16_bytes(name),
+    }
+}
+
+/// [`bytes_of`], without a copy where the file has them so.
+fn held_bytes<'f>(f: &'f SafeTensors, name: &str, dt: i32) -> Result<Cow<'f, [u8]>> {
+    let held = f.info(name)?.dtype;
+    Ok(if (dt == DT_BF16 && held == Dt::BF16) || (dt == DT_F16 && held == Dt::F16) { Cow::Borrowed(f.bytes(name)?) } else { Cow::Owned(bytes_of(f, name, dt)?) })
+}
+
+/// How a LoRA's weight lies over the model's.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Way {
+    #[default]
+    Same,
+    /// Its first half of rows on the model's second and the other way round: diffusers' last modulation has the scale before
+    /// the shift (`swap_scale_shift`)
+    Swapped,
+    /// Columns on rows: OpenCLIP's `text_projection`
+    Transposed,
 }
 
 /// A model tensor, optionally only rows `.0 .. .0 + .1` of it.
@@ -82,13 +158,22 @@ fn bytes_of(f: &SafeTensors, name: &str, dt: i32) -> Result<Vec<u8>> {
 struct Target {
     tensor: String,
     rows: Option<(usize, usize)>,
+    way: Way,
 }
 
 impl Target {
+    fn whole(tensor: &str) -> Target {
+        Target { tensor: tensor.to_string(), rows: None, way: Way::Same }
+    }
+
+    fn rows(tensor: &str, first: usize, count: usize) -> Target {
+        Target { tensor: tensor.to_string(), rows: Some((first, count)), way: Way::Same }
+    }
+
     /// The same weight in the block `to` gives for its own, or `None` outside the blocks.
     fn in_block(&self, to: &[usize]) -> Option<Target> {
         let (block, rest) = self.tensor.strip_prefix("blocks.")?.split_once('.')?;
-        Some(Target { tensor: format!("blocks.{}.{rest}", to.get(block.parse::<usize>().ok()?)?), rows: self.rows })
+        Some(Target { tensor: format!("blocks.{}.{rest}", to.get(block.parse::<usize>().ok()?)?), rows: self.rows, way: self.way })
     }
 }
 
@@ -145,7 +230,7 @@ fn vision_keys(comfy: &str, keys: &[(String, usize)]) -> HashMap<String, Target>
     let mut map = HashMap::new();
     for (k, _) in keys {
         if let Some(base) = k.strip_suffix(".weight") {
-            let to = Target { tensor: k.clone(), rows: None };
+            let to = Target::whole(k);
             map.insert(format!("text_encoders.{comfy}.transformer.visual.{base}"), to.clone());
             map.insert(format!("text_encoders.transformer.visual.{base}"), to);
         }
@@ -158,7 +243,7 @@ fn text_encoder_keys(comfy: &str, keys: &[(String, usize)]) -> HashMap<String, T
     let mut map = HashMap::new();
     for (k, _) in keys {
         if let Some(base) = k.strip_suffix(".weight") {
-            let to = Target { tensor: k.clone(), rows: None };
+            let to = Target::whole(k);
             map.insert(format!("text_encoders.{comfy}.transformer.model.{base}"), to.clone());
             map.insert(format!("text_encoders.transformer.model.{base}"), to.clone());
             map.insert(format!("lora_te_{}", base.replace('.', "_")), to);
@@ -176,8 +261,11 @@ fn key_map(arch: Arch, keys: &[(String, usize)]) -> HashMap<String, Target> {
     if let Arch::Vision { comfy } = arch {
         return vision_keys(comfy, keys);
     }
+    if let Some(map) = names::key_map(arch, keys) {
+        return map;
+    }
     let mut map = HashMap::new();
-    let whole = |t: &str| Target { tensor: t.to_string(), rows: None };
+    let whole = Target::whole;
     if arch == Arch::SenseNova {
         for (k, _) in keys {
             let Some(name) = sensenova_name(k) else { continue };
@@ -208,7 +296,7 @@ fn key_map(arch: Arch, keys: &[(String, usize)]) -> HashMap<String, Target> {
                         let third = rows / 3;
                         for (i, p) in ["q", "k", "v"].iter().enumerate() {
                             let key = format!("{proj}.{p}");
-                            let to = Target { tensor: k.clone(), rows: Some((i * third, third)) };
+                            let to = Target::rows(k, i * third, third);
                             map.insert(format!("diffusion_model.{key}"), to.clone());
                             map.insert(format!("lora_unet_{}", key.replace('.', "_")), to.clone());
                             map.insert(key, to);
@@ -314,10 +402,17 @@ struct Patch {
     op: Op,
     strength: f32,
     rows: Option<(usize, usize)>,
+    way: Way,
 }
 
+/// The bias beside a weight; a slice of the weight's rows has the same slice of it.
 fn bias_of(t: &Target) -> Target {
-    Target { tensor: format!("{}.bias", t.tensor.strip_suffix(".weight").unwrap_or(&t.tensor)), rows: t.rows }
+    let tensor = match t.tensor.strip_suffix("in_proj_weight") {
+        // OpenCLIP's packed q, k and v
+        Some(pre) => format!("{pre}in_proj_bias"),
+        None => format!("{}.bias", t.tensor.strip_suffix(".weight").unwrap_or(&t.tensor)),
+    };
+    Target { tensor, ..t.clone() }
 }
 
 /// The adapter of module `x`, like the loop in `comfy.lora.load_lora`: the last that matches wins.
@@ -364,16 +459,16 @@ fn adapter_of(st: &SafeTensors, x: &str, alpha: Option<f32>, dora: Option<&Strin
 fn load_patches(st: &SafeTensors, file: usize, name: &str, strength: f32, arch: Arch, map: &HashMap<String, Target>, tensors: &HashMap<String, usize>)
     -> Result<(Vec<(String, Patch)>, usize)> {
     let vision_apart = matches!(arch, Arch::TextEncoder { vision: true, .. });
-    let mut found: BTreeMap<(String, Option<(usize, usize)>), Op> = BTreeMap::new();
+    let mut found: BTreeMap<(String, Option<(usize, usize)>), (Way, Op)> = BTreeMap::new();
     let mut put = |to: &Target, op: Op| {
         if tensors.contains_key(&to.tensor) {
-            found.insert((to.tensor.clone(), to.rows), op);
+            found.insert((to.tensor.clone(), to.rows), (to.way, op));
         }
     };
     if arch == Arch::Moss && st.has("video_embedder.weight") && st.has("layers.0.proj.q.lora_A.weight") {
         for t in ["video_embedder.weight", "video_embedder.bias"] {
             if st.has(t) {
-                put(&Target { tensor: t.to_string(), rows: None }, Op::SetLeft(t.to_string()));
+                put(&Target::whole(t), Op::SetLeft(t.to_string()));
             }
         }
     }
@@ -432,12 +527,16 @@ fn load_patches(st: &SafeTensors, file: usize, name: &str, strength: f32, arch: 
             put(to, Op::SetQuant(w, sc));
         }
     }
-    Ok((found.into_iter().map(|((t, rows), op)| (t, Patch { file, op, strength, rows })).collect(), ignored))
+    Ok((found.into_iter().map(|((t, rows), (way, op))| (t, Patch { file, op, strength, rows, way })).collect(), ignored))
 }
 
 /// A tensor of a LoRA file, cast to `dt` as `calculate_weight` casts it.
 fn tensor_of(f: &SafeTensors, name: &str, dt: i32) -> Result<Tensor> {
-    Ok(Tensor::new(f.info(name)?.shape.clone(), f.f32_vec(name, dt == DT_BF16)?))
+    let mut v = f.f32_vec(name, dt == DT_BF16)?;
+    if dt == DT_F16 {
+        v.iter_mut().for_each(|x| *x = f16::from_f32(*x).to_f32());
+    }
+    Ok(Tensor::new(f.info(name)?.shape.clone(), v))
 }
 
 /// A matrix product on the device, in `dt`.
@@ -459,13 +558,25 @@ enum Change {
     Replace(Vec<f32>),
 }
 
-/// `calculate_weight` of an adapter. `weight` reads the weight as it stands, which only some need.
-fn change_of(op: &Op, f: &SafeTensors, strength: f32, dt: i32, weight: &mut dyn FnMut() -> Result<Tensor>, st: &Stream) -> Result<Change> {
+/// Swap the halves of a tensor's rows.
+fn swap_halves<T>(v: &mut [T]) {
+    let half = v.len() / 2;
+    v.rotate_left(half);
+}
+
+/// `calculate_weight` of an adapter. `weight` reads the weight as it stands, which only some need, and `kernel` is how many
+/// values of its flattened rows one input channel has.
+fn change_of(p: &Patch, f: &SafeTensors, dt: i32, kernel: usize, weight: &mut dyn FnMut() -> Result<Tensor>, st: &Stream) -> Result<Change> {
+    let (op, strength) = (&p.op, p.strength);
     let t = |n: &String| tensor_of(f, n, dt);
-    let work = if dt == DT_F32 { Work::F32 } else { Work::BF16 };
+    let work = match dt {
+        DT_F32 => Work::F32,
+        DT_F16 => Work::F16,
+        _ => Work::BF16,
+    };
     let mut mm = |a: &Tensor, b: &Tensor| device_mm(a, b, dt, st);
     let per_rank = |alpha: &Option<f32>, rank: usize| alpha.map_or(1.0, |a| a / rank as f32);
-    let (diff, scale, dora) = match op {
+    let (mut diff, scale, dora) = match op {
         Op::Lora { up, down, mid, alpha, dora } => {
             let (u, d) = (t(up)?, t(down)?);
             let diff = match mid {
@@ -515,8 +626,11 @@ fn change_of(op: &Op, f: &SafeTensors, strength: f32, dt: i32, weight: &mut dyn 
         }
         Op::Diff(_) | Op::Set(_) | Op::SetLeft(_) | Op::SetQuant(..) => unreachable!("handled by add_patches"),
     };
+    if p.way == Way::Swapped {
+        swap_halves(&mut diff.data);
+    }
     Ok(match dora {
-        Some(d) => Change::Replace(adapters::dora(&t(d)?, &weight()?, &diff.data, scale, strength, work)?),
+        Some(d) => Change::Replace(adapters::dora(&t(d)?, &weight()?, kernel, &diff.data, scale, strength, work)?),
         None => {
             let mut v = diff.data;
             adapters::par_items(&mut v, 1, |_, o| o[0] *= strength * scale);
@@ -525,8 +639,10 @@ fn change_of(op: &Op, f: &SafeTensors, strength: f32, dt: i32, weight: &mut dyn 
     })
 }
 
-/// Apply `patches` to the weight `w` of `per_row` x rows values, in `dt`.
-fn add_patches(w: &DevBuf, dt: i32, rows: usize, per_row: usize, patches: &[Patch], files: &[SafeTensors], tensor: &str, st: &Stream) -> Result<()> {
+/// Apply `patches` to the weight `w` of `per_row` x rows values, in `dt`. `kernel` is as in [`change_of`].
+#[allow(clippy::too_many_arguments)]
+fn add_patches(w: &DevBuf, dt: i32, rows: usize, per_row: usize, kernel: usize, patches: &[Patch], files: &[SafeTensors], tensor: &str, st: &Stream)
+    -> Result<()> {
     let size = elem(dt);
     for p in patches {
         let f = &files[p.file];
@@ -535,15 +651,16 @@ fn add_patches(w: &DevBuf, dt: i32, rows: usize, per_row: usize, patches: &[Patc
         let dst = off(w.ptr(), first);
         let want = n * per_row;
         match &p.op {
-            Op::Lora { up, down, alpha, mid: None, dora: None } if f.info(up)?.shape.len() == 2 && f.info(down)?.shape.len() == 2 => {
-                let (ui, di) = (f.info(up)?, f.info(down)?);
-                let ([nu, ru], [rd, kd]) = (ui.shape[..2].try_into()?, di.shape[..2].try_into()?);
+            Op::Lora { up, down, alpha, mid: None, dora: None } if p.way != Way::Swapped && f.info(up)?.shape.len() >= 2 && f.info(down)?.shape.len() >= 2 => {
+                // a convolution's are matrices too, with the kernel in the columns
+                let flat = |name: &String| f.info(name).map(|i| (i.shape[0], i.shape[1..].iter().product::<usize>()));
+                let ((nu, ru), (rd, kd)) = (flat(up)?, flat(down)?);
                 if ru != rd || nu * kd != want {
                     eprintln!("[lora] ERROR {tensor}: shape {nu}x{ru} @ {rd}x{kd} doesn't fit {want} values, not merged");
                     continue;
                 }
-                let a = upload(&bytes_of(f, up, dt)?, st)?;
-                let b = upload(&bytes_of(f, down, dt)?, st)?;
+                let a = upload(&held_bytes(f, up, dt)?, st)?;
+                let b = upload(&held_bytes(f, down, dt)?, st)?;
                 let d = DevBuf::alloc_async(want * size, st)?;
                 k!(gpu_gemm(a.ptr(), ru as i64, b.ptr(), kd as i64, d.ptr(), kd as i64, null(), nu as i64, kd as i64, ru as i64, 0, dt, dt, 1.0, 0.0,
                     s(st)))?;
@@ -555,7 +672,11 @@ fn add_patches(w: &DevBuf, dt: i32, rows: usize, per_row: usize, patches: &[Patc
                     eprintln!("[lora] WARNING SHAPE MISMATCH {tensor} WEIGHT NOT MERGED");
                     continue;
                 }
-                let d = upload(&bytes_of(f, name, dt)?, st)?;
+                let mut bytes = bytes_of(f, name, dt)?;
+                if p.way == Way::Swapped && matches!(p.op, Op::Diff(_)) {
+                    swap_halves(&mut bytes);
+                }
+                let d = upload(&bytes, st)?;
                 if matches!(p.op, Op::Set(_)) {
                     crate::cuda::memcpy_d2d(dst, d.ptr(), want * size, st)?;
                 } else if p.strength != 0.0 {
@@ -581,7 +702,10 @@ fn add_patches(w: &DevBuf, dt: i32, rows: usize, per_row: usize, patches: &[Patc
                 let left: Vec<f32> = t.data.chunks_exact(cols).flat_map(|r| r[..per_row].iter().copied()).collect();
                 w.upload(first, &encode(dt, &left), st)?;
             }
-            op => {
+            Op::Glora { .. } if kernel > 1 => {
+                return Err(Unsupported(format!("GLoRA on a convolution ({tensor})")).into());
+            }
+            _ => {
                 let mut weight = || {
                     st.sync()?;
                     let mut b = vec![0u8; want * size];
@@ -589,7 +713,7 @@ fn add_patches(w: &DevBuf, dt: i32, rows: usize, per_row: usize, patches: &[Patc
                     Ok(Tensor::new(vec![n, per_row], decode(dt, &b)))
                 };
                 // like ComfyUI, a patch that doesn't fit is reported and left out
-                match change_of(op, f, p.strength, dt, &mut weight, st) {
+                match change_of(p, f, dt, kernel, &mut weight, st) {
                     Ok(Change::Add(v)) | Ok(Change::Replace(v)) if v.len() != want => eprintln!("[lora] ERROR {tensor}: {} values don't fit {want}, not merged", v.len()),
                     Ok(Change::Add(v)) => {
                         let d = upload(&encode(dt, &v), st)?;
@@ -611,13 +735,15 @@ fn upload(bytes: &[u8], st: &Stream) -> Result<DevBuf> {
 }
 
 /// Parity tests (tools/lora_cmp.py): write a weight out if `$LORA_DUMP/<stem>.want` exists.
-fn dump_baked(stem: &str, w: &DevBuf, q: &DevBuf, sc: &DevBuf, st: &Stream) -> Result<()> {
+fn dump_baked(stem: &str, w: &DevBuf, q: (PM, usize), sc: (PM, usize), st: &Stream) -> Result<()> {
     let Ok(dir) = std::env::var("LORA_DUMP") else {
         return Ok(());
     };
     if Path::new(&dir).join(format!("{stem}.want")).exists() {
-        for (name, b) in [("float", w), ("q", q), ("scale", sc)] {
-            let mut v = vec![0u8; b.size()];
+        for (name, (at, len)) in [("float", (w.ptr(), w.size())), ("q", q), ("scale", sc)] {
+            let b = DevBuf::alloc_async(len, st)?;
+            memcpy_d2d(b.ptr(), at, len, st)?;
+            let mut v = vec![0u8; len];
             b.download(0, &mut v, st)?;
             std::fs::write(format!("{dir}/{stem}.{name}.bin"), &v)?;
         }
@@ -625,25 +751,79 @@ fn dump_baked(stem: &str, w: &DevBuf, q: &DevBuf, sc: &DevBuf, st: &Stream) -> R
     Ok(())
 }
 
+/// A weight as the patches see it: `rows` of `per_row` values, `kernel` as in [`change_of`].
+#[derive(Clone, Copy)]
+struct Weight {
+    rows: usize,
+    per_row: usize,
+    kernel: usize,
+}
+
+impl Weight {
+    fn values(self) -> usize {
+        self.rows * self.per_row
+    }
+}
+
+/// Patch the int8 ConvRot weight `q` with row scales `sc`, both on the device: back to floats, the patches, and int8 again with
+/// the rounding that ComfyUI seeds by the module's name.
+#[allow(clippy::too_many_arguments)]
+fn requantize(arch: Arch, tensor: &str, q: PM, sc: PM, to: Weight, patches: &[Patch], files: &[SafeTensors], st: &Stream) -> Result<()> {
+    let (dt, rows, per_row) = (arch.dtype(), to.rows, to.per_row);
+    let stem = tensor.strip_suffix(".weight").ok_or_else(|| anyhow!("{tensor}: not a weight"))?;
+    let w = DevBuf::alloc_async(to.values() * elem(dt), st)?;
+    k!(gpu_convrot_dequant(dt, q, sc, w.ptr(), rows as i64, per_row as i32, s(st)))?;
+    add_patches(&w, dt, rows, per_row, to.kernel, patches, files, tensor, st)?;
+    let seed = string_to_seed(&arch.module(stem));
+    k!(gpu_convrot_requant(dt, w.ptr(), q, sc, rows as i64, per_row as i32, seed, s(st)))?;
+    dump_baked(stem, &w, (q, to.values()), (sc, rows * 4), st)
+}
+
+/// Values of a w6a8 weight's row that share a relative scale.
+const W6_GROUP: usize = 32;
+
+/// As [`requantize`] for w6a8 weights: 6-bit codes -> int8 -> bf16 -> patches -> 6-bit codes.
+#[allow(clippy::too_many_arguments)]
+fn requantize_w6(arch: Arch, tensor: &str, q: PM, rel: PM, chan: PM, to: Weight, patches: &[Patch], files: &[SafeTensors], st: &Stream) -> Result<()> {
+    let (rows, per_row) = (to.rows, to.per_row);
+    let stem = tensor.strip_suffix(".weight").ok_or_else(|| anyhow!("{tensor}: not a weight"))?;
+    let i8s = DevBuf::alloc_async(to.values(), st)?;
+    let w = DevBuf::alloc_async(to.values() * 2, st)?;
+    k!(gpu_w6_decode(q, rel, i8s.ptr(), rows as i64, per_row as i32, W6_GROUP as i32, s(st)))?;
+    k!(gpu_convrot_dequant(DT_BF16, i8s.ptr(), chan, w.ptr(), rows as i64, per_row as i32, s(st)))?;
+    add_patches(&w, DT_BF16, rows, per_row, 1, patches, files, tensor, st)?;
+    if let Some(dir) = std::env::var_os("LORA_DUMP").filter(|d| Path::new(d).join(format!("{stem}.want")).exists()) {
+        let mut v = vec![0u8; w.size()];
+        w.download(0, &mut v, st)?;
+        std::fs::write(Path::new(&dir).join(format!("{stem}.float.bin")), &v)?;
+    }
+    let seed = string_to_seed(&arch.module(stem));
+    k!(gpu_w6_requant(w.ptr(), q, rel, chan, rows as i64, per_row as i32, seed, s(st)))
+}
+
 struct Model<'a> {
     arch: Arch,
     st: &'a SafeTensors,
     prefix: &'a str,
     stores: Vec<Store<'a>>,
-    /// model tensor -> (store, unit, place)
-    places: HashMap<String, (usize, usize, Placed)>,
+    /// model tensor -> (store, unit, place), for every copy of it
+    places: HashMap<String, Vec<(usize, usize, Placed)>>,
     /// (store, unit) -> whether its image in RAM still holds the file's bytes where this pass hasn't written
     clean: HashMap<(usize, usize), bool>,
 }
 
 impl Model<'_> {
-    fn write(&mut self, place: (usize, usize, Placed), src: &DevBuf, st: &Stream) -> Result<()> {
-        let (store, unit, p) = place;
-        self.stores[store].write(unit, p.off, src, p.len, st)
+    /// Put `src` in place of every copy of `tensor`.
+    fn write(&mut self, tensor: &str, src: &DevBuf, st: &Stream) -> Result<()> {
+        self.place(tensor)?;
+        for &(store, unit, p) in &self.places[tensor] {
+            self.stores[store].write(unit, p.off, src, p.len, st)?;
+        }
+        Ok(())
     }
 
     fn place(&self, tensor: &str) -> Result<(usize, usize, Placed)> {
-        self.places.get(tensor).copied().ok_or_else(|| Unsupported(format!("a LoRA patching {tensor}, which isn't a stored weight here")).into())
+        self.places.get(tensor).and_then(|p| p.first()).copied().ok_or_else(|| Unsupported(format!("a LoRA patching {tensor}, which isn't a stored weight here")).into())
     }
 
     fn file_name(&self, tensor: &str) -> String {
@@ -668,6 +848,23 @@ impl Model<'_> {
         upload(self.st.bytes(&self.file_name(tensor))?, st)
     }
 
+    /// `tensor` as the file has it.
+    fn weight(&self, tensor: &str) -> Result<Weight> {
+        let info = self.st.info(&self.file_name(tensor))?;
+        let rows = info.shape.first().copied().unwrap_or(1);
+        Ok(Weight { rows, per_row: info.numel() / rows.max(1), kernel: info.shape.iter().skip(2).product() })
+    }
+
+    fn is_w6(&self, stem: &str) -> bool {
+        self.st.has(&self.file_name(&format!("{stem}.weight_s_rel")))
+    }
+
+    /// [`Self::weight`] of 6-bit codes, which the file has packed.
+    fn w6_weight(&self, tensor: &str, stem: &str) -> Result<Weight> {
+        let rows = self.st.info(&self.file_name(tensor))?.shape[0];
+        Ok(Weight { rows, per_row: self.st.info(&self.file_name(&format!("{stem}.weight_s_rel")))?.shape[1] * W6_GROUP, kernel: 1 })
+    }
+
     /// Put a tensor back as the file holds it.
     fn restore(&mut self, tensor: &str, st: &Stream) -> Result<()> {
         let place = self.place(tensor)?;
@@ -678,8 +875,7 @@ impl Model<'_> {
                     let names = if self.st.has(&self.file_name(&format!("{stem}.weight_s_rel"))) { vec![format!("{stem}.weight_s_rel"), format!("{stem}.weight_s_channel")] } else { vec![format!("{stem}.weight_scale")] };
                     for scale in names {
                         let d = upload(self.st.bytes(&self.file_name(&scale))?, st)?;
-                        let sp = self.place(&scale)?;
-                        self.write(sp, &d, st)?;
+                        self.write(&scale, &d, st)?;
                     }
                 }
                 self.st.bytes(&name)?.to_vec()
@@ -688,77 +884,30 @@ impl Model<'_> {
             Stored::F32(add) => f32_bytes(&self.st.f32_vec(&name, true)?.into_iter().map(|x| x + add).collect::<Vec<_>>()),
         };
         let d = upload(&bytes, st)?;
-        self.write(place, &d, st)
+        self.write(tensor, &d, st)
     }
 
     fn bake(&mut self, tensor: &str, patches: &[Patch], files: &[SafeTensors], st: &Stream) -> Result<()> {
-        let place = self.place(tensor)?;
-        let name = self.file_name(tensor);
-        let info = self.st.info(&name)?;
-        let rows = info.shape.first().copied().unwrap_or(1);
-        let per_row = info.numel() / rows.max(1);
-        let dt = self.arch.dtype();
-        if let Some(stem) = tensor.strip_suffix(".weight").filter(|s| self.st.has(&self.file_name(&format!("{s}.weight_s_rel")))) {
-            return self.bake_w6(tensor, stem, patches, files, st);
+        let kind = self.place(tensor)?.2.kind;
+        if !matches!(kind, Stored::Raw) {
+            let d = upload(&self.patched_floats(tensor, kind, patches, files, st)?, st)?;
+            return self.write(tensor, &d, st);
         }
-        let w = DevBuf::alloc_async(info.numel() * elem(dt), st)?;
-        match place.2.kind {
-            Stored::Raw => {
-                let stem = tensor.strip_suffix(".weight").ok_or_else(|| anyhow!("{tensor}: not a weight"))?;
-                let scale_name = format!("{stem}.weight_scale");
-                let sp = self.place(&scale_name)?;
-                let q = self.upload_original(tensor, st)?;
-                let sc = self.upload_original(&scale_name, st)?;
-                k!(gpu_convrot_dequant(dt, q.ptr(), sc.ptr(), w.ptr(), rows as i64, per_row as i32, s(st)))?;
-                add_patches(&w, dt, rows, per_row, patches, files, tensor, st)?;
-                let seed = string_to_seed(&self.arch.module(stem));
-                k!(gpu_convrot_requant(dt, w.ptr(), q.ptr(), sc.ptr(), rows as i64, per_row as i32, seed, s(st)))?;
-                dump_baked(stem, &w, &q, &sc, st)?;
-                self.write(place, &q, st)?;
-                self.write(sp, &sc, st)
-            }
-            Stored::Bf16 | Stored::F32(_) => {
-                w.upload(0, &bytes_of(self.st, &name, dt)?, st)?;
-                add_patches(&w, dt, rows, per_row, patches, files, tensor, st)?;
-                let mut b = vec![0u8; info.numel() * elem(dt)];
-                w.download(0, &mut b, st)?;
-                let v = decode(dt, &b);
-                let d = match place.2.kind {
-                    Stored::F32(add) => upload(&f32_bytes(&v.iter().map(|x| x + add).collect::<Vec<_>>()), st)?,
-                    _ => upload(&encode(DT_BF16, &v), st)?,
-                };
-                self.write(place, &d, st)
-            }
-        }
-    }
-}
-
-impl Model<'_> {
-    /// As [`Model::bake`] for w6a8 weights: 6-bit codes -> int8 -> bf16 -> patches -> 6-bit codes.
-    fn bake_w6(&mut self, tensor: &str, stem: &str, patches: &[Patch], files: &[SafeTensors], st: &Stream) -> Result<()> {
-        const G: usize = 32;
-        let (rel, chan) = (format!("{stem}.weight_s_rel"), format!("{stem}.weight_s_channel"));
-        let (place, rp, cp) = (self.place(tensor)?, self.place(&rel)?, self.place(&chan)?);
-        let rows = self.st.info(&self.file_name(tensor))?.shape[0];
-        let per_row = self.st.info(&self.file_name(&rel))?.shape[1] * G;
+        let stem = tensor.strip_suffix(".weight").ok_or_else(|| anyhow!("{tensor}: not a weight"))?;
         let q = self.upload_original(tensor, st)?;
-        let r = self.upload_original(&rel, st)?;
-        let c = self.upload_original(&chan, st)?;
-        let i8s = DevBuf::alloc_async(rows * per_row, st)?;
-        let w = DevBuf::alloc_async(rows * per_row * 2, st)?;
-        k!(gpu_w6_decode(q.ptr(), r.ptr(), i8s.ptr(), rows as i64, per_row as i32, G as i32, s(st)))?;
-        k!(gpu_convrot_dequant(DT_BF16, i8s.ptr(), c.ptr(), w.ptr(), rows as i64, per_row as i32, s(st)))?;
-        add_patches(&w, DT_BF16, rows, per_row, patches, files, tensor, st)?;
-        if let Some(dir) = std::env::var_os("LORA_DUMP").filter(|d| Path::new(d).join(format!("{stem}.want")).exists()) {
-            let mut v = vec![0u8; w.size()];
-            w.download(0, &mut v, st)?;
-            std::fs::write(Path::new(&dir).join(format!("{stem}.float.bin")), &v)?;
+        if self.is_w6(stem) {
+            let (rel, chan) = (format!("{stem}.weight_s_rel"), format!("{stem}.weight_s_channel"));
+            let (r, c) = (self.upload_original(&rel, st)?, self.upload_original(&chan, st)?);
+            requantize_w6(self.arch, tensor, q.ptr(), r.ptr(), c.ptr(), self.w6_weight(tensor, stem)?, patches, files, st)?;
+            self.write(tensor, &q, st)?;
+            self.write(&rel, &r, st)?;
+            return self.write(&chan, &c, st);
         }
-        let seed = string_to_seed(&self.arch.module(stem));
-        k!(gpu_w6_requant(w.ptr(), q.ptr(), r.ptr(), c.ptr(), rows as i64, per_row as i32, seed, s(st)))?;
-        self.write(place, &q, st)?;
-        self.write(rp, &r, st)?;
-        self.write(cp, &c, st)
+        let scale = format!("{stem}.weight_scale");
+        let sc = self.upload_original(&scale, st)?;
+        requantize(self.arch, tensor, q.ptr(), sc.ptr(), self.weight(tensor)?, patches, files, st)?;
+        self.write(tensor, &q, st)?;
+        self.write(&scale, &sc, st)
     }
 }
 
@@ -853,36 +1002,27 @@ pub fn apply_except(arch: Arch, st: &SafeTensors, prefix: &str, stores: Vec<Stor
 }
 
 /// The full change set lets a model invalidate only the caches that read these tensors.
-pub(crate) fn apply_changes(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<Store>, state: &mut State, loras: &[Lora],
+pub(crate) fn apply_changes(arch: Arch, st: &SafeTensors, prefix: &str, stores: Vec<Store>, state: &mut State, loras: &[Lora],
     skip: &dyn Fn(&str) -> bool, s0: &Stream) -> Result<state::Changes> {
+    apply_with(arch, st, prefix, stores, state, loras, skip, crate::offload::available_ram(), s0)
+}
+
+/// [`apply_changes`] with `free` bytes of RAM, where that is known.
+#[allow(clippy::too_many_arguments)]
+fn apply_with(arch: Arch, st: &SafeTensors, prefix: &str, mut stores: Vec<Store>, state: &mut State, loras: &[Lora], skip: &dyn Fn(&str) -> bool,
+    free: Option<u64>, s0: &Stream) -> Result<state::Changes> {
     if state.matches(loras) {
         return Ok(state::Changes::default());
     }
     let t0 = Instant::now();
-    let (tensors, map) = model_keys(arch, st, prefix);
-
-    let files = loras.iter().map(|l| SafeTensors::open(&l.path)).collect::<Result<Vec<_>>>()?;
-    let mut want: BTreeMap<String, Vec<Patch>> = BTreeMap::new();
-    for (i, l) in loras.iter().enumerate() {
-        let name = file_label(&l.path);
-        let (patches, ignored) = load_patches(&files[i], i, &name, l.strength, arch, &map, &tensors).with_context(|| format!("reading {name}"))?;
-        if ignored > 0 && !matches!(arch, Arch::TextEncoder { .. } | Arch::Vision { .. }) {
-            eprintln!("[lora] {name}: {ignored} modules not loaded (no such key in this model)");
-        }
-        for (t, p) in patches.into_iter().filter(|(t, _)| !skip(t)) {
-            want.entry(t).or_default().push(p);
-        }
-    }
-    let signature = |patches: &[Patch]| {
-        patches.iter().map(|p| format!("{}|{}|{:?}|{:?}", loras[p.file].path.display(), p.strength, p.rows, p.op)).collect::<Vec<_>>().join(";")
-    };
+    let mut patches = Patches::read(arch, st, prefix, loras, &|t| !skip(t))?;
 
     let mut places = HashMap::new();
     for (i, store) in stores.iter().enumerate() {
         for (u, l) in store.layouts().iter().enumerate() {
             for (name, p) in l.tensors(st)? {
                 if let Some(n) = name.strip_prefix(prefix) {
-                    places.insert(n.to_string(), (i, u, p));
+                    places.entry(n.to_string()).or_insert_with(Vec::new).push((i, u, p));
                 }
             }
         }
@@ -892,7 +1032,7 @@ pub(crate) fn apply_changes(arch: Arch, st: &SafeTensors, prefix: &str, mut stor
     if matches!(arch, Arch::TextEncoder { .. }) {
         let layer = |t: &str| t.strip_prefix("layers.")?.split('.').next()?.parse::<usize>().ok();
         let last = places.keys().filter_map(|t| layer(t)).max().unwrap_or(0);
-        want.retain(|t, _| layer(t).is_none_or(|i| i <= last));
+        patches.want.retain(|t, _| layer(t).is_none_or(|i| i <= last));
     }
 
     s0.sync()?;
@@ -901,13 +1041,20 @@ pub(crate) fn apply_changes(arch: Arch, st: &SafeTensors, prefix: &str, mut stor
             w.quiesce()?;
         }
     }
-    let desired = want.iter().map(|(name, patches)| (name.clone(), signature(patches))).collect();
+    let desired = patches.signatures(loras);
+    let Patches { files, want, .. } = patches;
     let mut m = Model { arch, st, prefix, stores: std::mem::take(&mut stores), places, clean: HashMap::new() };
     let changes = state.update(loras, desired, |restore, bake| {
-        for tensor in restore {
+        let (changed, streamed) = m.streamed_units(restore.iter().chain(bake), free)?;
+        m.patch_on_use(&changed, &streamed, &want, &files, loras, s0)?;
+        // the others are rewritten where they are, in RAM and VRAM
+        m.places.values_mut().for_each(|p| p.retain(|p| !streamed.contains(&(p.0, p.1))));
+        let left = |list: &[String]| list.iter().filter(|t| !m.places[*t].is_empty()).cloned().collect::<Vec<_>>();
+        let (restore, bake) = (left(restore), left(bake));
+        for tensor in &restore {
             m.restore(tensor, s0)?;
         }
-        for tensor in bake {
+        for tensor in &bake {
             m.bake(tensor, &want[tensor], &files, s0)?;
             s0.sync()?;
         }
@@ -921,7 +1068,7 @@ pub(crate) fn apply_changes(arch: Arch, st: &SafeTensors, prefix: &str, mut stor
         Ok(())
     })?;
     let (baked, restored) = changes.counts();
-    eprintln!("[lora] {} LoRAs: {baked} tensors baked, {} restored in {:.2}s", loras.len(), restored, t0.elapsed().as_secs_f64());
+    eprintln!("[lora] {} LoRAs: {baked} tensors patched, {} restored in {:.2}s", loras.len(), restored, t0.elapsed().as_secs_f64());
     Ok(changes)
 }
 
@@ -948,7 +1095,7 @@ pub fn text_encoder_misses(comfy: &'static str, st: &SafeTensors, prefix: &str, 
     Ok(misses)
 }
 
-fn file_label(p: &Path) -> String {
+pub(crate) fn file_label(p: &Path) -> String {
     p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
@@ -986,6 +1133,37 @@ mod tests {
     }
 
     #[test]
+    fn fused_slices_take_weights_and_biases_in_every_algorithm() {
+        let file = tiny_safetensors("fused", &["transformer.single_transformer_blocks.0.attn.to_k.lora_A.weight", "transformer.single_transformer_blocks.0.attn.to_k.lora_B.weight",
+            "transformer.single_transformer_blocks.0.attn.to_q.diff_b", "lycoris_single_transformer_blocks_0_proj_mlp.lokr_w1", "lycoris_single_transformer_blocks_0_proj_mlp.lokr_w2",
+            "transformer.norm_out.linear.diff", "diffusion_model.double_blocks.0.img_attn.qkv.hada_w1_a", "diffusion_model.double_blocks.0.img_attn.qkv.hada_w1_b",
+            "diffusion_model.double_blocks.0.img_attn.qkv.hada_w2_a", "diffusion_model.double_blocks.0.img_attn.qkv.hada_w2_b", "transformer.other.lora_A.weight",
+            "transformer.other.lora_B.weight"]);
+        let tensors: HashMap<String, usize> = [("single_blocks.0.linear1.weight", 21504), ("single_blocks.0.linear1.bias", 21504), ("double_blocks.0.img_attn.qkv.weight", 9216),
+            ("final_layer.adaLN_modulation.1.weight", 6144)].map(|(k, r)| (k.to_string(), r)).into();
+        let map = key_map(Arch::Flux, &tensors.iter().map(|(k, r)| (k.clone(), *r)).collect::<Vec<_>>());
+        let st = SafeTensors::open(&file).unwrap();
+        let (found, ignored) = load_patches(&st, 0, "test", 1.0, Arch::Flux, &map, &tensors).unwrap();
+        drop(st);
+        let _ = std::fs::remove_file(file);
+        let of = |tensor: &str, rows: Option<(usize, usize)>| found.iter().find(|(t, p)| t == tensor && p.rows == rows).map(|(_, p)| p).unwrap();
+        assert!(matches!(of("single_blocks.0.linear1.weight", Some((3072, 3072))).op, Op::Lora { .. }));
+        assert!(matches!(of("single_blocks.0.linear1.bias", Some((0, 3072))).op, Op::Diff(_)));
+        assert!(matches!(of("single_blocks.0.linear1.weight", Some((9216, 12288))).op, Op::Lokr { .. }));
+        assert!(matches!(of("double_blocks.0.img_attn.qkv.weight", None).op, Op::Loha { .. }));
+        assert_eq!(of("final_layer.adaLN_modulation.1.weight", None).way, Way::Swapped);
+        assert_eq!((found.len(), ignored), (5, 1));
+    }
+
+    #[test]
+    fn a_swapped_modulation_moves_scale_to_its_place() {
+        // diffusers' rows are scale, scale, shift, shift; the model's are shift first
+        let mut rows = [1, 1, 2, 2, 3, 3, 4, 4];
+        swap_halves(&mut rows);
+        assert_eq!(rows, [3, 3, 4, 4, 1, 1, 2, 2]);
+    }
+
+    #[test]
     fn seed_is_comfys_crc() {
         assert_eq!(string_to_seed("123456789"), 0xCBF4_3926);
     }
@@ -993,7 +1171,7 @@ mod tests {
     #[test]
     fn moss_splits_fused_qkv() {
         let m = key_map(Arch::Moss, &[("layers.0.proj.qkv.weight".to_string(), 9216)]);
-        let to = Target { tensor: "layers.0.proj.qkv.weight".to_string(), rows: Some((3072, 3072)) };
+        let to = Target::rows("layers.0.proj.qkv.weight", 3072, 3072);
         assert_eq!(m["diffusion_model.layers.0.proj.k"], to);
         assert_eq!(m["layers.0.proj.k"], to);
         assert_eq!(m["lora_unet_layers_0_proj_k"], to);

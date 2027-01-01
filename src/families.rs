@@ -89,6 +89,20 @@ pub const QWEN21: Defaults = Defaults {
     cfg: 1.0,
 };
 
+/// Qwen-Image-Edit 2511, whose code Qwen-Image and the earlier Edit models share: ComfyUI's shift. SwarmUI sets a plain
+/// shift of 3 instead.
+pub const QWEN_IMAGE: Defaults = Defaults {
+    name: "Qwen-Image",
+    dit: "diffusion_models/qwen_image_edit_2511_int8_convrot.safetensors",
+    te: Some("text_encoders/qwen_2.5_vl_7b_nvfp4.safetensors"),
+    vae: Some(QWEN_IMAGE_VAE),
+    sampling: Some(ModelSampling::Flux { shift: 1.15 }),
+    takes_shift: true,
+    sampler: "euler",
+    steps: Some(40),
+    cfg: 4.0,
+};
+
 /// Ming-Image 0.2 Design: ComfyUI's shift, the reference code's at 1024x1024. The 0.1 and 0.2 text encoders differ in the
 /// parts after the language model, so each diffusion model needs its own.
 pub const MING: Defaults = Defaults {
@@ -113,6 +127,87 @@ pub const IDEOGRAM: Defaults = Defaults {
     takes_shift: true,
     sampler: "euler",
     steps: Some(12),
+    cfg: 1.0,
+};
+
+/// Z-Image Turbo: ComfyUI's shift.
+pub const ZIMAGE: Defaults = Defaults {
+    name: "Z-Image",
+    dit: "diffusion_models/z_image_turbo_int8_convrot.safetensors",
+    te: Some("text_encoders/qwen_3_4b_fp8_mixed.safetensors"),
+    vae: Some(FLUX1_VAE),
+    sampling: Some(ModelSampling::Flow { shift: 3.0 }),
+    takes_shift: true,
+    sampler: "euler",
+    steps: Some(8),
+    cfg: 1.0,
+};
+
+/// FLUX.1 dev and Kontext: ComfyUI's shift. The text encoder here is T5-XXL, and [`CLIP_L`] is the second.
+pub const FLUX1: Defaults = Defaults {
+    name: "FLUX.1",
+    dit: "diffusion_models/flux1-dev-kontext_fp8_scaled.safetensors",
+    te: Some("text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors"),
+    vae: Some(FLUX1_VAE),
+    sampling: Some(ModelSampling::Flux { shift: 1.15 }),
+    takes_shift: true,
+    sampler: "euler",
+    steps: Some(20),
+    cfg: 1.0,
+};
+
+/// FLUX.1 schnell, which has no shift.
+pub const SCHNELL: Defaults = Defaults { name: "FLUX.1 schnell", sampling: Some(ModelSampling::Flow { shift: 1.0 }), steps: Some(4), ..FLUX1 };
+
+/// Chroma1-HD, made from schnell, without its distillation: ComfyUI's shift. SwarmUI sets a plain shift of 1 instead.
+pub const CHROMA: Defaults = Defaults { name: "Chroma", dit: "diffusion_models/Chroma1-HD-fp8mixed.safetensors", steps: Some(26), cfg: 4.0, ..FLUX1 };
+
+/// Stable Diffusion 3.5 Medium: ComfyUI's shift, and the release's steps and CFG. The text encoder here is T5-XXL, beside
+/// [`CLIP_L`] and [`CLIP_G`], and a checkpoint can hold all three and the VAE.
+pub const SD3: Defaults = Defaults {
+    name: "SD 3.5",
+    dit: "diffusion_models/sd3.5_medium.safetensors",
+    te: Some("text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors"),
+    vae: Some(SD3_VAE),
+    sampling: Some(ModelSampling::Flow { shift: 3.0 }),
+    takes_shift: true,
+    sampler: "euler",
+    steps: Some(40),
+    cfg: 4.5,
+};
+
+/// FLUX.2 klein, distilled for four steps.
+pub const FLUX2: Defaults = Defaults {
+    name: "FLUX.2 klein",
+    dit: "diffusion_models/flux-2-klein-4b-fp8.safetensors",
+    te: Some("text_encoders/qwen_3_4b_fp8_mixed.safetensors"),
+    vae: Some(FLUX2_VAE),
+    sampling: Some(ModelSampling::Flux { shift: 2.02 }),
+    takes_shift: true,
+    sampler: "euler",
+    steps: Some(4),
+    cfg: 1.0,
+};
+
+/// FLUX.2 dev, distilled for guidance alone. Its files are the smallest official ones: 21 GB and 12 GB.
+pub const FLUX2_DEV: Defaults = Defaults {
+    name: "FLUX.2 dev",
+    dit: "diffusion_models/flux2-dev-nvfp4.safetensors",
+    te: Some("text_encoders/mistral_3_small_flux2_fp4_mixed.safetensors"),
+    steps: Some(20),
+    ..FLUX2
+};
+
+/// FLUX.3 Image klein, distilled for 8 or 16 steps.
+pub const FLUX3: Defaults = Defaults {
+    name: "FLUX.3",
+    dit: "diffusion_models/flux3-image-klein-int8-convrot.safetensors",
+    te: Some("text_encoders/qwen3vl_4b.safetensors"),
+    vae: Some(FLUX2_VAE),
+    sampling: Some(ModelSampling::Flux { shift: 1.93586 }),
+    takes_shift: true,
+    sampler: "er_sde",
+    steps: Some(16),
     cfg: 1.0,
 };
 
@@ -184,6 +279,13 @@ pub const DREAMLITE2: DreamLite2Files =
 pub const DREAMLITE2_VAE: &str = "VAE/DreamLite2/taef2.safetensors";
 
 pub const QWEN_IMAGE_VAE: &str = "VAE/qwen_image_vae.safetensors";
+pub const FLUX1_VAE: &str = "VAE/Flux/ae.safetensors";
+/// FLUX.1's second text encoder.
+pub const CLIP_L: &str = "text_encoders/clip_l.safetensors";
+/// SD 3's bigG text encoder.
+pub const CLIP_G: &str = "text_encoders/clip_g.safetensors";
+/// Where SwarmUI keeps it.
+pub const SD3_VAE: &str = "VAE/OfficialStableDiffusion/sd35_vae.safetensors";
 pub const FLUX2_VAE: &str = "VAE/flux2-vae.safetensors";
 
 // Restoration, upscaling, background removal and 3D, which the CLI runs as tools.
@@ -209,7 +311,7 @@ pub const IDOL_DECODER: &str = "VAE/idol_decoder_fp16.safetensors";
 mod tests {
     use super::*;
 
-    const ALL: [Defaults; 10] = [KREA2, ANIMA, MOSS, QWEN21, MING, IDEOGRAM, SD1, SDXL, H3, H3_IMAGE];
+    const ALL: [Defaults; 19] = [KREA2, ANIMA, MOSS, QWEN21, QWEN_IMAGE, MING, IDEOGRAM, ZIMAGE, FLUX1, SCHNELL, CHROMA, FLUX2, FLUX2_DEV, FLUX3, SD3, SD1, SDXL, H3, H3_IMAGE];
 
     #[test]
     fn shift_replaces_only_a_shift() {

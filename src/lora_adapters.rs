@@ -4,7 +4,7 @@
 //! ComfyUI can only compute in float32, are not.
 
 use anyhow::{bail, ensure, Result};
-use half::bf16;
+use half::{bf16, f16};
 
 /// The compute dtype: its rounding, and the `torch.finfo().eps` that `weight_decompose` adds to norms.
 #[derive(Clone, Copy)]
@@ -15,6 +15,7 @@ pub struct Work {
 
 impl Work {
     pub const BF16: Work = Work { round: |x| bf16::from_f32(x).to_f32(), eps: 0.0078125 };
+    pub const F16: Work = Work { round: |x| f16::from_f32(x).to_f32(), eps: 0.0009765625 };
     pub const F32: Work = Work { round: |x| x, eps: f32::EPSILON };
 }
 
@@ -294,27 +295,28 @@ pub fn boft(blocks: &Tensor, rescale: Option<&Tensor>, alpha: f32, strength: f32
 }
 
 /// DoRA (`weight_decompose`): `w` afterwards. `scale` is `dora_scale`, by row if it has one value per
-/// row, else by column.
-pub fn dora(scale: &Tensor, w: &Tensor, diff: &[f32], alpha: f32, strength: f32, work: Work) -> Result<Vec<f32>> {
+/// row, else by column. A convolution's `w` is flattened, and a column of it is the `kernel` values of an input channel.
+#[allow(clippy::too_many_arguments)]
+pub fn dora(scale: &Tensor, w: &Tensor, kernel: usize, diff: &[f32], alpha: f32, strength: f32, work: Work) -> Result<Vec<f32>> {
     let rb = work.round;
     let (rows, cols) = (w.rows(), w.shape[1]);
     let mut calc = vec![0.0f32; w.data.len()];
     par_items(&mut calc, 1, |i, o| o[0] = rb(w.data[i] + rb(alpha * diff[i])));
     let by_row = scale.rows() == rows;
-    ensure!(scale.data.len() == if by_row { rows } else { cols }, "a dora_scale of shape {:?} for a weight of {:?}", scale.shape, w.shape);
+    ensure!(scale.data.len() == if by_row { rows } else { cols / kernel }, "a dora_scale of shape {:?} for a weight of {:?}", scale.shape, w.shape);
     let mut factor = vec![0.0f32; scale.data.len()];
     if by_row {
         // each row is summed in order by one thread, as one sum would be
         par_items(&mut factor, 1, |i, o| o[0] = w.data[i * cols..(i + 1) * cols].iter().map(|x| x * x).sum());
     } else {
         for row in calc.chunks_exact(cols) {
-            row.iter().zip(&mut factor).for_each(|(x, n)| *n += x * x);
+            row.chunks_exact(kernel).zip(&mut factor).for_each(|(x, n)| x.iter().for_each(|x| *n += x * x));
         }
     }
     factor.iter_mut().zip(&scale.data).for_each(|(n, s)| *n = rb(s / rb(rb(n.sqrt()) + work.eps)));
     let mut out = vec![0.0f32; calc.len()];
     par_items(&mut out, 1, |i, o| {
-        let x = rb(calc[i] * factor[if by_row { i / cols } else { i % cols }]);
+        let x = rb(calc[i] * factor[if by_row { i / cols } else { i % cols / kernel }]);
         o[0] = if strength != 1.0 { rb(w.data[i] + rb(strength * rb(x - w.data[i]))) } else { x };
     });
     Ok(out)
@@ -401,8 +403,33 @@ mod tests {
     #[test]
     fn dora_rescales_rows_to_the_norm() {
         let w = t(&[1, 2], &[3.0, 4.0]);
-        let out = dora(&t(&[1, 1], &[10.0]), &w, &[0.0, 0.0], 1.0, 1.0, Work::F32).unwrap();
+        let out = dora(&t(&[1, 1], &[10.0]), &w, 1, &[0.0, 0.0], 1.0, 1.0, Work::F32).unwrap();
         let k = 10.0 / (5.0 + f32::EPSILON);
         assert_eq!(out, [3.0 * k, 4.0 * k]);
+    }
+
+    /// A 2x2 kernel over two input channels: each channel's norm is over its whole kernel, in every output.
+    #[test]
+    fn dora_on_a_convolution_goes_by_input_channel() {
+        let w = t(&[2, 8], &[1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        let norms = [8f32.sqrt() + f32::EPSILON, 2.0 + f32::EPSILON];
+        let out = dora(&t(&[1, 2, 1, 1], &[4.0, 6.0]), &w, 4, &[0.0; 16], 1.0, 1.0, Work::F32).unwrap();
+        for (i, o) in out.iter().enumerate() {
+            let c = i % 8 / 4;
+            assert!((o - w.data[i] * [4.0, 6.0][c] / norms[c]).abs() < 1e-6, "{i}: {o}");
+        }
+    }
+
+    #[test]
+    fn a_kronecker_product_covers_a_convolution() {
+        // w1 [1, 2] by w2 [1, 1, 1, 2]: torch.kron of [1, 2, 1, 1] and [1, 1, 1, 2] is [1, 2, 1, 2]
+        let k = kron(&t(&[1, 2], &[2.0, 3.0]), &t(&[1, 1, 1, 2], &[5.0, 7.0]), Work::F32);
+        assert_eq!((k.shape, k.data), (vec![1, 4], vec![10.0, 14.0, 15.0, 21.0]));
+    }
+
+    #[test]
+    fn fp16_work_rounds_as_it_goes() {
+        let (a, b) = (t(&[1, 1], &[1.0009765625]), t(&[1, 1], &[1.0009765625]));
+        assert_eq!(kron(&a, &b, Work::F16).data, [1.001953125]);
     }
 }

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// bigG pads its chunks with token 0 (`SDXLClipGTokenizer`'s `pad_with_end=False`).
-const G_PAD: u32 = 0;
+pub(super) const G_PAD: u32 = 0;
 
 /// SDXL's size conditioning (`CLIPTextEncodeSDXL`'s inputs); a plain prompt has the latent's size, no crop, and
 /// targets that size.
@@ -61,6 +61,14 @@ struct Model {
     unet: Unet,
     /// From the checkpoint's marker keys.
     prediction: unet::Prediction,
+    lora: lora::State,
+}
+
+/// A checkpoint as the UNet and the text encoders read it. They are in other layouts once loaded, so LoRAs open it again.
+fn checkpoint(path: &Path, env: &Stream) -> Result<st::SafeTensors> {
+    let mut st = st::SafeTensors::open(path)?;
+    formats::at(path, formats::rest_to_bf16(&mut st, "sd", |_| true, &[], env))?;
+    Ok(st)
 }
 
 /// One encoded prompt.
@@ -87,22 +95,27 @@ pub(super) struct Sd {
 }
 
 impl FamilyState for Sd {
-    fn set_loras(&mut self, loras: &[lora::Lora], _: &Stream) -> Result<()> {
-        if self.model.is_none() {
-            return nothing_for(loras, "diffusion model");
-        }
-        if !loras.is_empty() {
-            return Err(lora::Unsupported("LoRAs on SD 1.x and SDXL".into()).into());
+    fn set_loras(&mut self, loras: &[lora::Lora], st: &Stream) -> Result<()> {
+        let Some(m) = &mut self.model else { return nothing_for(loras, "diffusion model") };
+        if !m.lora.matches(loras) && m.unet.apply_loras(&checkpoint(&m.path, st)?, &mut m.lora, loras, st)? {
+            // they hold cross-attention's keys and values
+            self.clear_prompts();
         }
         Ok(())
     }
 
-    fn set_text_encoder_loras(&mut self, _: Option<&mut SharedTe>, loras: &[lora::Lora], _: &Stream) -> Result<()> {
-        if self.te.is_none() {
-            return nothing_for(loras, "text encoder");
+    fn set_text_encoder_loras(&mut self, _: Option<&mut SharedTe>, loras: &[lora::Lora], st: &Stream) -> Result<()> {
+        let Some((path, l, g)) = &mut self.te else { return nothing_for(loras, "text encoder") };
+        if l.has_loras(loras) && g.as_ref().is_none_or(|g| g.has_loras(loras)) {
+            return Ok(());
         }
-        if !loras.is_empty() {
-            return Err(lora::Unsupported("LoRAs on SD 1.x and SDXL".into()).into());
+        let file = checkpoint(path, st)?;
+        let mut changed = l.apply_loras(&file, loras, st)?;
+        if let Some(g) = g {
+            changed |= g.apply_loras(&file, loras, st)?;
+        }
+        if changed {
+            self.clear_prompts();
         }
         Ok(())
     }
@@ -148,7 +161,9 @@ fn clip_layer(layers: usize, stop: Option<i32>, xl: bool) -> Result<(usize, bool
 
 /// `ClipTokenWeightEncoder.encode_token_weights` of one encoder: the chunks' hidden states, those of weighted tokens
 /// pushed away from an empty prompt's by their weight, and the first chunk's pooled output.
-fn encode_weighted(enc: &Clip, chunks: &[Vec<(u32, f32)>], pad: u32, layer: (usize, bool), pooled: bool, st: &Stream) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
+///
+/// `pooled` asks for that output, projected or not.
+pub(super) fn encode_weighted(enc: &Clip, chunks: &[Vec<(u32, f32)>], pad: u32, layer: (usize, bool), pooled: Option<bool>, st: &Stream) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
     let weighted = chunks.iter().flatten().any(|(_, w)| *w != 1.0);
     let mut ids: Vec<Vec<u32>> = chunks.iter().map(|c| c.iter().map(|(t, _)| *t).collect()).collect();
     if weighted {
@@ -157,7 +172,7 @@ fn encode_weighted(enc: &Clip, chunks: &[Vec<(u32, f32)>], pad: u32, layer: (usi
         empty.resize(CLIP_CHUNK, pad);
         ids.push(empty);
     }
-    let out = enc.encode(&ids, layer.0, layer.1, pooled, st)?;
+    let out = enc.run(&ids, layer.0, layer.1, pooled, st)?;
     let d = enc.width;
     let mut hidden = out.hidden;
     if weighted {
@@ -175,6 +190,14 @@ fn encode_weighted(enc: &Clip, chunks: &[Vec<(u32, f32)>], pad: u32, layer: (usi
         hidden.truncate(chunks.len() * CLIP_CHUNK * d);
     }
     Ok((hidden, out.pooled))
+}
+
+/// CLIP-L's chunks as bigG's tokenizer pads them, with 0.
+pub(super) fn g_chunks(chunks: &[Vec<(u32, f32)>]) -> Vec<Vec<(u32, f32)>> {
+    chunks.iter().map(|c| {
+        let end = c.iter().position(|(t, _)| *t == CLIP_END).unwrap_or(c.len() - 1);
+        c.iter().enumerate().map(|(i, &(t, w))| if i > end { (G_PAD, w) } else { (t, w) }).collect()
+    }).collect()
 }
 
 /// VRAM left over when the text encoders or the UNet go back in, for what runs with them at once.
@@ -293,15 +316,10 @@ impl Sd {
         let scale = f32::from_bits(*scale);
         let xl = g.is_some();
         let (mut ctx, pooled) = match g {
-            None => encode_weighted(l, chunks, CLIP_END, clip_layer(l.layers(), *stop, false)?, false, st)?,
+            None => encode_weighted(l, chunks, CLIP_END, clip_layer(l.layers(), *stop, false)?, None, st)?,
             Some(g) => {
-                let (lh, _) = encode_weighted(l, chunks, CLIP_END, clip_layer(l.layers(), *stop, true)?, false, st)?;
-                // bigG's chunks pad with 0
-                let g_chunks: Vec<Vec<(u32, f32)>> = chunks.iter().map(|c| {
-                    let end = c.iter().position(|(t, _)| *t == CLIP_END).unwrap_or(c.len() - 1);
-                    c.iter().enumerate().map(|(i, &(t, w))| if i > end { (G_PAD, w) } else { (t, w) }).collect()
-                }).collect();
-                let (gh, pooled) = encode_weighted(g, &g_chunks, G_PAD, clip_layer(g.layers(), *stop, true)?, true, st)?;
+                let (lh, _) = encode_weighted(l, chunks, CLIP_END, clip_layer(l.layers(), *stop, true)?, None, st)?;
+                let (gh, pooled) = encode_weighted(g, &g_chunks(chunks), G_PAD, clip_layer(g.layers(), *stop, true)?, Some(true), st)?;
                 let rows = chunks.len() * CLIP_CHUNK;
                 let (dl, dg) = (l.width, g.width);
                 let mut ctx = Vec::with_capacity(rows * (dl + dg));
@@ -373,15 +391,14 @@ impl Generator {
         f.clear_prompts();
         f.model = None;
         let t0 = Instant::now();
-        let mut st = st::SafeTensors::open(path)?;
+        let st = checkpoint(path, &env.st)?;
         let prediction = unet::prediction(|k| st.has(k)).map_err(|why| anyhow::anyhow!("{}: {why}", path.display()))?;
-        formats::at(path, formats::rest_to_bf16(&mut st, "sd", |_| true, &[], &env.st))?;
         let mut unet = Unet::load(&st, env.int8_weights, &env.st)?;
         unet.int8_attn = env.int8_attn;
         let xl = unet.adm > 0;
         eprintln!("{} UNet ready in {:.1}s ({})", if xl { "SDXL" } else { "SD 1.x" }, t0.elapsed().as_secs_f64(),
             if env.int8_weights { "int8 linears" } else { "fp16" });
-        f.model = Some(Model { path: path.to_path_buf(), unet, prediction });
+        f.model = Some(Model { path: path.to_path_buf(), unet, prediction, lora: lora::State::default() });
         if clip::has_clip_l(&st) && f.te.as_ref().map_or(true, |t| t.0 != path) {
             let t1 = Instant::now();
             f.te = None;

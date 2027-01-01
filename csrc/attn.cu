@@ -131,22 +131,26 @@ struct Tiled {
     static constexpr int SMEM = (V_OFFSET + VD * VP) * 2;
 };
 
-// two bf16 as one fp16 pair
-__device__ __forceinline__ uint bf2_to_h2(uint x) {
+// v's scale in fp16, undone on the output: without a norm it can pass fp16's 65504 (Z-Image's reaches 86528), and one
+// infinity makes the whole picture NaN
+constexpr float V_SCALE = 1.f / 16;
+
+// two bf16 as one fp16 pair, times `scale`
+__device__ __forceinline__ uint bf2_to_h2(uint x, float scale = 1.f) {
     const __nv_bfloat162 b = *(const __nv_bfloat162*)&x;
-    const __half2 h = __floats2half2_rn(__bfloat162float(b.x), __bfloat162float(b.y));
+    const __half2 h = __floats2half2_rn(__bfloat162float(b.x) * scale, __bfloat162float(b.y) * scale);
     return *(const uint*)&h;
 }
 
 // 8 bf16 at p as 4 fp16 pairs, in one load where the 8-element runs are 16-byte aligned
 template <bool Vec>
-__device__ __forceinline__ void load8(const bf16* p, uint* h) {
+__device__ __forceinline__ void load8(const bf16* p, uint* h, float scale = 1.f) {
     if (Vec) {
         const uint4 x = *(const uint4*)p;
-        h[0] = bf2_to_h2(x.x); h[1] = bf2_to_h2(x.y); h[2] = bf2_to_h2(x.z); h[3] = bf2_to_h2(x.w);
+        h[0] = bf2_to_h2(x.x, scale); h[1] = bf2_to_h2(x.y, scale); h[2] = bf2_to_h2(x.z, scale); h[3] = bf2_to_h2(x.w, scale);
     } else {
         __half2 h2[4];
-        for (int j = 0; j < 4; ++j) h2[j] = __floats2half2_rn(__bfloat162float(p[2 * j]), __bfloat162float(p[2 * j + 1]));
+        for (int j = 0; j < 4; ++j) h2[j] = __floats2half2_rn(__bfloat162float(p[2 * j]) * scale, __bfloat162float(p[2 * j + 1]) * scale);
         memcpy(h, h2, 16);
     }
 }
@@ -246,8 +250,8 @@ __global__ void __launch_bounds__(Tiled<KD, BM, BN>::THREADS) attn_tiled_kernel(
             uint x[4];
             if (vv) {
                 const uint4 z = vpf[i];
-                x[0] = bf2_to_h2(z.x); x[1] = bf2_to_h2(z.y); x[2] = bf2_to_h2(z.z); x[3] = bf2_to_h2(z.w);
-            } else if (k0 + r < sk) load8<false>(vp + (int64_t)(k0 + r) * v_rs + c, x);
+                x[0] = bf2_to_h2(z.x, V_SCALE); x[1] = bf2_to_h2(z.y, V_SCALE); x[2] = bf2_to_h2(z.z, V_SCALE); x[3] = bf2_to_h2(z.w, V_SCALE);
+            } else if (k0 + r < sk) load8<false>(vp + (int64_t)(k0 + r) * v_rs + c, x, V_SCALE);
             else x[0] = x[1] = x[2] = x[3] = 0;
             half* xh = (half*)x;
             for (int j = 0; j < 8; ++j) vs[(c + j) * VP + r] = xh[j];
@@ -310,11 +314,11 @@ __global__ void __launch_bounds__(Tiled<KD, BM, BN>::THREADS) attn_tiled_kernel(
     const bool r1 = q0 + qw + 8 < sq;
     for (int n = 0; n < VD / 8; ++n) {
         // a thread holds channels t * 2 and t * 2 + 1 of each 8 of its two rows
-        o0[n * 8 + t * 2] = __float2bfloat16_rn(acc[n][0] / l[0]);
-        o0[n * 8 + t * 2 + 1] = __float2bfloat16_rn(acc[n][1] / l[0]);
+        o0[n * 8 + t * 2] = __float2bfloat16_rn(acc[n][0] / l[0] / V_SCALE);
+        o0[n * 8 + t * 2 + 1] = __float2bfloat16_rn(acc[n][1] / l[0] / V_SCALE);
         if (r1) {
-            o1[n * 8 + t * 2] = __float2bfloat16_rn(acc[n][2] / l[1]);
-            o1[n * 8 + t * 2 + 1] = __float2bfloat16_rn(acc[n][3] / l[1]);
+            o1[n * 8 + t * 2] = __float2bfloat16_rn(acc[n][2] / l[1] / V_SCALE);
+            o1[n * 8 + t * 2 + 1] = __float2bfloat16_rn(acc[n][3] / l[1] / V_SCALE);
         }
     }
     if (vc0 == 0 && t == 0) {

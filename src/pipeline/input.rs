@@ -31,8 +31,8 @@ impl Prompt {
     }
 }
 
-/// A reference latent, [channels, height, width] f32 at model scale: 16 channels for Krea 2, 64 for Qwen Image 2.1.
-#[derive(Clone)]
+/// A reference latent, [channels, height, width] f32 at model scale: 16 channels for Krea 2 and FLUX.1, 64 for Qwen Image 2.1.
+#[derive(Clone, PartialEq)]
 pub struct Reference {
     pub latent: Vec<f32>,
     pub height: usize,

@@ -8,6 +8,7 @@
 
 use crate::cuda::{memcpy_2d_d2d, DevBuf, Stream, Weights};
 use crate::ffi::{k, null, off, s, DT_F16, DT_F32, P, PM};
+use crate::lora::{self, Arch, Lora, State};
 use crate::offload::Layout;
 use crate::st::{f16_bytes, f32_bytes, Dt, SafeTensors};
 use anyhow::{bail, Context as _, Result};
@@ -222,6 +223,11 @@ impl Builder<'_> {
     }
 }
 
+/// The widest Hadamard group that divides a row `k` wide, 0 for none: SD 1.5's 320 and 640 wide linears take 64.
+fn rotation(k: usize) -> i32 {
+    [256, 64].into_iter().find(|g| k % *g as usize == 0).unwrap_or(0)
+}
+
 impl Unet {
     pub fn load(st: &SafeTensors, int8: bool, s0: &Stream) -> Result<Self> {
         if !is_unet(|k| st.has(k)) {
@@ -291,64 +297,10 @@ impl Unet {
         let mut parts = Vec::new();
         let mut linears = HashMap::new();
         let mut where_ = HashMap::new();
-        let all: Vec<(String, Vec<Op>)> = std::iter::once(("g".to_string(), Vec::new()))
-            .chain(input.iter().enumerate().map(|(i, o)| (format!("input_blocks.{i}"), o.clone())))
-            .chain(std::iter::once(("middle_block".to_string(), middle.clone())))
-            .chain(output.iter().enumerate().map(|(i, o)| (format!("output_blocks.{i}"), o.clone())))
-            .collect();
-        for (index, (_, ops)) in all.iter().enumerate() {
-            let mut b = Builder { st, main: Layout::new(), lin: Layout::new(), lins: Vec::new() };
-            if index == 0 {
-                b.dense("t0", &["time_embed.0.weight".into()], Some("time_embed.0.bias"))?;
-                b.dense("t2", &["time_embed.2.weight".into()], Some("time_embed.2.bias"))?;
-                if adm > 0 {
-                    b.dense("l0", &["label_emb.0.0.weight".into()], Some("label_emb.0.0.bias"))?;
-                    b.dense("l2", &["label_emb.0.2.weight".into()], Some("label_emb.0.2.bias"))?;
-                }
-                b.norm("out.n", "out.0")?;
-                b.conv("out.c", "out.2", 0, CH_PAD)?;
-            }
-            for op in ops {
-                match op {
-                    Op::ConvIn => {
-                        b.conv("in", "input_blocks.0.0", CH_PAD, 0)?;
-                    }
-                    Op::Res { key, skip, .. } => {
-                        b.norm(&format!("{key}.n1"), &format!("{key}.in_layers.0"))?;
-                        b.conv(&format!("{key}.c1"), &format!("{key}.in_layers.2"), 0, 0)?;
-                        b.dense(&format!("{key}.emb"), &[format!("{key}.emb_layers.1.weight")], Some(&format!("{key}.emb_layers.1.bias")))?;
-                        b.norm(&format!("{key}.n2"), &format!("{key}.out_layers.0"))?;
-                        b.conv(&format!("{key}.c2"), &format!("{key}.out_layers.3"), 0, 0)?;
-                        if *skip {
-                            b.conv(&format!("{key}.skip"), &format!("{key}.skip_connection"), 0, 0)?;
-                        }
-                    }
-                    Op::Transformer { key, depth, .. } => {
-                        b.norm(&format!("{key}.norm"), &format!("{key}.norm"))?;
-                        b.linear(&format!("{key}.pin"), &[format!("{key}.proj_in.weight")], Some(&format!("{key}.proj_in.bias")))?;
-                        b.linear(&format!("{key}.pout"), &[format!("{key}.proj_out.weight")], Some(&format!("{key}.proj_out.bias")))?;
-                        for t in 0..*depth {
-                            let tk = format!("{key}.transformer_blocks.{t}");
-                            for n in ["norm1", "norm2", "norm3"] {
-                                b.norm(&format!("{tk}.{n}"), &format!("{tk}.{n}"))?;
-                            }
-                            b.linear(&format!("{tk}.qkv"), &["q", "k", "v"].map(|x| format!("{tk}.attn1.to_{x}.weight")), None)?;
-                            b.linear(&format!("{tk}.o1"), &[format!("{tk}.attn1.to_out.0.weight")], Some(&format!("{tk}.attn1.to_out.0.bias")))?;
-                            b.linear(&format!("{tk}.q2"), &[format!("{tk}.attn2.to_q.weight")], None)?;
-                            b.dense(&format!("{tk}.kv2"), &[format!("{tk}.attn2.to_k.weight"), format!("{tk}.attn2.to_v.weight")], None)?;
-                            b.linear(&format!("{tk}.o2"), &[format!("{tk}.attn2.to_out.0.weight")], Some(&format!("{tk}.attn2.to_out.0.bias")))?;
-                            b.linear(&format!("{tk}.ff1"), &[format!("{tk}.ff.net.0.proj.weight")], Some(&format!("{tk}.ff.net.0.proj.bias")))?;
-                            b.linear(&format!("{tk}.ff2"), &[format!("{tk}.ff.net.2.weight")], Some(&format!("{tk}.ff.net.2.bias")))?;
-                        }
-                    }
-                    Op::Down { key, .. } => {
-                        b.conv(&format!("{key}.down"), &format!("{key}.op"), 0, 0)?;
-                    }
-                    Op::Up { key, .. } => {
-                        b.conv(&format!("{key}.up"), &format!("{key}.conv"), 0, 0)?;
-                    }
-                }
-            }
+        let all: Vec<&[Op]> = std::iter::once(&[][..]).chain(input.iter().map(Vec::as_slice)).chain(std::iter::once(middle.as_slice()))
+            .chain(output.iter().map(Vec::as_slice)).collect();
+        for (index, &ops) in all.iter().enumerate() {
+            let b = Self::part(st, adm, index, ops)?;
             let mut host = vec![0u8; b.main.size];
             b.main.pack(st, &mut host)?;
             let main = DevBuf::alloc(b.main.size.max(1))?;
@@ -369,8 +321,7 @@ impl Unet {
                     let mut at = 0;
                     for (key, n, kk) in &b.lins {
                         let (w, sc) = (at, at + (n * kk).next_multiple_of(256));
-                        // the widest Hadamard group that divides the row: SD 1.5's 320 and 640 wide linears take 64
-                        let rotate = [256, 64].into_iter().find(|g| *kk % *g as usize == 0).unwrap_or(0i32);
+                        let rotate = rotation(*kk);
                         k!(gpu_sd_quant_rows(f.at(b.lin.off(&format!("{key}.w"))), *kk as i64, q.at(w), q.at(sc), *n as i32, *kk as i32, rotate,
                             s(s0)))?;
                         offs.insert(key.clone(), (w, sc, rotate));
@@ -395,6 +346,129 @@ impl Unet {
         ones.upload(0, &f16_bytes(&vec![1.0; widest]), s0)?;
         s0.sync()?;
         Ok(Unet { parts, linears, where_, input, middle, output, model_channels, adm, context_dim, downsamplings, int8_attn: true, int8, ones })
+    }
+
+    /// The weights of part `index`, whose ops are `ops`, as the kernels read them: 0 is the globals.
+    fn part<'a>(st: &'a SafeTensors, adm: usize, index: usize, ops: &[Op]) -> Result<Builder<'a>> {
+        let mut b = Builder { st, main: Layout::new(), lin: Layout::new(), lins: Vec::new() };
+        if index == 0 {
+            b.dense("t0", &["time_embed.0.weight".into()], Some("time_embed.0.bias"))?;
+            b.dense("t2", &["time_embed.2.weight".into()], Some("time_embed.2.bias"))?;
+            if adm > 0 {
+                b.dense("l0", &["label_emb.0.0.weight".into()], Some("label_emb.0.0.bias"))?;
+                b.dense("l2", &["label_emb.0.2.weight".into()], Some("label_emb.0.2.bias"))?;
+            }
+            b.norm("out.n", "out.0")?;
+            b.conv("out.c", "out.2", 0, CH_PAD)?;
+        }
+        for op in ops {
+            match op {
+                Op::ConvIn => {
+                    b.conv("in", "input_blocks.0.0", CH_PAD, 0)?;
+                }
+                Op::Res { key, skip, .. } => {
+                    b.norm(&format!("{key}.n1"), &format!("{key}.in_layers.0"))?;
+                    b.conv(&format!("{key}.c1"), &format!("{key}.in_layers.2"), 0, 0)?;
+                    b.dense(&format!("{key}.emb"), &[format!("{key}.emb_layers.1.weight")], Some(&format!("{key}.emb_layers.1.bias")))?;
+                    b.norm(&format!("{key}.n2"), &format!("{key}.out_layers.0"))?;
+                    b.conv(&format!("{key}.c2"), &format!("{key}.out_layers.3"), 0, 0)?;
+                    if *skip {
+                        b.conv(&format!("{key}.skip"), &format!("{key}.skip_connection"), 0, 0)?;
+                    }
+                }
+                Op::Transformer { key, depth, .. } => {
+                    b.norm(&format!("{key}.norm"), &format!("{key}.norm"))?;
+                    b.linear(&format!("{key}.pin"), &[format!("{key}.proj_in.weight")], Some(&format!("{key}.proj_in.bias")))?;
+                    b.linear(&format!("{key}.pout"), &[format!("{key}.proj_out.weight")], Some(&format!("{key}.proj_out.bias")))?;
+                    for t in 0..*depth {
+                        let tk = format!("{key}.transformer_blocks.{t}");
+                        for n in ["norm1", "norm2", "norm3"] {
+                            b.norm(&format!("{tk}.{n}"), &format!("{tk}.{n}"))?;
+                        }
+                        b.linear(&format!("{tk}.qkv"), &["q", "k", "v"].map(|x| format!("{tk}.attn1.to_{x}.weight")), None)?;
+                        b.linear(&format!("{tk}.o1"), &[format!("{tk}.attn1.to_out.0.weight")], Some(&format!("{tk}.attn1.to_out.0.bias")))?;
+                        b.linear(&format!("{tk}.q2"), &[format!("{tk}.attn2.to_q.weight")], None)?;
+                        b.dense(&format!("{tk}.kv2"), &[format!("{tk}.attn2.to_k.weight"), format!("{tk}.attn2.to_v.weight")], None)?;
+                        b.linear(&format!("{tk}.o2"), &[format!("{tk}.attn2.to_out.0.weight")], Some(&format!("{tk}.attn2.to_out.0.bias")))?;
+                        b.linear(&format!("{tk}.ff1"), &[format!("{tk}.ff.net.0.proj.weight")], Some(&format!("{tk}.ff.net.0.proj.bias")))?;
+                        b.linear(&format!("{tk}.ff2"), &[format!("{tk}.ff.net.2.weight")], Some(&format!("{tk}.ff.net.2.bias")))?;
+                    }
+                }
+                Op::Down { key, .. } => {
+                    b.conv(&format!("{key}.down"), &format!("{key}.op"), 0, 0)?;
+                }
+                Op::Up { key, .. } => {
+                    b.conv(&format!("{key}.up"), &format!("{key}.conv"), 0, 0)?;
+                }
+            }
+        }
+        Ok(b)
+    }
+
+    /// The part that holds a tensor of the checkpoint.
+    fn part_of(&self, tensor: &str) -> usize {
+        let after = |pre: &str| tensor.strip_prefix(pre)?.split('.').next()?.parse::<usize>().ok();
+        match (after("input_blocks."), after("output_blocks.")) {
+            (Some(i), _) => 1 + i,
+            (_, Some(i)) => 2 + self.input.len() + i,
+            _ if tensor.starts_with("middle_block.") => 1 + self.input.len(),
+            _ => 0,
+        }
+    }
+
+    /// Make the weights hold `loras`, as [`crate::lora::apply`] does. The kernels' layouts aren't the file's, so each block
+    /// with a tensor that changes is made again from the file `st`, patched, one at a time, and written where it was, in VRAM
+    /// or in RAM.
+    pub fn apply_loras(&mut self, st: &SafeTensors, state: &mut State, loras: &[Lora], s0: &Stream) -> Result<bool> {
+        lora::rebuild(Arch::Unet, st, "", state, loras, &|_| true, s0, |patches, changed| {
+            let parts: std::collections::BTreeSet<usize> = changed.iter().map(|t| self.part_of(t)).collect();
+            for index in parts {
+                let patched = patches.overlay(st, &|t| self.part_of(t) == index, s0)?;
+                self.reload(&patched, index, s0)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Write part `index` again from `st`, which has the tensors it was loaded from with other values.
+    fn reload(&mut self, st: &SafeTensors, index: usize, s0: &Stream) -> Result<()> {
+        let ops: &[Op] = match index.checked_sub(1) {
+            None => &[],
+            Some(i) if i < self.input.len() => &self.input[i],
+            Some(i) if i == self.input.len() => &self.middle,
+            Some(i) => &self.output[i - self.input.len() - 1],
+        };
+        let b = Self::part(st, self.adm, index, ops)?;
+        let part = &mut self.parts[index];
+        let mut host = vec![0u8; b.main.size];
+        b.main.pack(st, &mut host)?;
+        part.main.rewrite(&host, s0)?;
+        part.lay = b.main;
+        let mut host = vec![0u8; b.lin.size];
+        b.lin.pack(st, &mut host)?;
+        match &mut part.lin {
+            Lin::None => {}
+            Lin::F16(w, lay) => {
+                w.rewrite(&host, s0)?;
+                *lay = b.lin;
+            }
+            Lin::I8(w, offs) => {
+                // one linear at a time, so that little VRAM is needed beside the model
+                let mut out = vec![0u8; w.size()];
+                for (key, n, kk) in &b.lins {
+                    let (at, sc, rotate) = offs[key];
+                    let from = b.lin.off(&format!("{key}.w"));
+                    let f = DevBuf::alloc_async(n * kk * 2, s0)?;
+                    f.upload(0, &host[from..from + n * kk * 2], s0)?;
+                    let (q, scales) = (DevBuf::alloc_async(n * kk, s0)?, DevBuf::alloc_async(n * 4, s0)?);
+                    k!(gpu_sd_quant_rows(f.ptr(), *kk as i64, q.ptr(), scales.ptr(), *n as i32, *kk as i32, rotate, s(s0)))?;
+                    q.download(0, &mut out[at..at + n * kk], s0)?;
+                    scales.download(0, &mut out[sc..sc + n * 4], s0)?;
+                }
+                w.rewrite(&out, s0)?;
+            }
+        }
+        Ok(())
     }
 
     /// Every block's weights, to park in RAM and restore.

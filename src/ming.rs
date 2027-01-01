@@ -4,12 +4,15 @@
 //!
 //! Blocks are sandwich-normed: an RMSNorm before and another after each of the attention and the MLP, the second one
 //! inside the gate.
+//!
+//! Z-Image is the same model with learned pad tokens: the context is a Qwen3 4B's hidden states alone, and both it and the
+//! image are filled up to a multiple of 32 tokens with their pad token before the refiners.
 
 use crate::cuda::{memcpy_d2d, DevBuf, Stream};
 use crate::dit::Dit as KreaDit;
 use crate::ffi::{k, null, off, s, DT_BF16, P, PM, PRO_LAYERNORM, PRO_PLAIN, PRO_RMS, PRO_SILU, PRO_SWIGLU};
 use crate::mingte;
-use crate::offload::{plan, Layout, Plan, WeightSet};
+use crate::offload::{plan, Layout, Plan, Store, WeightSet};
 use crate::st::{bf16_bytes, f32_bytes, Dt, SafeTensors};
 use anyhow::{bail, ensure, Result};
 use std::collections::HashMap;
@@ -42,6 +45,16 @@ pub fn is_ming(rows: impl Fn(&str) -> Option<usize>) -> bool {
     rows("cap_embedder.1.weight") == Some(F) && rows("noise_refiner.0.attention.k_norm.weight").is_some()
         && rows("layers.0.attention.qkv.weight").is_some() && rows("cap_pad_token").is_none() && rows("dec_net.cond_embed.weight").is_none()
 }
+
+/// True if `rows` finds a Z-Image diffusion model: the same with its learned pad tokens.
+pub fn is_zimage(rows: impl Fn(&str) -> Option<usize>) -> bool {
+    rows("cap_embedder.1.weight") == Some(F) && rows("noise_refiner.0.attention.k_norm.weight").is_some()
+        && rows("layers.0.attention.qkv.weight").is_some() && rows("cap_pad_token").is_some() && rows("x_pad_token").is_some()
+        && rows("dec_net.cond_embed.weight").is_none() && rows("siglip_embedder.0.weight").is_none()
+}
+
+/// The width of the hidden states Z-Image reads: Qwen3 4B's.
+pub const Z_CAP: usize = 2560;
 
 /// True if the blocks are int8, the only format they run in ([`prepare`]).
 pub fn is_int8(st: &SafeTensors) -> bool {
@@ -104,6 +117,8 @@ pub struct Dit {
     pub int8_attn: bool,
     /// Int8 attention on every block, whatever the checkpoint marks.
     pub override_attn: bool,
+    /// Z-Image: the learned pad tokens fill the context and the image.
+    zimage: bool,
     /// [`int8_blocks`], after the image's refiner blocks, which are int8.
     int8_blocks: Vec<bool>,
     mods: HashMap<u32, Mods>,
@@ -143,6 +158,10 @@ pub fn globals_layout(st: &SafeTensors) -> Result<Layout> {
         g.bf16(st, key, &[name.to_string()])?;
     }
     g.f32(st, "c_n", "cap_embedder.0.weight", 0.0)?;
+    if st.has("cap_pad_token") {
+        g.bf16(st, "c_pad", &["cap_pad_token".to_string()])?;
+        g.bf16(st, "x_pad", &["x_pad_token".to_string()])?;
+    }
     g.bytes("zero", vec![0u8; F * 2]);
     Ok(g)
 }
@@ -157,10 +176,10 @@ pub fn step_activation_bytes(l: usize) -> usize {
 }
 
 /// RoPE table [len + h * w][64][(cos, sin)]: context tokens count up from 1 on the first axis; the image sits at one
-/// place on it past them, its rows and columns on the other two.
-pub fn rope_table(len: usize, h: usize, w: usize) -> Vec<f32> {
+/// place on it past them, its rows and columns on the other two. The image's `pad` tokens (Z-Image) are all at the origin.
+pub fn rope_table(len: usize, h: usize, w: usize, pad: usize) -> Vec<f32> {
     let omegas: Vec<Vec<f64>> = AXES.iter().map(|&d| (0..d / 2).map(|i| 1.0 / THETA.powf(2.0 * i as f64 / d as f64)).collect()).collect();
-    let mut t = Vec::with_capacity((len + h * w) * HD);
+    let mut t = Vec::with_capacity((len + h * w + pad) * HD);
     let mut row = |pos: [usize; 3]| {
         for (om, p) in omegas.iter().zip(pos) {
             for o in om {
@@ -179,6 +198,9 @@ pub fn rope_table(len: usize, h: usize, w: usize) -> Vec<f32> {
             row([at, y, x]);
         }
     }
+    for _ in 0..pad {
+        row([0; 3]);
+    }
     t
 }
 
@@ -195,6 +217,7 @@ impl Dit {
         s0.sync()?;
         let mut layouts = (0..REFINERS).map(|i| block_layout(st, &format!("noise_refiner.{i}"), true)).collect::<Result<Vec<_>>>()?;
         let n = n_blocks(st);
+        let zimage = gl.keys().iter().any(|k| k == "c_pad");
         let int8_blocks = [vec![true; REFINERS], int8_blocks(st, n)].concat();
         for i in 0..n {
             layouts.push(block_layout(st, &format!("layers.{i}"), true)?);
@@ -203,7 +226,17 @@ impl Dit {
         let blocks = WeightSet::load("ming blocks", st, layouts, p, threads)?;
         let refiner = (0..REFINERS).map(|i| block_layout(st, &format!("context_refiner.{i}"), false)).collect::<Result<Vec<_>>>()?;
         let refiner = WeightSet::load("ming context refiner", st, refiner, Plan { resident: 0, slots: 1 }, threads)?;
-        Ok(Dit { globals, gl, blocks, refiner, attn_variant: 0, int8_attn: true, override_attn: false, int8_blocks, mods: HashMap::new(), prof: Default::default() })
+        Ok(Dit { globals, gl, blocks, refiner, attn_variant: 0, int8_attn: true, override_attn: false, zimage, int8_blocks, mods: HashMap::new(), prof: Default::default() })
+    }
+
+    /// Everywhere this model keeps weights, to patch them in place.
+    pub fn stores(&mut self) -> Vec<Store<'_>> {
+        vec![Store::Set(&mut self.blocks), Store::Set(&mut self.refiner), Store::Buf(&self.globals, &self.gl)]
+    }
+
+    /// Forget what was derived from the weights. A [`Context`] is too, and is its holder's to drop.
+    pub fn clear_mods(&mut self) {
+        self.mods.clear();
     }
 
     fn g(&self, key: &str) -> PM {
@@ -291,6 +324,27 @@ impl Dit {
         let x = DevBuf::alloc(len * F * 2)?;
         self.gemm(n.ptr(), self.g("c_w"), self.g("c_b"), x.ptr(), q, F, mingte::CAP, st)?;
         k!(gpu_f32_to_bf16(c.direct.ptr(), off(x.ptr(), q * F * 2), (c.len * F) as i64, s(st)))?;
+        self.refine(x, len, st)
+    }
+
+    /// Z-Image's context: `rows` of a Qwen3 4B's hidden states (f32 [rows][`Z_CAP`]) through the embedder, then the pad
+    /// token up to a multiple of 32.
+    pub fn encode_zimage(&mut self, cap: &DevBuf, rows: usize, st: &Stream) -> Result<Context> {
+        ensure!(self.zimage && rows > 0, "not a Z-Image model, or an empty prompt");
+        let (c16, n) = (DevBuf::alloc_async(rows * Z_CAP * 2, st)?, DevBuf::alloc_async(rows * Z_CAP * 2, st)?);
+        k!(gpu_f32_to_bf16(cap.ptr(), c16.ptr(), (rows * Z_CAP) as i64, s(st)))?;
+        self.rms(c16.ptr(), self.g("c_n"), n.ptr(), rows, Z_CAP, st)?;
+        let len = rows.next_multiple_of(PAD_MULTIPLE);
+        let x = DevBuf::alloc(len * F * 2)?;
+        self.gemm(n.ptr(), self.g("c_w"), self.g("c_b"), x.ptr(), rows, F, Z_CAP, st)?;
+        for i in rows..len {
+            memcpy_d2d(off(x.ptr(), i * F * 2), self.g("c_pad"), F * 2, st)?;
+        }
+        self.refine(x, len, st)
+    }
+
+    /// The context's refiner blocks over `x`.
+    fn refine(&mut self, x: DevBuf, len: usize, st: &Stream) -> Result<Context> {
         let rope = self.rope(len, 0, 0, st)?;
         let w = self.work(1, len, st)?;
         for b in 0..REFINERS {
@@ -303,10 +357,15 @@ impl Dit {
     }
 
     pub fn rope(&self, len: usize, h: usize, w: usize, st: &Stream) -> Result<DevBuf> {
-        let t = rope_table(len, h, w);
+        let t = rope_table(len, h, w, self.image_pad(h * w));
         let d = DevBuf::alloc_async(t.len() * 4, st)?;
         d.upload(0, &f32_bytes(&t), st)?;
         Ok(d)
+    }
+
+    /// Pad tokens after an image of `li` tokens.
+    fn image_pad(&self, li: usize) -> usize {
+        if self.zimage { li.next_multiple_of(PAD_MULTIPLE) - li } else { 0 }
     }
 
     fn work(&self, batch: usize, l: usize, st: &Stream) -> Result<Work> {
@@ -345,7 +404,9 @@ impl Dit {
     #[allow(clippy::too_many_arguments)]
     pub fn predict(&mut self, latent: &DevBuf, batch: usize, h: usize, w: usize, c: &Context, rope: &DevBuf, sigma: f32, den: &DevBuf, st: &Stream,
         mut probe: Option<&mut dyn FnMut(&str, &DevBuf, usize)>) -> Result<()> {
-        let li = (h / PATCH) * (w / PATCH);
+        // the image's tokens, then with its pad tokens
+        let lt = (h / PATCH) * (w / PATCH);
+        let li = lt + self.image_pad(lt);
         let l = c.len + li;
         let plane = CH * h * w * 4;
         let row = F * 2;
@@ -366,7 +427,10 @@ impl Dit {
             let ti = off(tok.ptr(), i * li * TOK * 2);
             mk!(gpu_ming_patchify(off(latent.ptr(), i * plane), ti, CH as i32, h as i32, w as i32, PATCH as i32, s(st)))?;
             // cuBLAS picks its algorithm by the rows, so each image keeps its own GEMM and its result alone
-            self.gemm(ti, self.g("x_w"), self.g("x_b"), off(img.ptr(), i * li * row), li, F, TOK, st)?;
+            self.gemm(ti, self.g("x_w"), self.g("x_b"), off(img.ptr(), i * li * row), lt, F, TOK, st)?;
+            for j in lt..li {
+                memcpy_d2d(off(img.ptr(), (i * li + j) * row), self.g("x_pad"), row, st)?;
+            }
         }
         if let Some(p) = probe.as_mut() {
             p("x_embedder", &img, li * row);
@@ -412,8 +476,8 @@ impl Dit {
         for i in 0..batch {
             let (ai, ti) = (off(work.attn.ptr(), i * li * row), off(tok.ptr(), i * li * TOK * 2));
             k!(gpu_prologue_rows(DT_BF16, PRO_LAYERNORM, off(x.ptr(), (i * l + c.len) * row), fi, null(), 0, 0, null(), 1e-6, mods.head.ptr(), zero, ai, fi,
-                li as i32, F as i32, s(st)))?;
-            self.gemm(ai, self.g("fl_w"), self.g("fl_b"), ti, li, TOK, F, st)?;
+                lt as i32, F as i32, s(st)))?;
+            self.gemm(ai, self.g("fl_w"), self.g("fl_b"), ti, lt, TOK, F, st)?;
             // the model's output is negated: its velocity points from the noise to the image
             k!(gpu_unpatch_denoised(ti, TOK as i64, off(latent.ptr(), i * plane), off(den.ptr(), i * plane), CH as i32, h as i32, w as i32, PATCH as i32,
                 -sigma, s(st)))?;
@@ -445,7 +509,7 @@ mod tests {
     #[test]
     fn rope_puts_the_image_after_the_padded_context() {
         // 33 context tokens round up to 64
-        let t = rope_table(33, 2, 3);
+        let t = rope_table(33, 2, 3, 0);
         assert_eq!(t.len(), (33 + 6) * HD);
         let row = |i: usize| &t[i * HD..(i + 1) * HD];
         assert_eq!(row(0)[0], 1f64.cos() as f32);
@@ -455,7 +519,14 @@ mod tests {
         assert_eq!(row(38)[AXES[0]], 1f64.cos() as f32);
         assert_eq!(row(38)[AXES[0] + AXES[1]], 2f64.cos() as f32);
         // a multiple of 32 isn't padded
-        assert_eq!(rope_table(64, 1, 1)[64 * HD], 65f64.cos() as f32);
+        assert_eq!(rope_table(64, 1, 1, 0)[64 * HD], 65f64.cos() as f32);
+    }
+
+    #[test]
+    fn z_image_pads_sit_at_the_origin() {
+        let t = rope_table(32, 1, 2, 30);
+        assert_eq!(t.len(), 64 * HD);
+        assert!(t[34 * HD..].chunks_exact(2).all(|c| c == [1.0, 0.0]));
     }
 
     #[test]
@@ -464,6 +535,7 @@ mod tests {
         let z_image = |k: &str| (keys.contains(&k) || k == "cap_pad_token").then_some(F);
         assert!(is_ming(|k| keys.contains(&k).then_some(F)));
         assert!(!is_ming(z_image));
+        assert!(is_zimage(|k| z_image(k).or((k == "x_pad_token").then_some(1))) && !is_zimage(|k| keys.contains(&k).then_some(F)));
         // Lumina 2 is narrower
         assert!(!is_ming(|k| keys.contains(&k).then_some(2304)));
     }

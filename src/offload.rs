@@ -142,6 +142,10 @@ impl Layout {
         *self.offsets.get(key).unwrap_or_else(|| panic!("layout key {key}"))
     }
 
+    pub fn has(&self, key: &str) -> bool {
+        self.offsets.contains_key(key)
+    }
+
     /// The keys of every entry.
     pub fn keys(&self) -> Vec<String> {
         self.offsets.keys().cloned().collect()
@@ -198,7 +202,7 @@ impl Layout {
         let mut jobs: Vec<(usize, usize, usize)> = Vec::new();
         for e in &self.entries {
             match &e.src {
-                Src::Raw(names) => {
+                Src::Raw(names) if !names.iter().any(|n| st.is_made(n)) => {
                     let mut o = e.off;
                     for n in names {
                         let b = st.bytes(n)?;
@@ -266,9 +270,9 @@ impl Layout {
             Src::Raw(names) => {
                 let mut o = 0;
                 for n in names {
-                    let b = st.bytes(n)?;
-                    d[o..o + b.len()].copy_from_slice(b);
-                    o += b.len();
+                    let len = st.info(n)?.len;
+                    st.read_into(n, &mut d[o..o + len])?;
+                    o += len;
                 }
             }
             Src::Bf16(names) => {
@@ -316,6 +320,18 @@ struct Slot {
     ready: Event,
     free: Event,
     released: bool,
+    /// The set's [`Patcher`] has been over the unit in it.
+    patched: bool,
+}
+
+/// Changes units of a lazy set in VRAM each time they get there from the file. This is for changes that RAM has no room to
+/// keep the result of: the file's mapping stays the only copy, and a unit that stays in VRAM is changed once.
+pub(crate) trait Patcher: Send {
+    /// Change `unit`, which has just been copied to `base`. Issued on `st`.
+    fn patch(&self, unit: usize, base: *mut c_void, st: &Stream) -> Result<()>;
+    fn changes(&self, unit: usize) -> bool;
+    /// The VRAM it takes meanwhile, at most.
+    fn scratch(&self) -> usize;
 }
 
 /// Where a model's weights live, to rewrite them in place.
@@ -351,6 +367,19 @@ impl Store<'_> {
 
 /// Units staged per reader thread, ahead of compute.
 const STAGING: usize = 4;
+
+/// Refuse a lazy set whose units can't pass through RAM beside everything loaded before it, rather than drive the machine to
+/// swap. Its staging buffers are all it needs there: it reads from the file, and holds images only while RAM allows.
+pub(crate) fn check_staging(what: &str, layouts: &[Layout]) -> Result<()> {
+    const MARGIN: usize = 2 << 30;
+    let need = STAGING * layouts.iter().map(|l| l.size).max().unwrap_or(0) + MARGIN;
+    match available_ram() {
+        Some(free) if free < need as u64 => Err(crate::lora::Unsupported(format!(
+            "{what} needs {:.1} GB of free RAM to run beside what is loaded, and {:.1} GB is free. Close other programs, or unload the other models",
+            need as f64 / 1e9, free as f64 / 1e9)).into()),
+        _ => Ok(()),
+    }
+}
 
 /// In place of a unit, tells a reader thread to stop.
 const STOP: usize = usize::MAX;
@@ -544,6 +573,7 @@ pub struct WeightSet {
     copy: Stream,
     lazy: Option<Lazy>,
     comfy: Option<Comfy>,
+    patcher: Option<Box<dyn Patcher>>,
     pub copied_bytes: usize,
 }
 
@@ -708,7 +738,7 @@ impl WeightSet {
         let mut slots = Vec::new();
         if !streamed.is_empty() {
             for _ in 0..plan.slots {
-                slots.push(Slot { buf: DevBuf::alloc(max_size)?, unit: None, ready: Event::new()?, free: Event::new()?, released: true });
+                slots.push(Slot { buf: DevBuf::alloc(max_size)?, unit: None, ready: Event::new()?, free: Event::new()?, released: true, patched: false });
             }
         }
         let resident_bytes: usize = layouts[..plan.resident].iter().map(|l| l.size).sum();
@@ -725,6 +755,7 @@ impl WeightSet {
             copy,
             lazy: None,
             comfy,
+            patcher: None,
             copied_bytes: 0,
         };
         ws.prefetch_initial()?;
@@ -742,7 +773,7 @@ impl WeightSet {
         let mut slots = Vec::new();
         if !streamed.is_empty() {
             for _ in 0..plan.slots {
-                slots.push(Slot { buf: DevBuf::alloc(max_size)?, unit: None, ready: Event::new()?, free: Event::new()?, released: true });
+                slots.push(Slot { buf: DevBuf::alloc(max_size)?, unit: None, ready: Event::new()?, free: Event::new()?, released: true, patched: false });
             }
         }
         let (want, want_rx) = mpsc::channel::<(usize, u64)>();
@@ -845,7 +876,7 @@ impl WeightSet {
         let total: usize = layouts.iter().map(|l| l.size).sum();
         eprintln!("[{name}] {n} units, {:.2} GB: {} resident, {} streamed via {} slots, read on use", total as f64 / 1e9, plan.resident, streamed.len(), slots.len());
         let lazy = Lazy { st, images, keep, streams, stage_only: false, keep_staged: false, want, done, staging, staged: HashMap::new(), asked: HashSet::new(), filled: vec![false; n], generation: 0, readers };
-        Ok(WeightSet { name: name.to_string(), layouts, stores, rewritten: vec![false; n], streamed, slot_of: HashMap::new(), next_rank: 0, rr: 0, slots, copy: Stream::new()?, lazy: Some(lazy), comfy, copied_bytes: 0 })
+        Ok(WeightSet { name: name.to_string(), layouts, stores, rewritten: vec![false; n], streamed, slot_of: HashMap::new(), next_rank: 0, rr: 0, slots, copy: Stream::new()?, lazy: Some(lazy), comfy, patcher: None, copied_bytes: 0 })
     }
 
     /// Move a lazy set to `p`, freeing VRAM before taking any. What leaves VRAM is read again on use,
@@ -878,7 +909,7 @@ impl WeightSet {
         }
         let max_size = self.layouts.iter().map(|l| l.size).max().unwrap_or(0);
         for _ in 0..p.slots {
-            self.slots.push(Slot { buf: DevBuf::alloc(max_size)?, unit: None, ready: Event::new()?, free: Event::new()?, released: true });
+            self.slots.push(Slot { buf: DevBuf::alloc(max_size)?, unit: None, ready: Event::new()?, free: Event::new()?, released: true, patched: false });
         }
         self.streamed = streamed;
         if let Some(l) = &mut self.lazy {
@@ -1140,6 +1171,10 @@ impl WeightSet {
         let t0 = Instant::now();
         let n = self.len();
         let r = r.min(n);
+        if self.lazy.is_some() {
+            // no host copies to move units with: they are read again
+            return self.replan(Plan { resident: r, slots: if r < n { nslots.min(n - r).max(1) } else { 0 } });
+        }
         let before = self.resident();
         self.copy.sync()?;
         // demote: make sure a host copy exists, then release the VRAM
@@ -1174,7 +1209,7 @@ impl WeightSet {
         self.copy.sync()?;
         let max_size = self.layouts.iter().map(|l| l.size).max().unwrap_or(0);
         while self.slots.len() < want_slots {
-            self.slots.push(Slot { buf: DevBuf::alloc(max_size)?, unit: None, ready: Event::new()?, free: Event::new()?, released: true });
+            self.slots.push(Slot { buf: DevBuf::alloc(max_size)?, unit: None, ready: Event::new()?, free: Event::new()?, released: true, patched: false });
         }
         self.streamed = (r..n).collect();
         self.restart_ring()?;
@@ -1228,6 +1263,10 @@ impl WeightSet {
     pub fn unit_image(&mut self, unit: usize) -> Result<Option<(*const u8, bool)>> {
         let rewritten = self.rewritten[unit];
         if let Some(l) = &self.lazy {
+            // a patch couldn't be taken back out of a weight that is converted on every read: refuse it before it is made
+            for (name, _) in self.layouts[unit].tensors(&l.st)?.iter().filter(|(n, _)| l.st.is_made(n)) {
+                l.st.bytes(name)?;
+            }
             let mut image = l.images[unit].write().unwrap();
             if !matches!(&*image, Some(Image::Pinned(_) | Image::Plain(_))) {
                 let mut b = Image::new(self.layouts[unit].size);
@@ -1237,6 +1276,53 @@ impl WeightSet {
             return Ok(image.as_mut().unwrap().bytes().map(|b| (b.as_ptr() as *const u8, rewritten)));
         }
         Ok(self.stores[unit].host.as_ref().map(|h| (h.ptr() as *const u8, rewritten)))
+    }
+
+    /// Have `patcher` change units as they get to VRAM, in place of the one before it. `changed` are the units whose result
+    /// differs from what it was, whose copies in VRAM are let go. The compute and copy streams must be idle; call
+    /// [`Self::restart_ring`] when done.
+    pub(crate) fn set_patcher(&mut self, patcher: Option<Box<dyn Patcher>>, changed: &[usize]) -> Result<()> {
+        anyhow::ensure!(self.lazy.is_some(), "{}: only a set that is read on use is patched on use", self.name);
+        self.patcher = patcher;
+        for &unit in changed {
+            if let Some(c) = &self.comfy {
+                comfy_memory::mark_stale(c.id, unit)?;
+            }
+            self.lazy.as_mut().unwrap().filled[unit] = false;
+        }
+        Ok(())
+    }
+
+    /// Whether `unit` is changed on its way to VRAM, by [`Self::set_patcher`]'s.
+    pub(crate) fn is_patched_on_use(&self, unit: usize) -> bool {
+        self.patcher.as_ref().is_some_and(|p| p.changes(unit))
+    }
+
+    /// The VRAM that changing units on their way takes, beside the activations.
+    pub(crate) fn patch_scratch(&self) -> usize {
+        self.patcher.as_ref().map_or(0, |p| p.scratch())
+    }
+
+    /// `unit` has been copied to `base`, which `compute` already waits for.
+    fn patch_arrived(&self, unit: usize, base: *mut c_void, compute: &Stream) -> Result<()> {
+        match &self.patcher {
+            Some(p) if p.changes(unit) => p.patch(unit, base, compute),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether `unit` has tensors that are converted each time they are read, which can't be rewritten in RAM and restored.
+    pub(crate) fn is_converted_on_read(&self, unit: usize) -> Result<bool> {
+        let Some(l) = &self.lazy else { return Ok(false) };
+        Ok(self.layouts[unit].tensors(&l.st)?.iter().any(|(n, _)| l.st.is_made(n)))
+    }
+
+    /// RAM that rewriting part of `unit` takes: its whole image, where a lazy set has none of its own yet.
+    pub(crate) fn bytes_to_rewrite(&self, unit: usize) -> usize {
+        match &self.lazy {
+            Some(l) if !matches!(&*l.images[unit].read().unwrap(), Some(Image::Pinned(_) | Image::Plain(_))) => self.layouts[unit].size,
+            _ => 0,
+        }
     }
 
     /// Copy `len` bytes of `src` over every copy of `unit`. Call [`Self::restart_ring`] when done.
@@ -1298,6 +1384,7 @@ impl WeightSet {
             self.slot_of.remove(&old);
         }
         slot.released = false;
+        slot.patched = false;
         self.slot_of.insert(unit, si);
         self.rr = (self.rr + 1) % ns;
         self.next_rank = (self.next_rank + 1) % self.streamed.len();
@@ -1327,6 +1414,7 @@ impl WeightSet {
                 let dst = self.stores[unit].dev.as_ref().unwrap().ptr();
                 let done = self.fill(unit, dst)?;
                 compute.wait(&done)?;
+                self.patch_arrived(unit, dst, compute)?;
                 self.lazy.as_mut().unwrap().filled[unit] = true;
             }
         }
@@ -1340,7 +1428,19 @@ impl WeightSet {
         }
         let si = self.slot_of[&unit];
         compute.wait(&self.slots[si].ready)?;
-        Ok(self.slots[si].buf.ptr())
+        let base = self.slots[si].buf.ptr();
+        if !self.slots[si].patched {
+            if let Err(e) = self.patch_arrived(unit, base, compute) {
+                // part of it may be changed already, so it is copied again before the next try
+                self.slot_of.remove(&unit);
+                let slot = &mut self.slots[si];
+                slot.free.record(compute)?;
+                (slot.unit, slot.released) = (None, true);
+                return Err(e);
+            }
+            self.slots[si].patched = true;
+        }
+        Ok(base)
     }
 
     /// Mark `unit` finished on `compute`; freed slots are refilled with upcoming units.
@@ -1412,6 +1512,7 @@ impl WeightSet {
         if !valid {
             let done = self.copy_unit(unit, ptr)?;
             compute.wait(&done)?;
+            self.patch_arrived(unit, ptr, compute)?;
             if hold.is_none() {
                 comfy_memory::mark_valid(id, unit)?;
             }

@@ -83,3 +83,50 @@ def aimdo_enable():
     # the flag is set before comfy.model_patcher is first imported, as in ComfyUI's startup
     import comfy.model_patcher
     comfy.model_patcher.CoreModelPatcher = comfy.model_patcher.ModelPatcherDynamic
+
+
+def lora_options(ap):
+    """Give a reference script's parser --lora, --capture and --clip-strength, for add_loras and capture_requantized."""
+    ap.add_argument("--lora", action="append", default=[], help="a LoRA file, path or path:strength (repeatable)")
+    ap.add_argument("--clip-strength", type=float, help="the LoRAs' strength on the text encoder, in place of their own")
+    ap.add_argument("--capture", action="append", default=[], help="a module to save as ComfyUI requantizes it, for tools/lora_cmp.py (repeatable)")
+
+
+def add_loras(model, clip, args):
+    """The model and clip, either of them None, with --lora's files, as the LoraLoader node adds them."""
+    import comfy.sd
+    import comfy.utils
+    for given in args.lora:
+        path, colon, strength = given.rpartition(":")
+        try:
+            strength = float(strength)
+        except ValueError:
+            colon = ""
+        if not colon:
+            path, strength = given, 1.0
+        on_clip = strength if args.clip_strength is None else args.clip_strength
+        model, clip = comfy.sd.load_lora_for_models(model, clip, comfy.utils.load_torch_file(path, safe_load=True), strength, on_clip)
+    for name, patcher in (("model", model), ("text encoder", clip and clip.patcher)):
+        if args.lora and patcher is not None:
+            print(f"{name}: {len(patcher.patches)} patched weights")
+    return model, clip
+
+
+def capture_requantized(modules, dump):
+    """Put each of `modules` in `dump` as ComfyUI requantizes it with its patches: <module>.float, .q and .scale."""
+    import comfy.quant_ops
+    import comfy.utils
+    seeds = {comfy.utils.string_to_seed(m): m for m in modules}
+    requantize = comfy.quant_ops.QuantizedTensor.requantize_from_float
+
+    def capture(self, tensor, **kw):
+        y = requantize(self, tensor, **kw)
+        m = seeds.get(kw.get("stochastic_rounding"))
+        if m is not None and f"{m}.q" not in dump:
+            dump[f"{m}.float"] = tensor.detach().cpu().float()
+            dump[f"{m}.q"] = y._qdata.detach().cpu().clone()
+            dump[f"{m}.scale"] = y._params.scale.detach().cpu().clone()
+        return y
+
+    if modules:
+        comfy.quant_ops.QuantizedTensor.requantize_from_float = capture

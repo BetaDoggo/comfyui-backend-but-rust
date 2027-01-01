@@ -28,9 +28,6 @@ impl NativeEngine {
         let (batch, lh, lw) = shape;
         let mode = self.preview_mode(req);
         let file = req.model.source.as_ref().ok_or_else(|| unsupported("a model without a source file"))?;
-        if !settings.loras.is_empty() {
-            return Err(unsupported("LoRAs on Ideogram 4.6's diffusion model"));
-        }
         let mut sampling = sampling(req, settings, plan, batch)?;
         if let Some(l) = &mut sampling.latent {
             ideogram::latent_in(l, lh * lw);

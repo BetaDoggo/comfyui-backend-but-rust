@@ -1,5 +1,6 @@
 //! SwarmUI's and ComfyUI's prompts as the pieces, `<break>` chunks and weighted segments the pipelines take.
 
+use diffusion::pipeline::FluxArch;
 use diffusion::tokenizer::token_weights;
 use swarm_engine_api::prompt::{PromptLeaf, PromptLeafKind};
 use swarm_engine_api::*;
@@ -89,18 +90,18 @@ fn chunk_segments(leaves: &[PromptLeaf], family: Family) -> Result<Vec<(String, 
             PromptLeafKind::Text(_) if family == Family::Ideogram && leaf.weight != 1.0 => return Err("prompt weights on Ideogram 4.6".into()),
             PromptLeafKind::Text(t) if family == Family::Ideogram => text.push_str(t),
             // one segment per leaf, tokenized apart and weighted by the pipeline, as SwarmTextEncodeAdvanced does for a tokenizer without weights
-            PromptLeafKind::Text(t) if matches!(family, Family::Krea2 | Family::Qwen21) => segments.push((t.clone(), leaf.weight as f32)),
+            PromptLeafKind::Text(t) if matches!(family, Family::Krea2 | Family::Qwen21 | Family::QwenImage) => segments.push((t.clone(), leaf.weight as f32)),
             PromptLeafKind::Text(t) if family.one_piece() => text.push_str(t),
             // SwarmTextEncodeAdvanced tokenizes each piece with weights disabled: parentheses are literal, escaped ones lose
             // their backslash
-            PromptLeafKind::Text(t) if family == Family::Sd => segments.push((t.replace("\\)", ")").replace("\\(", "("), leaf.weight as f32)),
+            PromptLeafKind::Text(t) if family.weights_syntax() => segments.push((t.replace("\\)", ")").replace("\\(", "("), leaf.weight as f32)),
             PromptLeafKind::Text(t) => segments.push((t.clone(), leaf.weight as f32)),
             PromptLeafKind::Embed(_) => return Err("embeddings in prompts".into()),
             PromptLeafKind::LoraHook(_) => return Err("LoRA hooks in prompts".into()),
             PromptLeafKind::Break => unreachable!("chunks() splits on breaks"),
         }
     }
-    if matches!(family, Family::SenseNova | Family::Ideogram) || family.one_piece() && !matches!(family, Family::Krea2 | Family::Qwen21) {
+    if matches!(family, Family::SenseNova | Family::Ideogram) || family.one_piece() && !matches!(family, Family::Krea2 | Family::Qwen21 | Family::QwenImage) {
         segments.push((text, 1.0));
     }
     Ok(segments)
@@ -125,6 +126,9 @@ fn encode_chunks(req: &TextEncodeRequest, family: Family) -> Result<Encoded, Str
             TextEncoderPatch::Lora { .. } => {}
             TextEncoderPatch::Hooks { .. } => return Err("LoRA hooks".into()),
             TextEncoderPatch::StopAtLayer { .. } if family == Family::Sd => {}
+            // Chroma's prompts already end without padding, and SwarmUI asks for that again
+            TextEncoderPatch::T5Length { min_padding: 0, min_length: 0 | 1 } if family == Family::Flux(FluxArch::Chroma) => {}
+            TextEncoderPatch::T5Length { .. } => return Err("T5 Tokenizer Options on this model (Chroma takes them at 0)".into()),
             TextEncoderPatch::StopAtLayer { .. } => return Err("CLIP Stop At Layer".into()),
         }
     }
@@ -132,7 +136,7 @@ fn encode_chunks(req: &TextEncodeRequest, family: Family) -> Result<Encoded, Str
         // Qwen tokenizers run with weights disabled, Anima's T5 tokens take ComfyUI's emphasis.
         TextEncodeMode::Plain { text } if family == Family::Anima => Ok(Encoded::Whole(vec![token_weights(text, 1.0)])),
         // CLIPTextEncode parses ComfyUI's (word:1.2) emphasis
-        TextEncodeMode::Plain { text } if family == Family::Sd => Ok(Encoded::Whole(vec![token_weights(text, 1.0)])),
+        TextEncodeMode::Plain { text } if family.weights_syntax() => Ok(Encoded::Whole(vec![token_weights(text, 1.0)])),
         TextEncodeMode::Sdxl { text_g, text_l, .. } if family == Family::Sd => {
             if text_g != text_l {
                 return Err("different text_g and text_l prompts".into());
@@ -143,6 +147,11 @@ fn encode_chunks(req: &TextEncodeRequest, family: Family) -> Result<Encoded, Str
         TextEncodeMode::Plain { text } => Ok(Encoded::Whole(vec![vec![(text.clone(), 1.0)]])),
         TextEncodeMode::MiniMax { text, .. } if family == Family::H3 => Ok(Encoded::Whole(vec![vec![(text.clone(), 1.0)]])),
         TextEncodeMode::MiniMax { .. } => Err("MiniMax H3 pictures on another text encoder".into()),
+        TextEncodeMode::QwenImageEdit { images, .. } if family == Family::QwenImage && images.iter().any(|(_, b)| b.count != 1) => {
+            Err("a batch of pictures in one input of Qwen-Image-Edit's text encode node".into())
+        }
+        TextEncodeMode::QwenImageEdit { text, .. } if family == Family::QwenImage => Ok(Encoded::Whole(vec![vec![(text.clone(), 1.0)]])),
+        TextEncodeMode::QwenImageEdit { .. } => Err("Qwen-Image-Edit's text encode nodes on another text encoder".into()),
         TextEncodeMode::Swarm(s) => {
             if s.images.is_some() && !family.encoder_images() {
                 return Err("Prompt Images".into());
@@ -153,8 +162,8 @@ fn encode_chunks(req: &TextEncodeRequest, family: Family) -> Result<Encoded, Str
             if s.lora_hooks.as_ref().is_some_and(|h| !h.is_empty()) {
                 return Err("LoRA hooks".into());
             }
-            if s.guidance.is_some() {
-                return Err("Flux Guidance Scale".into());
+            if s.guidance.is_some() && !family.guidance() {
+                return Err("Flux Guidance Scale on this model (only FLUX.1 dev, Kontext, FLUX.2 dev and Chroma take it)".into());
             }
             // The node only uses the template with images (SwarmUI sends `krea2` to MOSS Image too), and Krea 2's is
             // the one its encoder has. Qwen Image 2.1 builds its own.
@@ -163,12 +172,16 @@ fn encode_chunks(req: &TextEncodeRequest, family: Family) -> Result<Encoded, Str
             if family == Family::Krea2 && s.images.is_some() && s.llama_template.as_deref() != Some("krea2") {
                 return Err("Prompt Images without the krea2 prompt template".into());
             }
-            if template_used && !(family == Family::Krea2 && s.llama_template.as_deref() == Some("krea2")) {
+            // without a template the node gives Qwen-Image's encoder no images
+            if family == Family::QwenImage && s.images.is_some() && s.llama_template.as_deref() != Some("qwen_image_edit_plus") {
+                return Err("Prompt Images without the qwen_image_edit_plus prompt template".into());
+            }
+            if template_used && family != Family::QwenImage && !(family == Family::Krea2 && s.llama_template.as_deref() == Some("krea2")) {
                 return Err(format!("prompt template {:?}", s.llama_template));
             }
             let pieces = prompt_pieces(&s.prompt, s.steps, family)?;
-            // Qwen Image 2.1's text encoder sees the images with every chunk, and the first chunk's image slots are kept
-            if pieces.iter().any(|p| p.chunks.len() != 1) && s.images.is_some() && family != Family::Qwen21 {
+            // Qwen Image 2.1's text encoder, and Qwen-Image's, sees the images with every chunk, and the first chunk's image slots are kept
+            if pieces.iter().any(|p| p.chunks.len() != 1) && s.images.is_some() && !matches!(family, Family::Qwen21 | Family::QwenImage) {
                 return Err("<break> with Prompt Images".into());
             }
             Ok(Encoded::Pieces(pieces))
@@ -258,6 +271,19 @@ mod tests {
     }
 
     #[test]
+    fn flux_prompts() {
+        let s = |t: &str, w: f32| (t.to_string(), w);
+        let p = ParsedPrompt::parse(r"a \(b\) <weight[1.5]:lake><break>c");
+        // T5's and CLIP's pieces lose their backslashes here, Qwen's in the tokenizer
+        let t5 = whole_chunks(&p, Family::Flux(FluxArch::Flux1)).unwrap();
+        assert_eq!(t5, vec![vec![s("a (b) ", 1.0), s("lake", 1.5)], vec![s("c", 1.0)]]);
+        for arch in [FluxArch::ZImage, FluxArch::Klein, FluxArch::Flux2Dev, FluxArch::Flux3] {
+            let qwen = whole_chunks(&p, Family::Flux(arch)).unwrap();
+            assert_eq!(qwen, vec![vec![s(r"a \(b\) ", 1.0), s("lake", 1.5)], vec![s("c", 1.0)]]);
+        }
+    }
+
+    #[test]
     fn krea2_takes_a_segment_per_leaf_with_its_weight() {
         // SwarmTextEncodeAdvanced tokenizes each leaf apart; the pipeline weights them
         let chunks = whole_chunks(&ParsedPrompt::parse("a <weight[1.5]:red> boat"), Family::Krea2).unwrap();
@@ -281,6 +307,29 @@ mod tests {
         assert_eq!(chunks, [[("a lake (sky:1.2)".to_string(), 1.0)]]);
         assert!(whole_chunks(&ParsedPrompt::parse("<weight[1.3]:pine>"), Family::Ming).is_err());
         assert!(whole_chunks(&ParsedPrompt::parse("hills<break>fog"), Family::Ming).is_err());
+    }
+
+    #[test]
+    fn qwen_image_edits_take_their_own_template_and_node() {
+        let te = TextEncoderHandle { sources: vec![], encoder_type: "qwen_image".into(), device: "default".into(), engine: Opaque::none(), patches: vec![] };
+        let picture = |count: u32| ImageBatch::from_u8(count, 1, 1, 3, vec![0; count as usize * 3]);
+        let swarm = |template: Option<&str>, family| {
+            let s = SwarmTextEncode {
+                prompt: ParsedPrompt::parse("lake<break><weight[1.3]:pine>"), steps: 8, width: 64, height: 64, target_width: 64, target_height: 64, guidance: None,
+                llama_template: template.map(str::to_string), images: Some(picture(2)), minimax_refs: None, lora_hooks: None, clip_vision: None,
+            };
+            encode_request(&TextEncodeRequest { text_encoder: te.clone(), mode: TextEncodeMode::Swarm(s) }, family)
+        };
+        let s = |t: &str, w: f32| (t.to_string(), w);
+        assert_eq!(swarm(Some("qwen_image_edit_plus"), Family::QwenImage).unwrap()[0].chunks, [[s("lake", 1.0)], [s("pine", 1.3)]]);
+        assert!(swarm(None, Family::QwenImage).is_err());
+        assert!(swarm(Some("qwen_image_edit_plus"), Family::Krea2).is_err());
+        let node = |count, family| {
+            let mode = TextEncodeMode::QwenImageEdit { text: "(lake:1.2)".into(), images: vec![(2, picture(count))], plus: true };
+            encode_request(&TextEncodeRequest { text_encoder: te.clone(), mode }, family)
+        };
+        assert_eq!(node(1, Family::QwenImage).unwrap()[0].chunks, [[s("(lake:1.2)", 1.0)]]);
+        assert!(node(2, Family::QwenImage).is_err() && node(1, Family::Qwen21).is_err());
     }
 
     #[test]

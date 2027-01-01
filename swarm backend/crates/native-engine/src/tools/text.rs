@@ -40,6 +40,7 @@ impl NativeEngine {
             match p {
                 TextEncoderPatch::Lora { file, strength } => loras.push(diffusion::lora::Lora { path: file.path.clone(), strength: *strength }),
                 TextEncoderPatch::Hooks { .. } => return Err(unsupported("LoRA hooks on text generation: load the LoRA with LoraLoader")),
+                TextEncoderPatch::T5Length { .. } => return Err(unsupported("T5TokenizerOptions on text generation")),
                 TextEncoderPatch::StopAtLayer { .. } => return Err(unsupported("CLIPSetLastLayer on text generation")),
             }
         }

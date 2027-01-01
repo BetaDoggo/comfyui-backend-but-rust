@@ -15,7 +15,7 @@ It was measured, not guessed. `tools/probe_swarm_params.py` drove a live SwarmUI
 Every node class SwarmUI can emit is either implemented natively or has a schema here, so every workflow SwarmUI builds validates and runs:
 
 - **Native**: the server implements the node, lowering it to typed engine requests, patches and metadata (see [INPUT_MAPPING.md](INPUT_MAPPING.md)). This covers everything SwarmUI does with the five target models.
-- **Generic** (83 node classes, listed below): other model families' stock ComfyUI nodes and third-party node packs. The schemas live in [`crates/comfy-server/src/todo_nodes.json`](../crates/comfy-server/src/todo_nodes.json). Stock schemas come from a real ComfyUI dump; third-party ones are written in `tools/third_party_schemas.py`. At startup the server asks `Engine::supports_custom_node(class)` for each. Claimed classes are registered with that schema and listed in `/object_info`, which makes SwarmUI enable the matching features. They execute through `Engine::custom_node`, with their resolved inputs and with model-file combos resolved to files. The mock engine claims all of them and returns typed placeholder outputs; run it with `--mock-native-only` to turn that off.
+- **Generic** (79 node classes, listed below): other model families' stock ComfyUI nodes and third-party node packs. The schemas live in [`crates/comfy-server/src/todo_nodes.json`](../crates/comfy-server/src/todo_nodes.json). Stock schemas come from a real ComfyUI dump; third-party ones are written in `tools/third_party_schemas.py`. At startup the server asks `Engine::supports_custom_node(class)` for each. Claimed classes are registered with that schema and listed in `/object_info`, which makes SwarmUI enable the matching features. They execute through `Engine::custom_node`, with their resolved inputs and with model-file combos resolved to files. The mock engine claims all of them and returns typed placeholder outputs; run it with `--mock-native-only` to turn that off.
 - An unclaimed class fails validation before anything runs. The `missing_node_type` error names the node, its area and the parameters behind it, and SwarmUI shows it to the user. `--advertise-todo-nodes` lists unclaimed schemas in `/object_info` anyway, for inspecting workflows; running them still fails validation.
 - To make a node native: register it under `crates/comfy-server/src/nodes/` (a native schema always wins), remove it from `tools/todo_catalog.py`, then regenerate (see the end of this file).
 
@@ -27,7 +27,7 @@ Every node class SwarmUI can emit is either implemented natively or has a schema
 
 ## Generic-route nodes by area
 
-### Other model architectures (54)
+### Other model architectures (50)
 
 SwarmUI features: Stock ComfyUI nodes for model families the native engine does not run (SD3, Flux, Wan, LTX-V, Hunyuan, Cosmos, ...). Routed to Engine::custom_node when the engine claims them.
 
@@ -75,11 +75,7 @@ SwarmUI features: Stock ComfyUI nodes for model families the native engine does 
 | `StableCascade_StageC_VAEEncode` | new arch | Stable Cascade | (not observed with these models; WGNodeData.cs:282) |
 | `SwarmLTXVAudioVAELoader` | new arch | LTX-V 2 audio-video | (not observed with these models; WorkflowGeneratorModelSupport.cs:584) |
 | `SwarmOffsetEmptyLatentImage` | new arch | SD-family offset-noise latents | (not observed with these models; WorkflowGeneratorModelSupport.cs:334) |
-| `T5TokenizerOptions` | new arch | T5-based models | (not observed with these models; WorkflowGeneratorModelSupport.cs:938) |
 | `TextEncodeHunyuanVideo_ImageToVideo` | new arch | Hunyuan Video | (not observed with these models; WorkflowGenerator.cs:2496) |
-| `TextEncodeQwenImageEdit` | new arch | Qwen Image Edit (2509 and earlier) | (not observed with these models; WorkflowGenerator.cs:2496) |
-| `TextEncodeQwenImageEditPlus` | new arch | Qwen Image Edit Plus | (not observed with these models; WorkflowGenerator.cs:2496) |
-| `TripleCLIPLoader` | new arch | SD3 | (not observed with these models; WorkflowGeneratorModelSupport.cs:584) |
 | `Wan22ImageToVideoLatent` | new arch | Wan 2.2 | (not observed with these models; WorkflowGenerator.cs:1536, WorkflowGeneratorModelSupport.cs:334) |
 | `WanFirstLastFrameToVideo` | new arch | Wan 2.1 FLF2V | (not observed with these models; WorkflowGenerator.cs:1536) |
 | `WanImageToVideo` | new arch | Wan 2.1 | (not observed with these models; WorkflowGenerator.cs:1536) |
@@ -229,7 +225,7 @@ Model keys: `krea2` = Krea 2, `anima` = Anima, `minimax_h3` = MiniMax H3, `moss`
 | Parameter | Status | Models | Via custom_node | Reaches | Ran | Notes |
 |---|---|---|---|---|---|---|
 | Cascade Latent Compression (`cascadelatentcompression`) | Only applies to other model architectures |  |  |  |  | Stable Cascade. |
-| SD3 TextEncs (`sdtextencs`) | Only applies to other model architectures |  |  |  |  | SD3. |
+| SD3 TextEncs (`sdtextencs`) | Not probed (needs a matching model file); see note |  |  |  |  | SD3. |
 | Flux Guidance Scale (`fluxguidancescale`) | Works | krea2, moss |  | `SwarmTextEncodeAdvanced.guidance` | yes |  |
 | Flux Disable Guidance (`fluxdisableguidance`) | Generic | all | `FluxDisableGuidance` |  | yes |  |
 | Zero Negative (`zeronegative`) | Works | all |  | `ConditioningZeroOut` | yes |  |

@@ -730,6 +730,98 @@ GPU_API int gpu_qk_norm_rope(int dtype, int head_dim, void* buf, int64_t row_str
 }
 
 // ---------------------------------------------------------------------------------------------
+// gpu_qk_norm_rope for models whose q and k spike (Qwen-Image): a third of its heads hold one channel at about 700 in q
+// and 580 in k for every image token, and choose keys by how far k falls short of that, by 0.1 and less. ComfyUI keeps
+// both in f32; in bf16, where the steps there are 4 wide, the attention comes out 58% off. Softmax doesn't see a constant
+// added to every key, so the value k saturates at is taken off such a channel in f32, and bf16 then keeps the differences.
+// 128 wide heads and interleaved pairs only. Neither pass rounds between the norm and the rotation, as ComfyUI doesn't.
+// ---------------------------------------------------------------------------------------------
+constexpr int SPIKE_ROWS = 128;        // rows a warp folds before it touches the shared extremes
+constexpr float SPIKE_LOGIT = 256.f;   // logits past this lose half a unit or more to bf16
+
+// floats as ints in the same order, for atomicMax
+__device__ __forceinline__ int ordered(float v) { const int i = __float_as_int(v); return i >= 0 ? i : i ^ 0x7fffffff; }
+__device__ __forceinline__ float unordered(int i) { return __int_as_float(i >= 0 ? i : i ^ 0x7fffffff); }
+
+// a lane's 4 channels of one head's row, normalized and rotated
+__device__ __forceinline__ void norm_rope4(const bf16* x, const float* w, float eps, const float* r, int lane, float* v) {
+    float ss = 0.f;
+    for (int i = 0; i < 4; ++i) {
+        v[i] = ldf(x, 4 * lane + i);
+        ss += v[i] * v[i];
+    }
+    const float rstd = rsqrtf(warp_sum(ss) / 128.f + eps);
+    for (int i = 0; i < 4; ++i) v[i] *= rstd * w[4 * lane + i];
+    for (int p = 0; p < 2; ++p) {
+        const float c = r[4 * lane + 2 * p], s = r[4 * lane + 2 * p + 1], a = v[2 * p], b = v[2 * p + 1];
+        v[2 * p] = c * a - s * b;
+        v[2 * p + 1] = s * a + c * b;
+    }
+}
+
+__global__ void qk_extremes_kernel(const bf16* buf, int64_t row_stride, int q_off, int k_off, int h, const float* qw, const float* kw, float eps,
+                                   const float* rope, int L, int* ext) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    const int from = warp / (2 * h) * SPIKE_ROWS, at = warp % (2 * h);
+    if (from >= L) return;
+    const bool isq = at < h;
+    const int64_t o = isq ? q_off + at * 128 : k_off + (at - h) * 128;
+    float hi[4], lo[4];
+    for (int i = 0; i < 4; ++i) hi[i] = lo[i] = -FLT_MAX;
+    for (int t = from; t < min(L, from + SPIKE_ROWS); ++t) {
+        float v[4];
+        norm_rope4(buf + t * row_stride + o, isq ? qw : kw, eps, rope + (int64_t)t * 128, lane, v);
+        for (int i = 0; i < 4; ++i) { hi[i] = fmaxf(hi[i], v[i]); lo[i] = fmaxf(lo[i], -v[i]); }
+    }
+    for (int i = 0; i < 4; ++i) {
+        int* e = ext + 2 * (at * 128 + 4 * lane + i);
+        atomicMax(e, ordered(hi[i]));
+        atomicMax(e + 1, ordered(lo[i]));
+    }
+}
+
+__global__ void qk_norm_rope_spikes_kernel(bf16* buf, int64_t row_stride, int q_off, int k_off, int h, const float* qw, const float* kw, float eps,
+                                           const float* rope, int L, const int* ext, float scale) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (warp >= L * 2 * h) return;
+    const int t = warp / (2 * h), at = warp % (2 * h);
+    const bool isq = at < h;
+    bf16* x = buf + t * row_stride + (isq ? q_off + at * 128 : k_off + (at - h) * 128);
+    float v[4];
+    norm_rope4(x, isq ? qw : kw, eps, rope + (int64_t)t * 128, lane, v);
+    for (int i = 0; i < 4; ++i) {
+        const int c = 4 * lane + i;
+        if (!isq) {
+            const int *q = ext + 2 * ((at - h) * 128 + c), *k = ext + 2 * (at * 128 + c);
+            const float q0 = unordered(q[0]), q1 = unordered(q[1]), k0 = unordered(k[0]), k1 = unordered(k[1]);
+            // the end of k's range that q, which has one sign on a spike, points at
+            if (fmaxf(q0, q1) * fmaxf(k0, k1) * scale > SPIKE_LOGIT) v[i] -= q0 > q1 ? k0 : -k1;
+        }
+        stf(x, c, v[i]);
+    }
+}
+
+// Folds the extremes of q and k, as qk_norm_rope_spikes takes them, over L more rows into ext, int [2 h][128][2].
+GPU_API int gpu_qk_extremes(const void* buf, int64_t row_stride, int q_off, int k_off, int h, const float* qw, const float* kw, float eps,
+                            const float* rope, int L, void* ext, int start, void* stream) {
+    if (start) cudaMemsetAsync(ext, 0x80, (size_t)h * 2 * 128 * 2 * 4, (cudaStream_t)stream);  // below every float's order
+    const int64_t warps = (int64_t)((L + SPIKE_ROWS - 1) / SPIKE_ROWS) * 2 * h;
+    qk_extremes_kernel<<<(unsigned)((warps + 7) / 8), 256, 0, (cudaStream_t)stream>>>((const bf16*)buf, row_stride, q_off, k_off, h, qw, kw, eps, rope,
+                                                                                     L, (int*)ext);
+    KCHECK();
+    return 0;
+}
+
+GPU_API int gpu_qk_norm_rope_spikes(void* buf, int64_t row_stride, int q_off, int k_off, int h, const float* qw, const float* kw, float eps,
+                                    const float* rope, int L, const void* ext, float scale, void* stream) {
+    const int64_t warps = (int64_t)L * 2 * h;
+    qk_norm_rope_spikes_kernel<<<(unsigned)((warps + 7) / 8), 256, 0, (cudaStream_t)stream>>>((bf16*)buf, row_stride, q_off, k_off, h, qw, kw, eps,
+                                                                                              rope, L, (const int*)ext, scale);
+    KCHECK();
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Small exact attention, used for text encoders and the Anima LLM adapter (short sequences).
 // grid (lq, hq), one thread per head-dim element. q: [lq, hq*d], k and v: [lk, hk*d], out: [lq, hq*d].
 // causal: 0 for none, else query i reads the first i + causal keys: 1 when the queries are the keys' tokens, more
@@ -1802,8 +1894,10 @@ GPU_API int gpu_group_norm(const void* x, void* out, const void* w, const void* 
 // ---------------------------------------------------------------------------------------------
 __device__ __forceinline__ float lora_load(float v) { return v; }
 __device__ __forceinline__ float lora_load(bf16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ float lora_load(half v) { return __half2float(v); }
 __device__ __forceinline__ void lora_store(float* p, float v) { *p = v; }
 __device__ __forceinline__ void lora_store(bf16* p, float v) { *p = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void lora_store(half* p, float v) { *p = __float2half_rn(v); }
 __device__ __forceinline__ float noisy_sum(float scaled, float noise, float*) { return scaled + noise; }
 __device__ __forceinline__ float noisy_sum(float scaled, float noise, bf16*) {
     return __bfloat162float(__hadd(__float2bfloat16_rn(scaled), __float2bfloat16_rn(noise)));
@@ -1828,16 +1922,20 @@ __device__ __forceinline__ uint32_t pcg_hash(uint32_t x) {
 
 template <typename T>
 __global__ void convrot_requant_kernel(const T* x, int8_t* q, float* scales, int K, uint64_t seed) {
-    extern __shared__ float smem[];
-    float* red = smem;
-    float* row = smem + 33;
+    // a row of 16384 (FLUX.2 klein 9B) fills all the shared memory an sm_75 block may have
+    extern __shared__ float row[];
     const int64_t m = blockIdx.x;
     for (int k = threadIdx.x; k < K; k += blockDim.x) row[k] = lora_load(x[m * K + k]);
     __syncthreads();
     fht256_rows_smem(row, K);
     float amax = 0.f;
     for (int k = threadIdx.x; k < K; k += blockDim.x) amax = fmaxf(amax, fabsf(row[k]));
-    amax = block_max(amax, red);
+    // the maximum is taken in the row's own first 33 places, put back after
+    const float kept = threadIdx.x < 33 ? row[threadIdx.x] : 0.f;
+    amax = block_max(amax, row);
+    __syncthreads();
+    if (threadIdx.x < 33) row[threadIdx.x] = kept;
+    __syncthreads();
     const float scale = fmaxf(fminf(amax, finite_max<T>()) * (1.f / 127.f), 1.0e-30f);
     if (threadIdx.x == 0) scales[m] = scale;
     const float scale_t = rnd<T>(scale);
@@ -1874,9 +1972,11 @@ GPU_API int gpu_convrot_dequant(int dtype, const void* q, const void* s, void* o
 // x [N, K] in its original basis -> rotated q [N, K] and row scales s [N]. Seed 0 rounds to nearest, as comfy-kitchen and
 // convert_to_quant do without a seed; any other seed rounds stochastically, as ComfyUI does after a LoRA.
 GPU_API int gpu_convrot_requant(int dtype, const void* x, void* q, void* s, int64_t N, int K, uint64_t seed, void* stream) {
-    const int smem = (K + 33) * sizeof(float);
-    cudaFuncSetAttribute(convrot_requant_kernel<float>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-    cudaFuncSetAttribute(convrot_requant_kernel<bf16>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    const int smem = K * sizeof(float);
+    // the limit belongs to the kernel, not the call: a narrow call mustn't lower it under another thread's wide one
+    const int limit = smem > 65536 ? smem : 65536;
+    cudaFuncSetAttribute(convrot_requant_kernel<float>, cudaFuncAttributeMaxDynamicSharedMemorySize, limit);
+    cudaFuncSetAttribute(convrot_requant_kernel<bf16>, cudaFuncAttributeMaxDynamicSharedMemorySize, limit);
     if (dtype == DT_F32) {
         convrot_requant_kernel<float><<<(unsigned)N, convrot_threads(K), smem, (cudaStream_t)stream>>>((const float*)x, (int8_t*)q, (float*)s, K, seed);
     } else {
@@ -1896,6 +1996,8 @@ __global__ void lora_add_kernel(T* w, const T* d, float scale, int64_t n) {
 GPU_API int gpu_lora_add(int dtype, void* w, const void* d, float scale, int64_t n, void* stream) {
     if (dtype == DT_F32) {
         lora_add_kernel<float><<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((float*)w, (const float*)d, scale, n);
+    } else if (dtype == DT_F16) {
+        lora_add_kernel<half><<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((half*)w, (const half*)d, scale, n);
     } else {
         lora_add_kernel<bf16><<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>((bf16*)w, (const bf16*)d, scale, n);
     }

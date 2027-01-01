@@ -24,7 +24,7 @@ pub struct LoadDiffusionModel {
     pub weight_dtype: WeightDtype,
 }
 
-/// `CLIPLoader` (one file) or `DualCLIPLoader` (two files).
+/// `CLIPLoader` (one file), `DualCLIPLoader` (two) or `TripleCLIPLoader` (three, of type `sd3`).
 #[derive(Clone, Debug)]
 pub struct LoadTextEncoder {
     pub files: Vec<ModelFile>,
@@ -208,6 +208,9 @@ pub enum TextEncodeMode {
     /// to CLIP-G and `text_l` to CLIP-L (SwarmUI sends the same prompt to both); the sizes are SDXL's size
     /// conditioning.
     Sdxl { text_g: String, text_l: String, size: SdxlSize },
+    /// `TextEncodeQwenImageEdit` (one picture, numbered 1), or with `plus` `TextEncodeQwenImageEditPlus`: a plain prompt
+    /// after its pictures, already at the text encoder's size, each with the number of its input.
+    QwenImageEdit { text: String, images: Vec<(usize, ImageBatch)>, plus: bool },
 }
 
 /// SDXL's size conditioning, as `CLIPTextEncodeSDXL` and `SwarmTextEncodeAdvanced` set it.

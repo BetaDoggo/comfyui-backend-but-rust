@@ -6,6 +6,7 @@ default to the int8 ConvRot ones under MODELS_ROOT.
 
 usage: python_embeded/python.exe ideogram_ref.py <out_dir> [--prompt "..."] [--size W H] [--steps N] [--seed N]
            [--image edit.png ...] [--prompt-image p.png ...] [--cfg C] [--negative "..."] [--no-image]
+           [--lora file[:strength] ...] [--clip-strength X] [--capture MODULE ...]
 
 --image         pictures to edit, VAE-encoded at their own size (cropped to a multiple of 16) and given with ReferenceLatent
 --prompt-image  pictures for the text encoder, tokenized with the prompt as SwarmTextEncodeAdvanced does with SwarmUI's
@@ -33,6 +34,7 @@ ap.add_argument("--prompt-image", action="append", default=[])
 ap.add_argument("--cfg", type=float, default=1.0)
 ap.add_argument("--negative", default="")
 ap.add_argument("--no-image", action="store_true")
+comfy_env.lora_options(ap)
 ap.add_argument("--dit", default=comfy_env.model("Stable-diffusion", "ideogram_4.6_int8_convrot.safetensors"))
 ap.add_argument("--te", default=comfy_env.model("clip", "qwen3vl_8b_int8_convrot.safetensors"))
 ap.add_argument("--vae", default=comfy_env.model("VAE", "flux2-vae.safetensors"))
@@ -72,6 +74,8 @@ def finish():
 
 clip = comfy.sd.load_clip(ckpt_paths=[args.te], clip_type=comfy.sd.CLIPType.IDEOGRAM4)
 print("text encoder", type(clip.cond_stage_model).__name__)
+comfy_env.capture_requantized(args.capture, dump)
+_, clip = comfy_env.add_loras(None, clip, args)
 if args.prompt_image:
     visual = clip.cond_stage_model.qwen3vl_8b.transformer.visual
 
@@ -105,6 +109,7 @@ if args.image:
     positive = node_helpers.conditioning_set_values(positive, {"reference_latents": refs}, append=True)
 
 model = comfy.sd.load_diffusion_model(args.dit)
+model, _ = comfy_env.add_loras(model, None, args)
 dm = model.model.diffusion_model
 lf = model.model.latent_format
 print("latent format", type(lf).__name__, "dtype", model.model.get_dtype())

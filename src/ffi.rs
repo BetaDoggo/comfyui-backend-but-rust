@@ -139,6 +139,12 @@ extern "C" {
         norm_w: P, eps: f32, mod_scale: P, mod_shift: P, out: PM, out_stride: i64, m: i32, k: i32, s: PM) -> i32;
     pub fn gpu_qk_norm_rope(dtype: i32, head_dim: i32, buf: PM, row_stride: i64, q_off: i32, k_off: i32, hq: i32,
         hk: i32, qw: P, kw: P, eps: f32, rope: P, rope_mode: i32, l: i32, s: PM) -> i32;
+    /// The extremes of q and k over `l` more rows, into `ext` (int [2 h][128][2]), which `start` clears first.
+    pub fn gpu_qk_extremes(buf: P, row_stride: i64, q_off: i32, k_off: i32, h: i32, qw: P, kw: P, eps: f32, rope: P, l: i32, ext: PM, start: i32,
+        s: PM) -> i32;
+    /// `gpu_qk_norm_rope` in bf16 and `rope_mode` 1 that keeps what attention needs of channels that spike, by `ext`.
+    pub fn gpu_qk_norm_rope_spikes(buf: PM, row_stride: i64, q_off: i32, k_off: i32, h: i32, qw: P, kw: P, eps: f32, rope: P, l: i32, ext: P,
+        scale: f32, s: PM) -> i32;
     pub fn gpu_attn_small(dtype: i32, q: P, q_stride: i64, k: P, v: P, kv_stride: i64, hq: i32, hk: i32, d: i32,
         lq: i32, lk: i32, out: PM, out_stride: i64, scale: f32, causal: i32, s: PM) -> i32;
     /// `gpu_attn_small` through its one-block-per-row kernel at any length, to check the tiled one

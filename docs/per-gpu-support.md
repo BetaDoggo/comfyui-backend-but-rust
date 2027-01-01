@@ -34,6 +34,14 @@ don't exist for that GPU, so it returns an error.
 | SD 1.x | Images | Yes | Yes | |
 | SenseNova U1.6 | Images, and edits | Yes | Yes | Needs about 16 GB of page-locked RAM |
 | Ideogram 4.6 | Images, and edits | Yes | Yes | Needs about 16 GB of page-locked RAM |
+| Z-Image Turbo and base | Images | Yes | Yes | |
+| FLUX.1 dev, Kontext and schnell | Images, and edits | Yes | Yes | Mostly streamed from RAM. Needs about 12 GB of RAM |
+| Chroma | Images | Yes | Yes | Mostly streamed from RAM. Needs about 9 GB of RAM |
+| FLUX.2 klein | Images, and edits | Yes | Yes | |
+| FLUX.2 dev | Images, and edits | Yes, very slow | Yes | Converted as it is read where RAM is short |
+| FLUX.3 Image klein | Images, and edits | Yes | Yes | |
+| Qwen-Image, Qwen-Image-Edit | Images, and edits | Yes | Yes | Mostly streamed from the file |
+| Stable Diffusion 3.5 Medium | Images | Yes | Yes | All blocks fit in VRAM |
 | SeedVR2 3B | Restored pictures and clips | Yes | Yes | The VAE runs in tiles |
 | Ming-Image 0.2 Design | Images with alpha | Yes | Yes | |
 | MiniMax-H3-Image | Images, and edits | Yes | Yes | NVFP4 with [`--fp16-shortcuts`](MODELS.md#fp16-shortcuts-on-an-rtx-20-series) |
@@ -84,6 +92,7 @@ The native sampler refuses a separate Negative Model on every GPU.
 | `--h3-compact`, `--no-h3-compact` (MiniMax H3 NVFP4 video) | Yes | Yes | `--h3-compact` refused, already off |
 | `--no-quant` (bf16 weights) | Yes; slow without `--fp16-shortcuts` | Yes | Yes |
 | MiniMax H3 sparse attention (`--sparse`, `--sol3`, `--spark`) | Blocked | Yes | Yes |
+| [LoRAs patched on the GPU](USAGE.md#loras) when RAM is short | Yes | Yes | Yes |
 | Streaming blocks from RAM, and `--max-pinned-ram` | Yes | Yes | Yes |
 | VAE tiling, and tiles by itself when VRAM runs out | Yes | Yes | Yes |
 | SnapRef Moss | Yes | Yes | Yes |
@@ -109,8 +118,18 @@ benchmark of the two cards.
 | SD 1.5, 512x512 | 0.11 s/step | 0.045 s/step |
 | SenseNova U1.6, 8-step LoRA | 0.43 s/step | 0.14 s/step |
 | Ideogram 4.6 | 2.8 s/step | - |
+| Z-Image Turbo | 1.2 s/step | - |
+| Z-Image base, CFG 4 | 2.6 s/step | - |
+| FLUX.1 dev | 1.6 s/step | - |
+| FLUX.1 Kontext, one 1024x1024 picture | 3.6 s/step | - |
+| Chroma, CFG 4 | 3.5 s/step | - |
+| FLUX.2 klein 4B | 1.0 s/step | - |
+| FLUX.3 Image klein | 1.0 s/step | - |
+| FLUX.2 dev, 768x768, 24 GB of RAM | 62 s/step | - |
+| Qwen-Image-Edit 2511, 4-step LoRA | 13.9 s/step | - |
+| Stable Diffusion 3.5 Medium, CFG 4.5 | 0.7 s/step | - |
 
-On the 2060, Krea 2, MOSS Image, Qwen Image 2.1, Ideogram 4.6 and MiniMax-H3-Image stream blocks from RAM. How many fit in VRAM
+On the 2060, Krea 2, MOSS Image, Qwen Image 2.1, Ideogram 4.6, Z-Image, FLUX, Chroma, Qwen-Image and MiniMax-H3-Image stream blocks from RAM. How many fit in VRAM
 depends on image size and available memory.
 
 ## Building for another GPU

@@ -318,6 +318,17 @@ GPU_API int gpu_add_f32(float* x, const float* y, int64_t n, void* stream) {
     return 0;
 }
 
+__global__ void mul_kernel(float* x, const float* y, int64_t n) {
+    const int64_t t = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < n) x[t] *= y[t];
+}
+
+GPU_API int gpu_mul_f32(float* x, const float* y, int64_t n, void* stream) {
+    mul_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(x, y, n);
+    KCHECK();
+    return 0;
+}
+
 // out[r, 0 .. c) = v[0 .. c) for every row (row stride ld): the global-pool branch upsampled from 1 x 1.
 __global__ void bcast_rows_kernel(const float* v, int c, float* out, int64_t ld, int64_t rows) {
     const int64_t t = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;

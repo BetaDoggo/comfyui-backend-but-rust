@@ -5,12 +5,13 @@
 use crate::cuda::{memcpy_2d_d2d, memcpy_d2d, DevBuf, Stream};
 use crate::ffi::{k, null, off, s, DT_F32, PM, PRO_PLAIN, PRO_RMS, PRO_SWIGLU};
 use crate::offload::{plan, Layout, WeightSet};
-use crate::st::SafeTensors;
+use crate::st::{Dt, SafeTensors};
 pub(crate) use crate::tokenizer::unescape;
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Tekken, Tokenizer};
 use crate::vision::Embeds;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const TEMPLATE: &str = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n";
 /// Qwen Image 2.1's system turn, which is dropped from the conditioning again.
@@ -25,12 +26,20 @@ pub struct Spec {
     pub pre: &'static str,
     /// Numbers of layers run before each tap of the hidden state, in order. The last one ends the run.
     pub taps: &'static [usize],
+    pub theta: f32,
 }
 
-pub const KREA2: Spec = Spec { d: 2560, ff: 9728, pre: "model.language_model.", taps: &TAPS };
+pub const KREA2: Spec = Spec { d: 2560, ff: 9728, pre: "model.language_model.", taps: &TAPS, theta: VL_THETA };
 /// The same encoder with its layers named as the 8B's are, as Comfy-Org's fp8 file has them.
 pub const KREA2_MODEL: Spec = Spec { pre: "model.", ..KREA2 };
-pub const QWEN21: Spec = Spec { d: 4096, ff: 12288, pre: "model.", taps: &[36] };
+pub const QWEN21: Spec = Spec { d: 4096, ff: 12288, pre: "model.", taps: &[36], theta: VL_THETA };
+/// Qwen3 4B and 8B, which see no pictures: Z-Image's (4B) and FLUX.2 klein's encoders. Z-Image reads the state after 35
+/// layers, and klein earlier ones.
+pub const QWEN3_4B: Spec = Spec { taps: &[35], theta: 1_000_000.0, ..KREA2_MODEL };
+pub const QWEN3_8B: Spec = Spec { taps: &[27], theta: 1_000_000.0, ..QWEN21 };
+/// Mistral Small 3 24B, FLUX.2 dev's: Qwen3's layer without the q and k norms. Only the first 30 of its 40 layers are read,
+/// which is all that the files cut for FLUX.2 have.
+pub const MISTRAL3: Spec = Spec { d: 5120, ff: 32768, pre: "model.", taps: &[10, 20, 30], theta: 1e9 };
 
 impl Spec {
     /// The weights of layer `i`.
@@ -47,16 +56,33 @@ impl Spec {
         l.raw(st, "sd", &[n("mlp.down_proj.weight_scale")])?;
         l.f32(st, "ln1", &n("input_layernorm.weight"), 0.0)?;
         l.f32(st, "ln2", &n("post_attention_layernorm.weight"), 0.0)?;
-        l.f32(st, "qn", &n("self_attn.q_norm.weight"), 0.0)?;
-        l.f32(st, "kn", &n("self_attn.k_norm.weight"), 0.0)?;
+        if !self.is_mistral() {
+            l.f32(st, "qn", &n("self_attn.q_norm.weight"), 0.0)?;
+            l.f32(st, "kn", &n("self_attn.k_norm.weight"), 0.0)?;
+        }
         Ok(l)
+    }
+
+    const PROJ: [&'static str; 7] = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"];
+
+    /// [`Self::to_int8`] for an encoder that only encodes: the layers it runs, held in RAM if they take a third of what is free
+    /// at most, and converted as they are read otherwise, which leaves the RAM to the diffusion model. Mistral's embedding
+    /// stays as the file has it.
+    fn to_int8_within(&self, st: &mut SafeTensors, s0: &Stream) -> Result<()> {
+        let layers = *self.taps.last().unwrap();
+        let names: Vec<String> = (0..layers).flat_map(|i| Self::PROJ.map(|p| format!("{}layers.{i}.{p}", self.pre))).collect();
+        let embedding = format!("{}embed_tokens", self.pre);
+        if !(self.is_mistral() && st.info(&format!("{embedding}.weight"))?.dtype == Dt::BF16) {
+            crate::formats::to_int8(st, "text encoder", &[embedding], s0)?;
+        }
+        let room = crate::offload::available_ram().map_or(u64::MAX, |free| free / 3);
+        crate::formats::int8_within(st, "text encoder", &names, room, s0)
     }
 
     /// Hold the encoder's weights in int8 ConvRot, whatever the file has them in: every layer's projections, the embedding and
     /// the output head. The encoder, LoRAs and text generation read them so.
     pub fn to_int8(&self, st: &mut SafeTensors, s0: &Stream) -> Result<()> {
-        const PROJ: [&str; 7] = ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"];
-        let mut names = crate::formats::layers(st, &format!("{}layers.", self.pre), &PROJ);
+        let mut names = crate::formats::layers(st, &format!("{}layers.", self.pre), &Self::PROJ);
         names.push(format!("{}embed_tokens", self.pre));
         if st.has("lm_head.weight") {
             names.push("lm_head".into());
@@ -68,14 +94,34 @@ impl Spec {
     pub fn detect(st: &SafeTensors) -> Result<Spec> {
         for spec in [KREA2, KREA2_MODEL, QWEN21] {
             if st.info(&format!("{}layers.0.input_layernorm.weight", spec.pre)).is_ok_and(|i| i.shape == [spec.d]) {
-                // Qwen3 4B, other models' text encoder, has these names and sizes too, and no vision tower
-                if spec == KREA2_MODEL && !st.has("model.visual.deepstack_merger_list.0.linear_fc1.weight") {
-                    anyhow::bail!("this text encoder is a Qwen3 4B, not the Qwen3-VL 4B Krea 2 needs");
-                }
-                return Ok(spec);
+                // plain Qwen3 has these names and sizes too, and no vision tower
+                let vision = ["model.visual.", "visual."].iter().any(|p| st.has(&format!("{p}deepstack_merger_list.0.linear_fc1.weight")));
+                return Ok(match spec {
+                    _ if vision => spec,
+                    KREA2_MODEL => QWEN3_4B,
+                    QWEN21 => QWEN3_8B,
+                    _ => spec,
+                });
             }
         }
-        anyhow::bail!("not a Qwen3-VL 4B or 8B text encoder")
+        if is_mistral3(|k| st.info(k).ok().map(|i| i.shape.clone())) {
+            return Ok(MISTRAL3);
+        }
+        anyhow::bail!("not a Qwen3 or Qwen3-VL 4B or 8B, or a Mistral Small 3 text encoder")
+    }
+
+    pub fn is_mistral(&self) -> bool {
+        self.d == MISTRAL3.d
+    }
+
+    /// The RMSNorms' epsilon.
+    fn eps(&self) -> f32 {
+        if self.is_mistral() { 1e-5 } else { EPS }
+    }
+
+    /// Whether this is Qwen3-VL, which the models that see pictures need.
+    pub fn is_vl(&self) -> bool {
+        self.theta == VL_THETA
     }
 
     fn qkv(&self) -> usize {
@@ -83,11 +129,16 @@ impl Spec {
     }
 }
 
+/// Whether a file with tensors of these shapes is Mistral Small 3 24B, whole or cut to FLUX.2's 30 layers.
+pub fn is_mistral3(shape: impl Fn(&str) -> Option<Vec<usize>>) -> bool {
+    shape("model.layers.0.post_attention_layernorm.weight").is_some_and(|s| s == [MISTRAL3.d]) && shape("model.layers.0.self_attn.q_norm.weight").is_none()
+}
+
 pub(crate) const HQ: usize = 32;
 pub(crate) const HK: usize = 8;
 pub(crate) const HD: usize = 128;
 pub(crate) const EPS: f32 = 1e-6;
-const THETA: f32 = 5_000_000.0;
+pub(crate) const VL_THETA: f32 = 5_000_000.0;
 pub const IMAGE_PAD: u32 = 151655;
 pub(crate) const IM_START: u32 = 151644;
 /// `<|endoftext|>`, ComfyUI's pad token for Qwen3-VL, which SwarmUI drops from each prompt piece's tokens.
@@ -96,9 +147,11 @@ pub(crate) const PAD: u32 = crate::tokenizer::QWEN_PAD;
 pub const VISION_BLOCK: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 pub struct TextEncoder {
-    pub(crate) st: SafeTensors,
+    pub(crate) st: Arc<SafeTensors>,
     pub(crate) ws: WeightSet,
     pub(crate) tok: Tokenizer,
+    /// Mistral's own, in place of `tok`.
+    pub(crate) tekken: Option<Tekken>,
     lora: crate::lora::State,
     pub spec: Spec,
     /// What only generating text uses, read by its first request.
@@ -114,6 +167,15 @@ pub struct Cond {
     pub token_ids: Vec<u32>,
     /// Qwen Image 2.1: where each prompt image goes, as a count of the tokens before it.
     pub slots: Vec<usize>,
+}
+
+/// The RoPE position of a prompt's padding: counting on past it, or 1 (FLUX.3, as transformers 4.57 has it). FLUX.3's own
+/// position ids also replace those of its pictures: ComfyUI then counts through a picture's tokens as through text, and
+/// leaves its DeepStack features out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PadAt {
+    After,
+    One,
 }
 
 /// Where the encoder put an image: first token, tokens, merged grid.
@@ -301,9 +363,9 @@ pub fn position_ids(l: usize, spans: &[(usize, usize, (usize, usize))]) -> Vec<[
 }
 
 /// RoPE table [l][64][(cos, sin)]. Interleaved MRoPE: T by default, H and W take every third pair of
-/// the first 60.
-pub fn rope_table(pos: &[[f32; 3]]) -> Vec<f32> {
-    let inv: Vec<f32> = (0..64).map(|j| 1.0f32 / THETA.powf((2 * j) as f32 / HD as f32)).collect();
+/// the first 60. Text alone has one position on all three, plain RoPE.
+pub fn rope_table(pos: &[[f32; 3]], theta: f32) -> Vec<f32> {
+    let inv: Vec<f32> = (0..64).map(|j| 1.0f32 / theta.powf((2 * j) as f32 / HD as f32)).collect();
     let mut rope = Vec::with_capacity(pos.len() * 128);
     for p in pos {
         for (j, f) in inv.iter().enumerate() {
@@ -320,16 +382,28 @@ impl TextEncoder {
     pub fn load(path: &Path, vram_budget: usize, threads: usize, s0: &Stream) -> Result<Self> {
         let mut st = SafeTensors::open(path)?;
         let spec = Spec::detect(&st)?;
-        crate::formats::at(path, spec.to_int8(&mut st, s0))?;
+        // these only encode, once a prompt, and the widest of them don't fit in RAM beside their diffusion model
+        let once = !spec.is_vl();
+        let tekken = spec.is_mistral().then(|| {
+            anyhow::ensure!(st.has("tekken_model"), "{} has no tokenizer (tekken_model): use a Mistral file made for ComfyUI", path.display());
+            Tekken::new(st.bytes("tekken_model")?)
+        }).transpose()?;
+        crate::formats::at(path, if once { spec.to_int8_within(&mut st, s0) } else { spec.to_int8(&mut st, s0) })?;
+        let st = Arc::new(st);
         let n_layers = *spec.taps.last().unwrap(); // the last tap is the state after that many layers
         let mut layouts = Vec::new();
         for i in 0..n_layers {
             layouts.push(spec.layer(&st, i)?);
         }
         let p = plan(&layouts, vram_budget, 2);
-        let ws = WeightSet::load("text encoder", &st, layouts, p, threads)?;
+        let ws = if once {
+            crate::offload::check_staging("this text encoder", &layouts)?;
+            WeightSet::lazy("text encoder", st.clone(), layouts, p, threads)?
+        } else {
+            WeightSet::load("text encoder", &st, layouts, p, threads)?
+        };
         ws.once_per_prompt();
-        Ok(TextEncoder { st, ws, tok: Tokenizer::new()?, lora: Default::default(), spec, gen: None })
+        Ok(TextEncoder { st, ws, tok: Tokenizer::new()?, tekken, lora: Default::default(), spec, gen: None })
     }
 
     /// Bake `loras` into the encoder. Returns true if any weight changed.
@@ -342,11 +416,25 @@ impl TextEncoder {
 
     /// ComfyUI's name for this encoder in LoRA keys.
     pub(crate) fn lora_comfy(&self) -> &'static str {
-        if self.spec == QWEN21 { "qwen3vl_8b" } else { "qwen3vl_4b" }
+        match (self.spec.d, self.spec.is_vl()) {
+            (5120, _) => "mistral3_24b",
+            (4096, true) => "qwen3vl_8b",
+            (4096, false) => "qwen3_8b",
+            (_, true) => "qwen3vl_4b",
+            (_, false) => "qwen3_4b",
+        }
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.tok
+    }
+
+    /// The tokens of `text`, which may hold special ones, by the tokenizer of this encoder.
+    pub fn tokens(&self, text: &str) -> Result<Vec<u32>> {
+        match &self.tekken {
+            Some(t) => t.encode(text),
+            None => self.tok.encode(text),
+        }
     }
 
     /// Krea 2's conditioning of `ids` (from [`krea_tokens`]): `images` go in place of the first `<|image_pad|>` tokens,
@@ -453,7 +541,19 @@ impl TextEncoder {
     pub(crate) fn forward(&mut self, ids: &[u32], images: &[&Embeds], gen: Option<&crate::textgen::Cache>, st: &Stream)
         -> Result<(DevBuf, usize, Vec<Span>)> {
         let taps = self.spec.taps;
-        self.forward_at(ids, images, gen, taps, st)
+        self.forward_at(ids, images, gen, taps, None, st)
+    }
+
+    /// The hidden states of `ids` after each of `tap_at`'s layer counts, raw (no final norm), f32 [tokens, taps * d], and
+    /// the number of tokens, `images`' included. With `pad`, `pad.0` pad tokens follow, at the positions `pad.1` gives: they
+    /// read the prompt, and nothing reads them, which is ComfyUI's attention mask.
+    pub fn encode_padded(&mut self, ids: &[u32], images: &[&Embeds], tap_at: &[usize], pad: (usize, PadAt), st: &Stream) -> Result<(DevBuf, usize)> {
+        if tap_at.last().is_none_or(|&l| l > self.ws.len()) {
+            anyhow::bail!("taps {tap_at:?} of a {}-layer text encoder", self.ws.len());
+        }
+        let ids = [ids, &vec![PAD; pad.0]].concat();
+        let (taps, len, _) = self.forward_at(&ids, images, None, tap_at, Some(pad), st)?;
+        Ok((taps, len))
     }
 
     /// Ideogram's conditioning of `ids`, with `images` in place of its first `<|image_pad|>` tokens: the hidden states after
@@ -464,12 +564,13 @@ impl TextEncoder {
         if last > self.ws.len() {
             anyhow::bail!("Ideogram taps layer {last} of a {}-layer text encoder", self.ws.len());
         }
-        let (taps, len, _) = self.forward_at(ids, images, None, &crate::ideogram::TAPS, st)?;
+        let (taps, len, _) = self.forward_at(ids, images, None, &crate::ideogram::TAPS, None, st)?;
         Ok((taps, len))
     }
 
-    /// [`Self::forward`] tapping after the layer counts `tap_at`; every loaded layer runs.
-    fn forward_at(&mut self, ids: &[u32], images: &[&Embeds], gen: Option<&crate::textgen::Cache>, tap_at: &[usize], st: &Stream)
+    /// [`Self::forward`] tapping after the layer counts `tap_at`, with the last tokens of `ids` padding as
+    /// [`Self::encode_padded`] has them.
+    fn forward_at(&mut self, ids: &[u32], images: &[&Embeds], gen: Option<&crate::textgen::Cache>, tap_at: &[usize], pad: Option<(usize, PadAt)>, st: &Stream)
         -> Result<(DevBuf, usize, Vec<Span>)> {
         let Spec { d: dm, ff, pre, .. } = self.spec;
         let qkv_w = self.spec.qkv();
@@ -484,22 +585,26 @@ impl TextEncoder {
         let l0 = ids.len();
         let l = l0 + grown;
 
-        // Embedding rows: gather int8 rows + scales on the host, dequantize + un-rotate on device.
-        let emb = self.st.bytes(&format!("{pre}embed_tokens.weight"))?;
-        let emb_s = self.st.bytes(&format!("{pre}embed_tokens.weight_scale"))?;
-        let mut q = Vec::with_capacity(l0 * dm);
-        let mut sc = Vec::with_capacity(l0 * 4);
-        for &t in ids {
-            let t = t as usize;
-            q.extend_from_slice(&emb[t * dm..(t + 1) * dm]);
-            sc.extend_from_slice(&emb_s[t * 4..t * 4 + 4]);
-        }
-        let q_d = DevBuf::alloc_async(q.len(), st)?;
-        q_d.upload(0, &q, st)?;
-        let s_d = DevBuf::alloc_async(sc.len(), st)?;
-        s_d.upload(0, &sc, st)?;
+        // Embedding rows: gather int8 rows + scales on the host, dequantize + un-rotate on device. Mistral's are bf16.
+        let name = format!("{pre}embed_tokens.weight");
+        let emb = self.st.bytes(&name)?;
         let text = DevBuf::alloc_async(l0 * dm * 4, st)?;
-        k!(gpu_embed_dequant(q_d.ptr(), s_d.ptr(), text.ptr(), l0 as i32, dm as i32, 1, s(st)))?;
+        let gather = |table: &[u8], row: usize| -> Result<DevBuf> {
+            let mut rows = Vec::with_capacity(l0 * row);
+            for &t in ids {
+                let t = t as usize;
+                rows.extend_from_slice(table.get(t * row..(t + 1) * row).with_context(|| format!("token {t} past the embedding table"))?);
+            }
+            let b = DevBuf::alloc_async(rows.len(), st)?;
+            b.upload(0, &rows, st)?;
+            Ok(b)
+        };
+        if self.st.info(&name)?.dtype == Dt::BF16 {
+            k!(gpu_bf16_to_f32(gather(emb, dm * 2)?.ptr(), text.ptr(), (l0 * dm) as i64, s(st)))?;
+        } else {
+            let (q_d, s_d) = (gather(emb, dm)?, gather(self.st.bytes(&format!("{pre}embed_tokens.weight_scale"))?, 4)?);
+            k!(gpu_embed_dequant(q_d.ptr(), s_d.ptr(), text.ptr(), l0 as i32, dm as i32, 1, s(st)))?;
+        }
         let x = DevBuf::alloc_async(l * dm * 4, st)?;
         let row = dm * 4;
         let (mut from, mut to) = (0, 0);
@@ -513,7 +618,8 @@ impl TextEncoder {
         memcpy_d2d(off(x.ptr(), to * row), off(text.ptr(), from * row), (l0 - from) * row, st)?;
         // DeepStack: features added at the image tokens after each of the first layers
         let mut deepstack = Vec::new();
-        if !pads.is_empty() {
+        let plain = pad.is_some_and(|(_, at)| at == PadAt::One);
+        if !pads.is_empty() && !plain {
             for d in 0..images[0].deepstack.len() {
                 let b = DevBuf::alloc_async(l * row, st)?;
                 b.upload(0, &vec![0u8; l * row], st)?;
@@ -525,18 +631,32 @@ impl TextEncoder {
         }
 
         // RoPE (split-half)
-        let rope = rope_table(&position_ids(l, &spans));
+        let (pads_after, pad_at) = pad.unwrap_or((0, PadAt::After));
+        // the rows that are read: all but the padding
+        let real = l - pads_after;
+        let mut pos = position_ids(l, if plain { &[] } else { &spans });
+        if pad_at == PadAt::One {
+            pos[real..].fill([1.0; 3]);
+        }
+        let rope = rope_table(&pos, self.spec.theta);
         let rope_d = DevBuf::alloc_async(rope.len() * 4, st)?;
         rope_d.upload(0, &crate::st::f32_bytes(&rope), st)?;
 
         let xr = DevBuf::alloc_async(l * ff * 4, st)?;
-        let wf = DevBuf::alloc_async(2 * ff * dm * 4, st)?; // largest dequantized weight
+        // the largest dequantized weight, or the values of Mistral's that are dequantized at once: whole, one takes 1.3 GB
+        let (eps, at_once) = (self.spec.eps(), if self.spec.is_mistral() { 64 << 20 } else { 2 * ff * dm });
+        let wf = DevBuf::alloc_async(at_once * 4, st)?;
         let qkv = DevBuf::alloc_async(l * qkv_w * 4, st)?;
         let attn = DevBuf::alloc_async(l * HQ * HD * 4, st)?;
         let gu = DevBuf::alloc_async(l * 2 * ff * 4, st)?;
         // unused when generating text
         let taps = DevBuf::alloc_async(if gen.is_some() { 4 } else { l * tap_at.len() * dm * 4 }, st)?;
-        let layers = self.ws.len() + gen.map_or(0, |g| g.tail.len());
+        let layers = match gen {
+            Some(g) => self.ws.len() + g.tail.len(),
+            // the legacy ring streams every layer in turn, so all of them run there
+            None if !crate::comfy_memory::enabled() => self.ws.len(),
+            None => tap_at.iter().copied().max().unwrap_or(0).min(self.ws.len()),
+        };
         let (m, xp) = (l as i32, x.ptr());
 
         for i in 0..=layers {
@@ -561,26 +681,40 @@ impl TextEncoder {
             // ComfyUI runs text encoders with full_precision_mm: weights are dequantized and the
             // matmul is fp32. x @ ((q*s) H)^T == (x H) @ (q*s)^T, so rotate the activation instead.
             let lin = |xr: PM, wq: &str, sc: &str, n: usize, kk: usize, out: PM, beta: f32| -> Result<()> {
-                k!(gpu_dequant_i8(w(wq), w(sc), wf.ptr(), n as i64, kk as i64, s(st)))?;
-                k!(gpu_gemm(xr, kk as i64, wf.ptr(), kk as i64, out, n as i64,
-                    null(), l as i64, n as i64, kk as i64, 1, DT_F32, DT_F32, 1.0, beta, s(st)))
+                let step = (at_once / kk).min(n);
+                for first in (0..n).step_by(step) {
+                    let rows = step.min(n - first);
+                    k!(gpu_dequant_i8(off(w(wq), first * kk), off(w(sc), first * 4), wf.ptr(), rows as i64, kk as i64, s(st)))?;
+                    k!(gpu_gemm(xr, kk as i64, wf.ptr(), kk as i64, off(out, first * 4), n as i64,
+                        null(), l as i64, rows as i64, kk as i64, 1, DT_F32, DT_F32, 1.0, beta, s(st)))?;
+                }
+                Ok(())
             };
             // attention
-            k!(gpu_rotate_rows_f32(PRO_RMS, xp, dm as i64, 0, w("ln1"), EPS, xr.ptr(), m, dm as i32, s(st)))?;
+            k!(gpu_rotate_rows_f32(PRO_RMS, xp, dm as i64, 0, w("ln1"), eps, xr.ptr(), m, dm as i32, s(st)))?;
             lin(xr.ptr(), "wqkv", "sqkv", qkv_w, dm, qkv.ptr(), 0.0)?;
-            k!(gpu_qk_norm_rope(DT_F32, HD as i32, qkv.ptr(), qkv_w as i64, 0, (HQ * HD) as i32, HQ as i32, HK as i32, w("qn"),
-                w("kn"), EPS, rope_d.ptr(), 2, m, s(st)))?;
+            if self.spec.is_mistral() {
+                k!(gpu_rope_rows(qkv.ptr(), qkv_w as i64, rope_d.ptr(), m, (HQ + HK) as i32, HD as i32, s(st)))?;
+            } else {
+                k!(gpu_qk_norm_rope(DT_F32, HD as i32, qkv.ptr(), qkv_w as i64, 0, (HQ * HD) as i32, HQ as i32, HK as i32, w("qn"),
+                    w("kn"), EPS, rope_d.ptr(), 2, m, s(st)))?;
+            }
             if let Some(g) = gen {
                 g.keep(i, 0, qkv.ptr(), l, st)?;
             }
             k!(gpu_attn_small(DT_F32, qkv.ptr(), qkv_w as i64, off(qkv.ptr(), HQ * HD * 4),
-                off(qkv.ptr(), (HQ + HK) * HD * 4), qkv_w as i64, HQ as i32, HK as i32, HD as i32, m, m, attn.ptr(),
+                off(qkv.ptr(), (HQ + HK) * HD * 4), qkv_w as i64, HQ as i32, HK as i32, HD as i32, real as i32, real as i32, attn.ptr(),
                 (HQ * HD) as i64, 1.0 / (HD as f32).sqrt(), 1, s(st)))?;
+            if real < l {
+                k!(gpu_attn_small(DT_F32, off(qkv.ptr(), real * qkv_w * 4), qkv_w as i64, off(qkv.ptr(), HQ * HD * 4),
+                    off(qkv.ptr(), (HQ + HK) * HD * 4), qkv_w as i64, HQ as i32, HK as i32, HD as i32, (l - real) as i32, real as i32,
+                    off(attn.ptr(), real * HQ * HD * 4), (HQ * HD) as i64, 1.0 / (HD as f32).sqrt(), 0, s(st)))?;
+            }
             k!(gpu_rotate_rows_f32(PRO_PLAIN, attn.ptr(), (HQ * HD) as i64, 0, null(), 0.0, xr.ptr(), m,
                 (HQ * HD) as i32, s(st)))?;
             lin(xr.ptr(), "wo", "so", dm, HQ * HD, xp, 1.0)?;
             // MLP
-            k!(gpu_rotate_rows_f32(PRO_RMS, xp, dm as i64, 0, w("ln2"), EPS, xr.ptr(), m, dm as i32, s(st)))?;
+            k!(gpu_rotate_rows_f32(PRO_RMS, xp, dm as i64, 0, w("ln2"), eps, xr.ptr(), m, dm as i32, s(st)))?;
             lin(xr.ptr(), "wgu", "sgu", 2 * ff, dm, gu.ptr(), 0.0)?;
             k!(gpu_rotate_rows_f32(PRO_SWIGLU, gu.ptr(), (2 * ff) as i64, ff as i64, null(), 0.0, xr.ptr(), m,
                 ff as i32, s(st)))?;
@@ -600,6 +734,19 @@ impl TextEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mistral_is_told_by_its_width_and_plain_attention() {
+        let file = |d: usize, norms: bool| move |k: &str| match k {
+            "model.layers.0.post_attention_layernorm.weight" => Some(vec![d]),
+            "model.layers.0.self_attn.q_norm.weight" if norms => Some(vec![128]),
+            _ => None,
+        };
+        assert!(is_mistral3(file(5120, false)));
+        // a Qwen3 14B is as wide, and has norms; Ministral 3B is narrower
+        assert!(!is_mistral3(file(5120, true)) && !is_mistral3(file(3072, false)) && !is_mistral3(|_| None));
+        assert!(!MISTRAL3.is_vl() && MISTRAL3.qkv() == 4096 + 2 * 1024);
+    }
 
     #[test]
     fn image_prompt_follows_swarm() {

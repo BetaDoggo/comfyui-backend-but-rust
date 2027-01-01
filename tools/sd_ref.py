@@ -2,7 +2,7 @@
 
 usage: python sd_ref.py <out_dir> <checkpoint> [prompt] [--seed N] [--size W H] [--steps N] [--cfg X]
                         [--sampler NAME] [--scheduler NAME] [--negative TEXT] [--clip-layer N]
-                        [--repeat N] [--compare rust.safetensors rust.png]
+                        [--repeat N] [--compare rust.safetensors rust.png] [--lora file[:strength] ...] [--clip-strength X]
 
 Writes <out_dir>/ref.safetensors (tokens, cond, pooled, noise, denoised0: the first evaluation's prediction of the
 positive prompt) and <out_dir>/ref.png. With --compare it prints how far this engine's dump and image are from them.
@@ -32,6 +32,7 @@ ap.add_argument("--negative", default="blurry, low quality")
 ap.add_argument("--clip-layer", type=int)
 ap.add_argument("--repeat", type=int, default=1)
 ap.add_argument("--compare", nargs=2)
+comfy_env.lora_options(ap)
 args, _ = ap.parse_known_args()
 sys.argv = [sys.argv[0]]
 
@@ -50,6 +51,7 @@ import comfy.samplers
 torch.set_grad_enabled(False)
 
 model, clip, vae, _ = comfy.sd.load_checkpoint_guess_config(args.checkpoint, output_vae=True, output_clip=True)
+model, clip = comfy_env.add_loras(model, clip, args)
 xl = model.model.adm_channels > 0
 w, h = args.size or ((1024, 1024) if xl else (512, 512))
 if args.clip_layer is not None:

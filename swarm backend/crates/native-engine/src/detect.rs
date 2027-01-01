@@ -4,6 +4,7 @@ mod header;
 pub(crate) use header::read_header;
 
 use diffusion::h3;
+use diffusion::pipeline::FluxArch;
 use swarm_engine_api::*;
 
 use crate::{internal, unsupported};
@@ -18,6 +19,8 @@ pub(crate) const MOSS_ENCODER: &str = "moss_image";
 /// Image 1 shares.
 pub(crate) const QWEN21_ENCODER: &str = "qwen_image_2.1";
 pub(crate) const MINIMAX_ENCODER: &str = "minimax";
+/// [`TextEncoderHandle::encoder_type`] of Qwen-Image's Qwen2.5-VL 7B, SwarmUI's `CLIPLoader` type.
+pub(crate) const QWEN_IMAGE_ENCODER: &str = "qwen_image";
 /// [`TextEncoderHandle::encoder_type`] of Ming-Image's Ling encoder; SwarmUI's own type is `qwen_image`, which Qwen Image
 /// shares.
 pub(crate) const MING_ENCODER: &str = "ming_image";
@@ -31,6 +34,17 @@ pub(crate) const SENSENOVA_ENCODER: &str = "sensenova";
 pub(crate) const SD1_ENCODER: &str = "sd1";
 pub(crate) const SDXL_ENCODER: &str = "sdxl";
 
+/// SwarmUI's types for FLUX.1's T5-XXL and CLIP-L (`DualCLIPLoader`), FLUX.2's Qwen3 (klein) or Mistral (dev), FLUX.3's Qwen3-VL 4B and
+/// Z-Image's Qwen3 4B.
+pub(crate) const FLUX1_ENCODER: &str = "flux";
+/// Chroma's T5-XXL.
+pub(crate) const CHROMA_ENCODER: &str = "chroma";
+pub(crate) const FLUX2_ENCODER: &str = "flux2";
+/// SD 3's CLIP-L, CLIP-G and T5-XXL, any of them: `TripleCLIPLoader` has no type of its own.
+pub(crate) const SD3_ENCODER: &str = "sd3";
+pub(crate) const FLUX3_ENCODER: &str = "flux3";
+pub(crate) const ZIMAGE_ENCODER: &str = "lumina2";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Family {
     Krea2,
@@ -40,6 +54,8 @@ pub(crate) enum Family {
     /// MiniMax-H3-Image: H3's transformer without audio, on its own sigma grid
     H3Image,
     Qwen21,
+    /// Qwen-Image, and Qwen-Image-Edit from reference latents
+    QwenImage,
     /// Ming-Image: RGBA text to image
     Ming,
     /// Ideogram 4.6: Flux 2's latent, edits from reference latents
@@ -52,6 +68,8 @@ pub(crate) enum Family {
     Sd,
     /// SenseNova U1.6: its text tower is in the same file, and it samples pixels
     SenseNova,
+    /// FLUX.1, Chroma, FLUX.2, FLUX.3, Z-Image and SD 3
+    Flux(FluxArch),
 }
 
 impl Family {
@@ -62,23 +80,54 @@ impl Family {
             Family::Qwen21 => (diffusion::qwen21::CH, diffusion::vae21::SCALE),
             Family::Sd => (diffusion::unet::CH, 8),
             Family::SenseNova => (3, 1),
+            Family::Flux(arch) => arch.latent(),
             _ => (16, 8),
         }
     }
 
     /// The families whose text encoders take the prompt as one piece, with images.
     pub(crate) fn one_piece(self) -> bool {
-        matches!(self, Family::Krea2 | Family::Qwen21)
+        matches!(self, Family::Krea2 | Family::Qwen21 | Family::QwenImage)
     }
 
     /// The families whose text encoders read SwarmTextEncodeAdvanced's images through the vision tower.
     pub(crate) fn encoder_images(self) -> bool {
-        self.one_piece() || matches!(self, Family::H3 | Family::Ideogram)
+        self.one_piece() || matches!(self, Family::H3 | Family::Ideogram | Family::Flux(FluxArch::Flux3))
     }
 
     /// The families that read reference latents.
     pub(crate) fn references(self) -> bool {
-        matches!(self, Family::Krea2 | Family::Qwen21 | Family::Ideogram)
+        matches!(self, Family::Krea2 | Family::Qwen21 | Family::QwenImage | Family::Ideogram) || matches!(self, Family::Flux(arch) if arch.takes_references())
+    }
+
+    /// The models that read Flux Guidance Scale.
+    pub(crate) fn guidance(self) -> bool {
+        matches!(self, Family::Flux(arch) if arch.takes_guidance())
+    }
+
+    /// The models whose latents are FLUX.1's VAE's.
+    pub(crate) fn flux1_latent(self) -> bool {
+        matches!(self, Family::Flux(arch) if !arch.flux2_vae())
+    }
+
+    /// The models of this group that take `ModelSamplingFlux`'s shift: Z-Image's is `ModelSamplingAuraFlow`'s, and SD 3's
+    /// `ModelSamplingSD3`'s.
+    pub(crate) fn flux_shift(self) -> bool {
+        matches!(self, Family::Flux(arch) if !matches!(arch, FluxArch::ZImage | FluxArch::Sd3))
+    }
+
+    pub(crate) fn is_sd3(self) -> bool {
+        self == Family::Flux(FluxArch::Sd3)
+    }
+
+    /// The models of this group that take `ModelSamplingAuraFlow`'s shift, which SwarmUI always sets on Chroma.
+    pub(crate) fn flow_shift(self) -> bool {
+        matches!(self, Family::Flux(FluxArch::ZImage | FluxArch::Chroma))
+    }
+
+    /// The families whose tokenizers read ComfyUI's `(word:1.2)` weights: CLIP's, and T5's on FLUX.1, Chroma and SD 3.
+    pub(crate) fn weights_syntax(self) -> bool {
+        self == Family::Sd || matches!(self, Family::Flux(arch) if arch.t5())
     }
 }
 
@@ -167,6 +216,20 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         check_format(file, &h, "Ideogram 4.6", "layers.0.attention.qkv")?;
         return Ok(Family::Ideogram);
     }
+    let shape = |k: &str| h.get(k)?["shape"].as_array()?.iter().map(|n| n.as_u64().map(|n| n as usize)).collect::<Option<Vec<_>>>();
+    if diffusion::qwenimage::Config::detect(shape).map_err(|e| unsupported(format!("{}: {e}", file.name)))?.is_some() {
+        check_format(file, &h, "Qwen-Image", "transformer_blocks.0.attn.to_q")?;
+        return Ok(Family::QwenImage);
+    }
+    if let Some(arch) = FluxArch::detect(shape).map_err(|e| unsupported(format!("{}: {e}", file.name)))? {
+        check_format(file, &h, arch.defaults().name, match arch {
+            FluxArch::ZImage => "layers.0.attention.qkv",
+            FluxArch::Flux3 => "single_blocks.0.attn_out",
+            FluxArch::Sd3 => "joint_blocks.0.x_block.attn.qkv",
+            _ => "double_blocks.0.img_attn.qkv",
+        })?;
+        return Ok(Family::Flux(arch));
+    }
     if diffusion::pipeline::is_sd(|k| h.get(k).is_some()) {
         sd_is_xl(file, &h)?;
         return Ok(Family::Sd);
@@ -207,7 +270,7 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         )));
     }
     if !diffusion::dit::is_krea2(|k| h.get(k).is_some()) {
-        return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6, SenseNova U1.6, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image models", file.name)));
+        return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen-Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6, Z-Image, SD 3.5 Medium, FLUX.1, Chroma, FLUX.2 klein and dev, FLUX.3, SenseNova U1.6, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image models", file.name)));
     }
     check_format(file, &h, "Krea 2", "blocks.0.attn.gate")?;
     Ok(Family::Krea2)
@@ -256,6 +319,77 @@ pub(crate) fn is_sd_vae(file: &ModelFile) -> bool {
     })
 }
 
+/// FLUX.1's VAE, alone or in a checkpoint: SD's with a 16-channel latent.
+pub(crate) fn is_flux1_vae(file: &ModelFile) -> bool {
+    read_header(&file.path).is_ok_and(|h| {
+        diffusion::sdvae::key_prefix(|k| h.get(k).is_some()).is_some_and(|p| h[format!("{p}decoder.conv_in.weight")]["shape"][1] == diffusion::sdvae::FLUX_Z)
+    })
+}
+
+/// Whether a file has T5-XXL's encoder.
+pub(crate) fn has_t5(file: &ModelFile) -> bool {
+    diffusion::st::SafeTensors::open(&file.path).is_ok_and(|s| diffusion::t5::prefix(s.tensors.keys(), |k| s.info(k).ok().map(|i| i.shape.clone())).is_some())
+}
+
+/// FLUX.1's text encoders among `files`, as (T5-XXL, CLIP-L). One checkpoint can hold both.
+pub(crate) fn flux1_encoders(files: &[ModelFile]) -> Option<[ModelFile; 2]> {
+    let clip = |f: &&ModelFile| diffusion::st::SafeTensors::open(&f.path).is_ok_and(|s| diffusion::clip::has_clip_l(&s));
+    Some([files.iter().find(|f| has_t5(f))?.clone(), files.iter().find(clip)?.clone()])
+}
+
+/// SD 3's text encoders among `files`, in any order, as [CLIP-L, CLIP-G, T5-XXL]. One checkpoint can hold several; a file
+/// without any, or two of the same, is refused.
+pub(crate) fn sd3_encoders(files: &[ModelFile]) -> EngineResult<[Option<std::path::PathBuf>; 3]> {
+    let mut out = [None, None, None];
+    for f in files {
+        let held = diffusion::pipeline::sd3_encoders(&diffusion::st::SafeTensors::open(&f.path).map_err(internal)?);
+        if held == [false; 3] {
+            return Err(unsupported(format!("{} as SD 3's text encoder, which should be CLIP-L, CLIP-G or T5-XXL", f.name)));
+        }
+        for (slot, name) in out.iter_mut().zip(["CLIP-L", "CLIP-G", "T5-XXL"]).zip(held).filter(|x| x.1).map(|x| x.0) {
+            if slot.replace(f.path.clone()).is_some() {
+                return Err(unsupported(format!("two files with SD 3's {name}")));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The FLUX.2 model whose text encoder `file` is: dev's is Mistral Small 3, and `CLIPLoader` has one type for both.
+pub(crate) fn flux2_encoder(file: &ModelFile) -> FluxArch {
+    let mistral = read_header(&file.path).is_ok_and(|h| {
+        diffusion::te::is_mistral3(|k| h.get(k)?["shape"].as_array()?.iter().map(|n| n.as_u64().map(|n| n as usize)).collect())
+    });
+    if mistral { FluxArch::Flux2Dev } else { FluxArch::Klein }
+}
+
+/// Refuses a file that isn't the Qwen3 (or, for FLUX.2 dev, Mistral) text encoder `arch` reads: the 4B, the 8B too on FLUX.2 klein, and on FLUX.3 the 4B
+/// with a vision tower.
+pub(crate) fn check_qwen3(file: &ModelFile, arch: FluxArch) -> EngineResult<()> {
+    let h = read_header(&file.path).map_err(internal)?;
+    if arch == FluxArch::Flux2Dev {
+        if flux2_encoder(file) != arch {
+            return Err(unsupported(format!("{} as FLUX.2 dev's text encoder, which should be Mistral Small 3", file.name)));
+        }
+        if h.get("tekken_model").is_none() {
+            return Err(unsupported(format!("{}: it has no tokenizer (tekken_model): use a Mistral file made for ComfyUI", file.name)));
+        }
+        return check_format(file, &h, "Mistral", "model.layers.0.self_attn.q_proj");
+    }
+    let pre = ["model.language_model.", "model."].into_iter().find(|p| h.get(format!("{p}layers.0.self_attn.q_norm.weight")).is_some());
+    let width = pre.and_then(|p| h[format!("{p}layers.0.input_layernorm.weight")]["shape"][0].as_u64());
+    let vision = ["model.visual.", "visual."].iter().any(|p| h.get(format!("{p}deepstack_merger_list.0.linear_fc1.weight")).is_some());
+    let (fits, wanted) = match arch {
+        FluxArch::Flux3 => (width == Some(2560) && vision, "the Qwen3-VL 4B"),
+        FluxArch::Klein => (matches!(width, Some(2560 | 4096)) && !vision, "a Qwen3 4B, the 8B for klein 9B, or Mistral Small 3 for FLUX.2 dev"),
+        _ => (width == Some(2560) && !vision, "the Qwen3 4B"),
+    };
+    if !fits {
+        return Err(unsupported(format!("{} as {}'s text encoder, which should be {wanted}", file.name, arch.defaults().name)));
+    }
+    check_format(file, &h, "Qwen3", &format!("{}layers.0.self_attn.q_proj", pre.unwrap()))
+}
+
 /// Qwen Image 2.1's `CLIPLoader` type is Qwen Image 1's `qwen_image`; this tells the Qwen3-VL 8B by its shape and its
 /// vision tower.
 pub(crate) fn is_qwen3vl_8b(file: &ModelFile) -> bool {
@@ -268,6 +402,19 @@ pub(crate) fn is_qwen3vl_8b(file: &ModelFile) -> bool {
 pub(crate) fn check_qwen3vl_8b(file: &ModelFile) -> EngineResult<()> {
     let h = read_header(&file.path).map_err(internal)?;
     check_format(file, &h, "Qwen3-VL 8B", "model.layers.0.self_attn.q_proj")
+}
+
+/// Qwen-Image's text encoder, the Qwen2.5-VL 7B.
+pub(crate) fn is_qwen25vl(file: &ModelFile) -> bool {
+    read_header(&file.path).is_ok_and(|h| {
+        diffusion::qwen25vl::is_qwen25vl(|k| h.get(k)?["shape"].as_array()?.iter().map(|n| n.as_u64().map(|n| n as usize)).collect())
+    })
+}
+
+/// Refuses a Qwen2.5-VL 7B in a format the encoder doesn't read.
+pub(crate) fn check_qwen25vl(file: &ModelFile) -> EngineResult<()> {
+    let h = read_header(&file.path).map_err(internal)?;
+    check_format(file, &h, "Qwen2.5-VL 7B", "model.layers.0.self_attn.q_proj")
 }
 
 /// Ming-Image's text encoder, whose `CLIPLoader` type is `qwen_image` too.
@@ -431,8 +578,25 @@ pub(crate) fn inspect(file: &ModelFile, refusal: impl Fn(&str) -> Option<String>
         Family::Anima => f::ANIMA,
         Family::Moss => f::MOSS,
         Family::Qwen21 => f::QWEN21,
+        Family::QwenImage => f::QWEN_IMAGE,
         Family::Ming => f::MING,
         Family::Ideogram => f::IDEOGRAM,
+        Family::Flux(arch) => {
+            if arch.clip_l() {
+                result.defaults.push(f::CLIP_L);
+            }
+            let mut d = *arch.defaults();
+            if arch == FluxArch::Sd3 {
+                // a checkpoint can hold its text encoders and VAE
+                if sd3_encoders(std::slice::from_ref(file)).is_ok() {
+                    d.te = None;
+                } else {
+                    result.defaults.extend([f::CLIP_L, f::CLIP_G]);
+                }
+                d.vae = d.vae.filter(|_| !is_flux1_vae(file));
+            }
+            d
+        }
         Family::H3 => {
             result.defaults.push(f::H3_AUDIO_VAE);
             f::H3

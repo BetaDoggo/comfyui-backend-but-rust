@@ -31,6 +31,7 @@ struct Model {
     path: PathBuf,
     dit: ming::Dit,
     st: st::SafeTensors,
+    lora: lora::State,
 }
 
 /// A prompt's tokens and the factor on its connector rows.
@@ -45,26 +46,27 @@ pub(super) struct Ming {
     contexts: Vec<(Key, ming::Context)>,
 }
 
-fn no_loras(loras: &[lora::Lora], what: &str) -> Result<()> {
-    if !loras.is_empty() {
-        return Err(lora::Unsupported(format!("LoRAs on Ming-Image's {what}")).into());
-    }
-    Ok(())
-}
-
 impl FamilyState for Ming {
-    fn set_loras(&mut self, loras: &[lora::Lora], _st: &Stream) -> Result<()> {
-        match self.model {
-            Some(_) => no_loras(loras, "diffusion model"),
-            None => nothing_for(loras, "diffusion model"),
+    fn set_loras(&mut self, loras: &[lora::Lora], st: &Stream) -> Result<()> {
+        let Some(m) = &mut self.model else { return nothing_for(loras, "diffusion model") };
+        if lora::apply(lora::Arch::ZImage, &m.st, "", m.dit.stores(), &mut m.lora, loras, st)? {
+            m.dit.clear_mods();
+            self.clear_prompts();
         }
+        Ok(())
     }
 
     fn set_text_encoder_loras(&mut self, _: Option<&mut SharedTe>, loras: &[lora::Lora], _st: &Stream) -> Result<()> {
-        match self.te {
-            Some(_) => no_loras(loras, "text encoder"),
-            None => nothing_for(loras, "text encoder"),
+        if self.te.is_none() {
+            return nothing_for(loras, "text encoder");
         }
+        // a loader gives the file to both models, and one for the diffusion model alone has nothing for this one
+        for l in loras {
+            if lora::names_text_encoder(&l.path)? {
+                return Err(lora::Unsupported(format!("LoRAs on Ming-Image's text encoder ({})", lora::file_label(&l.path))).into());
+            }
+        }
+        Ok(())
     }
 
     fn clear_prompts(&mut self) {
@@ -200,7 +202,7 @@ impl Generator {
         dit.int8_attn = env.int8_attn;
         dit.override_attn = env.override_attn;
         eprintln!("Ming-Image ready in {:.1}s", t0.elapsed().as_secs_f64());
-        f.model = Some(Model { path: path.to_path_buf(), dit, st: dst });
+        f.model = Some(Model { path: path.to_path_buf(), dit, st: dst, lora: lora::State::default() });
         Ok(())
     }
 

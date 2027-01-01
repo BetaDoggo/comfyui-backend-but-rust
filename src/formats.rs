@@ -15,6 +15,7 @@ use half::{bf16, f16};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 /// The rotation the int8 kernels undo.
 const GROUP: usize = 256;
@@ -23,6 +24,9 @@ const GROUP: usize = 256;
 const CHUNK: usize = 1 << 26;
 /// RAM left for everything else when weights are converted.
 const RAM_MARGIN: u64 = 2 << 30;
+/// The widest rows `gpu_convrot_requant` takes: one fills the shared memory of a block. Wider ones (FLUX.2 dev's and its text
+/// encoder's) are quantized on the CPU.
+const GPU_COLS: usize = 16384;
 /// What [`to_int8`] leaves beside a weight, as ComfyUI would write it.
 const CONFIG: &str = r#"{"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}"#;
 /// The tensors beside a quantized `weight`.
@@ -118,7 +122,10 @@ fn e5m2(b: u8) -> f32 {
 /// The values of a scale tensor; fp8 ones are U8 in some files.
 fn scale_values(st: &SafeTensors, name: &str) -> Result<Vec<f32>> {
     match st.info(name)?.dtype {
-        Dt::F8 | Dt::U8 => Ok(st.bytes(name)?.iter().map(|&b| e4m3(b)).collect()),
+        Dt::F8 | Dt::U8 => {
+            let values: [f32; 256] = std::array::from_fn(|b| e4m3(b as u8));
+            Ok(st.bytes(name)?.iter().map(|&b| values[b as usize]).collect())
+        }
         _ => st.f32_vec(name, false),
     }
 }
@@ -315,6 +322,64 @@ impl Weight {
         }
         out.iter_mut().zip(&self.inputs).for_each(|(o, f)| *o *= f);
     }
+
+    /// The int8 ConvRot weight of the stored bytes `src` into `dst`, on the CPU, and its rows' scales as little-endian f32:
+    /// its exact values, or rounded as `gpu_convrot_requant` rounds them without a seed.
+    fn convert(&self, src: &[u8], dst: &mut [u8]) -> Vec<u8> {
+        // the bytes of an int8 matrix, whose values are all valid as either type
+        let codes = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<i8>(), dst.len()) };
+        if self.exact() {
+            each_row(codes, self.cols, 0, |r, o| self.codes(src, r, o));
+            return (0..self.rows).flat_map(|r| self.scale(r).to_le_bytes()).collect();
+        }
+        let scales: Vec<OnceLock<f32>> = (0..self.rows).map(|_| OnceLock::new()).collect();
+        each_row(codes, self.cols, 0, |r, o| {
+            let mut row = vec![0f32; self.cols];
+            self.decode(src, r, &mut row);
+            rotate(&mut row, GROUP);
+            let scale = (row.iter().fold(0f32, |a, v| a.max(v.abs())).min(f32::MAX) * (1.0 / 127.0)).max(1e-30);
+            o.iter_mut().zip(&row).for_each(|(o, v)| *o = (v / scale).round_ties_even().clamp(-128.0, 127.0) as i8);
+            let _ = scales[r].set(scale);
+        });
+        scales.iter().flat_map(|s| s.get().copied().unwrap_or(0.0).to_le_bytes()).collect()
+    }
+}
+
+/// An int8 ConvRot weight, or its row scales, that is converted from the file each time it is read: [`int8_within`].
+#[derive(Clone)]
+pub(crate) struct Made {
+    /// The file with its tensors as they are stored
+    file: Arc<SafeTensors>,
+    weight: String,
+    /// The rows' scales, kept from the first conversion on. They are small, and the weight is read before them
+    scales: Arc<OnceLock<Vec<u8>>>,
+    is_scales: bool,
+}
+
+impl Made {
+    fn convert(&self, dst: &mut [u8]) -> Result<()> {
+        // read again each time: the block scales of a whole NVFP4 model would take gigabytes
+        let w = Weight::read(&self.file, &self.weight)?;
+        let scales = w.convert(self.file.bytes(&self.weight)?, dst);
+        let _ = self.scales.set(scales);
+        Ok(())
+    }
+
+    pub(crate) fn read_into(&self, dst: &mut [u8]) -> Result<()> {
+        if !self.is_scales {
+            return self.convert(dst);
+        }
+        if self.scales.get().is_none() {
+            let w = Weight::read(&self.file, &self.weight)?;
+            self.convert(&mut vec![0; w.rows * w.cols])?;
+        }
+        dst.copy_from_slice(self.scales.get().context("a weight without scales")?);
+        Ok(())
+    }
+
+    pub(crate) fn evict(&self) {
+        self.file.evict(&self.weight);
+    }
 }
 
 /// `f(row, its values)` for the rows of `out` from `first`, on every core.
@@ -327,7 +392,11 @@ fn each_row<T: Send>(out: &mut [T], per_row: usize, first: usize, f: impl Fn(usi
     std::thread::scope(|scope| {
         for (i, part) in out.chunks_mut(rows * per_row).enumerate() {
             let f = &f;
-            scope.spawn(move || part.chunks_exact_mut(per_row).enumerate().for_each(|(j, o)| f(first + i * rows + j, o)));
+            scope.spawn(move || {
+                // the rows come from the file's mapping
+                crate::st::read_in_background();
+                part.chunks_exact_mut(per_row).enumerate().for_each(|(j, o)| f(first + i * rows + j, o))
+            });
         }
     });
 }
@@ -353,11 +422,8 @@ fn drop_sides(st: &mut SafeTensors, name: &str, keep: &[&str]) {
     }
 }
 
-/// Hold the weights of the layers `names` as int8 ConvRot in RAM, but for those the file holds so. Quantizing is
-/// convert_to_quant's `--int8 --scaling_mode row --convrot --simple`, which most published int8 ConvRot files use: rotated
-/// in groups of 256 in float32, scaled by each row's absmax / 127, rounded to nearest.
-pub fn to_int8(st: &mut SafeTensors, label: &str, names: &[String], s0: &Stream) -> Result<()> {
-    let t0 = std::time::Instant::now();
+/// The weights of the layers `names` that the kernels can't read as they are, without their block scales.
+fn unready(st: &SafeTensors, names: &[String]) -> Result<Vec<Weight>> {
     let mut todo = Vec::new();
     for n in names {
         let w = Weight::read(st, &format!("{n}.weight"))?;
@@ -367,8 +433,41 @@ pub fn to_int8(st: &mut SafeTensors, label: &str, names: &[String], s0: &Stream)
         if w.cols % GROUP != 0 || st.info(&w.name)?.shape.len() != 2 {
             return Err(unsupported(format!("{}: {:?}, not a matrix ConvRot can rotate", w.name, st.info(&w.name)?.shape)));
         }
-        todo.push(w);
+        todo.push(Weight { blocks: Vec::new(), ..w });
     }
+    Ok(todo)
+}
+
+/// [`to_int8`] if what it converts fits in `room` bytes of RAM. Otherwise nothing is held: each weight is converted on the CPU
+/// whenever its unit is read, from the file's mapping, whose pages the system can drop. That costs time on every pass, and
+/// patches ([`crate::lora`]) can't read such weights. `STREAM_INT8=1` always does so, to test it on a small model.
+pub fn int8_within(st: &mut SafeTensors, label: &str, names: &[String], room: u64, s0: &Stream) -> Result<()> {
+    let todo = unready(st, names)?;
+    let bytes: usize = todo.iter().map(|w| w.rows * w.cols).sum();
+    let always = std::env::var("STREAM_INT8").is_ok_and(|v| v == "1");
+    if todo.is_empty() || bytes as u64 <= room && !always {
+        return to_int8(st, label, names, s0);
+    }
+    let file = Arc::new(st.overlaid());
+    for w in &todo {
+        let made = Made { file: file.clone(), weight: w.name.clone(), scales: Default::default(), is_scales: false };
+        drop_sides(st, &w.name, &[]);
+        st.make(beside(&w.name, "weight_scale").unwrap(), Dt::F32, vec![w.rows], Made { is_scales: true, ..made.clone() })?;
+        st.make(w.name.clone(), Dt::I8, vec![w.rows, w.cols], made)?;
+        if let Some(stem) = w.name.strip_suffix(".weight") {
+            st.quant.insert(stem.to_string(), serde_json::from_str(CONFIG)?);
+        }
+    }
+    eprintln!("[{label}] {} weights, {:.1} GB as int8 ConvRot, are converted as they are read, to save RAM", todo.len(), bytes as f64 / 1e9);
+    Ok(())
+}
+
+/// Hold the weights of the layers `names` as int8 ConvRot in RAM, but for those the file holds so. Quantizing is
+/// convert_to_quant's `--int8 --scaling_mode row --convrot --simple`, which most published int8 ConvRot files use: rotated
+/// in groups of 256 in float32, scaled by each row's absmax / 127, rounded to nearest.
+pub fn to_int8(st: &mut SafeTensors, label: &str, names: &[String], s0: &Stream) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let todo = unready(st, names)?;
     if todo.is_empty() {
         return Ok(());
     }
@@ -380,7 +479,8 @@ pub fn to_int8(st: &mut SafeTensors, label: &str, names: &[String], s0: &Stream)
         tensors.push((beside(&w.name, "comfy_quant").unwrap(), Dt::U8, vec![CONFIG.len()]));
     }
     let step = |w: &Weight| (CHUNK / w.cols).max(1).min(w.rows);
-    let floats: Vec<&Weight> = todo.iter().filter(|w| !w.exact()).collect();
+    let on_cpu = |w: &Weight| w.exact() || w.cols > GPU_COLS;
+    let floats: Vec<&Weight> = todo.iter().filter(|w| !on_cpu(w)).collect();
     let largest = floats.iter().map(|w| step(w) * w.cols).max().unwrap_or(0);
     let packed = DevBuf::alloc((largest * 2).max(4))?;
     let wf = DevBuf::alloc((largest * 4).max(4))?;
@@ -391,17 +491,14 @@ pub fn to_int8(st: &mut SafeTensors, label: &str, names: &[String], s0: &Stream)
     let mut scales = Vec::new();
     let mut host: Vec<f32> = Vec::new();
     st.add_memory(tensors, |st, name, dst| {
-        let Some(w) = of.get(name) else {
+        if !of.contains_key(name) {
             dst.copy_from_slice(if name.ends_with("comfy_quant") { CONFIG.as_bytes() } else { &scales });
             return Ok(());
-        };
+        }
         // still the file's weight: the new tensors replace it once all are filled
-        let src = st.bytes(name)?;
-        if w.exact() {
-            // the bytes of an int8 matrix, whose values are all valid as either type
-            let codes = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<i8>(), dst.len()) };
-            each_row(codes, w.cols, 0, |r, o| w.codes(src, r, o));
-            scales = (0..w.rows).flat_map(|r| w.scale(r).to_le_bytes()).collect();
+        let (w, src) = (&Weight::read(st, name)?, st.bytes(name)?);
+        if on_cpu(w) {
+            scales = w.convert(src, dst);
             st.evict(name);
             return Ok(());
         }
@@ -434,8 +531,8 @@ pub fn to_int8(st: &mut SafeTensors, label: &str, names: &[String], s0: &Stream)
     for w in &todo {
         drop_sides(st, &w.name, &["weight_scale", "comfy_quant"]);
     }
-    let exact = todo.len() - floats.len();
-    let how = match (floats.len(), exact) {
+    let exact = todo.iter().filter(|w| w.exact()).count();
+    let how = match (todo.len() - exact, exact) {
         (n, 0) => format!("{n} weights quantized to int8 ConvRot"),
         (0, n) => format!("{n} weights widened to int8 ConvRot"),
         (n, m) => format!("{n} weights quantized and {m} widened to int8 ConvRot"),
@@ -510,10 +607,19 @@ pub fn rest_to_bf16(st: &mut SafeTensors, label: &str, scope: impl Fn(&str) -> b
     to_bf16(st, label, &names, s0)
 }
 
-/// Ready a file for a family whose layers `names` run in int8 alone: those in int8 ConvRot, everything else in floats.
+/// The parts of an all-in-one checkpoint beside its diffusion model. Whatever loads them reads them from the file itself.
+const OTHER_PARTS: [&str; 2] = ["text_encoders.", "vae."];
+
+/// Ready a file for a family whose layers `names` run in int8 alone: those in int8 ConvRot, everything else of the model in
+/// floats.
 pub fn int8_model(st: &mut SafeTensors, label: &str, names: &[String], s0: &Stream) -> Result<()> {
-    to_int8(st, label, names, s0)?;
-    rest_to_bf16(st, label, |_| true, names, s0)
+    int8_model_within(st, label, names, u64::MAX, s0)
+}
+
+/// [`int8_model`], with the layers converted as they are read if they don't fit in `room` bytes ([`int8_within`]).
+pub fn int8_model_within(st: &mut SafeTensors, label: &str, names: &[String], room: u64, s0: &Stream) -> Result<()> {
+    int8_within(st, label, names, room, s0)?;
+    rest_to_bf16(st, label, |n| !OTHER_PARTS.iter().any(|p| n.starts_with(p)), names, s0)
 }
 
 /// Whether the layer `name` is stored in floats or fp8, which bf16 holds without its values changing much.
@@ -561,6 +667,19 @@ pub fn blocks(st: &mut SafeTensors, label: &str, names: &[String], int8_weights:
     Ok(true)
 }
 
+/// The rows `which` of the tensor `name` in float32, whatever its format: for weights that are expanded as they are used,
+/// since a converted copy of them would take RAM.
+pub(crate) fn rows(st: &SafeTensors, name: &str, which: &[usize]) -> Result<Vec<f32>> {
+    let w = Weight::read(st, name)?;
+    if let Some(r) = which.iter().find(|r| **r >= w.rows) {
+        return Err(unsupported(format!("{name}: row {r} of {}", w.rows)));
+    }
+    let src = st.bytes(name)?;
+    let mut out = vec![0f32; which.len() * w.cols];
+    each_row(&mut out, w.cols, 0, |i, o| w.decode(src, which[i], o));
+    Ok(out)
+}
+
 /// The layers the file has of `{pre}{i}.{m}` for every number `i` and `m` in `of`, in order.
 pub fn layers(st: &SafeTensors, pre: &str, of: &[&str]) -> Vec<String> {
     let mut found: Vec<(usize, usize, String)> = st.tensors.keys().filter_map(|k| {
@@ -576,10 +695,11 @@ pub fn layers(st: &SafeTensors, pre: &str, of: &[&str]) -> Vec<String> {
 const PREFIXES: [&str; 4] = ["model.diffusion_model.", "model.model.", "net.", "model."];
 /// A tensor of each family of diffusion models. A prefix is only one if it is before one of these: text encoders, VAEs and
 /// LoRAs, whose own names can start alike, stay as they are. A new family adds its own.
-const MARKS: [&str; 12] = ["shared_block_modulation.weight", "llm_adapter.blocks.0.cross_attn.q_proj.weight", "txtfusion.projector.weight",
+const MARKS: [&str; 16] = ["shared_block_modulation.weight", "llm_adapter.blocks.0.cross_attn.q_proj.weight", "txtfusion.projector.weight",
     "video_patch_proj.weight", "transformer_blocks.0.attn.norm_q.weight", "llm_cond_proj.weight", "cap_embedder.1.weight",
     "fm_modules.fm_head.conv1.weight", "blocks.0.attn.proj_qkv.vid.weight", "lq_proj_in.conv1.weight", "input_blocks.0.0.weight",
-    "shared.net.blocks.0.mlp.layer1.weight"];
+    "shared.net.blocks.0.mlp.layer1.weight", "double_blocks.0.img_attn.norm.key_norm.scale", "double_blocks.0.img_attn.norm.key_norm.weight",
+    "content_mode_blocks.image.0.attn_out.weight", "joint_blocks.0.context_block.attn.qkv.weight"];
 
 /// The tensors that a file names with a prefix, and the names the models' code reads them by: without it, as ComfyUI strips
 /// it for every model. The rest of a checkpoint, such as its VAE, isn't among them.

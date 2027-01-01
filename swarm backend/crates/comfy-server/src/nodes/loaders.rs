@@ -171,6 +171,24 @@ pub fn register(r: &mut NodeRegistry, env: &ServerEnv) {
         },
     );
 
+    // SD 3's text encoders, in any order
+    r.add_cacheable(
+        env,
+        |env| {
+            let list = env.models.list(ModelFolder::TextEncoders);
+            NodeSchema::new("TripleCLIPLoader", "Load CLIP (Triple)", "model/loaders")
+                .input(combo("clip_name1", &list))
+                .input(combo("clip_name2", &list))
+                .input(combo("clip_name3", &list))
+                .output("CLIP", "CLIP")
+        },
+        |i, ctx| {
+            let files = ["clip_name1", "clip_name2", "clip_name3"].into_iter().map(|n| resolve(ctx.env, &[ModelFolder::TextEncoders], i.string(n)?)).collect::<Result<_, _>>()?;
+            let req = LoadTextEncoder { files, encoder_type: "sd3".into(), device: "default".into() };
+            Ok(NodeOutput::one(Value::Clip(ctx.engine.load_text_encoder(&req)?)))
+        },
+    );
+
     r.add_cacheable(
         env,
         |env| {

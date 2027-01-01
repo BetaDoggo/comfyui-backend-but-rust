@@ -1,7 +1,7 @@
 //! [`Engine`] implementation on the diffusion library: text-to-image for int8 ConvRot checkpoints of
-//! Krea 2, Anima, MOSS Image, Qwen Image 2.1 and SenseNova U1.6, fp16 SD 1.x and SDXL checkpoints, and text-to-video with audio for MiniMax H3, with every ComfyUI
+//! Krea 2, Anima, MOSS Image, Qwen-Image, Qwen Image 2.1, Z-Image, FLUX.3 and SenseNova U1.6, FLUX.1, Chroma and FLUX.2 klein and dev, fp16 SD 1.x and SDXL checkpoints, and text-to-video with audio for MiniMax H3, with every ComfyUI
 //! sampler and scheduler, any CFG and LoRAs, plus the prompt images and reference
-//! latents of Krea 2 and of Qwen Image 2.1's edits, and MiniMax H3's reference pictures and keyframes. The image models also sample partially, from
+//! latents of Krea 2 and of Qwen-Image's and Qwen Image 2.1's edits, and MiniMax H3's reference pictures and keyframes. The image models also sample partially, from
 //! a latent and with a noise mask: init images, refiners and inpainting. Each
 //! file's architecture is read from its keys, so one backend serves them all.
 //!
@@ -37,7 +37,7 @@ pub use diffusion::cuda::{is_out_of_memory, mem_info as gpu_memory, set_max_pinn
 pub use diffusion::pipeline::feedback::observe;
 pub use diffusion::calibration::install as install_gpu_profile;
 pub use options::{NativeOptions, Sol3Options, SparkOptions, COMFY_HEADROOM_MB};
-use diffusion::pipeline::{Cancelled, Generator};
+use diffusion::pipeline::{Cancelled, FluxArch, Generator, QwenTemplate};
 use swarm_engine_api::*;
 
 use conds::DeferredCond;
@@ -66,7 +66,7 @@ pub struct NativeEngine {
     fp4_yolo: bool,
 }
 
-/// Sampled latents, `[B, 16, H/8, W/8]`, or `[B, 128, H/16, W/16]` for MOSS Image.
+/// Sampled latents, `[B, 16, H/8, W/8]`, or `[B, 128, H/16, W/16]` for MOSS Image, FLUX.2 and FLUX.3.
 struct HostLatent {
     data: Vec<f32>,
     /// MiniMax H3 with a pi-H3 DWD adapter: the frames its pixel head decoded at the last step. Any video decode of
@@ -146,6 +146,24 @@ impl Engine for NativeEngine {
             let te = TextEncoderHandle { sources: vec![req.file.clone()], encoder_type: SENSENOVA_ENCODER.into(), device: "default".into(), engine: Opaque::none(), patches: vec![] };
             return Ok((model, te, VaeHandle::new(None, Opaque::none())));
         }
+        if let Family::Flux(arch) = family {
+            // an all-in-one FLUX.1, Chroma or SD 3 checkpoint carries its text encoders and VAE, and any of them can come from another file
+            let model = self.load_known_model(&req.file, family)?;
+            let (kind, sources) = match arch {
+                FluxArch::Chroma if has_t5(&req.file) => (CHROMA_ENCODER, vec![req.file.clone()]),
+                FluxArch::Sd3 if sd3_encoders(std::slice::from_ref(&req.file)).is_ok() => (SD3_ENCODER, vec![req.file.clone()]),
+                _ if arch.clip_l() => flux1_encoders(std::slice::from_ref(&req.file)).map_or(("", vec![]), |both| (FLUX1_ENCODER, both.into())),
+                _ => ("", vec![]),
+            };
+            let te = TextEncoderHandle {
+                encoder_type: kind.into(),
+                sources,
+                device: "default".into(),
+                engine: Opaque::none(),
+                patches: vec![],
+            };
+            return Ok((model, te, VaeHandle::new(is_flux1_vae(&req.file).then(|| req.file.clone()), Opaque::none())));
+        }
         // The other families' files hold only the diffusion model; SwarmUI adds its own CLIPLoader and VAELoader.
         Ok((
             self.load_known_model(&req.file, family)?,
@@ -165,15 +183,30 @@ impl Engine for NativeEngine {
 
     fn load_text_encoder(&self, req: &LoadTextEncoder) -> EngineResult<TextEncoderHandle> {
         let _report = diffusion::cuda::profile::report("load_text_encoder");
+        if req.encoder_type == FLUX1_ENCODER {
+            let both = flux1_encoders(&req.files).ok_or_else(|| unsupported("these text encoders (FLUX.1 needs T5-XXL and CLIP-L)"))?;
+            self.gen().ensure_flux_te(&both[0].path, Some(&both[1].path)).map_err(internal)?;
+            return Ok(TextEncoderHandle { sources: both.into(), encoder_type: FLUX1_ENCODER.into(), device: req.device.clone(), engine: Opaque::none(), patches: vec![] });
+        }
+        if req.encoder_type == SD3_ENCODER {
+            let files = sd3_encoders(&req.files)?;
+            self.gen().ensure_sd3_te(files.each_ref().map(Option::as_deref)).map_err(internal)?;
+            return Ok(TextEncoderHandle { sources: req.files.clone(), encoder_type: SD3_ENCODER.into(), device: req.device.clone(), engine: Opaque::none(), patches: vec![] });
+        }
         let [file] = req.files.as_slice() else {
-            return Err(unsupported("dual text encoders"));
+            return Err(unsupported("several text encoder files on a model other than FLUX.1 and SD 3"));
         };
         let encoder_type = match req.encoder_type.as_str() {
             KREA_ENCODER => {
                 self.gen().ensure_te(&file.path).map_err(internal)?;
                 KREA_ENCODER
             }
-            // Qwen Image 1's encoder (Qwen2.5-VL 7B) goes by the same type
+            // Qwen-Image's own, Qwen Image 2.1's and Ming-Image's encoders go by the same type
+            QWEN_IMAGE_ENCODER if is_qwen25vl(file) => {
+                check_qwen25vl(file)?;
+                self.gen().ensure_qwen_image_te(&file.path).map_err(internal)?;
+                QWEN_IMAGE_ENCODER
+            }
             "qwen_image" if is_qwen3vl_8b(file) => {
                 check_qwen3vl_8b(file)?;
                 self.gen().ensure_te(&file.path).map_err(internal)?;
@@ -181,7 +214,7 @@ impl Engine for NativeEngine {
             }
             // mapped when it encodes, since which of its versions does depends on the diffusion model
             "qwen_image" if is_ming_te(file) => MING_ENCODER,
-            "qwen_image" => return Err(unsupported("Qwen Image 1's text encoder (this backend runs Qwen Image 2.1 and Ming-Image)")),
+            "qwen_image" => return Err(unsupported(format!("{} as the text encoder of a Qwen Image model, which should be Qwen2.5-VL 7B for Qwen-Image, Qwen3-VL 8B for Qwen Image 2.1, or Ming-Image's", file.name))),
             IDEOGRAM_ENCODER if is_qwen3vl_8b(file) => {
                 check_qwen3vl_8b(file)?;
                 self.gen().ensure_te(&file.path).map_err(internal)?;
@@ -200,7 +233,22 @@ impl Engine for NativeEngine {
                 self.gen().ensure_h3_te(&file.path).map_err(internal)?;
                 MINIMAX_ENCODER
             }
-            t => return Err(unsupported(format!("text encoder type {t} (this backend only runs Krea 2, Anima, MOSS Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6 and MiniMax H3)"))),
+            CHROMA_ENCODER if has_t5(file) => {
+                self.gen().ensure_flux_te(&file.path, None).map_err(internal)?;
+                CHROMA_ENCODER
+            }
+            CHROMA_ENCODER => return Err(unsupported(format!("{} as Chroma's text encoder, which should be T5-XXL", file.name))),
+            FLUX2_ENCODER | FLUX3_ENCODER | ZIMAGE_ENCODER => {
+                let (name, arch) = match req.encoder_type.as_str() {
+                    FLUX2_ENCODER => (FLUX2_ENCODER, flux2_encoder(file)),
+                    FLUX3_ENCODER => (FLUX3_ENCODER, FluxArch::Flux3),
+                    _ => (ZIMAGE_ENCODER, FluxArch::ZImage),
+                };
+                check_qwen3(file, arch)?;
+                self.gen().ensure_te(&file.path).map_err(internal)?;
+                name
+            }
+            t => return Err(unsupported(format!("text encoder type {t} (this backend only runs Krea 2, Anima, MOSS Image, Qwen-Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6, Z-Image, SD 3, FLUX and MiniMax H3)"))),
         };
         Ok(TextEncoderHandle { sources: req.files.clone(), encoder_type: encoder_type.into(), device: req.device.clone(), engine: Opaque::none(), patches: vec![] })
     }
@@ -227,6 +275,8 @@ impl Engine for NativeEngine {
             gen.ensure_ming_vae(&req.file.path)
         } else if is_sd_vae(&req.file) {
             gen.ensure_sd_vae(&req.file.path)
+        } else if is_flux1_vae(&req.file) {
+            gen.ensure_flux_vae(&req.file.path)
         } else if is_flux2_vae(&req.file) {
             gen.ensure_flux2_vae(&req.file.path)
         } else {
@@ -237,23 +287,34 @@ impl Engine for NativeEngine {
     }
 
     fn encode_text(&self, req: &TextEncodeRequest) -> EngineResult<Conditioning> {
-        let [file] = req.text_encoder.sources.as_slice() else {
-            return Err(unsupported("this text encoder (Krea 2 needs one Qwen3-VL 4B file, Anima one Qwen3 file, MOSS Image one Qwen3.5 file, Qwen Image 2.1 one Qwen3-VL 8B file, Ming-Image one Ling file, MiniMax H3 one Qwen3-VL 32B file, SD 1.x and SDXL their checkpoint's CLIP)"));
+        let (file, clip_l) = match req.text_encoder.sources.as_slice() {
+            [file] => (file, None),
+            [t5, clip] if req.text_encoder.encoder_type == FLUX1_ENCODER => (t5, Some(clip.path.clone())),
+            [first, ..] if req.text_encoder.encoder_type == SD3_ENCODER => (first, None),
+            _ => return Err(unsupported("this text encoder (Krea 2 and FLUX.3 need one Qwen3-VL 4B file, Z-Image and FLUX.2 klein one Qwen3 file, FLUX.2 dev one Mistral Small 3 file, FLUX.1 T5-XXL and CLIP-L, SD 3 any of CLIP-L, CLIP-G and T5-XXL, Chroma T5-XXL, Anima one Qwen3 file, MOSS Image one Qwen3.5 file, Qwen-Image one Qwen2.5-VL 7B file, Qwen Image 2.1 one Qwen3-VL 8B file, Ming-Image one Ling file, MiniMax H3 one Qwen3-VL 32B file, SD 1.x and SDXL their checkpoint's CLIP)")),
         };
         let family = match req.text_encoder.encoder_type.as_str() {
             ANIMA_ENCODER => Family::Anima,
             MOSS_ENCODER => Family::Moss,
             MINIMAX_ENCODER => Family::H3,
             QWEN21_ENCODER => Family::Qwen21,
+            QWEN_IMAGE_ENCODER => Family::QwenImage,
             MING_ENCODER => Family::Ming,
             IDEOGRAM_ENCODER => Family::Ideogram,
             KREA_ENCODER => Family::Krea2,
             SD1_ENCODER | SDXL_ENCODER => Family::Sd,
             SENSENOVA_ENCODER => Family::SenseNova,
+            FLUX1_ENCODER => Family::Flux(FluxArch::Flux1),
+            CHROMA_ENCODER => Family::Flux(FluxArch::Chroma),
+            FLUX2_ENCODER => Family::Flux(flux2_encoder(file)),
+            FLUX3_ENCODER => Family::Flux(FluxArch::Flux3),
+            SD3_ENCODER => Family::Flux(FluxArch::Sd3),
+            ZIMAGE_ENCODER => Family::Flux(FluxArch::ZImage),
             t => return Err(unsupported(format!("text encoder type {t}"))),
         };
         let images = match &req.mode {
             TextEncodeMode::Swarm(s) if family.encoder_images() => s.images.as_ref().map(prompt_images).unwrap_or_default(),
+            TextEncodeMode::QwenImageEdit { images, .. } => images.iter().flat_map(|(_, b)| prompt_images(b)).collect(),
             _ => Vec::new(),
         };
         let loras = req.text_encoder.patches.iter().filter_map(|p| match p {
@@ -263,7 +324,7 @@ impl Engine for NativeEngine {
         let minimax = match &req.mode {
             TextEncodeMode::Swarm(s) => s.minimax_refs.clone(),
             TextEncodeMode::MiniMax { refs, .. } => Some(refs.clone()),
-            TextEncodeMode::Plain { .. } | TextEncodeMode::Sdxl { .. } => None,
+            TextEncodeMode::Plain { .. } | TextEncodeMode::Sdxl { .. } | TextEncodeMode::QwenImageEdit { .. } => None,
         };
         let clip_layer = req.text_encoder.patches.iter().rev().find_map(|p| match p {
             TextEncoderPatch::StopAtLayer { layer } => Some(*layer),
@@ -275,8 +336,18 @@ impl Engine for NativeEngine {
             _ => None,
         };
         let leaves = matches!(req.mode, TextEncodeMode::Swarm(_));
-        let cond = DeferredCond { text_encoder: file.path.clone(), prompt: encode_request(req, family), images, loras, minimax, clip_layer, sdxl_size, leaves };
-        Ok(Conditioning::single(Opaque::new(cond), CondMeta::default()))
+        let guidance = match &req.mode {
+            TextEncodeMode::Swarm(s) => s.guidance,
+            _ => None,
+        };
+        let (template, numbers) = match &req.mode {
+            TextEncodeMode::QwenImageEdit { images, plus, .. } => (if *plus { QwenTemplate::EditPlus } else { QwenTemplate::Plain }, images.iter().map(|(n, _)| *n).collect()),
+            // SwarmTextEncodeAdvanced numbers its pictures from 1, and uses the template only with them
+            _ => (if images.is_empty() { QwenTemplate::Plain } else { QwenTemplate::EditPlus }, (1..=images.len()).collect()),
+        };
+        let sd3 = if family.is_sd3() { sd3_encoders(&req.text_encoder.sources)? } else { Default::default() };
+        let cond = DeferredCond { text_encoder: file.path.clone(), clip_l, sd3, encoder: family, prompt: encode_request(req, family), images, template, numbers, loras, minimax, clip_layer, sdxl_size, leaves };
+        Ok(Conditioning::single(Opaque::new(cond), CondMeta { guidance, ..CondMeta::default() }))
     }
 
     fn empty_latent(&self, req: &EmptyLatentRequest) -> EngineResult<Latent> {
@@ -372,18 +443,26 @@ impl Engine for NativeEngine {
         let widened = if family == Family::Qwen21 { req.latent.conform_empty(LatentFormat::QwenImage21, family.latent().0, family.latent().1 as u32) } else { None };
         let latent = widened.as_ref().unwrap_or(&req.latent);
         // zeros are an empty latent of any 16-channel model; values at another model's scale aren't
-        let ming = match &latent.samples {
-            LatentSamples::Single(t) if family == Family::Ming && t.format == LatentFormat::Image16Ch && t.data.is_none() => {
-                Some(latent.with_samples(LatentSamples::Single(LatentTensor { format: LatentFormat::MingImage, ..t.clone() })))
+        let own = match family {
+            Family::Ming => Some(LatentFormat::MingImage),
+            f if f.flux1_latent() => Some(LatentFormat::Flux1),
+            _ => None,
+        };
+        let renamed = match (&latent.samples, own) {
+            (LatentSamples::Single(t), Some(format)) if t.format == LatentFormat::Image16Ch && t.data.is_none() => {
+                Some(latent.with_samples(LatentSamples::Single(LatentTensor { format, ..t.clone() })))
             }
             _ => None,
         };
-        let latent = ming.as_ref().unwrap_or(latent);
+        let latent = renamed.as_ref().unwrap_or(latent);
         let LatentSamples::Single(tensor) = &latent.samples else {
             return Err(unsupported("audio/video latents"));
         };
         if (tensor.format == LatentFormat::MingImage) != (family == Family::Ming) {
             return Err(unsupported(if family == Family::Ming { "another model's latent on Ming-Image" } else { "a Ming-Image latent on another model" }));
+        }
+        if (tensor.format == LatentFormat::Flux1) != family.flux1_latent() {
+            return Err(unsupported(if family.flux1_latent() { "another model's latent on FLUX.1, Chroma or Z-Image" } else { "a FLUX.1, Chroma or Z-Image latent on another model" }));
         }
         let &[batch, channels, lh, lw] = tensor.shape.as_slice() else {
             return Err(unsupported(format!("latent shape {:?}", tensor.shape)));
@@ -418,8 +497,10 @@ impl Engine for NativeEngine {
             Family::Anima => self.sample_anima(req, shape, &settings, &plan, progress)?,
             Family::Moss => self.sample_moss(req, shape, &settings, &plan, progress)?,
             Family::Qwen21 => self.sample_qwen21(req, shape, &settings, &plan, progress)?,
+            Family::QwenImage => self.sample_qwen_image(req, shape, &settings, &plan, progress)?,
             Family::Ming => self.sample_ming(req, shape, &settings, &plan, progress)?,
             Family::Ideogram => self.sample_ideogram(req, shape, &settings, &plan, progress)?,
+            Family::Flux(arch) => self.sample_flux(req, arch, shape, &settings, &plan, progress)?,
             Family::Sd => self.sample_sd(req, shape, &settings, &plan, progress)?,
             Family::SenseNova => self.sample_sensenova(req, shape, &settings, &plan, progress)?,
             Family::H3 | Family::H3Image | Family::SeedVr2 | Family::RelayVsr => unreachable!("H3, SeedVR2 and RelayVSR sample above"),
@@ -498,6 +579,10 @@ impl Engine for NativeEngine {
         if is_sd_vae(file) {
             return self.decode_sd(file, batch, channels, (lh, lw), &latent.data, tiles, progress);
         }
+        let flux1 = is_flux1_vae(file);
+        if flux1 != (t.format == LatentFormat::Flux1) {
+            return Err(unsupported(if flux1 { "FLUX.1's VAE on another model's latent" } else { "a FLUX.1, Chroma or Z-Image latent through another VAE" }));
+        }
         let flux2 = is_flux2_vae(file);
         if flux2 != (channels == diffusion::moss::CH) {
             return Err(unsupported(format!("this VAE on a {channels}-channel latent")));
@@ -506,13 +591,13 @@ impl Engine for NativeEngine {
         let (width, height) = (lw * scale, lh * scale);
 
         let mut gen = self.gen();
-        if flux2 { gen.ensure_flux2_vae(&file.path) } else { gen.ensure_vae(&file.path) }.map_err(internal)?;
+        if flux2 { gen.ensure_flux2_vae(&file.path) } else if flux1 { gen.ensure_flux_vae(&file.path) } else { gen.ensure_vae(&file.path) }.map_err(internal)?;
         let mut rgb = Vec::with_capacity(batch * height * width * 3);
         for (i, image) in latent.data.chunks_exact(channels * lh * lw).enumerate() {
             if progress.interrupted() {
                 return Err(EngineError::Interrupted);
             }
-            let pixels = if flux2 { gen.decode_moss(image, width, height, tiles) } else { gen.decode_latent(image, width, height, tiles) };
+            let pixels = if flux2 { gen.decode_moss(image, width, height, tiles) } else if flux1 { gen.decode_flux(image, width, height, tiles) } else { gen.decode_latent(image, width, height, tiles) };
             rgb.extend_from_slice(&pixels.map_err(internal)?);
             progress.progress(i as u32 + 1, batch as u32);
         }
@@ -539,6 +624,9 @@ impl Engine for NativeEngine {
         }
         if is_sd_vae(file) {
             return self.encode_sd(file, &req.pixels, tiles);
+        }
+        if is_flux1_vae(file) {
+            return self.encode_flux1(file, &req.pixels, tiles);
         }
         if is_h3_vae(file) {
             if tiles.is_some() {
@@ -614,10 +702,16 @@ impl Engine for NativeEngine {
             self.load_model(f)?;
         }
         let mut gen = self.gen();
-        if let [f] = req.text_encoder.sources.as_slice() {
+        if req.text_encoder.encoder_type == SD3_ENCODER {
+            let files = sd3_encoders(&req.text_encoder.sources)?;
+            gen.ensure_sd3_te(files.each_ref().map(Option::as_deref)).map_err(internal)?;
+        } else if let [t5, clip] = req.text_encoder.sources.as_slice() {
+            gen.ensure_flux_te(&t5.path, Some(&clip.path)).map_err(internal)?;
+        } else if let [f] = req.text_encoder.sources.as_slice() {
             match req.text_encoder.encoder_type.as_str() {
                 ANIMA_ENCODER => gen.ensure_qwen3(&f.path),
                 MOSS_ENCODER => gen.ensure_qwen35(&f.path),
+                QWEN_IMAGE_ENCODER => gen.ensure_qwen_image_te(&f.path),
                 MING_ENCODER => {
                     let te = match &req.model.source {
                         Some(dit) => ming_text_encoder(&dit.name, &f.path)?,
@@ -626,6 +720,7 @@ impl Engine for NativeEngine {
                     gen.ensure_ming_te(&te)
                 }
                 MINIMAX_ENCODER => gen.ensure_h3_te(&f.path),
+                CHROMA_ENCODER => gen.ensure_flux_te(&f.path, None),
                 SD1_ENCODER | SDXL_ENCODER => gen.ensure_sd(&f.path),
                 SENSENOVA_ENCODER => gen.ensure_sensenova_te(&f.path),
                 // the 8B of Qwen Image 2.1 as ensure_te takes it too
@@ -644,6 +739,8 @@ impl Engine for NativeEngine {
                 gen.ensure_ming_vae(&f.path)
             } else if is_sd_vae(f) {
                 gen.ensure_sd_vae(&f.path)
+            } else if is_flux1_vae(f) {
+                gen.ensure_flux_vae(&f.path)
             } else if is_flux2_vae(f) {
                 gen.ensure_flux2_vae(&f.path)
             } else {

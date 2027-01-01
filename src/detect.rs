@@ -2,7 +2,8 @@
 use crate::cli::Args;
 use anyhow::{bail, Context, Result};
 use clap::{ArgMatches, FromArgMatches, Id};
-use diffusion::{anima, beers, dit, dreamlite2, h3, ideogram, ming, moss, nemotron, qwen21, refrain, st::SafeTensors, unet, wegen2};
+use diffusion::pipeline::FluxArch;
+use diffusion::{anima, beers, dit, dreamlite2, h3, ideogram, ming, moss, nemotron, qwen21, qwenimage, refrain, st::SafeTensors, unet, wegen2};
 
 pub(super) fn resolve(matches: ArgMatches) -> Result<Args> {
     let mut args = Args::from_arg_matches(&matches)?;
@@ -40,8 +41,19 @@ fn detect(st: &SafeTensors, args: &mut Args) -> Result<&'static str> {
         (&mut args.krea2, "--krea2")
     } else if qwen21::is_qwen21(has) {
         (&mut args.qwen21, "--qwen21")
+    } else if qwenimage::Config::of(st)?.is_some() {
+        (&mut args.qwen_image, "--qwen-image")
     } else if ming::is_ming(|k| st.tensors.get(k)?.shape.first().copied()) {
         (&mut args.ming, "--ming")
+    } else if let Some(arch) = FluxArch::detect(|k| st.tensors.get(k).map(|t| t.shape.clone()))? {
+        match arch {
+            FluxArch::ZImage => (&mut args.zimage, "--zimage"),
+            FluxArch::Flux1 | FluxArch::Schnell => (&mut args.flux, "--flux"),
+            FluxArch::Chroma => (&mut args.chroma, "--chroma"),
+            FluxArch::Klein | FluxArch::Flux2Dev => (&mut args.flux2, "--flux2"),
+            FluxArch::Flux3 => (&mut args.flux3, "--flux3"),
+            FluxArch::Sd3 => (&mut args.sd3, "--sd3"),
+        }
     } else if ideogram::is_ideogram(has) {
         if !ideogram::is_46(has) {
             bail!("only Ideogram 4.6 is supported");
@@ -164,6 +176,7 @@ mod tests {
             ("--krea2", &["txtfusion.projector.weight", "blocks.0.attn.gate.weight", "blocks.0.mod.lin"]),
             ("--h3", &["video_patch_proj.weight", "audio_patch_proj.weight"]),
             ("--h3-image", &["video_patch_proj.weight", "condition_proj.weight"]),
+            ("--flux3", &["content_mode_blocks.image.0.attn_out.weight", "single_stream_modulations.txt.lin.weight"]),
             ("--ideogram", &["embed_image_indicator.weight", "llm_cond_proj.weight", "final_layer.linear.weight", "ref_latent_proj.weight",
                 "reference_latent_indicator.weight"]),
             ("--qwen21", &["txt_in.text_norm.weight", "modulation.1.weight", "transformer_blocks.0.attn.norm_q.weight", "img_in.weight",
@@ -176,6 +189,14 @@ mod tests {
         let mut st = header(&["cap_embedder.1.weight", "noise_refiner.0.attention.k_norm.weight", "layers.0.attention.qkv.weight"]);
         st.tensors.get_mut("cap_embedder.1.weight").unwrap().shape = vec![ming::F];
         assert_eq!(detect(&st, &mut parse(&[]).unwrap()).unwrap(), "--ming");
+        let keys = ["txt_norm.weight", "img_in.weight", "proj_out.weight", "transformer_blocks.0.attn.norm_added_q.weight", "transformer_blocks.0.img_mod.1.weight"];
+        let mut st = header(&keys);
+        for (key, shape) in keys.iter().zip([vec![3584], vec![3072, 64], vec![64, 3072]]) {
+            st.tensors.get_mut(*key).unwrap().shape = shape;
+        }
+        assert_eq!(detect(&st, &mut parse(&[]).unwrap()).unwrap(), "--qwen-image");
+        st.tensors.get_mut("img_in.weight").unwrap().shape = vec![3072, 128];
+        assert!(detect(&st, &mut parse(&[]).unwrap()).is_err());
         for (flag, key, format) in [("--nemotron", "nemotron_image", nemotron::FORMAT), ("--wegen2", "wegen2", wegen2::FORMAT)] {
             let mut st = SafeTensors::default();
             st.metadata.insert(key.into(), format.into());

@@ -482,7 +482,8 @@ pub fn writes_text(st: &crate::st::SafeTensors) -> bool {
 }
 
 fn qwen3vl_writes_text(st: &crate::st::SafeTensors) -> bool {
-    let Ok(spec) = Spec::detect(st) else { return false };
+    // a Qwen3 without the vision tower only encodes, for Z-Image and FLUX.2 klein
+    let Some(spec) = Spec::detect(st).ok().filter(Spec::is_vl) else { return false };
     let has = |x: &str| st.has(&format!("{}{x}", spec.pre));
     let layer = |x: &str| crate::formats::readable(st, &format!("{}{x}", spec.pre));
     layer("layers.35.self_attn.q_proj") && has("layers.0.self_attn.q_norm.weight") && layer("embed_tokens") && has("norm.weight")
@@ -716,7 +717,7 @@ impl TextEncoder {
         let logits_d = f(m * vocab)?;
         let rope = f(cap * HD)?;
         // the reply's positions go on from the pictures' MRoPE ones
-        rope.upload(0, &crate::st::f32_bytes(&rope_table(&position_ids(cap, &spans))), st)?;
+        rope.upload(0, &crate::st::f32_bytes(&rope_table(&position_ids(cap, &spans), self.spec.theta)), st)?;
         self.score(&c, off(hidden.ptr(), (l - 1) * d * 4), &w, vocab, &logits_d, st)?;
 
         *held = true;

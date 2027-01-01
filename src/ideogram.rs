@@ -208,6 +208,32 @@ fn model_feature(engine: usize) -> usize {
     (engine % TE_D) * TE_TAPS + engine / TE_D
 }
 
+/// The globals that aren't in the file's order, by their keys: ComfyUI's channel order in, and the negated output out, so the
+/// engine's patchify and denoise apply as they are, and the text encoder's taps as they come.
+const REORDERED: [(&str, &str); 5] = [("in_w", "input_proj.weight"), ("fl_w", "final_layer.linear.weight"), ("fl_b", "final_layer.linear.bias"),
+    ("lp_w", "llm_cond_proj.weight"), ("ln_w", "llm_cond_norm.weight")];
+
+fn reordered(st: &SafeTensors, name: &str) -> Result<Vec<u8>> {
+    match name {
+        "input_proj.weight" => permute_cols(st, name, |ch| feature_of_channel(ch)),
+        "final_layer.linear.weight" => negated_rows(st, name, F, feature_of_channel),
+        "final_layer.linear.bias" => negated_rows(st, name, 1, feature_of_channel),
+        "llm_cond_proj.weight" => permute_cols(st, name, model_feature),
+        _ => {
+            let norm = st.f32_vec(name, false)?;
+            ensure!(norm.len() == LLM, "{name} has {} weights, not {LLM}", norm.len());
+            Ok(f32_bytes(&(0..LLM).map(|e| norm[model_feature(e)]).collect::<Vec<_>>()))
+        }
+    }
+}
+
+/// What a [`Dit`] has of LoRAs: in the weights kept as the file has them, and in the [`REORDERED`] ones.
+#[derive(Default)]
+pub struct LoraState {
+    stored: crate::lora::State,
+    reordered: crate::lora::State,
+}
+
 pub fn globals_layout(st: &SafeTensors) -> Result<Layout> {
     let mut g = Layout::new();
     for (key, name) in [("in_b", "input_proj.bias"), ("t0_w", "t_embedding.mlp_in.weight"), ("t0_b", "t_embedding.mlp_in.bias"),
@@ -218,14 +244,9 @@ pub fn globals_layout(st: &SafeTensors) -> Result<Layout> {
     {
         g.bf16(st, key, &[name.to_string()])?;
     }
-    // ComfyUI's channel order in, and the negated output out, so the engine's patchify and denoise apply as they are
-    g.bytes("in_w", permute_cols(st, "input_proj.weight", |ch| feature_of_channel(ch))?);
-    g.bytes("fl_w", negated_rows(st, "final_layer.linear.weight", F, feature_of_channel)?);
-    g.bytes("fl_b", negated_rows(st, "final_layer.linear.bias", 1, feature_of_channel)?);
-    g.bytes("lp_w", permute_cols(st, "llm_cond_proj.weight", model_feature)?);
-    let norm = st.f32_vec("llm_cond_norm.weight", false)?;
-    ensure!(norm.len() == LLM, "llm_cond_norm has {} weights, not {LLM}", norm.len());
-    g.bytes("ln_w", f32_bytes(&(0..LLM).map(|e| norm[model_feature(e)]).collect::<Vec<_>>()));
+    for (key, name) in REORDERED {
+        g.bytes(key, reordered(st, name)?);
+    }
     g.bytes("zero", vec![0u8; F * 2]);
     Ok(g)
 }
@@ -391,6 +412,24 @@ impl Dit {
     /// Everywhere this model keeps weights.
     pub fn stores(&mut self) -> Vec<crate::offload::Store<'_>> {
         vec![crate::offload::Store::Set(&mut self.blocks), crate::offload::Store::Buf(&self.globals, &self.gl)]
+    }
+
+    /// Make the weights hold `loras`, where the model came from `st`. Returns true if any changed.
+    pub fn apply_loras(&mut self, st: &SafeTensors, state: &mut LoraState, loras: &[crate::lora::Lora], s0: &Stream) -> Result<bool> {
+        use crate::lora::{apply_except, rebuild, Arch};
+        let own = |t: &str| REORDERED.iter().any(|(_, name)| *name == t);
+        let stored = apply_except(Arch::Ideogram, st, "", self.stores(), &mut state.stored, loras, &own, s0)?;
+        let reordered = rebuild(Arch::Ideogram, st, "", &mut state.reordered, loras, &own, s0, |patches, changed| {
+            let patched = patches.overlay(st, &|_| true, s0)?;
+            for (key, name) in REORDERED.iter().filter(|(_, name)| changed.iter().any(|c| c == name)) {
+                self.globals.upload(self.gl.off(key), &reordered(&patched, name)?, s0)?;
+            }
+            Ok(())
+        })?;
+        if stored || reordered {
+            self.clear_mods();
+        }
+        Ok(stored || reordered)
     }
 
     /// Forget what was derived from the weights.

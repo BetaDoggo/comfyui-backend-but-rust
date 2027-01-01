@@ -46,6 +46,8 @@ fn arch_latent(arch: Option<&str>) -> Option<(LatentFormat, usize, u32)> {
         "qwen-image-2.1" => Some((LatentFormat::QwenImage21, 64, 16)),
         "moss-image" | "ideogram-4.6" => Some((LatentFormat::Flux2, 128, 16)),
         "ming-image" => Some((LatentFormat::MingImage, 16, 8)),
+        "z-image" | "flux-1" | "stable-diffusion-3" => Some((LatentFormat::Flux1, 16, 8)),
+        "flux-2" | "flux-3" => Some((LatentFormat::Flux2, 128, 16)),
         "krea-2" | "anima" => Some((LatentFormat::Image16Ch, 16, 8)),
         _ => None,
     }
@@ -114,6 +116,18 @@ fn guess_arch(name: &str) -> Option<String> {
         Some("ming-image".into())
     } else if n.contains("qwen") && (n.contains("2.1") || n.contains("2_1") || n.contains("21")) {
         Some("qwen-image-2.1".into())
+    } else if n.contains("qwen_image") || n.contains("qwen-image") {
+        Some("qwen-image".into())
+    } else if n.contains("z_image") || n.contains("z-image") {
+        Some("z-image".into())
+    } else if n.contains("flux3") || n.contains("flux-3") {
+        Some("flux-3".into())
+    } else if n.contains("flux2") || n.contains("flux-2") {
+        Some("flux-2".into())
+    } else if n.contains("flux") {
+        Some("flux-1".into())
+    } else if n.contains("sd3") {
+        Some("stable-diffusion-3".into())
     } else {
         None
     }
@@ -238,6 +252,10 @@ impl Engine for MockEngine {
             TextEncodeMode::Sdxl { text_g, text_l, size } => {
                 tracing::info!("[mock] encode_text sdxl type={} text_g={text_g:?} text_l={text_l:?} size={size:?}", req.text_encoder.encoder_type);
                 (hash_of(text_g), None)
+            }
+            TextEncodeMode::QwenImageEdit { text, images, plus } => {
+                tracing::info!("[mock] encode_text qwen edit type={} text={text:?} plus={plus} images={images:?}", req.text_encoder.encoder_type);
+                (hash_of(text), None)
             }
             TextEncodeMode::MiniMax { text, refs } => {
                 tracing::info!("[mock] encode_text minimax type={} text={text:?} pictures={} style={:?} vae={}", req.text_encoder.encoder_type, refs.images.len(), refs.style,

@@ -113,6 +113,10 @@ impl Engine for NativeEngine {
         }
     }
 
+    fn inspect_model(&self, file: &ModelFile) -> EngineResult<Option<ModelCompatibility>> {
+        detect::inspect(file, |class| self.refuses_node(class)).map(Some)
+    }
+
     fn refuses_node(&self, class: &str) -> Option<String> {
         // with no answer about the GPU, only what no GPU runs is marked
         refused::reason(class, diffusion::cuda::device_cc().unwrap_or(i32::MAX), cfg!(windows)).map(str::to_string)

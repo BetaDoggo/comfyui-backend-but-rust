@@ -394,12 +394,15 @@ impl Executor {
                 }
                 Err(e) => {
                     tracing::warn!("prompt {pid} failed at node {id} ({}): {e:#}", node.class_type);
+                    let recovery = crate::preflight::recovery(&e);
+                    let message = recovery.map_or_else(|| format!("{e:#}"), |(_, action)| format!("{e:#}\n{action}"));
                     let data = json!({
                         "prompt_id": pid,
                         "node_id": id,
                         "node_type": node.class_type,
                         "executed": executed,
-                        "exception_message": format!("{e:#}"),
+                        "exception_message": message,
+                        "recovery": recovery.map(|(code, action)| json!({"code":code,"action":action})),
                         "exception_type": e.exception_type(),
                         "traceback": [],
                         "current_inputs": {},

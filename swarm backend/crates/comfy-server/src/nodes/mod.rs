@@ -139,9 +139,9 @@ pub struct NodeDef {
 pub struct NodeRegistry {
     nodes: BTreeMap<String, Arc<NodeDef>>,
     /// Why the engine refuses every use of a node, by class (see `Engine::refuses_node`).
-    refused: BTreeMap<String, String>,
+    pub(crate) refused: BTreeMap<String, String>,
     /// Why the engine refuses single choices, by class and input (see `Engine::refuses_option`).
-    refused_options: BTreeMap<String, BTreeMap<String, Map<String, Json>>>,
+    pub(crate) refused_options: BTreeMap<String, BTreeMap<String, Map<String, Json>>>,
 }
 
 /// The input definitions of a node's `/object_info` entry, by name.

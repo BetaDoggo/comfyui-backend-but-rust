@@ -58,6 +58,7 @@ blocks of the model used longest ago go first. Blocks that don't fit are copied 
 | Path | What it is |
 |---|---|
 | `install-swarm.bat`, `install-swarm.sh`, `swarm backend/tools/install/` | [SwarmUI setup](../swarm%20backend/README.md#let-swarmui-start-it) with the .NET SDK |
+| `swarm backend/swarm-extension/BackendUpdate.cs` | [Backend updates from SwarmUI](../swarm%20backend/README.md#updating-from-swarmui) |
 | `src/cli/`, `src/detect.rs`, `src/runners/`, `src/main.rs` | Command line flags, checkpoint detection, validation and one runner per family |
 | `src/families.rs` | Each family's default files, sampler, steps and CFG |
 | `src/pipeline/` | The loaded models and every cache they keep, one file per family |
@@ -70,6 +71,7 @@ blocks of the model used longest ago go first. Blocks that don't fit are copied 
 | `csrc/vendor/` | Code copied from comfy-kitchen |
 | `build.rs`, `build_support/` | The nvcc build and its object cache |
 | `swarm backend/crates/comfy-server/src/nodes/` | What each ComfyUI node does |
+| `swarm backend/crates/comfy-server/src/preflight.rs` | [Model and workflow checks](../swarm%20backend/README.md#compatibility-checks) and recovery suggestions |
 | `swarm backend/crates/native-engine/src/` | `detect.rs` tells what a file is, and `families/` and `tools/` turn requests into the library's |
 
 ## What it is built on

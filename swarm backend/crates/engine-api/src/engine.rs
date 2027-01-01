@@ -8,6 +8,16 @@ use crate::custom_sampling::{CustomSampleOutput, CustomSampleRequest, ScheduleRe
 use crate::media::{AudioData, ImageBatch, Mask};
 use crate::requests::*;
 
+/// Header-only checks. Companion names are conventional paths relative to the
+/// models root. A workflow can explicitly supply a different encoder or VAE.
+#[derive(Debug)]
+pub struct ModelCompatibility {
+    pub family: &'static str,
+    pub defaults: Vec<&'static str>,
+    pub extension: Option<&'static str>,
+    pub notes: Vec<&'static str>,
+}
+
 pub type EngineResult<T> = Result<T, EngineError>;
 
 #[derive(Debug, thiserror::Error)]
@@ -92,6 +102,11 @@ pub struct EngineInfo {
 /// their own weight cache keyed by path.
 pub trait Engine: Send + Sync + 'static {
     fn info(&self) -> EngineInfo;
+
+    /// Never load weights or change the running job. None means this engine cannot check headers.
+    fn inspect_model(&self, _file: &ModelFile) -> EngineResult<Option<ModelCompatibility>> {
+        Ok(None)
+    }
 
     fn load_checkpoint(&self, req: &LoadCheckpoint) -> EngineResult<(ModelHandle, TextEncoderHandle, VaeHandle)>;
     fn load_diffusion_model(&self, req: &LoadDiffusionModel) -> EngineResult<ModelHandle>;

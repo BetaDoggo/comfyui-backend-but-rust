@@ -1,6 +1,8 @@
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using SwarmUI.Accounts;
+using SwarmUI.WebAPI;
 using System.Linq;
 using FreneticUtilities.FreneticDataSyntax;
 using Newtonsoft.Json.Linq;
@@ -18,6 +20,8 @@ public class ComfyRustBackendExtension : Extension
 {
     public override void OnPreInit()
     {
+        ScriptFiles.Add("Assets/update.js");
+        StyleSheetFiles.Add("Assets/update.css");
         ExtensionName = "comfy-rust backend";
         Description = "Starts comfy-rust, the native Rust comfy-server, as a SwarmUI backend.";
         License = "GPL-3.0";
@@ -25,6 +29,7 @@ public class ComfyRustBackendExtension : Extension
 
     const string BackendID = "comfy_rust_selfstart";
     internal static string DefaultScript;
+    internal static string LinkedCheckout;
 
     public override void OnInit()
     {
@@ -33,6 +38,7 @@ public class ComfyRustBackendExtension : Extension
         var folder = new DirectoryInfo(Path.TrimEndingDirectorySeparator(Path.GetFullPath(FilePath)));
         if (folder.ResolveLinkTarget(true) is DirectoryInfo target)
         {
+            LinkedCheckout = target.Parent.Parent?.FullName;
             DefaultScript = Path.Combine(target.Parent.FullName, OperatingSystem.IsWindows() ? "selfstart.bat" : "selfstart.sh");
         }
         Program.Backends.RegisterBackendType<ComfyRustSelfStartBackend>(BackendID, "comfy-rust Self-Starting", "The native Rust engine, automatically launched and managed by this UI server.", isStandard: true);
@@ -43,6 +49,8 @@ public class ComfyRustBackendExtension : Extension
             bool has(string key) => h.ContainsKey(key) || h.ContainsKey($"diffusion_model.{key}") || h.ContainsKey($"model.diffusion_model.{key}");
             return has("video_patch_proj.weight") && has("audio_patch_proj.weight") && has("endpoint_time_embedder.proj_in.weight");
         }});
+        API.RegisterAPICall(BackendUpdate.ComfyRustUpdateBackend, true, Permissions.ManageExtensions);
+        API.RegisterAPICall(BackendUpdate.ComfyRustUpdateStatus, false, Permissions.ManageExtensions);
         RegisterMingTextEncoder();
         RegisterRiflex();
         RegisterIdeogram();
@@ -401,16 +409,21 @@ public class ComfyRustSelfStartBackend : ComfyUIAPIAbstractBackend
 
     public override int OverQueue => Settings.OverQueue;
 
+    internal string Launcher
+    {
+        get
+        {
+            string custom = Settings.StartScript.Trim().Trim('"', '\'');
+            return string.IsNullOrWhiteSpace(custom) ? ComfyRustBackendExtension.DefaultScript : custom;
+        }
+    }
+
     public override async Task Init()
     {
         AddLoadStatus("Starting init...");
         // The same model paths file SwarmUI gives ComfyUI, covering every model root and folder setting.
         new ComfyUISelfStartBackend() { AbstractBackendData = AbstractBackendData }.EnsureComfyFile();
-        string script = Settings.StartScript.Trim().Trim('"', '\'');
-        if (string.IsNullOrWhiteSpace(script))
-        {
-            script = ComfyRustBackendExtension.DefaultScript;
-        }
+        string script = Launcher;
         if (!File.Exists(script))
         {
             AddLoadStatus($"Cannot find launcher '{script}'. Set Start Script to the full path of selfstart.bat or selfstart.sh in the repository's 'swarm backend' folder.");

@@ -730,6 +730,12 @@ impl Engine for RecordingEngine {
     fn info(&self) -> EngineInfo {
         self.inner.info()
     }
+    fn inspect_model(&self, file: &ModelFile) -> EngineResult<Option<ModelCompatibility>> {
+        if file.name == "krea2/krea2_fp8_scaled.safetensors" {
+            return Ok(Some(ModelCompatibility { family: "Krea 2", defaults: vec!["clip/qwen3vl_4b.safetensors", "VAE/qwen_image_vae.safetensors"], extension: None, notes: vec![] }));
+        }
+        Ok(None)
+    }
     fn refuses_node(&self, class: &str) -> Option<String> {
         (class == "FreeU").then(|| "no model here implements this option".to_string())
     }
@@ -3013,4 +3019,42 @@ async fn negative_model_reaches_the_engine_unchanged() {
     let r = run_like_swarm(&s, wf, |_| {}).await;
     assert_eq!(r.status(), "success", "{:#}", r.history);
     assert_eq!(engine.seen.lock().unwrap().negative_models, ["anima/anima-preview.safetensors"]);
+}
+
+#[tokio::test]
+async fn compatibility_uses_catalog_and_fresh_companion_paths() {
+    let s = TestServer::start_engine(RecordingEngine::new(), 0, false).await;
+    let url = "compatibility/model?name=krea2%2Fkrea2_fp8_scaled.safetensors";
+    assert_eq!(s.get(url).await["status"], "recognized");
+    std::fs::remove_file(s.root.join("models/VAE/qwen_image_vae.safetensors")).unwrap();
+    let check = s.get(url).await;
+    assert_eq!(check["status"], "check");
+    assert_eq!(check["missing"], json!(["VAE/qwen_image_vae.safetensors"]));
+    assert_eq!(s.get("compatibility/model?name=..%2Fbad").await["status"], "missing");
+}
+
+#[tokio::test]
+async fn preflight_skips_unused_paths_and_rejects_before_queueing() {
+    let s = TestServer::start_engine(RecordingEngine::new(), 0, false).await;
+    let mut wf = fixture("krea2_t2i.json");
+    wf["200"] = json!({"class_type":"FreeU","inputs":{"model":["4",0],"b1":1.0,"b2":1.0,"s1":1.0,"s2":1.0}});
+    wf["201"] = json!({"class_type":"ComfySwitchNode","inputs":{"switch":false,"on_true":["200",0],"on_false":["4",0]}});
+    wf["102"]["inputs"]["model"] = json!(["201",0]);
+    let body: Value = s.post("prompt/validate", json!({"prompt":wf})).await.json().await.unwrap();
+    assert_eq!(body["valid"], true, "{body}");
+    wf["201"]["inputs"]["switch"] = json!(true);
+    wf["10"]["inputs"]["tile_sample"] = json!(true);
+    for path in ["prompt/validate", "prompt"] {
+        let response = s.post(path, json!({"prompt":wf})).await;
+        assert_eq!(response.status(), 400);
+        let error: Value = response.json().await.unwrap();
+        assert_eq!(error["node_errors"]["200"]["errors"][0]["type"], "unsupported_node", "{error}");
+        assert_eq!(error["node_errors"]["10"]["errors"][0]["type"], "unsupported_option");
+    }
+    wf["101"]["inputs"]["vae_name"] = json!("absent.safetensors");
+    let err: Value = s.post("prompt", json!({"prompt":wf})).await.json().await.unwrap();
+    assert_eq!(err["node_errors"]["101"]["errors"][0]["extra_info"]["code"], "missing_model");
+    assert!(err["error"]["details"].as_str().unwrap().contains("refresh"));
+    assert_eq!(s.get("history").await, json!({}));
+    assert_eq!(s.get("prompt").await["exec_info"]["queue_remaining"], 0);
 }

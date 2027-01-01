@@ -42,6 +42,8 @@ pub fn router(state: AppState, canvas_dir: Option<&std::path::Path>) -> Router {
         .route("/extensions", get(|| async { AxJson(json!([])) }))
         .route("/system_stats", get(system_stats))
         .route("/features", get(|| async { AxJson(server_feature_flags()) }))
+        .route("/compatibility/model", get(check_model))
+        .route("/prompt/validate", post(check_prompt))
         .route("/prompt", get(get_prompt).post(post_prompt))
         .route("/queue", get(get_queue).post(post_queue))
         .route("/interrupt", post(post_interrupt))
@@ -154,6 +156,13 @@ async fn get_prompt(State(s): State<AppState>) -> AxJson<Json> {
     AxJson(json!({ "exec_info": { "queue_remaining": s.queue.remaining() } }))
 }
 
+#[derive(serde::Deserialize)]
+struct ModelQuery { name: String }
+
+async fn check_model(State(s): State<AppState>, Query(query): Query<ModelQuery>) -> Response {
+    json_response(move || crate::preflight::model(&s.env, s.engine.as_ref(), &query.name)).await
+}
+
 struct ValidatedPrompt {
     body: Json,
     prompt_id: String,
@@ -161,7 +170,7 @@ struct ValidatedPrompt {
     outputs: Vec<String>,
 }
 
-fn validate_prompt(reg: &NodeRegistry, env: &ServerEnv, bytes: Bytes) -> Result<ValidatedPrompt, Json> {
+fn validate_prompt(reg: &NodeRegistry, env: &ServerEnv, engine: &dyn Engine, bytes: Bytes) -> Result<ValidatedPrompt, Json> {
     // Release the raw body before building the graph. Both can contain large embedded media.
     let mut body = body_json(&bytes);
     drop(bytes);
@@ -181,25 +190,39 @@ fn validate_prompt(reg: &NodeRegistry, env: &ServerEnv, bytes: Bytes) -> Result<
     };
     let resolved = graph::parse(&prompt).and_then(|g| {
         let schemas = reg.schemas_for(env, &g);
-        graph::resolve(g, &schemas)
+        let plan = graph::plan(g, &schemas)?;
+        crate::preflight::workflow(&plan, reg, env, engine)?;
+        Ok(plan.outputs)
     });
-    let (_, outputs) = resolved.map_err(|e| {
+    let outputs = resolved.map_err(|e| {
         tracing::warn!("invalid prompt: {}", e.error);
         e.to_json()
     })?;
     Ok(ValidatedPrompt { body, prompt_id, prompt, outputs })
 }
 
+async fn check_prompt(State(s): State<AppState>, body: Bytes) -> Response {
+    submit(s, body, true).await
+}
+
 async fn post_prompt(State(s): State<AppState>, body: Bytes) -> Response {
+    submit(s, body, false).await
+}
+
+async fn submit(s: AppState, body: Bytes, check_only: bool) -> Response {
     let reg = s.registry.clone();
     let env = s.env.clone();
     // Keep parsing and validation off the async runtime. Only enqueue while the request is alive.
-    let validated = tokio::task::spawn_blocking(move || validate_prompt(&reg, &env, body)).await;
+    let engine = s.engine.clone();
+    let validated = tokio::task::spawn_blocking(move || validate_prompt(&reg, &env, engine.as_ref(), body)).await;
     let ValidatedPrompt { mut body, prompt_id, prompt, outputs } = match validated {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return (StatusCode::BAD_REQUEST, AxJson(e)).into_response(),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    if check_only {
+        return AxJson(json!({"valid":true,"outputs":outputs,"node_errors":{}})).into_response();
+    }
     let number = match body.get("number").and_then(Json::as_f64) {
         Some(n) => n as i64,
         None => s.queue.next_number(body.get("front").and_then(Json::as_bool).unwrap_or(false)),

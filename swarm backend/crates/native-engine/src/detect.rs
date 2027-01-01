@@ -397,3 +397,86 @@ pub(crate) fn is_flux2_vae(file: &ModelFile) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Check the same header as the loader. Only look for special workflows
+/// after standard detection fails, so ordinary prompts hit the header cache.
+pub(crate) fn inspect(file: &ModelFile, refusal: impl Fn(&str) -> Option<String>) -> EngineResult<ModelCompatibility> {
+    use diffusion::families as f;
+    let mut result = ModelCompatibility { family: "", defaults: vec![], extension: None, notes: vec![] };
+    let family = match check_dit(file) {
+        Ok(family) => family,
+        Err(err) => {
+            let (name, extension) = if wegen2_file(&file.path) {
+                if let Some(reason) = refusal("WeGen2ImageLoad") {
+                    return Err(unsupported(reason));
+                }
+                ("WeGen2", "wegen2")
+            } else if nemotron_file(&file.path) {
+                ("Nemotron-Labs-Image", "nemotron")
+            } else if dreamlite2_file(&file.path) {
+                result.defaults.extend([f::DREAMLITE2.te, f::DREAMLITE2_VAE]);
+                ("DreamLite2", "dreamlite2")
+            } else if beers_file(&file.path) {
+                ("Beers-CPT", "beers")
+            } else {
+                return Err(err);
+            };
+            result.family = name;
+            result.extension = Some(extension);
+            return Ok(result);
+        }
+    };
+    let defaults = match family {
+        Family::Krea2 => f::KREA2,
+        Family::Anima => f::ANIMA,
+        Family::Moss => f::MOSS,
+        Family::Qwen21 => f::QWEN21,
+        Family::Ming => f::MING,
+        Family::Ideogram => f::IDEOGRAM,
+        Family::H3 => {
+            result.defaults.push(f::H3_AUDIO_VAE);
+            f::H3
+        }
+        Family::H3Image => f::H3_IMAGE,
+        Family::Sd => {
+            let xl = sd_file_is_xl(file)?;
+            let st = diffusion::st::SafeTensors::open(&file.path).map_err(internal)?;
+            if !diffusion::clip::has_clip_l(&st) || (xl && !diffusion::clip::has_clip_g(&st)) {
+                result.notes.push("Select a checkpoint with its CLIP text encoders.");
+            }
+            if !is_sd_vae(file) {
+                result.notes.push("Select an external SD VAE.");
+            }
+            if xl { f::SDXL } else { f::SD1 }
+        }
+        Family::SenseNova => {
+            result.family = "SenseNova U1.6";
+            return Ok(result);
+        }
+        Family::SeedVr2 => {
+            result.family = "SeedVR2 3B";
+            result.defaults.push(f::SEEDVR2_VAE);
+            result.notes.push("Use the SeedVR restoration stage.");
+            return Ok(result);
+        }
+        Family::RelayVsr => {
+            if let Some(reason) = refusal("RelayVSRConditioning") {
+                return Err(unsupported(reason));
+            }
+            result.family = "RelayVSR";
+            result.notes.push("Use the RelayVSR stage with the matching scale decoder.");
+            return Ok(result);
+        }
+    };
+    result.family = defaults.name;
+    if family == Family::Anima {
+        let header = read_header(&file.path).map_err(internal)?;
+        if diffusion::refrain::is_refrain(|key| header.get(key).is_some()) {
+            result.family = "Refrain";
+            result.notes.push("Use the Refrain extension for SwarmUI model detection and reference controls.");
+        }
+    }
+    result.defaults.extend(defaults.te);
+    result.defaults.extend(defaults.vae);
+    Ok(result)
+}

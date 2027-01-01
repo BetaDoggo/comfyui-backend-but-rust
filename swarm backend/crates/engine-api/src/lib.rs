@@ -33,7 +33,7 @@ pub use custom_sampling::{CustomSampleOutput, CustomSampleRequest, Guider, Noise
 pub use conditioning::{
     ClipVisionOutput, CondEntry, ControlHint, CondMask, CondMeta, Conditioning, EmbeddingOp, GligenBox, InpaintConcat, MiniMaxKeyframe, RelayVsrCondition, SeedVr2Condition, StyleStrength, UnclipInput,
 };
-pub use engine::{DeviceInfo, Engine, EngineError, EngineInfo, EngineResult, NullProgress, PreviewImage, ProgressSink};
+pub use engine::{DeviceInfo, Engine, EngineError, EngineInfo, EngineResult, ModelCompatibility, NullProgress, PreviewImage, ProgressSink};
 pub use handles::{AddonHandle, AddonKind, ModelFile, ModelFolder, ModelHandle, Opaque, TextEncoderHandle, VaeHandle, WeightDtype};
 pub use latent::{Latent, LatentFormat, LatentSamples, LatentTensor, PixelInfo};
 pub use media::{AudioData, ImageBatch, Mask, PixelData, VideoClip};

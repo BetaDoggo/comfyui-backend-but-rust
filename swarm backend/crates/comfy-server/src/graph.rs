@@ -326,7 +326,25 @@ fn validate_inputs(
         match classify(raw) {
             None => {}
             Some(InputRef::Literal(v)) => {
-                if let Err(e) = convert_literal(&spec, v) {
+                if let Err(mut e) = convert_literal(&spec, v) {
+                    // SwarmUI prints the whole error. Avoid burying a missing file
+                    // under the complete dropdown of unrelated model names.
+                    if e["type"] == "value_not_in_list" {
+                        let folder = match name.as_str() {
+                            "ckpt_name" => Some("Stable-Diffusion or checkpoints"),
+                            "unet_name" => Some("diffusion_models or Stable-Diffusion"),
+                            "clip_name" | "clip_name1" | "clip_name2" => Some("clip or text_encoders"),
+                            "vae_name" => Some("VAE"),
+                            "lora_name" => Some("Lora or loras"),
+                            _ => None,
+                        };
+                        if let Some(folder) = folder {
+                            let value = e["extra_info"]["received_value"].clone();
+                            let action = format!("Check {folder} in your model folders, refresh the model list and select an available file.");
+                            e = err_item("value_not_in_list", "Model file not found", &format!("{name} = {value}. {action}"),
+                                json!({"input_name":name,"received_value":value,"code":"missing_model","action":action}));
+                        }
+                    }
                     errors.push(e);
                 }
             }

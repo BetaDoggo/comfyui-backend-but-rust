@@ -591,6 +591,8 @@ fn wegen2_files_are_told_by_their_metadata() {
     let format = |f: &str| Some(json!({ "wegen2": f }));
     let converted = files.with_metadata("converted", &[], format(diffusion::wegen2::FORMAT));
     assert!(wegen2_file(&converted.path));
+    assert_eq!(inspect(&converted, |_| None).unwrap().extension, Some("wegen2"));
+    assert!(inspect(&converted, |_| Some("unsupported GPU".into())).is_err());
     assert!(!wegen2_file(&files.with_metadata("other", &[], format("other")).path));
     assert!(!wegen2_file(&files.file("plain", &[]).path));
     // the normal loader points at the extension rather than listing the families
@@ -636,4 +638,22 @@ fn nemotron_files_are_told_by_their_metadata() {
     assert!(nemotron_file(&files.with_metadata("converted", &[], format(diffusion::nemotron::FORMAT)).path));
     assert!(!nemotron_file(&files.with_metadata("other", &[], format("other")).path));
     assert!(!nemotron_file(&files.file("plain", &[]).path));
+}
+
+#[test]
+fn inspection_lists_default_companions_and_obeys_device_refusals() {
+    let files = Files::new("inspection");
+    for (family, name, tensors) in families() {
+        let file = files.file(name, &tensors);
+        if family == Family::Sd { continue; } // the header-only fixture has no CLIP payload
+        let info = inspect(&file, |_| None).unwrap();
+        assert!(!info.family.is_empty());
+        if name.starts_with("refrain") { assert_eq!(info.family, "Refrain"); }
+        if family == Family::Anima {
+            assert!(info.defaults.contains(&diffusion::families::QWEN_IMAGE_VAE));
+        }
+        if family == Family::RelayVsr {
+            assert!(inspect(&file, |_| Some("unsupported GPU".into())).is_err());
+        }
+    }
 }

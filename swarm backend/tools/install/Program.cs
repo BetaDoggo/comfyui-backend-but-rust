@@ -160,8 +160,15 @@ static bool IsCoreCopy(DirectoryInfo folder)
 {
     if (folder.LinkTarget != null || !folder.Exists) return false;
     var files = folder.GetFileSystemInfos();
-    return files.All(f => f is FileInfo && f.LinkTarget == null &&
-            f.Name is "ComfyRustBackendExtension.cs" or "ComfyRustBackendExtension.csproj" or "LinkedProject.targets")
+    static bool KnownEntry(FileSystemInfo entry)
+    {
+        if (entry.LinkTarget != null) return false;
+        if (entry is DirectoryInfo assets && entry.Name == "Assets")
+            return assets.GetFileSystemInfos().All(f => f is FileInfo && f.LinkTarget == null &&
+                f.Name is "compatibility.js" or "compatibility.css" or "update.js" or "update.css");
+        return entry is FileInfo && entry.Name is "BackendUpdate.cs" or "ComfyRustBackendExtension.cs" or "ComfyRustBackendExtension.csproj" or "LinkedProject.targets";
+    }
+    return files.All(KnownEntry)
         && files.Any(f => f.Name == "ComfyRustBackendExtension.cs")
         && files.Any(f => f.Name == "ComfyRustBackendExtension.csproj");
 }

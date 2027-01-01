@@ -49,7 +49,23 @@ unrecognized files or a link to a different checkout stop migration. Move other 
 outside `src/Extensions` yourself. If SwarmUI still loads an older build, move the corresponding
 `src/bin/extensions/SwarmExtensionComfyRustBackend` cache folder aside while SwarmUI is stopped and restart it.
 
-**Updates.** Stop SwarmUI, pull changes, run [build.bat](../build.bat) or [build.sh](../build.sh) and restart.
+### Updating from SwarmUI
+
+In **Server → Backends**, click **Update Backend** beside **View Logs** on an enabled **comfy-rust Self-Starting**
+card. Confirm the shared restart. You need **Manage Extensions** and **Restart Backends** permissions and unlocked
+settings. The installer link determines which checkout gets updated. If you use a custom **Start Script**, check that
+it launches that checkout. The build runs in SwarmUI's environment, so make the build tools available there even
+if your script sets its own CUDA paths.
+
+Setup fetches `origin/master` and requires a clean `master` with no local commits. Finish any jobs first. All enabled
+comfy-rust backends using the selected script or the default launcher stop together. If another wrapper runs the
+same executable, stop it first. The updater fast-forwards the checkout, rebuilds and requests a restart using each
+backend's existing script and settings. The card shows progress. Restart SwarmUI to load changes to the extensions.
+
+If the build fails, check **Server → Logs**. The checkout stays at the fetched revision and the updater tries to
+restart the available server. Fix the build problem and click **Update Backend** again to rebuild even at the same revision.
+
+For a manual update, stop SwarmUI, pull changes, run [build.bat](../build.bat) or [build.sh](../build.sh) and restart.
 Rerun the installer to restore a missing link or request backend creation again.
 
 **Removal.** Remove the backend in **Server → Backends** first, stop SwarmUI, then run the installer with
@@ -83,6 +99,20 @@ For a custom toolkit, set `CUDA_PATH` in the environment SwarmUI starts from.
 
 The extension also adds RIFLEx Frequency for MiniMax H3 and [Ideogram Magic Prompt](../docs/MODELS.md#ideogram-46), and
 picks the right text encoder for Ming-Image models with `0.2` in their name.
+
+## Compatibility checks
+
+On submission the server checks the workflow before it enters the queue. If it refuses a node, a fixed option or
+a standard checkpoint or UNet loader, use the reported node ID and input to correct the workflow. Values computed by
+other nodes and branches chosen during execution can still fail later. For common failures such as running out of
+VRAM or a missing FFmpeg executable, the error includes a suggested next step.
+
+Servers connected by URL also check submissions. For a separate check, call the server directly.
+
+* `GET /compatibility/model?name=...` takes a URL-encoded catalog name including its extension. It returns
+  `status` and `message`, plus the family and missing defaults when recognized.
+* `POST /prompt/validate` takes the same JSON body as `POST /prompt`. It returns `valid: true` and the output IDs
+  on success, or HTTP 400 with `error` and `node_errors`. It creates no job or history entry.
 
 ## Start it by hand
 

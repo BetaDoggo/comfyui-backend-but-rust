@@ -709,6 +709,9 @@ ByteDance's one-step restoration model, run by SwarmUI's SeedVR stage on picture
 runs. The files are from [Comfy-Org/SeedVR2](https://huggingface.co/Comfy-Org/SeedVR2). Pictures and clips that don't fit in
 VRAM are tiled by themselves.
 
+In SwarmUI, enable **SeedVR** and select the 3B model under **SeedVR Model**. Set **SeedVR Upscale** to
+`2` with the default Lanczos method to double the width and height. At `1`, SeedVR restores the picture at its original size.
+
 A picture restored at 1024x1024 takes 0.79 s, and at 4096x4096 15.7 s. On an RTX 2060, 1536x1536 takes 5.4 s and 3072x3072
 22.3 s.
 

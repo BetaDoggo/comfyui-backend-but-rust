@@ -296,7 +296,14 @@ async fn post_interrupt(State(s): State<AppState>, body: Bytes) -> StatusCode {
         Ok(id) => id,
         Err(()) => return StatusCode::BAD_REQUEST,
     };
-    s.queue.interrupt(id.as_deref());
+    if let Some((item, data)) = s.queue.interrupt(id.as_deref()) {
+        let sid = item.client_id.as_deref();
+        // SwarmUI starts accepting events for an ID only after execution_start.
+        s.hub.send_json("execution_start", json!({"prompt_id":item.prompt_id,"timestamp":data["timestamp"]}), sid);
+        s.hub.send_json("execution_interrupted", data, sid);
+        s.hub.send_json("executing", json!({"node":null,"prompt_id":item.prompt_id}), sid);
+        s.hub.send_json("status", json!({"status":{"exec_info":{"queue_remaining":s.queue.remaining()}}}), None);
+    }
     StatusCode::OK
 }
 

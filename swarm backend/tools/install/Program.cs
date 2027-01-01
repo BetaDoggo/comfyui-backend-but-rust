@@ -22,6 +22,7 @@ static void Install(string[] args)
     optional.Remove("swarm");
     var selected = new Dictionary<string, string> { ["ComfyRustBackend"] = Path.Combine(backend, "swarm-extension") };
     bool skipBuild = false, manual = false, remove = false, preview = false, backupCopy = false;
+    bool headless = false, cuda = false, ffmpeg = false;
     string? swarm = Environment.GetEnvironmentVariable("SWARM_DIR");
     for (int i = 1; i < args.Length; i++)
     {
@@ -34,6 +35,9 @@ static void Install(string[] args)
                     throw new ArgumentException($"Unknown extension '{name}'. See --help for available extensions.");
                 selected[Path.GetFileName(source)] = source;
                 break;
+            case "--headless": headless = true; break;
+            case "--download-cuda": cuda = true; break;
+            case "--install-ffmpeg": ffmpeg = true; break;
             case "--backup-copy": backupCopy = true; break;
             case "--skip-build": skipBuild = true; break;
             case "--manual-backend": manual = true; break;
@@ -46,6 +50,9 @@ static void Install(string[] args)
                     --extension NAME   Also link an optional extension. Repeat as needed.
                     --backup-copy      Move a copied ComfyRustBackend to SwarmUI/ComfyRustBackend.backup before linking
                     --skip-build       Use the existing target/release server
+                    --headless         Never prompt. Supply --swarm-dir or SWARM_DIR
+                    --download-cuda    Accept the toolkit download when CUDA 13 is missing
+                    --install-ffmpeg   If missing, install an imageio-ffmpeg wheel locally with pip
                     --manual-backend   Leave backend creation to Server > Backends
                     --dry-run          Show changes without building or installing
                     --uninstall        Remove all extension links to this checkout
@@ -57,6 +64,10 @@ static void Install(string[] args)
     }
     if (remove && (selected.Count > 1 || skipBuild || manual || backupCopy))
         throw new ArgumentException("--uninstall removes all links to this checkout. Combine only with --dry-run or --swarm-dir.");
+    if (remove && (cuda || ffmpeg) || skipBuild && cuda)
+        throw new ArgumentException("Dependency installation cannot accompany --uninstall, or --download-cuda with --skip-build.");
+    if (headless && string.IsNullOrWhiteSpace(swarm))
+        throw new ArgumentException("--headless requires --swarm-dir or SWARM_DIR.");
     swarm = FindSwarm(repo, swarm);
     Console.WriteLine($"SwarmUI: {swarm}");
     string extensions = Path.Combine(swarm, "src", "Extensions");
@@ -114,6 +125,9 @@ static void Install(string[] args)
         Console.WriteLine(skipBuild ? "Check existing server." : "Build and check the server.");
         Console.WriteLine(manual ? "Manual backend setup." : "Request a self-starting backend on the next normal SwarmUI launch.");
     }
+    if (headless) Console.WriteLine("Headless setup. Interactive prompts disabled.");
+    if (cuda) Console.WriteLine("Download CUDA 13 locally if required.");
+    if (ffmpeg) Console.WriteLine("Check for FFmpeg and install a local wheel if missing.");
     if (preview) return;
     if (remove)
     {
@@ -124,8 +138,15 @@ static void Install(string[] args)
         return;
     }
 
-    if (!skipBuild) RunScript(repo, "build", false);
+    if (headless)
+    {
+        Environment.SetEnvironmentVariable("GIT_TERMINAL_PROMPT", "0");
+        Environment.SetEnvironmentVariable("PIP_NO_INPUT", "1");
+        Environment.SetEnvironmentVariable("COMFY_RUST_HEADLESS", "1");
+    }
+    if (!skipBuild) RunScript(repo, "build", false, cuda);
     RunScript(backend, "selfstart", true);
+    if (ffmpeg) EnsureFFmpeg(repo, swarm);
     Directory.CreateDirectory(extensions);
     var created = new List<string>();
     if (backup != null) Directory.Move(core, backup);
@@ -165,7 +186,7 @@ static bool IsCoreCopy(DirectoryInfo folder)
         if (entry.LinkTarget != null) return false;
         if (entry is DirectoryInfo assets && entry.Name == "Assets")
             return assets.GetFileSystemInfos().All(f => f is FileInfo && f.LinkTarget == null &&
-                f.Name is "compatibility.js" or "compatibility.css" or "update.js" or "update.css");
+                f.Name is "compatibility.js" or "compatibility.css" or "update.js" or "update.css" or "progress.js" or "progress.css");
         return entry is FileInfo && entry.Name is "BackendUpdate.cs" or "ComfyRustBackendExtension.cs" or "ComfyRustBackendExtension.csproj" or "LinkedProject.targets";
     }
     return files.All(KnownEntry)
@@ -209,9 +230,58 @@ static string FindSwarm(string repo, string? path)
     return Path.GetFullPath(path);
 }
 
-static void RunScript(string directory, string script, bool check)
+static void EnsureFFmpeg(string repo, string swarm)
 {
-    string arg = check ? " --help" : "";
+    static bool Works(string exe)
+    {
+        try
+        {
+            var cmd = new ProcessStartInfo(exe, "-version") { UseShellExecute = false, RedirectStandardOutput = true };
+            using var process = Process.Start(cmd)!;
+            string output = process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+            return process.ExitCode == 0 && output.Contains("ffmpeg version");
+        }
+        catch (System.ComponentModel.Win32Exception) { return false; }
+    }
+    string tools = Path.Combine(repo, "ref", "ffmpeg");
+    static bool Bundled(string dir)
+    {
+        string bins = Path.Combine(dir, "imageio_ffmpeg", "binaries");
+        return Directory.Exists(bins) && Directory.EnumerateFiles(bins, OperatingSystem.IsWindows() ? "ffmpeg-win*.exe" : "ffmpeg-linux*").Any(Works);
+    }
+    string python = Path.Combine(swarm, "dlbackend", "comfy", "python_embeded");
+    string lib = Path.Combine(swarm, "dlbackend", "ComfyUI", "venv", "lib");
+    if (Works("ffmpeg") || Bundled(tools) || Bundled(Path.Combine(python, "Lib", "site-packages"))
+        || Directory.Exists(lib) && Directory.EnumerateDirectories(lib, "python*").Any(d => Bundled(Path.Combine(d, "site-packages"))))
+    {
+        Console.WriteLine("FFmpeg is available.");
+        return;
+    }
+    if (Directory.Exists(tools) && Directory.EnumerateFileSystemEntries(tools).Any())
+        throw new IOException($"No usable FFmpeg in {tools}. Move that directory aside and retry.");
+    string embedded = Path.Combine(python, "python.exe");
+    string interpreter = OperatingSystem.IsWindows() ? File.Exists(embedded) ? embedded : "python" : "python3";
+    var pip = new ProcessStartInfo(interpreter) { UseShellExecute = false };
+    string staging = tools + "-" + Guid.NewGuid().ToString("N");
+    foreach (string arg in new[] { "-m", "pip", "install", "--no-input", "--no-deps", "--only-binary=:all:", "--target", staging, "imageio-ffmpeg" })
+        pip.ArgumentList.Add(arg);
+    try
+    {
+        Run(pip);
+        if (!Bundled(staging)) throw new IOException("Installed wheel did not supply a usable FFmpeg. Install FFmpeg on PATH.");
+        if (Directory.Exists(tools)) Directory.Delete(tools); // Only replace an empty directory.
+        Directory.Move(staging, tools);
+    }
+    finally
+    {
+        if (Directory.Exists(staging)) Directory.Delete(staging, true);
+    }
+}
+
+static void RunScript(string directory, string script, bool check, bool cuda = false)
+{
+    string arg = check ? " --help" : cuda ? " --download-cuda" : "";
     var cmd = OperatingSystem.IsWindows() ? new ProcessStartInfo("cmd.exe", $"/d /c {script}.bat{arg}")
         : new ProcessStartInfo(Path.Combine(directory, script + ".sh"), arg);
     cmd.WorkingDirectory = directory;
@@ -223,7 +293,9 @@ static void RunScript(string directory, string script, bool check)
 
 static void Run(ProcessStartInfo cmd)
 {
+    cmd.RedirectStandardInput = Environment.GetEnvironmentVariable("COMFY_RUST_HEADLESS") == "1";
     using var child = Process.Start(cmd) ?? throw new IOException($"Couldn't start {cmd.FileName}.");
+    if (cmd.RedirectStandardInput) child.StandardInput.Close();
     string output = cmd.RedirectStandardOutput ? child.StandardOutput.ReadToEnd() : "";
     child.WaitForExit();
     if (child.ExitCode != 0)

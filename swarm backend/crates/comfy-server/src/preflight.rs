@@ -145,7 +145,14 @@ pub fn workflow(plan: &graph::Plan, reg: &NodeRegistry, env: &ServerEnv, engine:
 // Keep the original reason in history. SwarmUI also displays exception_message alone.
 pub fn recovery(e: &NodeError) -> Option<(&'static str, &'static str)> {
     let msg = format!("{e:#}").to_ascii_lowercase();
-    if msg.contains("cuda")
+    #[cfg(feature = "native")]
+    let oom = match e {
+        NodeError::Engine(EngineError::Internal(err)) | NodeError::Other(err) => native_engine::is_out_of_memory(err),
+        _ => false,
+    };
+    #[cfg(not(feature = "native"))]
+    let oom = false;
+    if oom || msg.contains("cuda")
         && (msg.contains("out of memory") || msg.contains("out_of_memory") || msg.contains("memory allocation"))
     {
         Some(("vram", "Free VRAM on other backends or reduce the resolution, batch size or frame count."))

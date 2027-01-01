@@ -108,7 +108,8 @@ struct Catalog {
 // Only standalone files with explicit names qualify. Sharded models and
 // implicit choices still need a fingerprint of the whole directory.
 fn track_by_name(folder: ModelFolder) -> bool {
-    matches!(folder, ModelFolder::Loras | ModelFolder::ClipVision | ModelFolder::ControlNet | ModelFolder::ModelPatches)
+    matches!(folder, ModelFolder::Loras | ModelFolder::ClipVision | ModelFolder::ControlNet | ModelFolder::ModelPatches
+        | ModelFolder::Vae | ModelFolder::UpscaleModels | ModelFolder::BackgroundRemoval | ModelFolder::LatentTranslateModels)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

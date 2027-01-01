@@ -62,6 +62,7 @@ blocks of the model used longest ago go first. Blocks that don't fit are copied 
 | `src/cli/`, `src/detect.rs`, `src/runners/`, `src/main.rs` | Command line flags, checkpoint detection, validation and one runner per family |
 | `src/families.rs` | Each family's default files, sampler, steps and CFG |
 | `src/pipeline/` | The loaded models and every cache they keep, one file per family |
+| `src/pipeline/feedback.rs` | [Generation progress and cancellation](../swarm%20backend/README.md#progress-and-cancellation) on the server worker |
 | `src/offload.rs`, `src/comfy_memory.rs` | Which weights are in VRAM |
 | `src/samplers.rs`, `src/sampling.rs` | Samplers, schedulers and ComfyUI's noise |
 | `src/lora.rs`, `src/lora_adapters.rs` | LoRA baking |

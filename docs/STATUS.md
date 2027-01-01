@@ -29,16 +29,19 @@ parameter. Its "Works" only means the server does, and this page is what counts.
 | P0 | Running beside a real ComfyUI backend | The first job isn't pinned without Exact Backend ID |
 | P0 | Start script | [Server README](../swarm%20backend/README.md) |
 | P0 | [SwarmUI installer and self-starting backend](../swarm%20backend/README.md#let-swarmui-start-it) | |
-| P1 | [Update the linked backend from SwarmUI](../swarm%20backend/README.md#updating-from-swarmui) | |
+| P1 | [Headless setup and optional FFmpeg installation](../swarm%20backend/README.md#unattended-installation-and-updates) | |
+| P1 | [Model loader reuse](../swarm%20backend/README.md#freeing-memory) | |
+| P1 | [SwarmUI backend updates and executable rollback](../swarm%20backend/README.md#updating-from-swarmui) | |
 | P1 | [SwarmUI workflow validation and error suggestions](../swarm%20backend/README.md#compatibility-checks) | Dynamic inputs are checked during execution |
-| P0 | Cancelling and Free VRAM | |
+| P0 | [Generation progress, time estimates and cancellation](../swarm%20backend/README.md#progress-and-cancellation) | |
+| P1 | [SwarmUI memory and GPU settings](../swarm%20backend/README.md#launcher-settings) | |
 | P0 | Low-memory block streaming | |
 | P1 | [ComfyUI memory management](TECHNICAL_OVERVIEW.md#comfyui-memory-management) | |
 | P1 | Lazy offloading and `--max-pinned-ram` | |
-| P1 | Idle VRAM release, with `--legacy-offload` | |
+| P1 | [Free VRAM and automatic release on idle or allocation failure](../swarm%20backend/README.md#freeing-memory) | |
 | P0 | Fused int8 on Turing | RTX 20-series |
 | P1 | [Turing fp16 shortcuts](MODELS.md#fp16-shortcuts-on-an-rtx-20-series) | RTX 20-series |
-| P1 | [GPU calibration](USAGE.md#gpu-calibration) | |
+| P1 | [GPU calibration from SwarmUI or CLI](../swarm%20backend/README.md#gpu-calibration) | |
 | P1 | [Text generation](MODELS.md#text-generation) with the Qwen3-VL encoders, Expand Prompt and Text Chat | [Expand Prompt extension](../swarm%20backend/promptexpand-extension/README.md) |
 | P1 | Text generation with Qwen3.5 9B | |
 | P1 | [TIPO v2.1](MODELS.md#tipo) | |

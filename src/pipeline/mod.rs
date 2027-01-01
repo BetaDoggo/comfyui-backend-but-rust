@@ -9,6 +9,7 @@
 //! Qwen Image 2.1 share, and the 16-channel VAE, which Krea 2 and Anima share.
 
 mod anima;
+pub mod feedback;
 mod h3;
 mod ideogram;
 mod input;
@@ -401,6 +402,7 @@ fn side_prediction(regions: &[Region], negative: bool, x: &DevBuf, out: &DevBuf,
     let active: Vec<usize> = (0..regions.len()).filter(|&i| regions[i].active(ms, sigma)).collect();
     if let [entry] = active[..] {
         if regions[entry].mask.is_none() {
+            feedback::update("sample", 0, 0)?;
             return model(x, out, sigma, Side { negative, entry }, eval);
         }
     }
@@ -412,6 +414,7 @@ fn side_prediction(regions: &[Region], negative: bool, x: &DevBuf, out: &DevBuf,
     let mut count = vec![1e-37f32; n];
     let mut bytes = vec![0u8; n * 4];
     for entry in active {
+        feedback::update("sample", 0, 0)?;
         model(x, buf, sigma, Side { negative, entry }, eval)?;
         buf.download(0, &mut bytes, st)?;
         let prediction = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));

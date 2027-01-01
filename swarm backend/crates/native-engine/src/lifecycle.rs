@@ -61,9 +61,13 @@ impl NativeEngine {
     }
 
     pub(super) fn load_model(&self, file: &ModelFile) -> EngineResult<ModelHandle> {
+        self.load_known_model(file, check_dit(file)?)
+    }
+
+    pub(super) fn load_known_model(&self, file: &ModelFile, detected: Family) -> EngineResult<ModelHandle> {
         let _report = diffusion::cuda::profile::report("load_model");
         // int8 weights are used as stored; `load_diffusion_model` refuses an fp8 cast of bf16 ones.
-        let (family, name) = match check_dit(file)? {
+        let (family, name) = match detected {
             Family::Krea2 => (self.gen().ensure_krea(&file.path), "krea-2"),
             Family::Anima => (self.gen().ensure_anima(&file.path), "anima"),
             Family::Moss => (self.gen().ensure_moss(&file.path), "moss-image"),

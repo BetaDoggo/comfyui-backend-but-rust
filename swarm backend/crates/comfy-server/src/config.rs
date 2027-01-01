@@ -68,6 +68,14 @@ pub struct Config {
     #[arg(long)]
     pub reserve_vram: Option<usize>,
 
+    /// Size DynamicVRAM headroom from the selected GPU's capacity.
+    #[arg(long, conflicts_with_all = ["reserve_vram", "legacy_offload"])]
+    pub auto_vram: bool,
+
+    /// Move weights to RAM after this many idle seconds, 0 to keep them resident.
+    #[arg(long)]
+    pub idle_release_secs: Option<u64>,
+
     /// Native engine process limit for CUDA page-locked host RAM. 0 disables pinning.
     /// Omit for the usual automatic policy. This does not cap total system RAM.
     #[arg(long, value_name = "MiB")]
@@ -232,6 +240,8 @@ impl Config {
             canvas_dir: None,
             engine: "mock".into(),
             reserve_vram: None,
+            auto_vram: false,
+            idle_release_secs: None,
             max_pinned_ram: None,
             legacy_offload: false,
             comfy_memory_mode: false,

@@ -326,10 +326,14 @@ impl PromptQueue {
     }
 
     pub(crate) fn finish_shared(&self, entry: SharedHistory) {
-        let size = entry.item.size() + map_size(&entry.outputs) + map_size(&entry.meta)
-            + entry.messages.iter().map(|(k, v)| k.len() + json_size(v)).sum::<usize>();
         let mut g = self.inner.lock().unwrap();
         g.running = None;
+        self.record(&mut g, entry);
+    }
+
+    fn record(&self, g: &mut Inner, entry: SharedHistory) {
+        let size = entry.item.size() + map_size(&entry.outputs) + map_size(&entry.meta)
+            + entry.messages.iter().map(|(k, v)| k.len() + json_size(v)).sum::<usize>();
         if let Some(pos) = g.history.iter().position(|(_, h)| h.item.prompt_id == entry.item.prompt_id) {
             g.history.remove(pos);
         }
@@ -348,14 +352,24 @@ impl PromptQueue {
         self.cv.notify_all();
     }
 
-    /// `POST /interrupt`: with a prompt id, only interrupts if that prompt is the one running.
-    pub fn interrupt(&self, prompt_id: Option<&str>) {
-        let g = self.inner.lock().unwrap();
-        match (&g.running, prompt_id) {
-            (Some(r), Some(id)) if r.prompt_id == id => self.interrupt.store(true, Ordering::SeqCst),
-            (Some(_), None) => self.interrupt.store(true, Ordering::SeqCst),
-            _ => {}
+    /// Only a targeted interrupt can remove pending work. Publish history under
+    /// the same lock so a worker cannot start it or reuse its ID in between.
+    pub fn interrupt(&self, prompt_id: Option<&str>) -> Option<(Arc<QueueItem>, Json)> {
+        let mut g = self.inner.lock().unwrap();
+        if g.running.as_ref().is_some_and(|r| prompt_id.is_none_or(|id| r.prompt_id == id)) {
+            self.interrupt.store(true, Ordering::SeqCst);
+            return None;
         }
+        let id = prompt_id?;
+        let pos = g.pending.iter().position(|(_, p)| p.prompt_id == id)?;
+        let (_, item) = g.pending.remove(pos);
+        let data = serde_json::json!({"prompt_id":id, "node_id":null, "node_type":null,
+            "executed":[], "timestamp":crate::executor::now_ms()});
+        self.record(&mut g, HistoryEntry {
+            item: item.clone(), outputs: Map::new(), meta: Map::new(), status_str: "error".into(),
+            completed: false, messages: vec![("execution_interrupted".into(), data.clone())],
+        });
+        Some((item, data))
     }
 
     pub fn is_interrupted(&self) -> bool {
@@ -433,6 +447,24 @@ mod tests {
             item, status_str: "success".into(), completed: true, outputs: Map::new(), meta: Map::new(),
             messages: vec![("execution_success".into(), json!({"timestamp": 1}))],
         }
+    }
+
+    #[test]
+    fn cancelling_pending_work_keeps_the_running_job_and_its_flag() {
+        let q = PromptQueue::new(5);
+        for id in ["active", "waiting", "next"] { q.admit(queued(id, 0)).unwrap(); }
+        let Some(Work::Prompt(active)) = q.next_work(None) else { panic!() };
+        assert_eq!(q.interrupt(Some("waiting")).unwrap().0.prompt_id, "waiting");
+        assert!(!q.is_interrupted());
+        assert_eq!(q.remaining(), 2);
+        assert!(q.interrupt(Some("waiting")).is_none());
+        assert_eq!(q.admit(queued("waiting", 0)), Err(AdmissionError::Duplicate));
+        q.interrupt(Some("active"));
+        assert!(q.is_interrupted());
+        q.finish(completed(active));
+        let Some(Work::Prompt(next)) = q.next_work(None) else { panic!() };
+        assert_eq!(next.prompt_id, "next");
+        assert!(!q.is_interrupted());
     }
 
     #[test]

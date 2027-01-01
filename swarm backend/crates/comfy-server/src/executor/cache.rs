@@ -48,9 +48,24 @@ impl Executor {
         if node.inputs.values().any(|v| matches!(classify(v), Some(InputRef::Link { .. }))) {
             return None;
         }
-        let inputs = serde_json::to_string(&node.inputs).ok()?;
+        // SwarmUI may rebuild a graph with a different field order. Only
+        // canonicalize the input map, never reorder a list of model files.
+        let ordered: std::collections::BTreeMap<_, _> = node.inputs.iter().collect();
+        let inputs = serde_json::to_string(&ordered).ok()?;
         (inputs.len() <= 64 * 1024).then(|| format!("{}|{inputs}", node.class_type))
     }
+}
+
+#[test]
+fn equivalent_loader_inputs_reuse_a_key_but_different_settings_do_not() {
+    let key = |inputs: serde_json::Value| Executor::cache_key(&graph::GraphNode {
+        class_type: "UNETLoader".into(), inputs: inputs.as_object().unwrap().clone(),
+    });
+    use serde_json::json;
+    let first = key(json!({"unet_name":"a","weight_dtype":"default"}));
+    assert_eq!(first, key(json!({"weight_dtype":"default","unet_name":"a"})));
+    assert_ne!(first, key(json!({"unet_name":"a","weight_dtype":"fp8_e4m3fn"})));
+    assert_ne!(first, key(json!({"unet_name":"b","weight_dtype":"default"})));
 }
 
 #[test]

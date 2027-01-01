@@ -33,7 +33,8 @@ use std::sync::Mutex;
 use diffusion::h3;
 use diffusion::lora::{self, Lora};
 use diffusion::nvvfx;
-pub use diffusion::cuda::set_max_pinned_ram;
+pub use diffusion::cuda::{is_out_of_memory, mem_info as gpu_memory, set_max_pinned_ram};
+pub use diffusion::pipeline::feedback::observe;
 pub use diffusion::calibration::install as install_gpu_profile;
 pub use options::{NativeOptions, Sol3Options, SparkOptions, COMFY_HEADROOM_MB};
 use diffusion::pipeline::{Cancelled, Generator};
@@ -128,9 +129,10 @@ impl Engine for NativeEngine {
 
     fn load_checkpoint(&self, req: &LoadCheckpoint) -> EngineResult<(ModelHandle, TextEncoderHandle, VaeHandle)> {
         // SwarmUI picks this loader for anything in its Stable-Diffusion folder, by folder alone.
-        if check_dit(&req.file)? == Family::Sd {
+        let family = check_dit(&req.file)?;
+        if family == Family::Sd {
             // an SD checkpoint carries its CLIP and VAE, which load with the model
-            let model = self.load_model(&req.file)?;
+            let model = self.load_known_model(&req.file, family)?;
             let st = diffusion::st::SafeTensors::open(&req.file.path).map_err(internal)?;
             let encoder_type = if sd_file_is_xl(&req.file)? { SDXL_ENCODER } else { SD1_ENCODER };
             let sources = if diffusion::clip::has_clip_l(&st) { vec![req.file.clone()] } else { Vec::new() };
@@ -138,15 +140,15 @@ impl Engine for NativeEngine {
             let vae = VaeHandle::new(is_sd_vae(&req.file).then(|| req.file.clone()), Opaque::none());
             return Ok((model, te, vae));
         }
-        if check_dit(&req.file)? == Family::SenseNova {
+        if family == Family::SenseNova {
             // the text tower is in the file, and ComfyUI gives the checkpoint its pixel_space VAE
-            let model = self.load_model(&req.file)?;
+            let model = self.load_known_model(&req.file, family)?;
             let te = TextEncoderHandle { sources: vec![req.file.clone()], encoder_type: SENSENOVA_ENCODER.into(), device: "default".into(), engine: Opaque::none(), patches: vec![] };
             return Ok((model, te, VaeHandle::new(None, Opaque::none())));
         }
         // The other families' files hold only the diffusion model; SwarmUI adds its own CLIPLoader and VAELoader.
         Ok((
-            self.load_model(&req.file)?,
+            self.load_known_model(&req.file, family)?,
             TextEncoderHandle { sources: vec![], encoder_type: String::new(), device: "default".into(), engine: Opaque::none(), patches: vec![] },
             VaeHandle::new(None, Opaque::none()),
         ))

@@ -31,13 +31,26 @@ use crate::schema::NodeSchema;
 use crate::value::Value;
 use crate::ws::Hub;
 
+#[cfg(any(feature = "native", test))]
+fn stage_fraction(done: usize, total: usize) -> (u32, u32) {
+    let max = total.clamp(1, 10_000);
+    ((done.min(total) as u128 * max as u128 / total.max(1) as u128) as u32, max as u32)
+}
+
+#[test]
+fn progress_never_signals_binary_media() {
+    assert_eq!(stage_fraction(1, 5), (1, 5));
+    assert_eq!(stage_fraction(12346, 12346), (10000, 10000));
+    assert_eq!(stage_fraction(0, 0), (0, 1));
+}
+
 fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
     p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into())
 }
 
 /// How long the engine waits for work before it gives VRAM back; IDLE_RELEASE_SECS, 0 to never.
-fn idle_after() -> Option<Duration> {
-    let secs = std::env::var("IDLE_RELEASE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
+fn idle_after(explicit: Option<u64>) -> Option<Duration> {
+    let secs = explicit.or_else(|| std::env::var("IDLE_RELEASE_SECS").ok()?.parse().ok()).unwrap_or(300);
     (secs > 0).then_some(Duration::from_secs(secs))
 }
 
@@ -59,7 +72,7 @@ fn merge_ui(prev: Json, next: Json) -> Json {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
@@ -104,6 +117,7 @@ pub struct Executor {
     pub env: Arc<ServerEnv>,
     pub queue: Arc<PromptQueue>,
     pub hub: Arc<Hub>,
+    pub(crate) idle_release_secs: Option<u64>,
     /// Loader outputs reused across prompts, keyed by class + literal inputs.
     cache: Mutex<cache::LoaderCache>,
     catalog_generation: Mutex<Option<u64>>,
@@ -146,7 +160,7 @@ impl EventSink for PromptEvents<'_> {
 
 impl Executor {
     pub fn new(registry: Arc<NodeRegistry>, engine: Arc<dyn Engine>, env: Arc<ServerEnv>, queue: Arc<PromptQueue>, hub: Arc<Hub>) -> Self {
-        Self { registry, engine, env, queue, hub, cache: Default::default(), catalog_generation: Mutex::new(None), resolved_files: Default::default() }
+        Self { registry, engine, env, queue, hub, idle_release_secs: None, cache: Default::default(), catalog_generation: Mutex::new(None), resolved_files: Default::default() }
     }
 
     fn recover(&self, operation: impl FnOnce()) {
@@ -180,7 +194,13 @@ impl Executor {
         loop {
             match self.queue.next_shared_work(wait) {
                 None => {
-                    self.recover(|| self.engine.idle());
+                    self.recover(|| {
+                        if self.idle_release_secs.is_some() {
+                            self.engine.free_memory(false, true);
+                        } else {
+                            self.engine.idle();
+                        }
+                    });
                     wait = None;
                 }
                 Some(Work::Shutdown) => break,
@@ -196,7 +216,7 @@ impl Executor {
                         self.execution_env();
                         call(self.engine.as_ref());
                     });
-                    wait = idle_after();
+                    wait = idle_after(self.idle_release_secs);
                 }
                 Some(Work::Prompt(item)) => {
                     let entry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_shared_prompt(&item))).unwrap_or_else(|p| {
@@ -217,7 +237,7 @@ impl Executor {
                     self.queue.finish_shared(entry);
                     self.hub.send_json("executing", json!({ "node": null, "prompt_id": pid }), sid.as_deref());
                     self.broadcast_status();
-                    wait = idle_after();
+                    wait = idle_after(self.idle_release_secs);
                 }
             }
         }
@@ -227,9 +247,32 @@ impl Executor {
         self.hub.send_json("status", json!({ "status": { "exec_info": { "queue_remaining": self.queue.remaining() } } }), None);
     }
 
+    /// SwarmUI reads the standard progress fraction. Keep stage names for API
+    /// clients and reserve its special media maxima for actual binary outputs.
+    #[cfg(feature = "native")]
+    fn node_observer(&self, ctx: &ExecContext, sid: Option<String>) -> impl FnMut(&'static str, usize, usize) -> bool + 'static {
+        let (queue, hub) = (self.queue.clone(), self.hub.clone());
+        let (pid, id) = (ctx.prompt_id.to_owned(), ctx.node_id.clone());
+        let mut last = None;
+        move |stage, done, total| {
+            if queue.is_interrupted() { return false; }
+            if total == 0 { return true; }
+            let now = std::time::Instant::now();
+            if done != 0 && done.saturating_add(1) < total && last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(100)) {
+                return true;
+            }
+            last = Some(now);
+            let (value, max) = stage_fraction(done, total);
+            hub.send_json("progress", json!({"stage":stage, "value":value, "max":max,
+                "node":id, "prompt_id":pid}), sid.as_deref());
+            true
+        }
+    }
+
     /// Map the node over its inputs, collecting each output slot and merging UI updates.
     fn execute_node(
         &self,
+        _sid: Option<&str>,
         node: &graph::GraphNode,
         schema: &NodeSchema,
         results: &Results,
@@ -246,7 +289,14 @@ impl Executor {
             tracing::debug!("executing {id} ({}){}", node.class_type, if runs > 1 { format!(", item {} of {runs}", run + 1) } else { String::new() });
             // A panicking node must fail this prompt without killing the worker.
             let started = std::time::Instant::now();
-            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (def.exec)(&inputs, ctx)))
+            #[cfg(feature = "native")]
+            let observer = self.node_observer(ctx, _sid.map(str::to_owned));
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(feature = "native")]
+                return native_engine::observe(observer, || (def.exec)(&inputs, ctx));
+                #[cfg(not(feature = "native"))]
+                (def.exec)(&inputs, ctx)
+            }))
                 .map_err(|p| NodeError::Other(anyhow::anyhow!("internal error in {}: {}", node.class_type, panic_message(&p))))?;
             ctx.check_interrupt()?;
             tracing::debug!(node = %id, class = %node.class_type, elapsed_us = started.elapsed().as_micros() as u64, success = out.is_ok(), "node execution");
@@ -374,7 +424,7 @@ impl Executor {
             meta.insert(id.clone(), json!({ "node_id": id, "display_node": id, "parent_node": null, "real_node_id": id }));
 
             let mut ctx = ExecContext { engine: self.engine.as_ref(), env: &env, prompt_id: &pid, node_id: id.clone(), events: &mut events };
-            match self.execute_node(node, schema, &results, &mut ctx) {
+            match self.execute_node(sid.as_deref(), node, schema, &results, &mut ctx) {
                 Ok((slots, ui)) => {
                     if let Some(ui) = ui {
                         self.hub.send_json("executed", json!({ "node": id, "display_node": id, "output": ui, "prompt_id": pid }), sid.as_deref());
@@ -395,6 +445,12 @@ impl Executor {
                 Err(e) => {
                     tracing::warn!("prompt {pid} failed at node {id} ({}): {e:#}", node.class_type);
                     let recovery = crate::preflight::recovery(&e);
+                    if matches!(&e, NodeError::Engine(swarm_engine_api::EngineError::Internal(_)) | NodeError::Other(_))
+                        && matches!(recovery, Some(("vram", _)))
+                    {
+                        // Release after node temporaries have dropped. Never replay a partially executed graph.
+                        self.queue.request_free(FreeRequest { unload_models: false, free_memory: true });
+                    }
                     let message = recovery.map_or_else(|| format!("{e:#}"), |(_, action)| format!("{e:#}\n{action}"));
                     let data = json!({
                         "prompt_id": pid,

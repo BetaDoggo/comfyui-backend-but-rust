@@ -62,7 +62,8 @@ pub fn build(cfg: &Config, engine: Arc<dyn Engine>) -> anyhow::Result<axum::Rout
     let registry = Arc::new(NodeRegistry::standard(&env, engine.as_ref()));
     let queue = Arc::new(PromptQueue::new(cfg.max_history));
     let hub = Arc::new(Hub::default());
-    let executor = Executor::new(registry.clone(), engine.clone(), env.clone(), queue.clone(), hub.clone());
+    let mut executor = Executor::new(registry.clone(), engine.clone(), env.clone(), queue.clone(), hub.clone());
+    executor.idle_release_secs = cfg.idle_release_secs;
     let thread = std::thread::Builder::new().name("engine-worker".into()).spawn(move || executor.run_forever())?;
     let canvas_dir = cfg.canvas_dir.as_deref().filter(|dir| {
         let found = dir.join("index.html").is_file();

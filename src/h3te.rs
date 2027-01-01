@@ -247,6 +247,9 @@ impl TextEncoder {
         let prof = std::cell::RefCell::new(crate::prof::Prof::new());
         prof.borrow_mut().mark("setup", st)?;
         for i in 0..LAYERS {
+            if crate::comfy_memory::enabled() || i == 0 {
+                crate::pipeline::feedback::update("encode_prompt", i, LAYERS)?;
+            }
             let t = std::time::Instant::now();
             let base = self.ws.acquire(i, st)?;
             host += t.elapsed().as_secs_f64();

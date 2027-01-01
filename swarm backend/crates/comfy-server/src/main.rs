@@ -6,7 +6,25 @@ use comfy_server::config::Config;
 use comfy_server::mock_engine::MockEngine;
 use swarm_engine_api::Engine;
 
+// Keep the usual reserve on small GPUs. Cap the desktop allowance on large cards.
+#[cfg(any(feature = "native", test))]
+fn auto_headroom(bytes: usize) -> usize {
+    (bytes / (32 * 1024 * 1024)).clamp(256, 1024)
+}
+
+#[test]
+fn capacity_reserve_has_a_floor_and_a_cap() {
+    for (gib, expected) in [(6, 256), (8, 256), (16, 512), (24, 768), (48, 1024)] {
+        assert_eq!(auto_headroom(gib << 30), expected);
+    }
+    assert!(Config::try_parse_from(["server", "--auto-vram", "--reserve-vram", "0"]).is_err());
+    assert!(Config::try_parse_from(["server", "--auto-vram", "--legacy-offload"]).is_err());
+}
+
 fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
+    if cfg.auto_vram && cfg.engine != "native" {
+        anyhow::bail!("--auto-vram needs --engine native");
+    }
     if (cfg.legacy_offload || cfg.comfy_memory_mode) && cfg.engine != "native" {
         anyhow::bail!("--legacy-offload and --comfy-memory-mode need --engine native");
     }
@@ -64,9 +82,17 @@ fn make_engine(cfg: &Config) -> anyhow::Result<Arc<dyn Engine>> {
                 }
             }
             // Serves every family the diffusion library runs; the checkpoint picks which.
+            let headroom = if cfg.auto_vram {
+                let (_, bytes) = native_engine::gpu_memory()?;
+                let mib = auto_headroom(bytes);
+                eprintln!("Automatic VRAM reserve: {mib} MiB");
+                mib
+            } else {
+                cfg.reserve_vram.unwrap_or(native_engine::COMFY_HEADROOM_MB)
+            };
             let options = native_engine::NativeOptions {
                 reserve_vram_mb: cfg.reserve_vram.unwrap_or(512),
-                comfy_memory: (!cfg.legacy_offload).then(|| cfg.reserve_vram.unwrap_or(native_engine::COMFY_HEADROOM_MB)),
+                comfy_memory: (!cfg.legacy_offload).then_some(headroom),
                 live_previews: cfg.live_previews,
                 int8_weights: !cfg.no_quant,
                 lossy: cfg.lossy,

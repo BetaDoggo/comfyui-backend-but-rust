@@ -1,0 +1,14 @@
+.image-preview-progress-wrapper[data-rust-stage]::after {
+    content: attr(data-rust-stage);
+    position: absolute;
+    inset-inline: 0;
+    top: calc(10rem - 7px);
+    transform: translateY(-100%);
+    z-index: 1;
+    padding: .1rem .25rem;
+    font-size: .75rem;
+    text-align: center;
+    color: white;
+    background: #000a;
+    pointer-events: none;
+}

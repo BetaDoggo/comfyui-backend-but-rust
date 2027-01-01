@@ -341,7 +341,8 @@ impl Vae {
         self.conv("encoder.conv1", input.ptr(), x.ptr(), h, w, RGB_PAD, c0, 3, st)?;
         drop(input);
         let (mut hh, mut ww, mut c) = (h, w, c0);
-        for op in &self.encoder {
+        for (i, op) in self.encoder.iter().enumerate() {
+            crate::pipeline::feedback::update("encode_image", i, self.encoder.len())?;
             match op {
                 Op::Res { pre, cin, cout, shortcut } => {
                     x = self.res(pre, &x, hh, ww, *cin, *cout, *shortcut, st)?;
@@ -394,7 +395,8 @@ impl Vae {
         drop((zin, z2));
         let (mut hh, mut ww, mut c) = (h, w, c0);
 
-        for op in &self.ops {
+        for (i, op) in self.ops.iter().enumerate() {
+            crate::pipeline::feedback::update("decode_image", i, self.ops.len())?;
             match op {
                 Op::Res { pre, cin, cout, shortcut } => {
                     debug_assert_eq!(*cin, c);

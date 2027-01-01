@@ -66,11 +66,15 @@ The native sampler refuses a separate Negative Model on every GPU.
 | Feature | RTX 20-series | RTX 30 and 40-series | RTX 50-series |
 |---|---|---|---|
 | [SwarmUI installer and automatic launcher discovery](../swarm%20backend/README.md#let-swarmui-start-it) | Yes | Yes | Yes |
-| [Update the linked backend from SwarmUI](../swarm%20backend/README.md#updating-from-swarmui) | Yes | Yes | Yes |
+| [Headless setup and optional FFmpeg installation](../swarm%20backend/README.md#unattended-installation-and-updates) | Yes | Yes | Yes |
+| [Model loader reuse](../swarm%20backend/README.md#freeing-memory) | Yes | Yes | Yes |
+| [SwarmUI backend updates and executable rollback](../swarm%20backend/README.md#updating-from-swarmui) | Yes | Yes | Yes |
+| [SwarmUI progress, time estimates and cancellation](../swarm%20backend/README.md#progress-and-cancellation) | Yes | Yes | Yes |
+| [Automatic VRAM reserve and idle release](../swarm%20backend/README.md#launcher-settings) | Yes | Yes | Yes |
 | [SwarmUI workflow checks](../swarm%20backend/README.md#compatibility-checks) | Yes | Yes | Yes |
 | [CLI checkpoint detection](USAGE.md#model-family) | Yes | Yes | Yes |
-| [GPU calibration](USAGE.md#gpu-calibration) | Yes | Yes | Yes |
 | [Every ComfyUI weight format](MODELS.md#file-formats) | Yes | Yes | Yes |
+| [GPU calibration from SwarmUI or CLI](../swarm%20backend/README.md#gpu-calibration) | Yes | Yes | Yes |
 | `--auto-fp16-shortcuts` | Yes | Blocked | Blocked |
 | Int8 attention (the default for most families) | Yes | Yes | Yes |
 | `--attention flash` | Yes, slower than int8 | Yes, FlashAttention-2 | Yes, FlashAttention-2 |

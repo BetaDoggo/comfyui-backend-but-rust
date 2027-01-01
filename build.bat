@@ -66,6 +66,10 @@ if defined CUDA goto have_cuda
 
 echo The CUDA 13 toolkit wasn't found.
 if defined DOWNLOAD_CUDA goto download_cuda
+if defined COMFY_RUST_HEADLESS (
+    set "ERR=CUDA 13 is missing. Install it first or pass --download-cuda to setup."
+    goto failed
+)
 echo This can download the parts it needs from NVIDIA into ref\cuda: 490 MB, and about 1.5 GB of disk space while it unpacks.
 echo They are under NVIDIA's license: https://docs.nvidia.com/cuda/eula/index.html
 set "ANSWER="

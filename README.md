@@ -10,6 +10,25 @@
 
 It mimics the comfyui api that SwarmUI uses so that it can be used as a drop-in replacement. It starts in ~4 seconds vs the 1 minute+ that comfy tends to take. Smaller models also initialize faster (larger ones are closer because you can't beat hardware limits). It will never have feature parity, it will only support the things I actually use.
 
+## Quick start
+
+You need Windows x64 or Linux x64, an NVIDIA GPU, git, [Rust](https://rustup.rs) and the
+[CUDA 13 toolkit](https://developer.nvidia.com/cuda-downloads); on Windows also MSVC Build Tools 2022, on Linux g++ and
+binutils. The build can install CUDA locally if you don't already have it.
+
+### Install for SwarmUI
+
+1. Stop SwarmUI. In this checkout run [install-swarm.bat](install-swarm.bat) on Windows or
+   [`./install-swarm.sh`](install-swarm.sh) on Linux. Setup uses SwarmUI's .NET SDK to build and link the extension.
+   If asked, select the SwarmUI folder containing `src/SwarmUI.csproj`.
+2. Start SwarmUI. Under **Server → Backends**, find **comfy-rust Self-Starting** and note its ID.
+3. In **Generate**, choose a [supported model](docs/MODELS.md#support-matrix) from your existing folders.
+   Set **Exact Backend ID** to that ID for the first image. Try `no humans, scenery, snowy mountains at sunrise`.
+
+See the [SwarmUI guide](swarm%20backend/README.md#let-swarmui-start-it) for existing installs, optional extensions,
+[unattended setup](swarm%20backend/README.md#unattended-installation-and-updates) and
+[updates and rollback](swarm%20backend/README.md#updating-from-swarmui).
+
 ## 1.5 to 1.9 times as fast as ComfyUI
 
 | Model | ComfyUI | This backend | Speedup |
@@ -33,21 +52,7 @@ ControlNet and other model families don't work yet. The server accepts far more 
 has, but they only reach a mock engine, so run this beside a normal ComfyUI backend. [Status](docs/STATUS.md) lists what
 works and what's left, in priority order.
 
-## Quick start
-
-You need Windows x64 or Linux x64, an NVIDIA GPU, git, [Rust](https://rustup.rs) and the
-[CUDA 13 toolkit](https://developer.nvidia.com/cuda-downloads); on Windows also MSVC Build Tools 2022, on Linux g++ and
-binutils. The build can install CUDA locally if you don't already have it.
-
-### Install for SwarmUI
-
-Stop SwarmUI. From this checkout, run [install-swarm.bat](install-swarm.bat) on Windows or
-[`./install-swarm.sh`](install-swarm.sh) on Linux. The installer uses SwarmUI's .NET SDK, builds the programs and links the
-extension. Start SwarmUI and look for **comfy-rust Self-Starting** under **Server → Backends**. It uses your existing model
-folders. See the [setup guide](swarm%20backend/README.md#let-swarmui-start-it) for optional extensions, existing copies,
-updates and removal.
-
-### Build only
+## Build only
 
 To build the command line program and server without installing anything into SwarmUI, or to rebuild after pulling changes:
 

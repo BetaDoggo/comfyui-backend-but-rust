@@ -4,6 +4,7 @@ Exercise setup with temporary folders and a stand-in launcher. No SwarmUI, CUDA 
 """
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -57,6 +58,35 @@ class Setup(unittest.TestCase):
                "LD_LIBRARY_PATH": "/existing"}
         result = subprocess.check_output([self.launcher, "--models-root", "my models"], text=True, env=env)
         self.assertEqual(result.splitlines(), [f"{lib}:/existing", "--engine", "native", "--models-root", "my models"])
+
+    def test_headless_requires_explicit_target(self):
+        self.setup_command("--headless", "--skip-build", success=False)
+        self.assertFalse(self.core.exists())
+        self.setup_command("--headless", "--skip-build", "--swarm-dir", "SwarmUI")
+        self.assertTrue(self.request.exists())
+
+    @unittest.skipUnless(os.name == "posix", "Linux launcher")
+    def test_headless_dependencies_and_retry(self):
+        build = self.repo / "build.sh"
+        build.write_text('#!/bin/sh\n[ "$*" = "--download-cuda" ] && [ "$GIT_TERMINAL_PROMPT" = 0 ] && ! read line\n')
+        build.chmod(0o755)
+        # Isolate PATH so neither system FFmpeg nor a real pip can run.
+        env = {**os.environ, "PATH": str(self.root), "SWARM_DIR": str(self.swarm)}
+        cmd = [shutil.which("dotnet"), str(self.installer), str(self.repo), "--headless",
+               "--download-cuda", "--install-ffmpeg"]
+        pip = self.root / "python3"
+        pip.write_text('#!/bin/sh\nset -eu\nwhile [ "$1" != "--target" ]; do shift; done\n'
+                       'dir="$2/imageio_ffmpeg/binaries"\n/bin/mkdir -p "$dir"\n')
+        pip.chmod(0o755)
+        self.assertNotEqual(subprocess.run(cmd, env=env, capture_output=True, timeout=15).returncode, 0)
+        self.assertFalse(self.core.exists())
+        self.assertFalse(list((self.repo / "ref").glob("ffmpeg*")))
+        pip.write_text(pip.read_text() + 'printf "#!/bin/sh\\necho ffmpeg version mock\\n" > "$dir/ffmpeg-linux-test"\n'
+                       '/bin/chmod +x "$dir/ffmpeg-linux-test"\n')
+        subprocess.run(cmd, env=env, check=True, timeout=15, capture_output=True)
+        self.assertTrue((self.repo / "ref/ffmpeg/imageio_ffmpeg/binaries/ffmpeg-linux-test").exists())
+        pip.unlink()
+        subprocess.run(cmd, env=env, check=True, timeout=15, capture_output=True)
 
     def test_manual_setup_without_data_folder(self):
         self.setup_command("--manual-backend", "--skip-build", "--swarm-dir", "SwarmUI")

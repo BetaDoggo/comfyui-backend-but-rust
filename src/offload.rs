@@ -658,55 +658,50 @@ impl WeightSet {
         let free_rx = Mutex::new(free_rx);
         let (done_tx, done_rx) = mpsc::channel::<(usize, Result<PinnedBuf>)>();
         let next = AtomicUsize::new(0);
-        let host_out: Mutex<Vec<Option<PinnedBuf>>> = Mutex::new((0..n).map(|_| None).collect());
-        let err: Mutex<Option<anyhow::Error>> = Mutex::new(None);
-
+        let mut host: Vec<Option<PinnedBuf>> = (0..n).map(|_| None).collect();
+        let cancelled = AtomicBool::new(false);
+        crate::pipeline::feedback::update("load_model", 0, n)?;
         std::thread::scope(|s| -> Result<()> {
             for _ in 0..threads.max(1) {
                 let done_tx = done_tx.clone();
-                let (layouts, resident, next, free_rx, host_out, err) =
-                    (&layouts, &resident, &next, &free_rx, &host_out, &err);
+                let (layouts, resident, next, free_rx, cancelled) =
+                    (&layouts, &resident, &next, &free_rx, &cancelled);
                 s.spawn(move || loop {
+                    if cancelled.load(Ordering::Relaxed) { break; }
                     crate::st::read_in_background();
                     let i = next.fetch_add(1, Ordering::SeqCst);
-                    if i >= n {
-                        break;
-                    }
-                    if resident[i] {
-                        let buf = free_rx.lock().unwrap().recv();
-                        let Ok(mut buf) = buf else { break };
-                        let r = layouts[i].pack(st, &mut buf.as_mut_slice()[..layouts[i].size]).map(|_| buf);
-                        layouts[i].evict(st);
-                        if done_tx.send((i, r)).is_err() {
-                            break;
-                        }
+                    if i >= n { break; }
+                    let buf = if resident[i] {
+                        let Ok(buf) = free_rx.lock().unwrap().recv() else { break };
+                        Ok(buf)
                     } else {
-                        let r = PinnedBuf::alloc(layouts[i].size)
-                            .and_then(|mut b| layouts[i].pack(st, b.as_mut_slice()).map(|_| b));
-                        layouts[i].evict(st);
-                        match r {
-                            Ok(b) => host_out.lock().unwrap()[i] = Some(b),
-                            Err(e) => *err.lock().unwrap() = Some(e),
-                        }
-                    }
+                        PinnedBuf::alloc(layouts[i].size)
+                    };
+                    let packed = buf.and_then(|mut b| layouts[i].pack(st, &mut b.as_mut_slice()[..layouts[i].size]).map(|_| b));
+                    layouts[i].evict(st);
+                    if done_tx.send((i, packed)).is_err() { break; }
                 });
             }
             drop(done_tx);
-            // upload resident units as workers finish packing them
-            for (i, r) in done_rx.iter() {
+            // Drop the sender before joining on every exit, including cancellation:
+            // workers may be waiting for a reusable pinned buffer.
+            let recycle = free_tx;
+            for (done, (i, r)) in done_rx.iter().enumerate() {
                 let buf = r?;
-                let d = dev[i].as_ref().unwrap();
-                d.upload_pinned(0, &buf, 0, layouts[i].size, &copy)?;
-                copy.sync()?;
-                let _ = free_tx.send(buf);
+                if let Some(d) = &dev[i] {
+                    d.upload_pinned(0, &buf, 0, layouts[i].size, &copy)?;
+                    copy.sync()?;
+                    let _ = recycle.send(buf);
+                } else {
+                    host[i] = Some(buf);
+                }
+                if let Err(e) = crate::pipeline::feedback::update("load_model", done + 1, n) {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
             }
-            drop(free_tx);
             Ok(())
         })?;
-        if let Some(e) = err.into_inner().unwrap() {
-            return Err(e);
-        }
-        let mut host = host_out.into_inner().unwrap();
         let stores: Vec<Copies> = (0..n).map(|i| Copies { dev: dev[i].take(), host: host[i].take() }).collect();
 
         let streamed: Vec<usize> = (plan.resident..n).collect();

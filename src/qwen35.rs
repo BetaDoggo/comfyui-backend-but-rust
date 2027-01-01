@@ -204,6 +204,9 @@ impl TextEncoder {
         let attn_row = HA * HD;
 
         for i in 0..LAYERS {
+            if crate::comfy_memory::enabled() || i == 0 {
+                crate::pipeline::feedback::update("encode_prompt", i, LAYERS)?;
+            }
             let base = self.ws.acquire(i, st)?;
             let lay = &self.ws.layouts[i];
             let w = |key: &str| off(base, lay.off(key));

@@ -689,6 +689,7 @@ async fn validation_errors_match_comfy_shape() {
 /// Wraps the mock engine and records the patches each heavy call receives.
 #[derive(Default)]
 struct Recorded {
+    frees: Vec<(bool, bool)>,
     model_patches: Vec<String>,
     text_encoder_patches: Vec<String>,
     steppe: Vec<SteppeRequest>,
@@ -727,6 +728,10 @@ impl RecordingEngine {
 }
 
 impl Engine for RecordingEngine {
+    fn free_memory(&self, unload_models: bool, free_memory: bool) {
+        self.seen.lock().unwrap().frees.push((unload_models, free_memory));
+    }
+
     fn info(&self) -> EngineInfo {
         self.inner.info()
     }
@@ -1978,6 +1983,49 @@ async fn execution_error_reaches_history() {
     let err = msgs.iter().find(|m| m[0] == "execution_error").expect("execution_error recorded");
     assert_eq!(err[1]["node_id"], "1");
     assert!(err[1]["exception_message"].as_str().unwrap().contains("base64"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_timeout_releases_vram_without_unloading_models() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::configured(engine.clone(), |cfg| cfg.idle_release_secs = Some(1)).await;
+    let r = run_like_swarm(&s, fixture("krea2_t2i.json"), |_| {}).await;
+    assert_eq!(r.status(), "success");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while engine.seen.lock().unwrap().frees.is_empty() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(engine.seen.lock().unwrap().frees, [(false, true)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn targeted_interrupt_closes_waiting_socket_and_publishes_history() {
+    let s = TestServer::start(20).await;
+    let mut wf = fixture("krea2_t2i.json");
+    wf["10"]["inputs"]["steps"] = json!(500);
+    let active: Value = s.post("prompt", json!({"prompt":wf})).await.json().await.unwrap();
+    let cid = uuid::Uuid::new_v4().to_string();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws?clientId={cid}", s.addr)).await.unwrap();
+    let queued: Value = s.post("prompt", json!({"prompt":wf, "client_id":cid})).await.json().await.unwrap();
+    let id = queued["prompt_id"].as_str().unwrap();
+    assert!(s.post("interrupt", json!({"prompt_id":id})).await.status().is_success());
+    let mut events = vec![];
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["data"]["prompt_id"] != id { continue; }
+                events.push(frame["type"].as_str().unwrap().to_owned());
+                if frame["type"] == "executing" && frame["data"]["node"].is_null() { break; }
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(events, ["execution_start", "execution_interrupted", "executing"]);
+    let history = s.get(&format!("history/{id}")).await;
+    assert_eq!(history[id]["status"]["messages"][0][0], "execution_interrupted");
+    assert_eq!(s.get("prompt").await["exec_info"]["queue_remaining"], 1);
+    s.post("interrupt", json!({"prompt_id":active["prompt_id"]})).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

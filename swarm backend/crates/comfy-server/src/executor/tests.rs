@@ -33,6 +33,28 @@ fn unrelated_adapter_changes_keep_loaders_hot() {
 }
 
 #[test]
+fn adding_an_unrelated_vae_keeps_the_checkpoint_but_replacing_a_used_one_invalidates_it() {
+    use swarm_engine_api::ModelFolder;
+    let root = std::env::temp_dir().join(format!("vae-cache-{}", uuid::Uuid::new_v4()));
+    let env = Arc::new(ServerEnv::from_config(&Config::for_tests(&root)).unwrap());
+    let dir = root.join("models/VAE");
+    std::fs::create_dir_all(&dir).unwrap();
+    let used = dir.join("a.bin");
+    std::fs::write(&used, b"fixture").unwrap();
+    let ex = Executor::new(Arc::new(NodeRegistry::default()), Arc::new(MockEngine::new(0)),
+        env, Arc::new(PromptQueue::new(1)), Arc::new(Hub::default()));
+    ex.execution_env().models.resolve(ModelFolder::Vae, "a.bin").unwrap();
+    ex.cache.lock().unwrap().insert("checkpoint".into(), vec![Value::Int(1)]);
+    std::fs::write(dir.join("b.bin"), b"fixture").unwrap();
+    assert_eq!(ex.execution_env().models.list(ModelFolder::Vae).len(), 2);
+    assert!(ex.cache.lock().unwrap().get("checkpoint").is_some());
+    std::fs::write(used, b"updated fixture").unwrap();
+    ex.execution_env();
+    assert!(ex.cache.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn queued_text_calls_invalidate_loaders_on_file_changes() {
     let root = std::env::temp_dir().join(format!("call-cache-{}", uuid::Uuid::new_v4()));
     let env = Arc::new(ServerEnv::from_config(&Config::for_tests(&root)).unwrap());
@@ -61,6 +83,24 @@ fn queued_text_calls_invalidate_loaders_on_file_changes() {
     queue.shutdown();
     worker.join().unwrap();
     assert!(ex.cache.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn oom_requests_vram_release_without_replaying_the_job() {
+    let root = std::env::temp_dir().join(format!("oom-test-{}", uuid::Uuid::new_v4()));
+    let env = Arc::new(ServerEnv::from_config(&Config::for_tests(&root)).unwrap());
+    let mut registry = NodeRegistry::default();
+    registry.add(&env, |_| NodeSchema::new("Out", "Out", "").output_node(), |_, _| {
+        Err(swarm_engine_api::EngineError::Internal(anyhow::anyhow!("CUDA out of memory")).into())
+    });
+    let queue = Arc::new(PromptQueue::new(1));
+    let ex = Executor::new(Arc::new(registry), Arc::new(MockEngine::new(0)), env, queue.clone(), Arc::new(Hub::default()));
+    let entry = ex.run_prompt(&item("oom", json!({"4":{"class_type":"Out","inputs":{}}})));
+    assert_eq!(entry.status_str, "error");
+    assert!(matches!(queue.next_work(Some(Duration::ZERO)), Some(Work::Free(FreeRequest { unload_models: false, free_memory: true }))));
+    assert!(queue.next_work(Some(Duration::ZERO)).is_none());
+    assert_eq!(idle_after(Some(0)), None);
     std::fs::remove_dir_all(root).unwrap();
 }
 

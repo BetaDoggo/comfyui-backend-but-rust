@@ -21,6 +21,8 @@ public class ComfyRustBackendExtension : Extension
     public override void OnPreInit()
     {
         ScriptFiles.Add("Assets/update.js");
+        ScriptFiles.Add("Assets/progress.js");
+        StyleSheetFiles.Add("Assets/progress.css");
         StyleSheetFiles.Add("Assets/update.css");
         ExtensionName = "comfy-rust backend";
         Description = "Starts comfy-rust, the native Rust comfy-server, as a SwarmUI backend.";
@@ -49,7 +51,9 @@ public class ComfyRustBackendExtension : Extension
             bool has(string key) => h.ContainsKey(key) || h.ContainsKey($"diffusion_model.{key}") || h.ContainsKey($"model.diffusion_model.{key}");
             return has("video_patch_proj.weight") && has("audio_patch_proj.weight") && has("endpoint_time_embedder.proj_in.weight");
         }});
-        API.RegisterAPICall(BackendUpdate.ComfyRustUpdateBackend, true, Permissions.ManageExtensions);
+        API.RegisterAPICall(BackendUpdate.ComfyRustRebuildBackend, true, Permissions.ManageExtensions);
+        API.RegisterAPICall(BackendUpdate.ComfyRustCalibrateGPU, true, Permissions.ManageExtensions);
+        API.RegisterAPICall(BackendUpdate.ComfyRustRollbackBackend, true, Permissions.ManageExtensions);
         API.RegisterAPICall(BackendUpdate.ComfyRustUpdateStatus, false, Permissions.ManageExtensions);
         RegisterMingTextEncoder();
         RegisterRiflex();
@@ -376,8 +380,34 @@ public class ComfyRustSelfStartBackend : ComfyUIAPIAbstractBackend
         [ConfigComment("Any arguments to add to the server launch, such as '--ffmpeg <path>' or '--reserve-vram 512'.")]
         public string ExtraArgs = "";
 
+        [ConfigComment("Memory policy. Automatic sizes the VRAM reserve for this GPU. DynamicVRAM uses the server default. ExtraArgs overrides the corresponding controls.")]
+        [ManualSettingsOptions(Impl = null, Vals = ["auto", "dynamic", "legacy"], ManualNames = ["Automatic (GPU capacity)", "DynamicVRAM", "Legacy offload"])]
+        public string MemoryPolicy = "auto";
+
+        [ConfigComment("VRAM to leave available for the desktop, in MiB. -1 follows MemoryPolicy. ExtraArgs takes priority.")]
+        public int ReserveVRAM = -1;
+
+        [ConfigComment("Maximum page-locked system RAM in MiB. -1 uses the launcher default, 0 disables pinning.")]
+        public int MaxPinnedRAM = -1;
+
+        [ConfigComment("Seconds idle before releasing weights to RAM. 0 keeps them resident, -1 follows the server environment.")]
+        public int IdleReleaseSeconds = 300;
+
+        [ConfigComment("Optional absolute path to a calibration JSON for the selected GPU. Leave blank for built-in GPU defaults.")]
+        public string GPUProfile = "";
+
+        [ConfigComment("Use the calibrated attention choice from GPUProfile. Requires a matching profile.")]
+        public bool ProfileAttention = false;
+
+        [ConfigComment("GPU default enables FP16 shortcuts on Turing. Profile requires a calibrated Turing profile. Shortcuts can change rounding.")]
+        [ManualSettingsOptions(Impl = null, Vals = ["auto", "on", "off", "profile"], ManualNames = ["GPU default", "Enabled", "Disabled", "From profile"])]
+        public string FP16Shortcuts = "auto";
+
         [ConfigComment("Whether to send latent previews while sampling.")]
         public bool EnablePreviews = false;
+
+        [ConfigComment("Show the current generation stage and estimated time remaining on the preview. Turn off to use SwarmUI's standard progress bar.")]
+        public bool AdvancedProgress = true;
 
         [ConfigComment("Whether to run bf16 checkpoints (Anima, MOSS Image) in their original precision.\nBy default they are quantized to int8 as they load: half the VRAM and faster (about 2.5 times on MOSS Image), at a small cost in quality. Int8 checkpoints run as stored either way. Restart the backend after changing it.")]
         public bool NoQuant = false;
@@ -418,6 +448,205 @@ public class ComfyRustSelfStartBackend : ComfyUIAPIAbstractBackend
         }
     }
 
+    // ExtraArgs may already contain flags from older installations. Match a
+    // complete flag (including --flag=value), never a substring of a path.
+    internal static string LaunchOptions(ComfyRustSelfStartSettings s)
+    {
+        string extra = s.ExtraArgs.Trim();
+        var flags = extra.Split((char[])null, StringSplitOptions.RemoveEmptyEntries)
+            .Where(x => x.StartsWith("--")).Select(x => x.Split('=')[0]).ToHashSet();
+        bool Has(params string[] names) => names.Any(flags.Contains);
+        List<string> args = [extra];
+        void Add(string flag, bool enabled)
+        {
+            if (enabled && !Has(flag)) args.Add(flag);
+        }
+        void Limit(string flag, int value)
+        {
+            if (Has(flag)) return;
+            if (value < -1) throw new ArgumentException($"{flag} requires -1 or a nonnegative number.");
+            if (value >= 0) args.Add($"{flag} {value}");
+        }
+        bool explicitPolicy = Has("--auto-vram", "--legacy-offload", "--comfy-memory-mode");
+        if (!Has("--auto-vram")) Limit("--reserve-vram", s.ReserveVRAM);
+        if (!explicitPolicy)
+        {
+            if (s.MemoryPolicy == "auto") Add("--auto-vram", s.ReserveVRAM == -1 && !Has("--reserve-vram"));
+            else if (s.MemoryPolicy == "legacy") args.Add("--legacy-offload");
+            else if (s.MemoryPolicy != "dynamic") throw new ArgumentException("Choose a valid MemoryPolicy.");
+        }
+        Limit("--max-pinned-ram", s.MaxPinnedRAM);
+        Limit("--idle-release-secs", s.IdleReleaseSeconds);
+        string profile = s.GPUProfile.Trim();
+        if (!Has("--gpu-profile") && profile.Length > 0)
+        {
+            if (profile.IndexOfAny(['"', '\r', '\n']) >= 0 || !Path.IsPathFullyQualified(profile) || !File.Exists(profile))
+                throw new ArgumentException("Select an existing absolute GPUProfile path without quotes.");
+            args.Add($"--gpu-profile \"{profile}\"");
+        }
+        if (!Has("--fp16-shortcuts", "--fp16-shortcut", "--no-fp16-shortcuts", "--auto-fp16-shortcuts"))
+        {
+            switch (s.FP16Shortcuts)
+            {
+                case "auto": break;
+                case "on": args.Add("--fp16-shortcuts"); break;
+                case "off": args.Add("--no-fp16-shortcuts"); break;
+                case "profile": args.Add("--auto-fp16-shortcuts"); break;
+                default: throw new ArgumentException("Choose a valid FP16Shortcuts mode.");
+            }
+        }
+        Add("--auto-attention", s.ProfileAttention && !Has("--override-attention", "--fp4-yolo"));
+        if (!Has("--gpu-profile") && profile.Length == 0 && (args.Contains("--auto-attention") || args.Contains("--auto-fp16-shortcuts")))
+            throw new ArgumentException("Select a GPUProfile to use calibrated attention or FP16 shortcuts.");
+        Add("--live-previews", s.EnablePreviews);
+        Add("--no-quant", s.NoQuant);
+        Add("--lossy", s.Lossy);
+        return string.Join(" ", args).Trim();
+    }
+
+    // SwarmUI converts the Comfy socket into percentages. Keep a short label
+    // with that same batch's progress, without forwarding raw prompts or paths.
+    internal static string StageLabel(string stage) => stage switch
+    {
+        "load_model" or "CheckpointLoaderSimple" or "UNETLoader" => "Loading model",
+        "load_text_encoder" or "CLIPLoader" or "DualCLIPLoader" => "Loading encoder",
+        "VAELoader" => "Loading VAE",
+        "apply_loras" or "LoraLoader" or "LoraLoaderModelOnly" => "Applying LoRAs",
+        "encode_prompt" or "CLIPTextEncode" or "SwarmTextEncodeAdvanced" => "Encoding prompt",
+        "encode_image" or "encode_pictures" or "VAEEncode" or "VAEEncodeTiled" => "Encoding image",
+        "encode_video" => "Encoding video",
+        "encode_audio" => "Encoding audio",
+        "place_model" => "Preparing model",
+        "sample" or "KSampler" or "KSamplerAdvanced" or "SwarmKSampler" or "SamplerCustom" or "SamplerCustomAdvanced" => "Sampling",
+        "decode_image" or "VAEDecode" or "VAEDecodeTiled" => "Decoding image",
+        "decode_video" => "Decoding video",
+        "SaveImage" or "SwarmSaveImageWS" or "SwarmSaveAnimationWS" => "Saving",
+        _ => ""
+    };
+
+    // Learn only from completed jobs. A per-backend bounded history keeps
+    // timing independent of other GPUs and never stores prompt text.
+    readonly record struct TimingKey(string Model, int Width, int Height, int Steps, int Batch, int Frames);
+    readonly Dictionary<TimingKey, double> durations = [];
+
+    internal static double Remaining(double prior, double elapsed, double sinceFirst, double first, double fraction)
+    {
+        // Ignore model loading and first-step setup when estimating step time.
+        if (sinceFirst > 0 && fraction > first && fraction < 1)
+        {
+            double sampling = sinceFirst * (1 - fraction) / (fraction - first);
+            double historical = Math.Max(0, prior - elapsed);
+            return historical > sampling ? sampling + Math.Min(sampling, (historical - sampling) * .25) : sampling;
+        }
+        return Math.Max(0, prior - elapsed);
+    }
+
+    public override async Task GenerateLive(T2IParamInput user_input, string batchId, Action<object> takeOutput)
+    {
+        if (!Settings.AdvancedProgress)
+        {
+            await base.GenerateLive(user_input, batchId, takeOutput);
+            return;
+        }
+        string node = "", label = "";
+        float overall = 0;
+        var key = new TimingKey(user_input.Get(T2IParamTypes.Model)?.Name ?? "", user_input.GetImageWidth(),
+            user_input.GetImageHeight(), user_input.Get(T2IParamTypes.Steps), user_input.Get(T2IParamTypes.BatchSize, 1),
+            user_input.Get(T2IParamTypes.VideoFrames, 0));
+        double prior;
+        lock (durations) durations.TryGetValue(key, out prior);
+        var clock = new Stopwatch();
+        double first = 0, firstAt = 0;
+        bool completed = false;
+        void ReadStage(string kind, byte[] bytes)
+        {
+            if (kind != "comfy_websocket" || bytes.Length > 4096 || bytes.Length == 0 || bytes[0] != '{') return;
+            try
+            {
+                using var frame = System.Text.Json.JsonDocument.Parse(bytes);
+                var root = frame.RootElement;
+                if (!root.TryGetProperty("data", out var data) || !root.TryGetProperty("type", out var type)) return;
+                switch (type.GetString())
+                {
+                    case "executing":
+                        first = 0;
+                        node = label = data.TryGetProperty("class_type", out var cls) ? StageLabel(cls.GetString()) : "";
+                        break;
+                    case "progress":
+                    case "comfy_rust_stage":
+                        label = data.TryGetProperty("stage", out var stage) ? StageLabel(stage.GetString()) : node;
+                        break;
+                    case "execution_start":
+                        clock.Restart();
+                        node = label = "";
+                        break;
+                    case "execution_success":
+                        completed = true;
+                        clock.Stop();
+                        break;
+                    case "executed":
+                        node = label = "";
+                        break;
+                }
+            }
+            catch (System.Text.Json.JsonException) { }
+            catch (InvalidOperationException) { }
+        }
+        user_input.ReceiveRawBackendData += ReadStage;
+        try
+        {
+            await base.GenerateLive(user_input, batchId, output =>
+            {
+                if (output is JObject progress && progress["overall_percent"] is JToken percent)
+                {
+                    // A sampler can load weights and encode several prompts before step one.
+                    overall = Math.Clamp(Math.Max(overall, percent.Value<float>()), 0f, 1f);
+                    progress["overall_percent"] = overall;
+                    progress["comfy_rust_stage"] = label;
+                    double elapsed = clock.Elapsed.TotalSeconds;
+                    double fraction = label == "Sampling" ? progress.Value<double>("current_percent") : 0;
+                    if (fraction > 0 && fraction < 1 && (first == 0 || fraction < first))
+                    {
+                        first = fraction;
+                        firstAt = elapsed;
+                    }
+                    double remaining = Remaining(prior, elapsed, elapsed - firstAt, first, fraction);
+                    if (clock.IsRunning && remaining >= 1 && label.Length > 0 && label != "Saving")
+                        progress["comfy_rust_eta"] = Math.Ceiling(remaining);
+                }
+                takeOutput(output);
+            });
+            if (completed && !user_input.InterruptToken.IsCancellationRequested && key.Model.Length > 0)
+            {
+                lock (durations)
+                {
+                    if (durations.Count >= 128 && !durations.ContainsKey(key)) durations.Remove(durations.Keys.First());
+                    double seconds = clock.Elapsed.TotalSeconds;
+                    durations[key] = durations.TryGetValue(key, out double old) ? .6 * seconds + .4 * old : seconds;
+                }
+            }
+        }
+        finally
+        {
+            user_input.ReceiveRawBackendData -= ReadStage;
+        }
+    }
+
+    internal static string MediaOptions(string extra, string root, string swarmFFmpeg)
+    {
+        if (extra.Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Any(x => x == "--ffmpeg" || x.StartsWith("--ffmpeg="))) return "";
+        string path = swarmFFmpeg;
+        if (path != "ffmpeg" && root != null)
+        {
+            string dir = Path.Combine(root, "ref", "ffmpeg", "imageio_ffmpeg", "binaries");
+            if (Directory.Exists(dir))
+                path = Directory.EnumerateFiles(dir, OperatingSystem.IsWindows() ? "ffmpeg-win*.exe" : "ffmpeg-linux*").FirstOrDefault() ?? swarmFFmpeg;
+        }
+        if (string.IsNullOrWhiteSpace(path) || path == "ffmpeg") return "";
+        if (path.Contains('"')) throw new ArgumentException("FFmpeg path contains a quote.");
+        return $" --ffmpeg \"{Path.GetFullPath(path)}\"";
+    }
+
     public override async Task Init()
     {
         AddLoadStatus("Starting init...");
@@ -431,18 +660,17 @@ public class ComfyRustSelfStartBackend : ComfyUIAPIAbstractBackend
             return;
         }
         string modelPaths = Path.GetFullPath($"{Program.DataDir}/comfy-auto-model.yaml");
-        string args = $"{Settings.ExtraArgs.Trim()} --port {{PORT}} --extra-model-paths-config \"{modelPaths}\"";
-        if (Settings.EnablePreviews)
+        string args;
+        try
         {
-            args += " --live-previews";
+            args = $"{LaunchOptions(Settings)} --port {{PORT}} --extra-model-paths-config \"{modelPaths}\"";
+            args += MediaOptions(Settings.ExtraArgs, ComfyRustBackendExtension.LinkedCheckout, Utilities.FfmegLocation.Value);
         }
-        if (Settings.NoQuant)
+        catch (ArgumentException ex)
         {
-            args += " --no-quant";
-        }
-        if (Settings.Lossy)
-        {
-            args += " --lossy";
+            AddLoadStatus(ex.Message);
+            Status = BackendStatus.ERRORED;
+            return;
         }
         AddLoadStatus("Starting self-start comfy-rust process...");
         await NetworkBackendUtils.DoSelfStart(script, this, $"ComfyRust-{BackendData.ID}", $"backend-{BackendData.ID}", Settings.GPU_ID, args, InitInternal, (p, r) => { Port = p; RunningProcess = r; }, Settings.AutoRestart);

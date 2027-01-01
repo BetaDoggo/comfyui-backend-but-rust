@@ -266,6 +266,7 @@ impl Vae {
         drop(input);
         let (mut hh, mut ww) = (h, w);
         for (i, &(cout, cin, blocks)) in e.levels.iter().enumerate() {
+            crate::pipeline::feedback::update("encode_image", i, e.levels.len())?;
             for b in 0..blocks {
                 let from = if b == 0 { cin } else { cout };
                 x = self.res(&format!("e{i}.{b}"), x, hh, ww, from, cout, sp, st)?;
@@ -323,6 +324,7 @@ impl Vae {
         self.attention("attn", &x, hh * ww, c, sp, st)?;
         x = self.res("m2", x, hh, ww, c, c, sp, st)?;
         for i in (0..LEVELS).rev() {
+            crate::pipeline::feedback::update("decode_image", LEVELS - i - 1, LEVELS)?;
             let (cout, cin) = self.levels[i];
             for b in 0..BLOCKS {
                 let from = if b == 0 { cin } else { cout };

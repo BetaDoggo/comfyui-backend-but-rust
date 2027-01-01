@@ -218,6 +218,7 @@ impl Clip {
         let wf = self.scratch.ptr();
         let mut picked = None;
         for i in 0..self.layers {
+            crate::pipeline::feedback::update("encode_prompt", i, self.layers)?;
             let key = |x: &str| format!("{i}.{x}");
             k!(gpu_sd_layer_norm(DT_F32, x.ptr(), d as i64, h.ptr(), d as i64, self.w(&key("ln1.w")), self.w(&key("ln1.b")), rows as i32, d as i32,
                 EPS, s(st)))?;

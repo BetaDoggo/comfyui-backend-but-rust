@@ -540,6 +540,9 @@ impl TextEncoder {
         let (m, xp) = (l as i32, x.ptr());
 
         for i in 0..=layers {
+            if gen.is_none() && (crate::comfy_memory::enabled() || i == 0) {
+                crate::pipeline::feedback::update("encode_prompt", i, layers)?;
+            }
             if gen.is_none() {
                 if let Some(t) = tap_at.iter().position(|&t| t == i) {
                     memcpy_2d_d2d(off(taps.ptr(), t * dm * 4), tap_at.len() * dm * 4, xp, dm * 4, dm * 4, l, st)?;

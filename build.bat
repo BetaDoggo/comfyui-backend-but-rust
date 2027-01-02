@@ -35,6 +35,7 @@ if not exist "build.rs" if not exist "Cargo.toml" (
     exit /b
 )
 
+echo First build: allow several minutes and several GB of disk space, plus room for CUDA.
 set "DOWNLOAD_CUDA="
 if "%~1"=="" goto options_done
 set "ERR=unknown option. The only one is --download-cuda."
@@ -165,7 +166,8 @@ if not exist "%KITCHEN%\third_party\cutlass\include\cutlass\cutlass.h" goto fail
 if not exist "%KITCHEN%\third_party\flash-attention\csrc\flash_attn\src\flash.h" goto failed
 
 :build
-echo Building. The first build takes several minutes, with little output while the GPU kernels compile...
+echo Building the programs and GPU kernels...
+set "COMFY_RUST_BUILD_PROGRESS=1"
 set "ERR=cargo reported an error (see above). If it couldn't replace an .exe file, stop SwarmUI and the server, then run this again."
 cargo build --release -p diffusion -p comfy-server --features comfy-server/native --bin diffusion --bin comfy-server
 if errorlevel 1 goto failed

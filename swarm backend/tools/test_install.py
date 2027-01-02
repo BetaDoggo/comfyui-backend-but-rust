@@ -59,6 +59,74 @@ class Setup(unittest.TestCase):
         result = subprocess.check_output([self.launcher, "--models-root", "my models"], text=True, env=env)
         self.assertEqual(result.splitlines(), [f"{lib}:/existing", "--engine", "native", "--models-root", "my models"])
 
+    def new_swarm(self, answers, success=True):
+        result = subprocess.run(["dotnet", str(self.installer), str(self.repo), "--new-swarm"],
+                                cwd=self.root, env={**os.environ, "SWARM_DIR": str(self.root / "other")},
+                                input=answers, capture_output=True, text=True)
+        self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+        return result.stdout
+
+    def prepare_new_swarm(self):
+        (self.root / ".installing-swarm-rust").touch()
+        (self.swarm / ".git").mkdir()
+        (self.swarm / "src/SwarmUI.csproj").write_text("<Project><Version>1.2.3</Version></Project>")
+        build = self.repo / ("build.bat" if os.name == "nt" else "build.sh")
+        build.write_text("exit /b 0\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n")
+        build.chmod(0o755)
+
+    def test_new_comfy_root_and_existing_settings(self):
+        self.prepare_new_swarm()
+        models = self.root / "ComfyUI" / "my models"
+        for name in ("checkpoints", "loras", "vae", "embeddings", "diffusion_models"):
+            (models / name).mkdir(parents=True)
+        output = self.new_swarm(f'{models / "checkpoints"}\n"{models}"\nsteppe\nn\nn\n')
+        self.assertIn("No model subfolders", output)
+        settings = self.swarm / "Data/Settings.fds"
+        original = settings.read_text()
+        self.assertTrue(original.startswith("Paths:"))
+        self.assertIn("ModelRoot: " + str(models).replace("\\", r"\s"), original)
+        for value in ("SDModelFolder: checkpoints", "SDLoraFolder: loras", "SDVAEFolder: vae",
+                      "SDEmbeddingFolder: embeddings", "ModelMetadataPerFolder: false", "IsInstalled: true"):
+            self.assertIn(value, original)
+        self.assertTrue(self.request.exists())
+        self.assertTrue((self.extensions / "steppe-extension").is_dir())
+        self.assertFalse((self.root / ".installing-swarm-rust").exists())
+        (self.root / ".installing-swarm-rust").touch()
+        self.new_swarm("", success=False)
+        self.assertEqual(settings.read_text(), original)
+
+    def test_new_empty_root_and_launchers(self):
+        self.prepare_new_swarm()
+        self.new_swarm("\n\nn\nn\n")
+        self.assertTrue((self.root / "Models").is_dir())
+        self.assertIn("SDModelFolder: Stable-Diffusion", (self.swarm / "Data/Settings.fds").read_text())
+        for name in ("Start", "Update"):
+            script = self.root / (name + (".bat" if os.name == "nt" else ".sh"))
+            self.assertTrue(script.is_file())
+            if os.name != "nt":
+                subprocess.run(["sh", "-n", script], check=True)
+
+    @unittest.skipUnless(os.name == "posix", "Linux symlink")
+    def test_linked_backend_keeps_new_installation_separate(self):
+        self.prepare_new_swarm()
+        physical = self.root / "source" / "checkout"
+        physical.parent.mkdir()
+        self.repo.rename(physical)
+        self.repo.symlink_to(physical, target_is_directory=True)
+        self.new_swarm("\n\nn\nn\n")
+        self.assertTrue(self.core.samefile(physical / "swarm backend/swarm-extension"))
+        self.assertTrue(self.request.exists())
+        self.assertFalse((physical.parent / "SwarmUI").exists())
+
+    def test_new_swarm_layout(self):
+        self.prepare_new_swarm()
+        for name in ("Stable-Diffusion", "Lora", "VAE"):
+            (self.root / "existing" / name).mkdir(parents=True)
+        self.new_swarm("existing\n\nn\nn\n")
+        settings = (self.swarm / "Data/Settings.fds").read_text()
+        for value in ("SDModelFolder: Stable-Diffusion", "SDLoraFolder: Lora", "SDVAEFolder: VAE"):
+            self.assertIn(value, settings)
+
     def test_headless_requires_explicit_target(self):
         self.setup_command("--headless", "--skip-build", success=False)
         self.assertFalse(self.core.exists())

@@ -11,17 +11,62 @@ This backend make heavy use of merged and ~~hand~~ llm tuned kernels per model t
 
 ## Quick start
 
-You need Windows x64 or Linux x64, an NVIDIA GPU, git, [Rust](https://rustup.rs) and the
-[CUDA 13 toolkit](https://developer.nvidia.com/cuda-downloads); on Windows also MSVC Build Tools 2022, on Linux g++ and
-binutils. The build can install CUDA locally if you don't already have it.
+You need an NVIDIA GPU with a working driver and Git. On Windows x64, install MSVC Build Tools 2022
+with **Desktop development with C++**. On Linux x64, install curl, g++ and binutils.
+The new SwarmUI installer offers to install [Rust](https://rustup.rs). For an existing SwarmUI or a
+build by itself, install Rust first.
+
+Setup uses an existing [CUDA 13 toolkit](https://developer.nvidia.com/cuda-downloads) or offers to download
+the parts it needs into `ref/cuda`. You can point `CUDA_PATH` at a toolkit installed elsewhere.
+
+Allow several minutes for the first build. As a guide, a Linux build took about 5 minutes and the checkout
+with build files occupied 2.7 GB, excluding CUDA and models. A local CUDA download needs about 2 GB extra
+while unpacking on Linux or 1.5 GB on Windows. Build time and disk usage vary by machine.
+
+### Install SwarmUI and the backend together
+
+**For a new SwarmUI**, download just the script for your system using GitHub's **Download raw file** button.
+
+* **Windows:** double-click [install swarm and backend.bat](install%20swarm%20and%20backend.bat).
+* **Linux:** open a terminal in the download folder and run [install swarm and backend.sh](install%20swarm%20and%20backend.sh).
+
+  ```bash
+  sh "install swarm and backend.sh"
+  ```
+
+Choose a new installation folder. At **Models root**, enter the full path to your existing **ComfyUI/models**
+or **SwarmUI/Models** folder. Choose the parent containing `checkpoints`, `diffusion_models`, `loras`, and
+`vae` or `Stable-Diffusion`, `Lora`, and `VAE`. Press Enter for a new empty folder. Models stay in place.
+See [Models](#models) for the files you need.
+
+Press Enter to skip optional extensions. Start SwarmUI when prompted or use `Start.bat` or `./Start.sh` in
+the new folder. See [new installation and updates](swarm%20backend/README.md#new-installation-and-updates).
 
 ### Install for SwarmUI
 
-1. Clone the repo and run [install-swarm.bat](install-swarm.bat) on Windows or
-   [`./install-swarm.sh`](install-swarm.sh) on Linux. Setup uses SwarmUI's .NET SDK to build and link the extension.
-   If asked, select the SwarmUI folder containing `src/SwarmUI.csproj`.
-2. Start SwarmUI. Under **Server → Backends**, find **comfy-rust Self-Starting** and note its ID.
-3. In **Generate**, choose a [supported model](docs/MODELS.md#support-matrix) from your existing folders.
+**Already have SwarmUI?** Use the steps below to add the backend to it.
+
+Stop SwarmUI first. Setup uses SwarmUI's .NET SDK. Open a terminal in the folder containing your SwarmUI
+folder so setup can find it automatically. If prompted, select the folder containing `src/SwarmUI.csproj`.
+
+**Windows (PowerShell)**
+
+```powershell
+git clone https://github.com/BetaDoggo/comfyui-backend-but-rust
+cd comfyui-backend-but-rust
+.\install-swarm.bat
+```
+
+**Linux**
+
+```bash
+git clone https://github.com/BetaDoggo/comfyui-backend-but-rust
+cd comfyui-backend-but-rust
+./install-swarm.sh
+```
+
+1. Start SwarmUI. Under **Server → Backends**, find **comfy-rust Self-Starting** and note its ID.
+2. In **Generate**, choose a [supported model](docs/MODELS.md#support-matrix) from your existing folders.
    Set **Exact Backend ID** to that ID for the first image. Try `no humans, scenery, snowy mountains at sunrise`.
 
 See the [SwarmUI guide](swarm%20backend/README.md#let-swarmui-start-it) for existing installs, optional extensions,

@@ -28,7 +28,7 @@ parameter. Its "Works" only means the server does, and this page is what counts.
 | P1 | [Automatic checkpoint detection on the CLI](USAGE.md#model-family) | |
 | P0 | Running beside a real ComfyUI backend | The first job isn't pinned without Exact Backend ID |
 | P0 | Start script | [Server README](../swarm%20backend/README.md) |
-| P0 | [SwarmUI installer and self-starting backend](../swarm%20backend/README.md#let-swarmui-start-it) | |
+| P0 | [New and existing SwarmUI installs with self-starting backend](../swarm%20backend/README.md#new-installation-and-updates) | |
 | P1 | [Headless setup and optional FFmpeg installation](../swarm%20backend/README.md#unattended-installation-and-updates) | |
 | P1 | [Model loader reuse](../swarm%20backend/README.md#freeing-memory) | |
 | P1 | [SwarmUI backend updates and executable rollback](../swarm%20backend/README.md#updating-from-swarmui) | |

@@ -6,5 +6,11 @@
 
   <Import Project="..\..\SwarmUI.extension.props" />
 
+  <!-- SwarmUI 0.9.8.5 derives APIAddress from WebAddress. Older builds require an override. -->
+  <PropertyGroup>
+    <ComfyBase>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '..', '..', 'BuiltinExtensions', 'ComfyUIBackend', 'ComfyUIAPIAbstractBackend.cs'))</ComfyBase>
+    <DefineConstants Condition="Exists('$(ComfyBase)') and $([System.IO.File]::ReadAllText('$(ComfyBase)').Contains('abstract string APIAddress'))">$(DefineConstants);SWARM_ABSTRACT_API_ADDRESS</DefineConstants>
+  </PropertyGroup>
+
   <Import Project="LinkedProject.targets" Condition="'$(OS)' != 'Windows_NT'" />
 </Project>

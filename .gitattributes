@@ -3,3 +3,5 @@
 * text=auto eol=crlf
 # A shell doesn't run a script with CRLF line ends.
 *.sh text eol=lf
+# Downloaded by itself from GitHub, which serves it as stored: cmd can miss labels in a script with LF line ends.
+"install swarm and backend.bat" -text

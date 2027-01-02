@@ -7,6 +7,23 @@ for development without a GPU.
 Keep a real ComfyUI backend beside it for everything else. Anything the engine can't do is refused with an error, not
 ignored.
 
+## New installation and updates
+
+[Install SwarmUI and the backend together](../README.md#install-swarmui-and-the-backend-together) creates
+separate `SwarmUI` and `comfy-rust` checkouts. If you run the installer from a backend checkout,
+you can choose to link it instead. Keep that checkout in place. Updates then apply to that shared backend.
+
+Setup installs the .NET 10 SDK locally if needed and offers
+a desktop shortcut. It configures SwarmUI for local access with the Rust backend. No Python ComfyUI install
+is needed. On first launch, give SwarmUI time to build and open the browser.
+
+When sharing an existing models folder, SwarmUI may create missing subfolders. Model metadata is stored
+in the new instance's data folder. Changes you make to the model files themselves affect everyone using them.
+
+If setup stops during a download or build, run the same installer again and enter the same installation
+folder to retry. Once setup completes, stop SwarmUI before running `Update.bat` or `./Update.sh` in that
+folder to pull both projects and rebuild the backend. Start SwarmUI again with the Start script.
+
 ## Let SwarmUI start it
 
 The comfy-rust extension in [`swarm-extension/`](swarm-extension) adds a **comfy-rust Self-Starting** backend, which SwarmUI

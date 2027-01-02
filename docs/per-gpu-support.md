@@ -77,7 +77,7 @@ The native sampler refuses a separate Negative Model on every GPU.
 
 | Feature | RTX 20-series | RTX 30 and 40-series | RTX 50-series |
 |---|---|---|---|
-| [SwarmUI installer and automatic launcher discovery](../swarm%20backend/README.md#let-swarmui-start-it) | Yes | Yes | Yes |
+| [New and existing SwarmUI installs and automatic launcher discovery](../swarm%20backend/README.md#new-installation-and-updates) | Yes | Yes | Yes |
 | [Headless setup and optional FFmpeg installation](../swarm%20backend/README.md#unattended-installation-and-updates) | Yes | Yes | Yes |
 | [Model loader reuse](../swarm%20backend/README.md#freeing-memory) | Yes | Yes | Yes |
 | [SwarmUI backend updates and executable rollback](../swarm%20backend/README.md#updating-from-swarmui) | Yes | Yes | Yes |

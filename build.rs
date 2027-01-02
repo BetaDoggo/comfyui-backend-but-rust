@@ -367,7 +367,22 @@ fn main() {
 fn compile(jobs: Vec<impl FnOnce() -> (String, std::process::Output, std::time::Duration) + Send>) -> bool {
     // Large template instantiations can consume several GiB each. Respect lower Cargo job limits.
     let limit = std::env::var("NUM_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).clamp(1, 4);
-    let workers = limit.min(jobs.len());
+    // Cargo buffers build-script output until exit. Only the interactive build scripts
+    // request a live counter. Keep Cargo diagnostics when there is no console.
+    use std::io::Write;
+    let total = jobs.len();
+    let console = if cfg!(windows) { "CONOUT$" } else { "/dev/tty" };
+    let mut output = std::env::var_os("COMFY_RUST_BUILD_PROGRESS")
+        .and_then(|_| std::fs::OpenOptions::new().write(true).open(console).ok());
+    if let Some(out) = &mut output {
+        if total == 0 {
+            let _ = writeln!(out, "CUDA kernels are up to date.");
+        } else {
+            let _ = writeln!(out, "CUDA [0/{total}] compiling kernels");
+        }
+    }
+    let progress = std::sync::Mutex::new((output, 0usize));
+    let workers = limit.min(total);
     let jobs = std::sync::Mutex::new(jobs.into_iter());
     let failed = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -377,7 +392,15 @@ fn compile(jobs: Vec<impl FnOnce() -> (String, std::process::Output, std::time::
                 let Some(job) = next else { break };
                 let (name, o, dt) = job();
                 if o.status.success() {
-                    println!("cargo:warning=compiled {name} in {:.0}s", dt.as_secs_f64());
+                    let mut state = progress.lock().unwrap();
+                    let (output, done) = &mut *state;
+                    *done += 1;
+                    let seconds = dt.as_secs_f64();
+                    if let Some(out) = output {
+                        let _ = writeln!(out, "CUDA [{done}/{total}] {name} ({seconds:.0}s)");
+                    } else {
+                        println!("cargo:warning=compiled {name} in {seconds:.0}s");
+                    }
                 } else {
                     failed.store(true, std::sync::atomic::Ordering::Relaxed);
                     eprintln!("nvcc failed for {name}:\n{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));

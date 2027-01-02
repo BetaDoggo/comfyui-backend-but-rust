@@ -431,7 +431,9 @@ public class ComfyRustSelfStartBackend : ComfyUIAPIAbstractBackend
 
     public int Port;
 
-    public override string APIAddress => $"http://localhost:{Port}";
+#if SWARM_ABSTRACT_API_ADDRESS
+    public override string APIAddress => WebAddress;
+#endif
 
     public override string WebAddress => $"http://localhost:{Port}";
 

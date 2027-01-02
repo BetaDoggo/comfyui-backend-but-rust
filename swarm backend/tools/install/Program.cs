@@ -3,7 +3,10 @@ using System.Diagnostics;
 
 try
 {
-    Install(args);
+    if (args is [var repo, "--new-swarm"])
+        NewSwarm.Setup(Path.GetFullPath(repo), Install);
+    else
+        Install(args);
     return 0;
 }
 catch (Exception ex)

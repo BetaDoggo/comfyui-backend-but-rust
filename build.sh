@@ -33,6 +33,7 @@ if [ ! -e build.rs ] && [ ! -e Cargo.toml ]; then
     exec sh "$repo/build.sh" "$@"
 fi
 
+echo "First build: allow several minutes and several GB of disk space, plus room for CUDA."
 # rustup adds cargo to PATH only for new terminals
 command -v cargo >/dev/null || PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null || fail "Rust is missing. Install it from https://rustup.rs, then run this again."
@@ -139,7 +140,8 @@ if [ -z "$CUTLASS_DIR" ] || [ -z "$FLASH_ATTN_DIR" ]; then
     fi
 fi
 
-echo "Building. The first build takes several minutes, with little output while the GPU kernels compile..."
+echo "Building the programs and GPU kernels..."
+[ ! -t 1 ] || export COMFY_RUST_BUILD_PROGRESS=1
 cargo build --release -p diffusion -p comfy-server --features comfy-server/native --bin diffusion --bin comfy-server ||
     fail "cargo reported an error (see above)."
 

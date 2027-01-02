@@ -762,6 +762,21 @@ fn ltx_2_5_is_told_from_older_versions() {
 }
 
 #[test]
+fn magi2_files_are_told_by_their_metadata() {
+    let files = Files::new("magi2");
+    let pruned = files.with_metadata("pruned", &[], Some(json!({ "magi2": diffusion::magi2::FORMAT })));
+    assert!(magi2_file(&pruned.path));
+    let found = inspect(&pruned, |_| None).unwrap();
+    assert_eq!((found.extension, found.defaults.len()), (Some("magi2"), 3));
+    assert!(!magi2_file(&files.with_metadata("other", &[], Some(json!({ "magi2": "other" }))).path));
+    let e = check_dit(&pruned).err().map(|e| e.to_string()).unwrap_or_default();
+    // switched off unless MAGI2_UNLOCK is set
+    assert!(e.contains(if diffusion::magi2::is_locked() { "MAGI2_UNLOCK" } else { "MAGI-2 extension" }), "{e}");
+    let refused = inspect(&pruned, |class| crate::refused::reason(class, 120, true).map(String::from));
+    assert_eq!(refused.is_err(), diffusion::magi2::is_locked());
+}
+
+#[test]
 fn dreamlite2_is_told_by_its_layers() {
     let files = Files::new("dreamlite2");
     let keys = ["dl2_patch_embed.weight", "dl2_time_mlp.1.weight", "full_attention_blocks_before.0.attn1.to_q.weight"];

@@ -12,7 +12,7 @@ impl Args {
             (!self.ref_video.is_empty(), "--ref-video"),
             (!self.ref_audio.is_empty(), "--ref-audio"),
             (self.context_windows.is_some(), "--context-windows"),
-            (self.frames.is_some() && !self.ltx, "--frames"),
+            (self.frames.is_some() && !(self.magi2 || self.ltx), "--frames"),
             (self.riflex.is_some(), "--riflex"),
             (self.ref_kv_refresh.is_some(), "--ref-kv-refresh"),
             (self.prune_refs.is_some(), "--prune-refs"),

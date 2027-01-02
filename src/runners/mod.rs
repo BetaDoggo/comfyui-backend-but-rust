@@ -38,6 +38,9 @@ pub(super) use dreamlite2::run_dreamlite2;
 mod wegen2;
 pub(super) use wegen2::run_wegen2;
 
+mod magi2;
+pub(super) use magi2::run_magi2;
+
 mod ltx;
 pub(super) use ltx::run_ltx;
 

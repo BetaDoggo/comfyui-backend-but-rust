@@ -36,6 +36,7 @@ mod beers;
 mod dreamlite2;
 mod wegen2;
 mod ltxv;
+mod magi2;
 mod nemotron;
 mod nvidia_vsr;
 mod video;
@@ -208,6 +209,7 @@ impl NodeRegistry {
         dreamlite2::register(&mut r, env);
         wegen2::register(&mut r, env);
         ltxv::register(&mut r, env);
+        magi2::register(&mut r, env);
         refrain::register(&mut r, env);
         snapref::register(&mut r, env);
         snapref::register_moss(&mut r, env);

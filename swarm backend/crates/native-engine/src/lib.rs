@@ -879,6 +879,14 @@ impl Engine for NativeEngine {
         self.load_wegen2(model)
     }
 
+    fn magi2_video(&self, req: &Magi2VideoRequest, progress: &mut dyn ProgressSink) -> EngineResult<(ImageBatch, AudioData)> {
+        self.generate_magi2(req, progress)
+    }
+
+    fn magi2_load(&self, files: &Magi2Files) -> EngineResult<()> {
+        self.load_magi2(files)
+    }
+
     fn image_to_3d(&self, req: &ImageTo3DRequest, progress: &mut dyn ProgressSink) -> EngineResult<Vec<u8>> {
         self.run_pixal3d(req, progress)
     }

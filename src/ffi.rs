@@ -276,6 +276,27 @@ extern "C" {
     pub fn gpu_h3_im2col3t(inp: P, h: i32, w: i32, c: i32, stride: i32, tstride: i32, to: i32, y0: i32, rows: i32, out: PM, s: PM) -> i32;
     pub fn gpu_h3_group_norm_f16(x: P, out: PM, w: P, b: P, p: i64, c: i32, g: i32, eps: f32, silu: i32, scratch: PM, s: PM) -> i32;
 
+    // MAGI-2 (csrc/magi2.cu)
+    pub fn gpu_magi2_w4_decode(q: P, rel: P, book: P, out: PM, n: i64, k: i64, s: PM) -> i32;
+    /// `joined` trellis-coded weights [n, k] side by side as int8 [n, joined * k], and its rows' scales.
+    pub fn gpu_magi2_trellis_decode(q: P, rel: P, row_scale: P, book: P, peak: f32, triplets: i32, out: PM, scales: PM, n: i64, k: i32, joined: i32,
+        s: PM) -> i32;
+    pub fn gpu_magi2_rms_f32(x: P, out: PM, rows: i32, k: i32, s: PM) -> i32;
+    /// Turns the 24 logits of each row into its mixing weights in place, and mixes the branch's input with them.
+    pub fn gpu_magi2_mhc_in(streams: P, logits: PM, out: PM, rows: i64, c: i32, s: PM) -> i32;
+    pub fn gpu_magi2_mhc_out(streams: PM, weights: P, y: P, rows: i64, c: i32, s: PM) -> i32;
+    pub fn gpu_magi2_qk(x: PM, stride: i64, qw: P, kw: P, rope: P, rows: i32, hq: i32, hk: i32, s: PM) -> i32;
+    pub fn gpu_magi2_sink_gate(x: PM, lse: P, sinks: P, gate: P, rows: i64, heads: i32, s: PM) -> i32;
+    pub fn gpu_magi2_swiglu7(x: P, mul: P, mul_stride: i32, out: PM, rows: i64, groups: i32, f: i32, s: PM) -> i32;
+    pub fn gpu_magi2_route(x: P, stride: i64, w: P, bias: P, out: PM, rows: i32, k: i32, experts: i32, s: PM) -> i32;
+    pub fn gpu_magi2_head_sum(part: P, sum: PM, out: PM, stride: i64, rows: i64, k: i32, first: i32, last: i32, s: PM) -> i32;
+    pub fn gpu_magi2_add3(a: PM, b: P, c: P, n: i64, s: PM) -> i32;
+    pub fn gpu_magi2_im2col(dt: i32, inp: P, frames: i32, h: i32, w: i32, c: i32, kt: i32, ks: i32, up: i32, to: i32, y0: i32, rows: i32, out: PM,
+        s: PM) -> i32;
+    pub fn gpu_magi2_pixel_norm(dt: i32, inp: P, out: PM, pixels: i64, c: i32, eps: f32, act: i32, s: PM) -> i32;
+    pub fn gpu_magi2_add(dt: i32, x: PM, y: P, n: i64, s: PM) -> i32;
+    pub fn gpu_magi2_snake(x: P, out: PM, alpha: P, beta: P, c: i32, t: i32, s: PM) -> i32;
+
     // LTX 2.5 (csrc/ltx.cu)
     /// Norm over each `span` and split-half RoPE of bf16 q or k rows, in place.
     pub fn gpu_ltx_qk(x: PM, stride: i64, w: P, eps: f32, freqs: P, pos: P, rows: i32, spans: i32, span: i32, d: i32, pad: i32, axes: i32, period: i32,

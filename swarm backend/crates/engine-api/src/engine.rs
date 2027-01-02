@@ -223,6 +223,16 @@ pub trait Engine: Send + Sync + 'static {
         Err(EngineError::Unsupported("WeGen2 (WeGen2ImageLoad)".into()))
     }
 
+    /// See [`Magi2VideoRequest`]: the frames, RGB, and their sound. Default: unsupported.
+    fn magi2_video(&self, _req: &Magi2VideoRequest, _progress: &mut dyn ProgressSink) -> EngineResult<(ImageBatch, AudioData)> {
+        Err(EngineError::Unsupported("MAGI-2 (Magi2Generate)".into()))
+    }
+
+    /// Loads MAGI-2 without generating, for SwarmUI's model preload. Default: unsupported.
+    fn magi2_load(&self, _files: &Magi2Files) -> EngineResult<()> {
+        Err(EngineError::Unsupported("MAGI-2 (Magi2Load)".into()))
+    }
+
     /// Whether [`Self::generate_text`] takes this text encoder file. Read from its header, without loading it, while other
     /// work may be running. Default: none.
     fn writes_text(&self, _model: &ModelFile) -> bool {

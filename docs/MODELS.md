@@ -46,6 +46,7 @@ models, stochastic samplers and high CFG magnify the difference.
 | Beers-CPT | Images in pixels, and edits; not worth using | its own: 75 steps, CFG 4 (6, and image CFG 1.25, for edits) | the bf16 release, quantized to int8 ConvRot at load |
 | DreamLite2 | Images, edits and compositions | its own: 4 steps on Mobile, 20 with guidance on Base | the release's files |
 | WeGen2 | Images, edits and compositions in pixels | its own: 49 steps, CFG 4 | the file `tools/wegen2_convert.py` writes |
+| MAGI-2, cut to one set of experts | Video with sound, as a coloured haze; switched off | its own: 16 steps, or 8 with the turbo LoRA, no CFG | the file `tools/magi2_prune.py` writes |
 
 ## Support matrix
 
@@ -76,7 +77,10 @@ means the engine returns an error that SwarmUI shows, and never drops the settin
 | Seamless Tileable | Refused | Refused | Refused | Refused | Refused | Refused | - |
 | Background removal | - | - | - | - | - | - | Yes (BiRefNet) |
 
-take. ControlNet, IP-Adapter, style models, GLIGEN, LoRA hooks and embeddings are refused on every family. Anima
+LTX 2.5, HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Ideogram 4.6, Z-Image, FLUX, Chroma,
+Qwen-Image, Stable Diffusion 3.5, Idol, SeedVR2, RelayVSR, Steppe, ESRGAN, RTX Video Super Resolution,
+Nemotron-Labs-Image, Beers-CPT, DreamLite2, WeGen2 and MAGI-2 aren't in this matrix; their own sections below say what
+they take. ControlNet, IP-Adapter, style models, GLIGEN, LoRA hooks and embeddings are refused on every family. Anima
 takes both `(word:1.2)` and `<weight>`; Qwen Image 2.1's encoder reads `(word:1.2)` as plain text. SD 1.x and SDXL take
 `(word:1.2)` in a plain prompt and `<weight>` through SwarmUI's text node, which reads parentheses literally, as
 SwarmUI's own node does.
@@ -894,3 +898,32 @@ Its authors rewrite every prompt with another model first. This engine doesn't, 
 from the model's own output.
 
 Refused: negative prompts, sizes that aren't multiples of 32, and guidance below 1.
+
+### MAGI-2
+
+[MAGI-2](https://huggingface.co/JonathanColetti/MAGI-2-ComfyUI-Turbo) makes video with sound, with a mixture of experts far
+too large for a home PC. This engine runs it only cut down to one fixed set of experts, about 27B weights in a 13.7 GB
+file, and **it isn't worth using**: clips come out as a coloured haze, with or without the turbo LoRA.
+
+It is **switched off**, and kept for work on a PC that can hold more of it. To run it, set the environment variable
+`MAGI2_UNLOCK=1` for the command, or for the server and whatever starts it, such as SwarmUI. Notes for taking it up again are at
+the top of [`src/magi2.rs`](../src/magi2.rs).
+
+Write the file with `tools/magi2_prune.py`, which fetches only the parts it keeps from Hugging Face. The text encoder, the
+two decoders and the turbo LoRA come from the same repository as they are. Then run it with `--magi2`, or in SwarmUI with the
+[MAGI-2 extension](../swarm%20backend/magi2-extension/README.md):
+
+```bash
+MAGI2_UNLOCK=1 target/release/diffusion --magi2 -p "waves on a rocky coast, no people" --width 320 --height 320 --frames 9 -o coast.mp4
+```
+
+* For a larger file (23.8 GB) that keeps 32 experts a head and routes every token to 8 of them, add
+  `--experts tools/magi2_experts_32.json` to `tools/magi2_prune.py`, and `--base` with the smaller file if you have it. Pass it
+  with `--dit`, or pick it in SwarmUI. It streams more than most PCs' RAM holds, so expect it to read from the disk every step.
+* `--frames` is rounded up to 4k + 1 at `--fps 12.5`, the default, and to 4k + 2 at `--fps 25`.
+* It streams from the file and uses about 12 GB of page-locked RAM, or less with `--max-pinned-ram`. 9 frames at 320x320 take
+  about 3 s a step on an RTX 2060, after a slower first step or two that read the file.
+* The MAGI Model Community License allows non-commercial use only.
+
+Refused: the whole model, pictures to start from or refer to, negative prompts and CFG, samplers and schedulers, `int8`
+attention, text encoder LoRAs, and sizes that aren't multiples of 16.

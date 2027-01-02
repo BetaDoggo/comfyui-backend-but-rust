@@ -194,6 +194,7 @@ node that only loads the model.
 | [Nemotron](../nemotron-extension/README.md) | `NemotronImageGenerate`, `NemotronImageLoad` | `nemotron_image` |
 | [Beers](../beers-extension/README.md) | `BeersImageGenerate`, `BeersImageLoad` | `beers_image` |
 | [WeGen2](../wegen2-extension/README.md) | `WeGen2ImageGenerate`, `WeGen2ImageLoad`. `steps` counts schedule points, one more than Steps | `wegen2_image` |
+| [MAGI-2](../magi2-extension/README.md) | `Magi2Generate`, `Magi2Load`. The sound is the second output | `magi2_video` |
 | [DreamLite2](../dreamlite2-extension/README.md) | `DreamLite2Generate`, `DreamLite2Load` | `dreamlite2_image` |
 | [Pixal3D](../pixal3d-extension/README.md) | `Pixal3DImageTo3D`, `TripoSplatImageToSplat`. No load node | `image_to_3d`, `image_to_splat` |
 

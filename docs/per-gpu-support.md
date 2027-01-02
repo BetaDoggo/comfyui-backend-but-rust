@@ -69,6 +69,7 @@ features may skip them.
 | Beers-CPT | Images, and edits | Yes | Yes | Not worth using on any GPU |
 | DreamLite2 | Images, edits and compositions | Yes | Yes | Runs in fp16; every other GPU runs f32 |
 | WeGen2 | Images, edits and compositions | Blocked | Yes |  |
+| MAGI-2, cut to one set of experts | Video with sound | Yes | Yes | [Switched off](MODELS.md#magi-2), as it isn't worth using on any GPU. Streamed from the file |
 
 ## Features
 

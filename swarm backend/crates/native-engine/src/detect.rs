@@ -269,6 +269,15 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
             file.name
         )));
     }
+    if magi2_file(&file.path) {
+        if diffusion::magi2::is_locked() {
+            return Err(unsupported(format!("{}: {}", file.name, diffusion::magi2::LOCKED)));
+        }
+        return Err(unsupported(format!(
+            "{}: MAGI-2 runs only through its own node, Magi2Generate. In SwarmUI, install the MAGI-2 extension (swarm backend/magi2-extension), which sends it for this model",
+            file.name
+        )));
+    }
     if beers_file(&file.path) {
         return Err(unsupported(format!(
             "{}: Beers-CPT runs only through its own node, BeersImageGenerate. In SwarmUI, install the Beers extension (swarm backend/beers-extension), which sends it for this model",
@@ -473,6 +482,11 @@ pub(crate) fn wegen2_file(path: &std::path::Path) -> bool {
     diffusion::st::SafeTensors::open(path).is_ok_and(|s| s.metadata.get("wegen2").is_some_and(|f| f == diffusion::wegen2::FORMAT))
 }
 
+/// Whether `path` is MAGI-2 cut down to one set of experts, from its header alone.
+pub(crate) fn magi2_file(path: &std::path::Path) -> bool {
+    diffusion::st::SafeTensors::open(path).is_ok_and(|s| diffusion::magi2::is_magi2(&s))
+}
+
 /// Whether `path` is either shard of Beers-CPT, from the headers of it and the shards beside it.
 pub(crate) fn beers_file(path: &std::path::Path) -> bool {
     diffusion::st::SafeTensors::open_shards(path).is_ok_and(|s| diffusion::beers::is_beers(|k| s.has(k)))
@@ -575,6 +589,12 @@ pub(crate) fn inspect(file: &ModelFile, refusal: impl Fn(&str) -> Option<String>
                     return Err(unsupported(reason));
                 }
                 ("WeGen2", "wegen2")
+            } else if magi2_file(&file.path) {
+                if let Some(reason) = refusal("Magi2Load") {
+                    return Err(unsupported(reason));
+                }
+                result.defaults.extend([f::MAGI2.te, f::MAGI2.vae, f::MAGI2.audio_vae]);
+                ("MAGI-2", "magi2")
             } else if nemotron_file(&file.path) {
                 ("Nemotron-Labs-Image", "nemotron")
             } else if dreamlite2_file(&file.path) {

@@ -17,6 +17,7 @@ mod input;
 mod krea;
 mod limits;
 mod ltx;
+mod magi2;
 mod ming;
 mod moss;
 mod nemotron;
@@ -41,6 +42,7 @@ pub use ideogram::IdeogramRequest;
 pub use input::{Prompt, Reference};
 pub use krea::{KreaEntry, KreaRequest};
 pub use ltx::{ltx_sampling, LtxRequest};
+pub use magi2::{Magi2Clip, Magi2Request};
 pub use ming::MingRequest;
 pub use moss::{MossRequest, RefRead, SnapRefMossRequest};
 pub use nemotron::NemotronRequest;
@@ -774,6 +776,7 @@ enum Kind {
     Wegen,
     Ideogram,
     Flux,
+    Magi2,
     Ltx,
 }
 
@@ -818,6 +821,7 @@ enum Family {
     Wegen(wegen2::Wegen),
     Ideogram(ideogram::Ideogram),
     Flux(flux::Flux),
+    Magi2(magi2::Magi2),
     Ltx(ltx::Ltx),
 }
 
@@ -839,6 +843,7 @@ impl Family {
             Kind::Wegen => Family::Wegen(Default::default()),
             Kind::Ideogram => Family::Ideogram(Default::default()),
             Kind::Flux => Family::Flux(Default::default()),
+            Kind::Magi2 => Family::Magi2(Default::default()),
             Kind::Ltx => Family::Ltx(Default::default()),
         }
     }
@@ -861,6 +866,7 @@ impl Family {
             Family::Wegen(_) => Kind::Wegen,
             Family::Ideogram(_) => Kind::Ideogram,
             Family::Flux(_) => Kind::Flux,
+            Family::Magi2(_) => Kind::Magi2,
             Family::Ltx(_) => Kind::Ltx,
         })
     }
@@ -883,6 +889,7 @@ impl Family {
             Family::Wegen(f) => f,
             Family::Ideogram(f) => f,
             Family::Flux(f) => f,
+            Family::Magi2(f) => f,
             Family::Ltx(f) => f,
         })
     }

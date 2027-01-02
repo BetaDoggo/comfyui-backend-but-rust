@@ -268,6 +268,20 @@ pub const BEERS: &str = "Stable-diffusion/Beers-CPT";
 /// WeGen2 in the file tools/wegen2_convert.py writes: the model, its tokenizer and its pixel patchify in one.
 pub const WEGEN2: &str = "diffusion_models/WeGen2-nvfp4.safetensors";
 
+/// MAGI-2 in the file tools/magi2_prune.py writes, and the text encoder and decoders of its ComfyUI release.
+pub struct Magi2Files {
+    pub dit: &'static str,
+    pub te: &'static str,
+    pub vae: &'static str,
+    pub audio_vae: &'static str,
+}
+pub const MAGI2: Magi2Files = Magi2Files {
+    dit: "Stable-diffusion/magi2_one_set_27b.safetensors",
+    te: "clip/qwen3.5_27b_w4a8_int.safetensors",
+    vae: "VAE/magi2_video_vae.safetensors",
+    audio_vae: "VAE/magi2_audio_vae.safetensors",
+};
+
 /// LTX 2.5's distilled transformer, its text encoder and its VAEs, where SwarmUI keeps them. The video VAE is the one with
 /// the convolutional decoder.
 pub struct LtxFiles {

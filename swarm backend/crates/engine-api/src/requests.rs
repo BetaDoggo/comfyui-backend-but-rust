@@ -763,6 +763,39 @@ pub struct WegenImageRequest {
     pub image_cfg: f64,
 }
 
+/// The files MAGI-2 runs from.
+#[derive(Clone, Debug)]
+pub struct Magi2Files {
+    /// `diffusion_models` or `checkpoints`: the file tools/magi2_prune.py writes.
+    pub model: ModelFile,
+    /// `text_encoders`: Qwen3.5 27B in 4 bits.
+    pub text_encoder: ModelFile,
+    /// `vae`: the decoders of the video and of the sound.
+    pub vae: ModelFile,
+    pub audio_vae: ModelFile,
+}
+
+/// `Magi2Generate`: a video with sound from a prompt, by MAGI-2 cut down to one set of experts. The model makes both at
+/// once by its own schedules and without guidance, so there is no negative prompt, sampler or scheduler to choose.
+#[derive(Clone, Debug)]
+pub struct Magi2VideoRequest {
+    pub files: Magi2Files,
+    /// One LoRA on the model and its strength.
+    pub lora: Option<(ModelFile, f32)>,
+    pub prompt: String,
+    /// Multiples of 16.
+    pub width: u32,
+    pub height: u32,
+    /// At least this many: 4k + 1 at 12.5 fps, 4k + 2 at 25.
+    pub frames: u32,
+    /// 12.5 or 25.
+    pub fps: f64,
+    pub seed: u64,
+    pub steps: u32,
+    pub video_shift: f64,
+    pub audio_shift: f64,
+}
+
 /// Who wrote a turn of a [`TextGenerateRequest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatRole {

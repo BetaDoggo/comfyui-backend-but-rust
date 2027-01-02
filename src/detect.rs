@@ -3,7 +3,7 @@ use crate::cli::Args;
 use anyhow::{bail, Context, Result};
 use clap::{ArgMatches, FromArgMatches, Id};
 use diffusion::pipeline::FluxArch;
-use diffusion::{anima, beers, dit, dreamlite2, h3, ltx, ideogram, ming, moss, nemotron, qwen21, qwenimage, refrain, st::SafeTensors, unet, wegen2};
+use diffusion::{anima, beers, dit, dreamlite2, h3, ltx, magi2, ideogram, ming, moss, nemotron, qwen21, qwenimage, refrain, st::SafeTensors, unet, wegen2};
 
 pub(super) fn resolve(matches: ArgMatches) -> Result<Args> {
     let mut args = Args::from_arg_matches(&matches)?;
@@ -85,6 +85,10 @@ fn detect(st: &SafeTensors, args: &mut Args) -> Result<&'static str> {
         (&mut args.ltx, "--ltx")
     } else if ltx::is_other_ltx(has) {
         bail!("{}", ltx::OTHER);
+    } else if magi2::is_magi2(st) {
+        (&mut args.magi2, "--magi2")
+    } else if magi2::is_unpruned(has) {
+        bail!("{}", magi2::UNPRUNED);
     } else if beers::is_beers(has) {
         (&mut args.beers, "--beers")
     } else if dreamlite2::is_dreamlite2(st) {
@@ -201,7 +205,7 @@ mod tests {
         assert_eq!(detect(&st, &mut parse(&[]).unwrap()).unwrap(), "--qwen-image");
         st.tensors.get_mut("img_in.weight").unwrap().shape = vec![3072, 128];
         assert!(detect(&st, &mut parse(&[]).unwrap()).is_err());
-        for (flag, key, format) in [("--nemotron", "nemotron_image", nemotron::FORMAT), ("--wegen2", "wegen2", wegen2::FORMAT)] {
+        for (flag, key, format) in [("--nemotron", "nemotron_image", nemotron::FORMAT), ("--wegen2", "wegen2", wegen2::FORMAT), ("--magi2", "magi2", magi2::FORMAT)] {
             let mut st = SafeTensors::default();
             st.metadata.insert(key.into(), format.into());
             assert_eq!(detect(&st, &mut parse(&[]).unwrap()).unwrap(), flag);

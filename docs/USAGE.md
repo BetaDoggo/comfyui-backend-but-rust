@@ -41,7 +41,7 @@ matching flag. With neither a family nor a checkpoint, the CLI runs Krea 2. Text
 | `--h3` | [MiniMax H3](MODELS.md#minimax-h3) video |
 | `--ltx` | [LTX 2.5](MODELS.md#ltx-25) video |
 | `--h3-image` | [MiniMax-H3-Image](MODELS.md#minimax-h3-image) |
-| `--nemotron`, `--beers`, `--dreamlite2`, `--wegen2` | The [experimental models](MODELS.md#experimental-models) |
+| `--nemotron`, `--beers`, `--dreamlite2`, `--wegen2`, `--magi2` | The [experimental models](MODELS.md#experimental-models) |
 | `--pixal3d a.png`, `--triposplat a.png` | [Pixal3D](MODELS.md#pixal3d) and [Idol](MODELS.md#triposplat-and-idol): 3D from a picture |
 | `--remove-background a.png` | [BiRefNet](MODELS.md#background-removal-birefnet) |
 | `--super-res a.png` | [RTX Video Super Resolution](MODELS.md#rtx-video-super-resolution) |

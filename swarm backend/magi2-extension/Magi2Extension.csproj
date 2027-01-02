@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <AssemblyName>Magi2Extension</AssemblyName>
+  </PropertyGroup>
+
+  <Import Project="..\..\SwarmUI.extension.props" />
+
+  <Import Project="../ComfyRustBackend/LinkedProject.targets" Condition="'$(OS)' != 'Windows_NT' and Exists('../ComfyRustBackend/LinkedProject.targets')" />
+</Project>

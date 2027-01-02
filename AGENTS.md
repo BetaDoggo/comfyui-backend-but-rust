@@ -62,6 +62,7 @@ models folder instead of downloading checkpoints.
 | `swarm backend/moss-tard-extension` | MOSS-TARD: SwarmUI extension that adds artist mixes to MOSS Image, on comfy-rust or on ComfyUI. `ComfyNodes/SwarmMossTard` bundles the upstream nodes, under their MIT license |
 | `swarm backend/refrain-extension` | Refrain: SwarmUI extension that recognises the model and adds its passes, reference pictures and placement, on comfy-rust or on ComfyUI with the author's nodes. `comfy_node` is the loader for ComfyUI |
 | `swarm backend/wegen2-extension` | WeGen2: SwarmUI extension that replaces the workflow for that model |
+| `swarm backend/magi2-extension` | MAGI-2: SwarmUI extension that replaces the workflow for that model |
 | `swarm backend/longvideo-extension` | Long Video tab: SwarmUI extension that makes a video in sections with MiniMax H3 |
 | `swarm backend/promptexpand-extension` | Expand Prompt button and Text Chat tab: SwarmUI extension that uses the engine's text generation |
 | `swarm backend/yabbe-extension` | Yet Another Bounding Box Extension (YABBE): SwarmUI extension that draws SwarmUI's `<bbox>` prompt tags over the Generate tab's image |
@@ -153,7 +154,7 @@ and [Testing](docs/TESTING.md#which-comfyui-each-script-uses) says which ComfyUI
 * Attention defaults to `int8` for every model, H3 included. Flash is only an explicit choice. The exceptions are
   Ming-Image, which follows its checkpoint's per-block marks unless `--override-attention` is given, and WeGen2 and
   Qwen-Image, which take flash unless `--attention int8` is given: WeGen2's edits amplify int8's rounding, and int8 can't hold
-  the spikes in Qwen-Image's q and k.
+  the spikes in Qwen-Image's q and k. MAGI-2 takes only flash, whose scores its attention sinks need.
 * The engine keeps latents at the sampler's scale, but ComfyUI's `LATENT` values are the VAE's raw output: Krea 2, Anima
   and Qwen Image 2.1 normalize per channel only inside the sampler (`process_latent_in`). Any new op that does arithmetic
   on latents converts to ComfyUI's scale first, as `swarm backend/crates/native-engine/src/latent.rs` does.
@@ -196,6 +197,7 @@ never touched. [Testing](docs/TESTING.md#testing-in-swarmui) has the steps: the 
 | [MOSS-TARD extension](swarm%20backend/moss-tard-extension/README.md) | MOSS-TARD in SwarmUI | The extension or its nodes change |
 | [Refrain extension](swarm%20backend/refrain-extension/README.md) | Refrain in SwarmUI | The extension or its nodes change |
 | [WeGen2 extension](swarm%20backend/wegen2-extension/README.md) | WeGen2 in SwarmUI | The extension or its nodes change |
+| [MAGI-2 extension](swarm%20backend/magi2-extension/README.md) | MAGI-2 in SwarmUI | The extension or its nodes change |
 | [Long Video extension](swarm%20backend/longvideo-extension/README.md) | The Long Video tab | The tab or its API calls change |
 | [Expand Prompt extension](swarm%20backend/promptexpand-extension/README.md) | The Expand Prompt button and Text Chat tab | The button, the tab or their API calls change |
 | [YABBE extension](swarm%20backend/yabbe-extension/README.md) | Drawing boxes over the image | The canvas changes |

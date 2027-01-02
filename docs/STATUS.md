@@ -156,6 +156,7 @@ features may skip them.
 | [DreamLite2](MODELS.md#dreamlite2) Base and Mobile | |
 | [Beers-CPT](MODELS.md#beers-cpt) | Not worth using |
 | [WeGen2](MODELS.md#wegen2) | Needs an RTX 30-series or newer |
+| [MAGI-2](MODELS.md#magi-2) cut to one set of experts | Switched off, as it isn't worth using. The whole model is refused |
 
 ## Doing
 

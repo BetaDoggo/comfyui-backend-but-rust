@@ -109,6 +109,7 @@ const UNITS: &[Unit] = &[
     unit("refrain.cu"),
     unit("dreamlite2.cu"),
     unit("isnetis.cu"),
+    unit("magi2.cu"),
     unit("ltx.cu"),
     Unit { quiet: true, ..unit("sd.cu") },
     Unit { quiet: true, ..unit("vendor/w6a8_requant.cu") },

@@ -346,6 +346,11 @@ pub(super) struct Args {
     /// (50 schedule points), --cfg (text guidance, 4), --image-cfg (an edit's image guidance, 1), --count and --image
     #[arg(long, group = "mode")]
     pub(super) wegen2: bool,
+    /// Run MAGI-2 cut down to a few of its experts (text to video with sound). Switched off unless the environment has
+    /// MAGI2_UNLOCK=1. --dit, --te and --vae then default to its files. Takes --prompt, --prompt-file, --seed, --width,
+    /// --height (multiples of 16), --frames, --fps, --steps (16, or 8 with a LoRA), --lora and --count
+    #[arg(long, group = "mode")]
+    pub(super) magi2: bool,
     /// Run LTX 2.5 distilled (text to video with sound; with --first-frame, from a picture); --dit, --te and --vae then
     /// default to its files. Takes --prompt, --prompt-file, --seed, --width, --height (multiples of 32), --frames, --fps,
     /// --steps (8, on the sigmas it was distilled on), --sampler (euler_ancestral), --scheduler, --cfg (1), --negative
@@ -460,11 +465,11 @@ pub(super) struct Args {
     /// as SwarmUI's Video Context Window, e.g. 124,39
     #[arg(long, value_parser = video::parse_windows, value_name = "LENGTH,OVERLAP")]
     pub(super) context_windows: Option<diffusion::h3window::ContextWindows>,
-    /// MiniMax H3: frames at 24 fps, snapped up to the model's 17k + 5 grid. LTX 2.5: at --fps, snapped up
-    /// to 8n + 1, 97 by default [default: 5]
+    /// MiniMax H3: frames at 24 fps, snapped up to the model's 17k + 5 grid. MAGI-2: at --fps, snapped up to 4k + 1, or
+    /// 4k + 2 at 25 fps. LTX 2.5: at --fps, snapped up to 8n + 1, 97 by default [default: 5]
     #[arg(long)]
     pub(super) frames: Option<usize>,
-    /// LTX 2.5: frames a second [default: 24]
+    /// MAGI-2: frames a second, 12.5 or 25 [default: 12.5]. LTX 2.5: any [default: 24]
     #[arg(long)]
     pub(super) fps: Option<f64>,
     /// Negative prompt (used when --cfg isn't 1, and by the cfg_pp samplers)

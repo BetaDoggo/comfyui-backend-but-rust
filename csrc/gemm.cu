@@ -489,7 +489,7 @@ __global__ void turing_int8(const int8_t* a, const int8_t* w, const float* xs, c
 }
 
 // Measured projection shapes only. N must fill groups of 512 columns.
-// Long reductions and short prompts stay on cuBLASLt. K <= 6144 keeps every partial sum in int32.
+// Long reductions and short prompts stay on cuBLASLt. K <= 16384 keeps every partial sum in int32.
 static bool turing_projection(int64_t m, int64_t n, int64_t k) {
     if (m < 256 || m > 65536) return false;
     return (k == 2048 && (n == 2048 || n == 6144 || n == 8192)) ||
@@ -497,7 +497,8 @@ static bool turing_projection(int64_t m, int64_t n, int64_t k) {
            (k == 4096 && (n == 4096 || n == 12288 || n == 24576)) || // Qwen Image 2.1
            (k == 4608 && (n == 4608 || n == 13824 || n == 24576)) ||
            (k == 5376 && (n == 21504 || n == 28672)) || // H3, including pi-H3's int8 replacements
-           (k == 6144 && (n == 15360 || n == 32768));   // Krea 2
+           (k == 6144 && (n == 15360 || n == 32768)) || // Krea 2
+           (k == 512 && n == 32768) || (k == 16384 && n == 512); // MAGI-2's experts, a head at a time
 }
 
 template <int Cols, bool Residual>

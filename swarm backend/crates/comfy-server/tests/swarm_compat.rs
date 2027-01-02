@@ -73,11 +73,15 @@ const MODEL_FILES: &[&str] = &[
     "Stable-Diffusion/Beers-CPT/model-00001-of-00002.safetensors",
     "Stable-Diffusion/Beers-CPT/model-00002-of-00002.safetensors",
     "diffusion_models/WeGen2-nvfp4.safetensors",
+    "Stable-Diffusion/magi2_one_set_27b.safetensors",
     "text_encoders/qwen3.5_27b_w4a8_int.safetensors",
+    "VAE/magi2_video_vae.safetensors",
+    "VAE/magi2_audio_vae.safetensors",
     "diffusion_models/ltx-2.5-22b-distilled-transformer-nvfp4.safetensors",
     "text_encoders/gemma4-12b-with-proj-ltx-2.5-nvfp4.safetensors",
     "VAE/ltx-2.5-video-vae-conv-bf16.safetensors",
     "VAE/ltx-2.5-audio-vae-bf16.safetensors",
+    "Lora/magi2_turbo.safetensors",
     "diffusion_models/DreamLite2/dreamlite2_mobile.safetensors",
     "text_encoders/qwen3.5_0.8b.safetensors",
     "VAE/DreamLite2/taef2.safetensors",
@@ -315,7 +319,7 @@ async fn object_info_has_what_swarm_reads() {
     let unets: Vec<&str> = info["UNETLoader"]["input"]["required"]["unet_name"][0].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert!(unets.contains(&"krea2/krea2_fp8_scaled.safetensors") && unets.contains(&"minimax_h3_fp8.safetensors"), "{unets:?}");
     let loras = &info["LoraLoader"]["input"]["required"]["lora_name"][0];
-    assert_eq!(loras, &json!(["anima/flat_color_style.safetensors", "qwen21_style.safetensors", "sensenova_8step.safetensors", "snapref_moss_v1_pre1.safetensors", "snapref_v2a.safetensors"]));
+    assert_eq!(loras, &json!(["anima/flat_color_style.safetensors", "magi2_turbo.safetensors", "qwen21_style.safetensors", "sensenova_8step.safetensors", "snapref_moss_v1_pre1.safetensors", "snapref_v2a.safetensors"]));
     // SwarmUI-SnapRef enables its parameters when SnapRef is listed, and sends its weight file's name as `adapter`
     assert_eq!(info["SnapRef"]["input"]["required"]["adapter"][0], json!(["snapref_moss_v1_pre1.safetensors", "snapref_v2a.safetensors"]));
     // SnapRef Moss lists its files in the LoRA folder as the node does, as `loras/<name>`
@@ -2725,6 +2729,37 @@ async fn ltx_video_from_a_picture() {
     let r = run_like_swarm(&s, wf, |_| {}).await;
     assert_eq!(r.status(), "success", "{:#}", r.history);
     assert!(engine.seen.lock().unwrap().noise_masks.last().unwrap().is_none());
+}
+
+/// The engine's own node for MAGI-2, as its extension wires it: the clip's frames and sound into SwarmUI's video save.
+#[tokio::test(flavor = "multi_thread")]
+async fn magi2_generate_saves_a_video_with_sound() {
+    let s = TestServer::start(0).await;
+    let files = json!({ "unet_name": "magi2_one_set_27b.safetensors", "clip_name": "qwen3.5_27b_w4a8_int.safetensors",
+        "vae_name": "magi2_video_vae.safetensors", "audio_vae_name": "magi2_audio_vae.safetensors" });
+    let mut inputs = files.clone();
+    for (k, v) in json!({ "prompt": "no humans, scenery, waves on a rocky coast", "width": 64, "height": 48, "frames": 7, "fps": "12.5", "seed": 3,
+        "steps": 2, "video_shift": 7.0, "audio_shift": 3.0, "lora_name": "magi2_turbo.safetensors", "lora_strength": 1.0 }).as_object().unwrap() {
+        inputs[k] = v.clone();
+    }
+    let mut wf = json!({
+        "1": { "class_type": "Magi2Generate", "inputs": inputs },
+        "2": { "class_type": "SaveImage", "inputs": { "images": ["1", 0], "filename_prefix": "tests/magi2" } },
+        "3": { "class_type": "SwarmSaveAudioWS", "inputs": { "audio": ["1", 1], "format": "wav" } }
+    });
+    let r = run_like_swarm(&s, wf.clone(), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    // 7 frames become the 4k + 1 above
+    assert_eq!(r.history_entry()["outputs"]["2"]["images"].as_array().unwrap().len(), 9, "{:#}", r.history);
+
+    // sizes off the 16-pixel grid are refused, not rounded
+    wf["1"]["inputs"]["width"] = json!(72);
+    let r = run_like_swarm(&s, wf, |_| {}).await;
+    assert_eq!(r.status(), "error", "{:#}", r.history);
+
+    let load = json!({ "1": { "class_type": "Magi2Load", "inputs": files } });
+    let r = run_like_swarm(&s, load, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -77,6 +77,7 @@ pub(crate) fn reason(class: &str, cc: i32, windows: bool) -> Option<&'static str
         "SwarmSam2BBoxFromJson" => "no node here takes its boxes (SAM2 isn't implemented)",
         "RTXVideoSuperResolution" if !windows => VSR,
         "WeGen2ImageLoad" | "WeGen2ImageGenerate" if cc < 80 => "WeGen2 needs an RTX 30-series GPU or newer",
+        "Magi2Load" | "Magi2Generate" if diffusion::magi2::is_locked() => diffusion::magi2::LOCKED,
         "RelayVSRConditioning" | "VSRDecode" if cc < 80 => "RelayVSR needs an RTX 30-series GPU or newer",
         "BlockSparseAttention" if cc < 80 => "sparse attention needs an RTX 30-series GPU or newer",
         _ => return None,

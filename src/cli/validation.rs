@@ -44,8 +44,8 @@ impl Args {
             bail!("--ref-noise takes --batch 1");
         }
         self.check_sampler_flags()?;
-        if self.fps.is_some() && !self.ltx {
-            bail!("--fps is for LTX 2.5 (--ltx)");
+        if self.fps.is_some() && !(self.magi2 || self.ltx) {
+            bail!("--fps is for MAGI-2 (--magi2) and LTX 2.5 (--ltx)");
         }
         self.int8_attention()?;
         if self.skip_layers.is_some() && !self.moss {
@@ -71,6 +71,8 @@ impl Args {
             self.check_dreamlite2()
         } else if self.wegen2 {
             self.check_wegen2()
+        } else if self.magi2 {
+            self.check_magi2()
         } else if self.ltx {
             self.check_ltx()
         } else {
@@ -143,7 +145,7 @@ impl Args {
     }
 
     fn check_sampler_flags(&self) -> Result<()> {
-        if self.generate_text || self.tipo || self.nemotron || self.beers || self.dreamlite2 || self.wegen2 {
+        if self.generate_text || self.tipo || self.nemotron || self.beers || self.dreamlite2 || self.wegen2 || self.magi2 {
             if self.sampler.is_some() {
                 bail!("--sampler does not apply to this mode");
             }
@@ -218,6 +220,27 @@ impl Args {
         if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
             bail!("WeGen2 doesn't take {flag}");
         }
+        Ok(())
+    }
+
+    fn check_magi2(&self) -> Result<()> {
+        let unused = [
+            (!self.negative.is_empty() || self.cfg.is_some(), "--negative / --cfg (the model is made to run without guidance)"),
+            (!self.image.is_empty() || !self.ref_image.is_empty() || self.init_image.is_some() || self.first_frame.is_some() || self.last_frame.is_some(),
+                "--image / --ref-image / --init-image / --first-frame / --last-frame (only text to video)"),
+            (!self.ref_video.is_empty() || !self.ref_audio.is_empty(), "--ref-video / --ref-audio"),
+            (self.style_image.is_some() || self.snapref.is_some(), "--style-image / --snapref"),
+            (self.shift.is_some() || self.kappa.is_some(), "--shift / --kappa"),
+            (self.ref_noise.is_some() || self.dump.is_some(), "--ref-noise / --dump"),
+            (self.context_windows.is_some() || self.riflex.is_some(), "--context-windows / --riflex"),
+            (!self.steer.is_empty() || self.concept.is_some(), "--steer / --concept"),
+            (self.attention.is_some() && self.int8_attention()?, "--attention int8 (its attention sinks need flash)"),
+            (self.batch > 1, "--batch"),
+        ];
+        if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
+            bail!("MAGI-2 doesn't take {flag}");
+        }
+        diffusion::magi2::Shape::new(self.width, self.height, self.frames.unwrap_or(5), self.fps.unwrap_or(12.5))?;
         Ok(())
     }
 

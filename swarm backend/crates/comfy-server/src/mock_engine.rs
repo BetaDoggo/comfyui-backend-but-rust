@@ -889,6 +889,33 @@ impl Engine for MockEngine {
         Ok(())
     }
 
+    fn magi2_video(&self, req: &Magi2VideoRequest, progress: &mut dyn ProgressSink) -> EngineResult<(ImageBatch, AudioData)> {
+        tracing::info!(
+            "[mock] magi2_video {} {}x{} {} frames at {} fps seed {} steps {} shifts {} {} lora {:?}",
+            req.files.model.name, req.width, req.height, req.frames, req.fps, req.seed, req.steps, req.video_shift, req.audio_shift,
+            req.lora.as_ref().map(|(f, s)| (&f.name, s))
+        );
+        if req.fps != 12.5 && req.fps != 25.0 {
+            return Err(EngineError::InvalidInput("MAGI-2 makes 12.5 or 25 frames a second".into()));
+        }
+        for s in 0..req.steps {
+            if progress.interrupted() {
+                return Err(EngineError::Interrupted);
+            }
+            progress.progress(s + 1, req.steps);
+        }
+        let tail = (req.fps == 25.0) as u32;
+        let frames = req.frames.saturating_sub(1 + tail).div_ceil(4) * 4 + 1 + tail;
+        let n = (frames * req.width * req.height * 3) as usize;
+        let samples = (frames as f64 / req.fps * 44100.0) as usize;
+        Ok((ImageBatch::from_u8(frames, req.height, req.width, 3, vec![128; n]), AudioData { sample_rate: 44100, channels: vec![Arc::new(vec![0.0; samples]); 2] }))
+    }
+
+    fn magi2_load(&self, files: &Magi2Files) -> EngineResult<()> {
+        tracing::info!("[mock] magi2_load {}", files.model.name);
+        Ok(())
+    }
+
     fn image_to_3d(&self, req: &ImageTo3DRequest, progress: &mut dyn ProgressSink) -> EngineResult<Vec<u8>> {
         tracing::info!("[mock] image_to_3d {} {:?} seed {} res {}", req.diffusion_model.name, req.image, req.seed, req.resolution);
         if req.mask.is_none() && !req.image.has_alpha() {

@@ -21,7 +21,7 @@ fn h3_compact_flags() {
 
 #[test]
 fn fixed_sampling_modes_reject_both_flags_before_loading() {
-    for mode in ["--generate-text", "--tipo", "--nemotron", "--beers", "--dreamlite2", "--wegen2"] {
+    for mode in ["--generate-text", "--tipo", "--nemotron", "--beers", "--dreamlite2", "--wegen2", "--magi2"] {
         for (flag, value) in [("--scheduler", "simple"), ("--sampler", "euler")] {
             let args = Args::try_parse_from(["test", mode, flag, value]).unwrap();
             assert!(args.validate_generation().unwrap_err().to_string().contains(flag));
@@ -83,6 +83,7 @@ fn modes_accept_their_own_options_without_files() {
         &["--beers", "--shift", "3"],
         &["--dreamlite2", "--image", "lake.png", "--image-cfg", "1.5"],
         &["--wegen2", "--image", "lake.png"],
+        &["--magi2", "--frames", "9", "--fps", "25", "--width", "64", "--height", "48"],
         &["--ltx", "--frames", "25", "--fps", "25", "--width", "64", "--height", "96", "--first-frame", "lake.png", "--sampler", "euler"],
         &["--h3", "--riflex", "15"],
         &["--anima", "--image", "lake.png", "--snapref", "adapter"],
@@ -103,6 +104,8 @@ fn invalid_combinations_fail_before_loading() {
         (&["--beers", "--vae", "missing"], "--vae"),
         (&["--dreamlite2", "--shift", "3"], "--shift"),
         (&["--wegen2", "--negative", "fog"], "--negative"),
+        (&["--magi2", "--image", "lake.png"], "--image"),
+        (&["--magi2", "--fps", "24"], "12.5 or 25"),
         (&["--ltx", "--width", "64", "--height", "48"], "multiples of 32"),
         (&["--ltx", "--last-frame", "lake.png"], "--last-frame"),
         (&["--ltx", "--lora", "x"], "--lora"),

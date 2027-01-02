@@ -318,6 +318,10 @@ pub enum EmptyLatentKind {
     MiniMaxH3AudioVideo { width: u32, height: u32, length: u32 },
     /// `MiniMaxH3ImageConditioning`'s latent for MiniMax-H3-Image: one frame, `[1, 24, 1, H/16, W/16]`.
     MiniMaxH3Image { width: u32, height: u32 },
+    /// `EmptyLTXVLatentVideo`: `[B, 128, (length - 1) / 8 + 1, H/32, W/32]`.
+    LtxvVideo { width: u32, height: u32, length: u32 },
+    /// `LTXVEmptyLatentAudio`: `[B, 8, round(frames / fps * 25), 16]`.
+    LtxvAudio { frames: u32, fps: f64 },
     /// `RelayVSRConditioning`'s latent: `[1, 48, keyframes, latent_height, latent_width]`, zeros. `width`, `height` and
     /// `frames` are the upscaled clip it decodes to.
     RelayVsr { keyframes: u32, latent_height: u32, latent_width: u32, width: u32, height: u32, frames: u32 },

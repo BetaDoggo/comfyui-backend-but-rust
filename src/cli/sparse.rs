@@ -7,12 +7,12 @@ use diffusion::samplers::ModelSampling;
 impl Args {
     pub(super) fn reject_video_options(&self) -> Result<()> {
         let flags = [
-            (self.first_frame.is_some(), "--first-frame"),
+            (self.first_frame.is_some() && !self.ltx, "--first-frame"),
             (self.last_frame.is_some(), "--last-frame"),
             (!self.ref_video.is_empty(), "--ref-video"),
             (!self.ref_audio.is_empty(), "--ref-audio"),
             (self.context_windows.is_some(), "--context-windows"),
-            (self.frames.is_some(), "--frames"),
+            (self.frames.is_some() && !self.ltx, "--frames"),
             (self.riflex.is_some(), "--riflex"),
             (self.ref_kv_refresh.is_some(), "--ref-kv-refresh"),
             (self.prune_refs.is_some(), "--prune-refs"),

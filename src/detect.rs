@@ -3,7 +3,7 @@ use crate::cli::Args;
 use anyhow::{bail, Context, Result};
 use clap::{ArgMatches, FromArgMatches, Id};
 use diffusion::pipeline::FluxArch;
-use diffusion::{anima, beers, dit, dreamlite2, h3, ideogram, ming, moss, nemotron, qwen21, qwenimage, refrain, st::SafeTensors, unet, wegen2};
+use diffusion::{anima, beers, dit, dreamlite2, h3, ltx, ideogram, ming, moss, nemotron, qwen21, qwenimage, refrain, st::SafeTensors, unet, wegen2};
 
 pub(super) fn resolve(matches: ArgMatches) -> Result<Args> {
     let mut args = Args::from_arg_matches(&matches)?;
@@ -81,6 +81,10 @@ fn detect(st: &SafeTensors, args: &mut Args) -> Result<&'static str> {
         (&mut args.nemotron, "--nemotron")
     } else if st.metadata.get("wegen2").is_some_and(|v| v == wegen2::FORMAT) {
         (&mut args.wegen2, "--wegen2")
+    } else if ltx::is_ltx25(has) {
+        (&mut args.ltx, "--ltx")
+    } else if ltx::is_other_ltx(has) {
+        bail!("{}", ltx::OTHER);
     } else if beers::is_beers(has) {
         (&mut args.beers, "--beers")
     } else if dreamlite2::is_dreamlite2(st) {

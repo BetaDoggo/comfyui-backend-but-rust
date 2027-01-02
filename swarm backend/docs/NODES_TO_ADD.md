@@ -87,7 +87,7 @@ Each needs its own model code, kernels, text encoder and VAE. The nodes themselv
 |---|---|
 | `FluxDisableGuidance`, `FluxKVCache`, `CLIPTextEncodeFlux`, `USOStyleReference`, `UltraTexConditioning` | The rest of FLUX's nodes |
 | `Wan*`, `wanBlockSwap`, `SCAIL2ColoredMask`, `GenerateTracks`, `Bernini*`, `VOID*` | Wan and models built on it. RelayVSR already runs a Wan 2.2 model |
-| `LTX*`, `ModelSamplingLTXV`, `EmptyLTXVLatentVideo`, `TextGenerateLTX2Prompt`, `GetICLoRAParameters` | LTX-V |
+| The other `LTX*`, `ModelSamplingLTXV`, `TextGenerateLTX2Prompt`, `GetICLoRAParameters` | LTX-V. LTX 2.5 already runs |
 | `*Hunyuan*` | Hunyuan image, video and 3D |
 | `EmptyQwenImageLayeredLatentImage`, `TextEncodeZImageOmni` | Qwen-Image-Layered and Z-Image Omni |
 | `CLIPTextEncodeSD3`, `QuadrupleCLIPLoader`, `CLIPTextEncodeHiDream`, `HiDreamO1PatchSeamSmoothing`, `CLIPTextEncodeLumina2`, `CLIPTextEncodePixArtAlpha`, `CLIPTextEncodeKandinsky5`, `Kandinsky5ImageToVideo`, `*Cosmos*`, `EmptyMochiLatentVideo`, `*Chroma*`, `StableCascade_*`, `ModelSamplingStableCascade`, `TextEncodeBooguEdit`, `TextEncodeFibo2`, `TextEncodeJoyImageEdit`, `TextEncodeMageFlowEdit`, `PiDConditioning`, `SUPIRApply`, `PhotoMaker*`, `*ARVideo*` | Other image and video families |

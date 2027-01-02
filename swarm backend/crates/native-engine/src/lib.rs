@@ -233,6 +233,14 @@ impl Engine for NativeEngine {
                 self.gen().ensure_h3_te(&file.path).map_err(internal)?;
                 MINIMAX_ENCODER
             }
+            LTX_ENCODER => {
+                // mapped as it encodes: it doesn't fit beside the model
+                let st = diffusion::st::SafeTensors::open(&file.path).map_err(internal)?;
+                if !diffusion::ltxte::is_ltx_te(&st) {
+                    return Err(unsupported(format!("{} as LTX 2.5's text encoder, which should be Gemma 4 12B with LTX 2.5's projection", file.name)));
+                }
+                LTX_ENCODER
+            }
             CHROMA_ENCODER if has_t5(file) => {
                 self.gen().ensure_flux_te(&file.path, None).map_err(internal)?;
                 CHROMA_ENCODER
@@ -248,7 +256,7 @@ impl Engine for NativeEngine {
                 self.gen().ensure_te(&file.path).map_err(internal)?;
                 name
             }
-            t => return Err(unsupported(format!("text encoder type {t} (this backend only runs Krea 2, Anima, MOSS Image, Qwen-Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6, Z-Image, SD 3, FLUX and MiniMax H3)"))),
+            t => return Err(unsupported(format!("text encoder type {t} (this backend only runs Krea 2, Anima, MOSS Image, Qwen-Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6, Z-Image, SD 3, FLUX, LTX 2.5 and MiniMax H3)"))),
         };
         Ok(TextEncoderHandle { sources: req.files.clone(), encoder_type: encoder_type.into(), device: req.device.clone(), engine: Opaque::none(), patches: vec![] })
     }
@@ -265,7 +273,7 @@ impl Engine for NativeEngine {
             self.gen().ensure_seedvr_vae(&req.file.path).map_err(internal)?;
             return Ok(VaeHandle::new(Some(req.file.clone()), Opaque::none()));
         }
-        if is_h3_vae(&req.file) {
+        if is_h3_vae(&req.file) || is_ltx_vae(&req.file) {
             return Ok(VaeHandle::new(Some(req.file.clone()), Opaque::none()));
         }
         let mut gen = self.gen();
@@ -297,6 +305,7 @@ impl Engine for NativeEngine {
             ANIMA_ENCODER => Family::Anima,
             MOSS_ENCODER => Family::Moss,
             MINIMAX_ENCODER => Family::H3,
+            LTX_ENCODER => Family::Ltx,
             QWEN21_ENCODER => Family::Qwen21,
             QWEN_IMAGE_ENCODER => Family::QwenImage,
             MING_ENCODER => Family::Ming,
@@ -368,6 +377,20 @@ impl Engine for NativeEngine {
                 PixelInfo::image(width, height, req.batch_size),
             ));
         }
+        if let EmptyLatentKind::LtxvVideo { width, height, length } = req.kind {
+            let t = length.saturating_sub(1) / 8 + 1;
+            return Ok(Latent::single(
+                LatentTensor { format: LatentFormat::LtxvVideo, shape: vec![req.batch_size as usize, diffusion::ltx::VIDEO_C, t as usize, height as usize / 32, width as usize / 32], data: Opaque::none() },
+                PixelInfo { frames: (t - 1) * 8 + 1, ..PixelInfo::image(width, height, req.batch_size) },
+            ));
+        }
+        if let EmptyLatentKind::LtxvAudio { frames, fps } = req.kind {
+            let t = diffusion::ltx::audio_latents(frames as usize, fps);
+            return Ok(Latent::single(
+                LatentTensor { format: LatentFormat::LtxvAudio, shape: vec![req.batch_size as usize, diffusion::ltx::AUDIO_C, t, diffusion::ltx::AUDIO_F], data: Opaque::none() },
+                PixelInfo { frames, fps: Some(fps), audio_seconds: Some(frames as f64 / fps), ..PixelInfo::image(0, 0, req.batch_size) },
+            ));
+        }
         if let EmptyLatentKind::Flux2 { width, height } = req.kind {
             let (b, h, w) = (req.batch_size as usize, height as usize / 16, width as usize / 16);
             return Ok(Latent::single(
@@ -429,6 +452,12 @@ impl Engine for NativeEngine {
         }
         if family == Family::H3 {
             return self.sample_h3(req, &settings, progress);
+        }
+        if req.scheduler == "ltx25" && family != Family::Ltx {
+            return Err(unsupported("the ltx25 scheduler on a model other than LTX 2.5"));
+        }
+        if family == Family::Ltx {
+            return self.sample_ltx(req, &settings, progress);
         }
         if family == Family::H3Image {
             return self.sample_h3_image(req, &settings, progress);
@@ -503,7 +532,7 @@ impl Engine for NativeEngine {
             Family::Flux(arch) => self.sample_flux(req, arch, shape, &settings, &plan, progress)?,
             Family::Sd => self.sample_sd(req, shape, &settings, &plan, progress)?,
             Family::SenseNova => self.sample_sensenova(req, shape, &settings, &plan, progress)?,
-            Family::H3 | Family::H3Image | Family::SeedVr2 | Family::RelayVsr => unreachable!("H3, SeedVR2 and RelayVSR sample above"),
+            Family::H3 | Family::H3Image | Family::Ltx | Family::SeedVr2 | Family::RelayVsr => unreachable!("H3, LTX 2.5, SeedVR2 and RelayVSR sample above"),
         })
     }
 
@@ -514,6 +543,9 @@ impl Engine for NativeEngine {
         let (LatentSamples::AudioVideo { video: t, .. } | LatentSamples::Single(t)) = &req.latent.samples;
         if let Some(frames) = t.data.downcast_ref::<HostLatent>().filter(|_| t.format == LatentFormat::MiniMaxH3Video).and_then(|d| d.dwd.as_ref()) {
             return Ok(frames.clone());
+        }
+        if t.format == LatentFormat::LtxvVideo {
+            return self.decode_ltx(req, t, progress);
         }
         match &req.latent.samples {
             LatentSamples::AudioVideo { video, .. } => return self.decode_h3(req, video, progress),
@@ -613,6 +645,10 @@ impl Engine for NativeEngine {
         if is_seedvr2_vae(file) {
             return self.encode_seedvr(file, &req.pixels, tiles);
         }
+        if is_ltx_vae(file) {
+            // whole frames at a time need no tiles
+            return self.encode_ltx(file, &req.pixels);
+        }
         if is_qwen21_vae(file) {
             return self.encode_qwen21(file, &req.pixels, tiles);
         }
@@ -694,7 +730,10 @@ impl Engine for NativeEngine {
 
     fn vae_decode_audio(&self, req: &VaeDecodeAudioRequest) -> EngineResult<AudioData> {
         let _report = diffusion::cuda::profile::report("vae_decode_audio");
-        self.decode_h3_audio(req)
+        match &req.latent.samples {
+            LatentSamples::AudioVideo { audio: t, .. } | LatentSamples::Single(t) if t.format == LatentFormat::LtxvAudio => self.decode_ltx_audio(req, t),
+            _ => self.decode_h3_audio(req),
+        }
     }
 
     fn warmup(&self, req: &WarmupRequest) -> EngineResult<()> {
@@ -720,6 +759,7 @@ impl Engine for NativeEngine {
                     gen.ensure_ming_te(&te)
                 }
                 MINIMAX_ENCODER => gen.ensure_h3_te(&f.path),
+                LTX_ENCODER => Ok(()),
                 CHROMA_ENCODER => gen.ensure_flux_te(&f.path, None),
                 SD1_ENCODER | SDXL_ENCODER => gen.ensure_sd(&f.path),
                 SENSENOVA_ENCODER => gen.ensure_sensenova_te(&f.path),
@@ -728,7 +768,7 @@ impl Engine for NativeEngine {
             }
             .map_err(internal)?;
         }
-        if let Some(f) = req.vae.source.as_ref().filter(|f| !is_h3_vae(f)) {
+        if let Some(f) = req.vae.source.as_ref().filter(|f| !is_h3_vae(f) && !is_ltx_vae(f)) {
             if is_relayvsr_vae(f) {
                 gen.ensure_relayvsr_vae(&f.path)
             } else if is_seedvr2_vae(f) {

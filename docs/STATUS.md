@@ -124,6 +124,7 @@ parameter. Its "Works" only means the server does, and this page is what counts.
 | P1 | [Long Video tab](../swarm%20backend/longvideo-extension/README.md) | |
 | P1 | HyperFlow H3 Flash text to video (`fl2va`) | |
 | P1 | H3 `--prune-refs` and `--ref-kv-refresh` | Not byte-identical. See [MiniMax H3](MODELS.md#reference-pictures-and-keyframes) |
+| P1 | [LTX 2.5](MODELS.md#ltx-25) distilled: text and a first picture to video with sound | LoRAs, last frames and the latent upscaler are refused |
 | P1 | Video and audio output formats | mp4, webm, mov, gif and audio files |
 
 ### 3D
@@ -202,5 +203,5 @@ features may skip them.
 | P2 | Stable Diffusion 3.5 Large, Qwen-Image-Layered | Refused |
 | P2 | FLUX.1 Fill, Canny, Depth and Redux | Refused |
 | P2 | Anima LLLite ControlNet | Needs patch hooks inside the blocks |
-| P3 | Wan, LTX-V, Hunyuan and other video models | Their stock nodes only reach the mock |
+| P3 | Wan, older LTX-V, Hunyuan and other video models | Their stock nodes only reach the mock |
 | P3 | Text to audio: ACE-Step, YuE and MiniMax Music | |

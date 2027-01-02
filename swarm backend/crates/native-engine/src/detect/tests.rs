@@ -746,6 +746,22 @@ fn wegen2_files_are_told_by_their_metadata() {
 }
 
 #[test]
+fn ltx_2_5_is_told_from_older_versions() {
+    let files = Files::new("ltx");
+    let own: Tensors = vec![("patchify_proj.weight", "BF16", &[4096, 128]), ("audio_patchify_proj.weight", "BF16", &[2048, 128]), ("keyframes_abs_pos_embedding", "BF16", &[4096]),
+        ("transformer_blocks.0.attn1.to_gate_logits.weight", "BF16", &[32, 4096]),
+        ("transformer_blocks.0.attn1.to_q.weight", "BF16", &[4096, 4096])];
+    let file = files.file("own", &own);
+    assert_eq!(check_dit(&file).unwrap(), Family::Ltx);
+    let found = inspect(&file, |_| None).unwrap();
+    assert_eq!((found.family, found.defaults.len()), ("LTX 2.5", 3));
+    assert_eq!(check_dit(&prefixed(&files, "checkpoint", &own)).unwrap(), Family::Ltx);
+    let older = refusal(&files.file("older", &[("patchify_proj.weight", "BF16", &[2048, 128]), ("transformer_blocks.0.attn1.to_q.weight", "BF16", &[2048, 2048]),
+        ("adaln_single.linear.weight", "BF16", &[12288, 2048])]));
+    assert!(older.contains("LTX"), "{older}");
+}
+
+#[test]
 fn dreamlite2_is_told_by_its_layers() {
     let files = Files::new("dreamlite2");
     let keys = ["dl2_patch_embed.weight", "dl2_time_mlp.1.weight", "full_attention_blocks_before.0.attn1.to_q.weight"];

@@ -45,6 +45,9 @@ pub(crate) const SD3_ENCODER: &str = "sd3";
 pub(crate) const FLUX3_ENCODER: &str = "flux3";
 pub(crate) const ZIMAGE_ENCODER: &str = "lumina2";
 
+/// LTX 2.5's Gemma 4 12B, with the projection of its states.
+pub(crate) const LTX_ENCODER: &str = "ltxv";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Family {
     Krea2,
@@ -53,6 +56,8 @@ pub(crate) enum Family {
     H3,
     /// MiniMax-H3-Image: H3's transformer without audio, on its own sigma grid
     H3Image,
+    /// LTX 2.5: video with sound
+    Ltx,
     Qwen21,
     /// Qwen-Image, and Qwen-Image-Edit from reference latents
     QwenImage,
@@ -251,6 +256,13 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         check_format(file, &h, "MiniMax H3", "blocks.0.attn.qkv_proj")?;
         return Ok(Family::H3);
     }
+    if diffusion::ltx::is_ltx25(|k| h.get(k).is_some()) {
+        check_format(file, &h, "LTX 2.5", "transformer_blocks.0.attn1.to_q")?;
+        return Ok(Family::Ltx);
+    }
+    if diffusion::ltx::is_other_ltx(|k| h.get(k).is_some()) {
+        return Err(unsupported(format!("{}: {}", file.name, diffusion::ltx::OTHER)));
+    }
     if wegen2_file(&file.path) {
         return Err(unsupported(format!(
             "{}: WeGen2 runs only through its own node, WeGen2ImageGenerate. In SwarmUI, install the WeGen2 extension (swarm backend/wegen2-extension), which sends it for this model",
@@ -270,7 +282,7 @@ pub(crate) fn check_dit(file: &ModelFile) -> EngineResult<Family> {
         )));
     }
     if !diffusion::dit::is_krea2(|k| h.get(k).is_some()) {
-        return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen-Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6, Z-Image, SD 3.5 Medium, FLUX.1, Chroma, FLUX.2 klein and dev, FLUX.3, SenseNova U1.6, SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image models", file.name)));
+        return Err(unsupported(format!("{}: this backend only runs Krea 2, Anima, MOSS Image, Qwen-Image, Qwen Image 2.1, Ming-Image, Ideogram 4.6, Z-Image, SD 3.5 Medium, FLUX.1, Chroma, FLUX.2 klein and dev, FLUX.3, SenseNova U1.6, SD 1.x, SDXL, LTX 2.5, MiniMax H3 and MiniMax-H3-Image models", file.name)));
     }
     check_format(file, &h, "Krea 2", "blocks.0.attn.gate")?;
     Ok(Family::Krea2)
@@ -516,6 +528,11 @@ pub(crate) fn is_h3_vae(file: &ModelFile) -> bool {
     read_header(&file.path).is_ok_and(|h| h.get("decoder.transformer_blocks.0.scale1").is_some() || h.get("pre_block.attn.zero_k_bias").is_some())
 }
 
+/// True for LTX 2.5's video or audio VAE, which load when they're used.
+pub(crate) fn is_ltx_vae(file: &ModelFile) -> bool {
+    diffusion::st::SafeTensors::open(&file.path).is_ok_and(|s| diffusion::ltxvae::is_video_vae(&s) || diffusion::ltxvae::is_audio_vae(&s))
+}
+
 /// True for SeedVR2's VAE.
 pub(crate) fn is_seedvr2_vae(file: &ModelFile) -> bool {
     read_header(&file.path).is_ok_and(|h| diffusion::seedvr::is_seedvr2_vae(|k| h.get(k).is_some()))
@@ -602,6 +619,11 @@ pub(crate) fn inspect(file: &ModelFile, refusal: impl Fn(&str) -> Option<String>
             f::H3
         }
         Family::H3Image => f::H3_IMAGE,
+        Family::Ltx => {
+            result.family = "LTX 2.5";
+            result.defaults.extend([f::LTX.te, f::LTX.vae, f::LTX.audio_vae]);
+            return Ok(result);
+        }
         Family::Sd => {
             let xl = sd_file_is_xl(file)?;
             let st = diffusion::st::SafeTensors::open(&file.path).map_err(internal)?;

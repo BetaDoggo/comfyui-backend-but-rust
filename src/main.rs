@@ -156,6 +156,9 @@ fn run(args: Args) -> Result<()> {
     if args.wegen2 {
         return runners::run_wegen2(&args, &jobs, load);
     }
+    if args.ltx {
+        return runners::run_ltx(&args, &jobs, load);
+    }
     if args.anima {
         return runners::run_anima(&args, &jobs, load);
     }

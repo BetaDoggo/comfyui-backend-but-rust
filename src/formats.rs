@@ -695,11 +695,11 @@ pub fn layers(st: &SafeTensors, pre: &str, of: &[&str]) -> Vec<String> {
 const PREFIXES: [&str; 4] = ["model.diffusion_model.", "model.model.", "net.", "model."];
 /// A tensor of each family of diffusion models. A prefix is only one if it is before one of these: text encoders, VAEs and
 /// LoRAs, whose own names can start alike, stay as they are. A new family adds its own.
-const MARKS: [&str; 16] = ["shared_block_modulation.weight", "llm_adapter.blocks.0.cross_attn.q_proj.weight", "txtfusion.projector.weight",
+const MARKS: [&str; 17] = ["shared_block_modulation.weight", "llm_adapter.blocks.0.cross_attn.q_proj.weight", "txtfusion.projector.weight",
     "video_patch_proj.weight", "transformer_blocks.0.attn.norm_q.weight", "llm_cond_proj.weight", "cap_embedder.1.weight",
     "fm_modules.fm_head.conv1.weight", "blocks.0.attn.proj_qkv.vid.weight", "lq_proj_in.conv1.weight", "input_blocks.0.0.weight",
     "shared.net.blocks.0.mlp.layer1.weight", "double_blocks.0.img_attn.norm.key_norm.scale", "double_blocks.0.img_attn.norm.key_norm.weight",
-    "content_mode_blocks.image.0.attn_out.weight", "joint_blocks.0.context_block.attn.qkv.weight"];
+    "content_mode_blocks.image.0.attn_out.weight", "joint_blocks.0.context_block.attn.qkv.weight", "audio_patchify_proj.weight"];
 
 /// The tensors that a file names with a prefix, and the names the models' code reads them by: without it, as ComfyUI strips
 /// it for every model. The rest of a checkpoint, such as its VAE, isn't among them.

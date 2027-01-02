@@ -142,6 +142,22 @@ pub fn decode_video(ffmpeg: &str, temp_dir: &Path, bytes: &[u8]) -> Result<Video
     Ok(VideoClip { frames, fps, audio })
 }
 
+/// A picture as one H.264 frame at `crf` keeps it, its sides cut to even lengths: `LTXVPreprocess`, which gives a still the
+/// look of the video a model learned from.
+pub fn compress_still(ffmpeg: &str, temp_dir: &Path, picture: &ImageBatch, crf: u32) -> Result<ImageBatch> {
+    super::images::check_frame(picture, 0)?;
+    if picture.count != 1 || picture.width < 2 || picture.height < 2 {
+        bail!("compressing {} pictures of {}x{}", picture.count, picture.width, picture.height);
+    }
+    let tmp = TempFiles::new(temp_dir);
+    let out = tmp.path("still.mp4");
+    let (size, crf) = (format!("{}x{}", picture.width, picture.height), crf.to_string());
+    let args = ["-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &size, "-r", "1", "-i", "-", "-y", "-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2:0:0",
+        "-sws_flags", "bilinear", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", &crf, "-preset", "veryfast", path_str(&out)?];
+    run_ffmpeg(ffmpeg, &args, Some((picture, false)))?;
+    Ok(decode_video(ffmpeg, temp_dir, &std::fs::read(&out)?)?.frames)
+}
+
 /// Pulls `WxH` and `N fps` from ffmpeg's `Stream #0:0...: Video: ...` banner line.
 pub(super) fn parse_video_stream_info(stderr: &str) -> Option<(u32, u32, f64)> {
     let line = stderr.lines().find(|l| l.contains("Stream #") && l.contains("Video:"))?;

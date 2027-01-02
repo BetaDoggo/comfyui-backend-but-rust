@@ -429,12 +429,14 @@ type Ticket = (Option<PinnedBuf>, Option<Event>);
 struct Staging {
     tickets: Mutex<Vec<Ticket>>,
     ready: Condvar,
+    /// Buffers on their way from [`Staging::make`], counted under the lock of `tickets`.
+    making: AtomicUsize,
     generation: AtomicU64,
 }
 
 impl Staging {
     fn new() -> Self {
-        Staging { tickets: Mutex::new((0..STAGING).map(|_| (None, None)).collect()), ready: Condvar::new(), generation: AtomicU64::new(0) }
+        Staging { tickets: Mutex::new((0..STAGING).map(|_| (None, None)).collect()), ready: Condvar::new(), making: AtomicUsize::new(0), generation: AtomicU64::new(0) }
     }
 
     fn current(&self, generation: u64) -> bool {
@@ -457,7 +459,18 @@ impl Staging {
 
     fn put(&self, t: Ticket) {
         self.tickets.lock().unwrap().push(t);
-        self.ready.notify_one();
+        // a reader may wait for a ticket, and `empty` for the last buffer being made
+        self.ready.notify_all();
+    }
+
+    /// Put a ticket with a new buffer of `size` bytes, counted in `making` since it was asked for. A reader finds an
+    /// empty ticket, and takes the buffer itself, if there is none to be had.
+    fn make(&self, size: usize) {
+        let buf = PinnedBuf::alloc(size).ok();
+        let mut q = self.tickets.lock().unwrap();
+        self.making.fetch_sub(1, Ordering::SeqCst);
+        q.push((buf, None));
+        self.ready.notify_all();
     }
 
     fn start(&self, generation: u64) {
@@ -468,7 +481,11 @@ impl Staging {
 
     /// Give the waiting buffers back. Their copies must be finished.
     fn empty(&self) {
-        self.tickets.lock().unwrap().iter_mut().for_each(|t| *t = (None, None));
+        let mut q = self.tickets.lock().unwrap();
+        while self.making.load(Ordering::SeqCst) > 0 {
+            q = self.ready.wait(q).unwrap();
+        }
+        q.iter_mut().for_each(|t| *t = (None, None));
     }
 }
 
@@ -520,6 +537,9 @@ struct Lazy {
     stage_only: bool,
     /// Reuse the first staged copy of a repeatedly streamed unit while RAM permits.
     keep_staged: bool,
+    /// Makes the buffers that take the place of kept ones, each of the size sent, beside the reader: page-locking one takes
+    /// as long as reading a unit from a fast drive.
+    maker: Option<(mpsc::Sender<usize>, std::thread::JoinHandle<()>)>,
     want: mpsc::Sender<(usize, u64)>,
     done: mpsc::Receiver<Staged>,
     staging: Arc<Staging>,
@@ -555,6 +575,10 @@ impl Drop for Lazy {
         }
         for r in self.readers.drain(..) {
             let _ = r.join();
+        }
+        if let Some((make, maker)) = self.maker.take() {
+            drop(make);
+            let _ = maker.join();
         }
     }
 }
@@ -875,7 +899,7 @@ impl WeightSet {
         }
         let total: usize = layouts.iter().map(|l| l.size).sum();
         eprintln!("[{name}] {n} units, {:.2} GB: {} resident, {} streamed via {} slots, read on use", total as f64 / 1e9, plan.resident, streamed.len(), slots.len());
-        let lazy = Lazy { st, images, keep, streams, stage_only: false, keep_staged: false, want, done, staging, staged: HashMap::new(), asked: HashSet::new(), filled: vec![false; n], generation: 0, readers };
+        let lazy = Lazy { st, images, keep, streams, stage_only: false, keep_staged: false, maker: None, want, done, staging, staged: HashMap::new(), asked: HashSet::new(), filled: vec![false; n], generation: 0, readers };
         Ok(WeightSet { name: name.to_string(), layouts, stores, rewritten: vec![false; n], streamed, slot_of: HashMap::new(), next_rank: 0, rr: 0, slots, copy: Stream::new()?, lazy: Some(lazy), comfy, patcher: None, copied_bytes: 0 })
     }
 
@@ -967,6 +991,11 @@ impl WeightSet {
     pub(crate) fn keep_staged_blocks(&mut self) {
         if let Some(l) = &mut self.lazy {
             l.keep_staged = true;
+            l.maker.get_or_insert_with(|| {
+                let (make, sizes) = mpsc::channel::<usize>();
+                let staging = l.staging.clone();
+                (make, std::thread::spawn(move || sizes.iter().for_each(|size| staging.make(size))))
+            });
         }
     }
 
@@ -1104,17 +1133,27 @@ impl WeightSet {
         };
         // Only the compute thread knows that this unit streamed. Keep its
         // pinned buffer instead of registering the mapping on the second pass.
-        // Charge the full staging allocation, including padding, to the RAM budget.
+        // Charge the full staging allocation, including padding, to the RAM budget, and those being made with it.
+        let making = l.staging.making.load(Ordering::SeqCst);
         if l.keep_staged && buf.is_pinned() && l.streams[unit].load(Ordering::Relaxed)
             // Leave room to replace this staging buffer before retaining it as a cache.
-            && pinned_remaining().is_none_or(|free| free >= buf.size().next_multiple_of(4096))
-            && available_ram().is_some_and(|free| free >= buf.size() as u64 + KEEP_RAM_FREE)
+            && pinned_remaining().is_none_or(|free| free >= (making + 1) * buf.size().next_multiple_of(4096))
+            && available_ram().is_some_and(|free| free >= (making + 1) as u64 * buf.size() as u64 + KEEP_RAM_FREE)
             && l.images[unit].read().unwrap().is_none()
         {
-            let src = buf.ptr() as usize;
+            let (src, staged) = (buf.ptr() as usize, buf.size());
             *l.images[unit].write().unwrap() = Some(Image::Pinned(buf));
-            l.staging.put((None, None));
             self.layouts[unit].evict(&l.st);
+            // another buffer, if a unit that nobody asked for yet will need one
+            let more = (0..self.len()).any(|v| !self.lazy.as_ref().unwrap().asked.contains(&v) && self.needs_data(v) && !self.has_direct(v));
+            let l = self.lazy.as_ref().unwrap();
+            match &l.maker {
+                Some((make, _)) if more => {
+                    l.staging.making.fetch_add(1, Ordering::SeqCst);
+                    make.send(staged)?;
+                }
+                _ => l.staging.put((None, None)),
+            }
             return self.copy_direct(unit, &[(0, src, size)], dst);
         }
         // SAFETY: `buf` goes back to the staging pool with the copy's event, so it isn't reused early
@@ -1587,6 +1626,10 @@ mod tests {
                     assert!(bytes.iter().all(|&b| b == i as u8));
                 }
                 let lazy = weights.lazy.as_ref().unwrap();
+                if !encoder && available_ram().is_some_and(|free| free > KEEP_RAM_FREE + (1 << 30)) {
+                    // kept from the first pass on
+                    assert!(lazy.images.iter().all(|img| matches!(&*img.read().unwrap(), Some(Image::Pinned(_)))));
+                }
                 if lazy.stage_only {
                     assert!(lazy.asked.is_empty());
                     assert!(lazy.images.iter().all(|img| img.read().unwrap().is_none()));
@@ -1599,6 +1642,10 @@ mod tests {
                 assert!(lazy.streams.iter().all(|s| s.load(Ordering::Relaxed)));
             }
             weights.replan(Plan { resident: 0, slots: 0 })?;
+            // a parked set holds no staging buffer, one that was still being made included
+            let staging = &weights.lazy.as_ref().unwrap().staging;
+            let tickets = staging.tickets.lock().unwrap();
+            assert!(staging.making.load(Ordering::SeqCst) == 0 && tickets.len() <= STAGING && tickets.iter().all(|t| t.0.is_none()));
         }
         drop(file);
         std::fs::remove_file(path)?;

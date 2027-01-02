@@ -28,6 +28,10 @@ pub enum LatentFormat {
     MiniMaxH3Video,
     /// MiniMax H3 audio half of the joint latent: `[B, 32, 2, round(frames / 24 * 40)]`.
     MiniMaxH3Audio,
+    /// LTX 2.5's video: `[B, 128, T, H/32, W/32]`, `T = (frames - 1) / 8 + 1`.
+    LtxvVideo,
+    /// LTX 2.5's sound: `[B, 8, round(frames / fps * 25), 16]`.
+    LtxvAudio,
     /// SeedVR2's VAE: `[B, 16, H/8, W/8]` for one frame, `[B, 16, T, H/8, W/8]` for a clip (ComfyUI's is always 5D). Made by
     /// `VAEEncode` with the SeedVR2 VAE, sampled by the SeedVR2 model with `SeedVR2Conditioning`.
     SeedVr2,

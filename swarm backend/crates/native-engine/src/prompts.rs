@@ -66,6 +66,9 @@ fn prompt_chunks(leaves: &[PromptLeaf], family: Family) -> Result<Chunks, String
     if chunks.len() != 1 && matches!(family, Family::H3 | Family::H3Image) {
         return Err("<break> on MiniMax H3 (ComfyUI's model fails on the joined chunks: their token tags cover only the first)".into());
     }
+    if chunks.len() != 1 && family == Family::Ltx {
+        return Err("<break> on LTX 2.5".into());
+    }
     if chunks.len() != 1 && family == Family::Ming {
         return Err("<break> on Ming-Image".into());
     }
@@ -84,6 +87,8 @@ fn chunk_segments(leaves: &[PromptLeaf], family: Family) -> Result<Vec<(String, 
             // SenseNova's tokenizer gives every token weight 1, and its prompts are keys and values ComfyUI never weights
             PromptLeafKind::Text(_) if family == Family::SenseNova && leaf.weight != 1.0 => return Err("prompt weights on SenseNova".into()),
             PromptLeafKind::Text(t) if family == Family::SenseNova => text.push_str(t),
+            // ComfyUI's tokenizer for Gemma drops weights
+            PromptLeafKind::Text(_) if family == Family::Ltx && leaf.weight != 1.0 => return Err("prompt weights on LTX 2.5".into()),
             // the weights would scale hidden states that reach the model by two routes
             PromptLeafKind::Text(_) if family == Family::Ming && leaf.weight != 1.0 => return Err("prompt weights on Ming-Image".into()),
             // ComfyUI's Ideogram tokenizer drops weights, and the model's context norm would cancel a uniform one

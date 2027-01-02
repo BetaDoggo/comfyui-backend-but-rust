@@ -37,6 +37,8 @@ pub struct CondMeta {
     /// MiniMax H3 image-to-video keyframes (`SwarmMiniMaxH3AddKeyframes`).
     pub minimax_keyframes: Vec<MiniMaxKeyframe>,
     pub minimax_frame_count: Option<u32>,
+    /// `LTXVConditioning`: the clip's frames a second, which place its frames in time beside its sound.
+    pub frame_rate: Option<f64>,
     /// `ConditioningMultiply` factor (applied to the embedding by the engine).
     pub multiplier: f64,
     /// `ConditioningZeroOut` was applied: engine should use zeros of the embedding's shape.
@@ -185,6 +187,7 @@ impl Default for CondMeta {
             reference_latents_method: None,
             minimax_keyframes: Vec::new(),
             minimax_frame_count: None,
+            frame_rate: None,
             multiplier: 1.0,
             zeroed: false,
             mask: None,

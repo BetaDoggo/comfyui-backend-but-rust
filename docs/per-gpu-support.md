@@ -17,6 +17,7 @@ don't exist for that GPU, so it returns an error.
 | Architecture | sm_75 | sm_86, sm_89 | sm_120 |
 | Image families | All but WeGen2 | All | All |
 | Video (MiniMax H3) | Yes, dense attention only | Yes | Yes |
+| Video (LTX 2.5) | Yes | Yes | Yes |
 | RelayVSR | Blocked | Yes | Yes |
 | Anima FP4 options | Blocked | Blocked | Yes |
 
@@ -49,6 +50,7 @@ don't exist for that GPU, so it returns an error.
 | MiniMax H3, tela's NVFP4 file | Video with audio | Yes | Yes | Fastest with a [pi-H3 adapter](MODELS.md#pi-h3-on-the-rtx-2060) |
 | pi-H3 adapters | Video with audio, in 2 or 4 steps | Yes | Yes | Up to [832x1216 at 124 frames](MODELS.md#pi-h3-on-the-rtx-2060) |
 | HyperFlow H3 Flash (`ref2va`) | Video with audio, in 6 steps | Yes | Yes | |
+| [LTX 2.5](MODELS.md#ltx-25), distilled | Video with sound | Yes | Yes | Mostly streamed from the file |
 | Pixal3D, with BiRefNet | A 3D mesh from an image | Yes | Yes | |
 | Idol (TripoSplat) | A 3D gaussian splat from an image | Yes | Yes | |
 | RelayVSR | Video upscaled x2 or x4 | Blocked | Yes |  |

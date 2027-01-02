@@ -473,7 +473,7 @@ fn hyperflow_comfy_config(meta: &std::collections::HashMap<String, String>) -> O
 const HYPERFLOW_COMFY_FORMAT: u64 = 1;
 
 /// True if `quant` is ComfyUI's int8 ConvRot with 256-wide groups, which these kernels run.
-fn is_convrot256(st: &SafeTensors, quant: &str) -> bool {
+pub(crate) fn is_convrot256(st: &SafeTensors, quant: &str) -> bool {
     let q = st.bytes(quant).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
     q.is_some_and(|q| q["format"] == "int8_tensorwise" && q["convrot"] == true && q["convrot_groupsize"] == 256)
 }

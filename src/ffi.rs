@@ -276,6 +276,21 @@ extern "C" {
     pub fn gpu_h3_im2col3t(inp: P, h: i32, w: i32, c: i32, stride: i32, tstride: i32, to: i32, y0: i32, rows: i32, out: PM, s: PM) -> i32;
     pub fn gpu_h3_group_norm_f16(x: P, out: PM, w: P, b: P, p: i64, c: i32, g: i32, eps: f32, silu: i32, scratch: PM, s: PM) -> i32;
 
+    // LTX 2.5 (csrc/ltx.cu)
+    /// Norm over each `span` and split-half RoPE of bf16 q or k rows, in place.
+    pub fn gpu_ltx_qk(x: PM, stride: i64, w: P, eps: f32, freqs: P, pos: P, rows: i32, spans: i32, span: i32, d: i32, pad: i32, axes: i32, period: i32,
+        round: i32, s: PM) -> i32;
+    pub fn gpu_ltx_gate(x: PM, logits: P, rows: i64, heads: i32, d: i32, s: PM) -> i32;
+    pub fn gpu_ltx_mod(x: P, scale: P, shift: P, out: PM, rows: i64, d: i32, s: PM) -> i32;
+    pub fn gpu_nvfp4_int8(q: P, sf: P, scale2: f32, out: PM, scales: PM, n: i32, k: i32, s: PM) -> i32;
+    pub fn gpu_ltx_gelu_mul(gate: P, up: P, out: PM, n: i64, s: PM) -> i32;
+    pub fn gpu_ltx_add_scaled(x: PM, y: P, scale: f32, n: i64, s: PM) -> i32;
+    pub fn gpu_ltx_pixel_norm(dt: i32, inp: P, out: PM, pixels: i64, c: i32, eps: f32, s: PM) -> i32;
+    pub fn gpu_ltx_im2col3(dt: i32, f0: P, f1: P, f2: P, h: i32, w: i32, c: i32, y0: i32, rows: i32, out: PM, s: PM) -> i32;
+    pub fn gpu_ltx_im2col_causal(dt: i32, inp: P, h: i32, w: i32, c: i32, up: i32, y0: i32, rows: i32, out: PM, s: PM) -> i32;
+    pub fn gpu_ltx_unfold(dt: i32, inp: P, out: PM, h: i32, w: i32, c: i32, pt: i32, ps: i32, t: i32, s: PM) -> i32;
+    pub fn gpu_ltx_fold(dt: i32, y0: P, y1: P, x0: P, x1: P, out: PM, h: i32, w: i32, cy: i32, cx: i32, pt: i32, ps: i32, s: PM) -> i32;
+
     // Trellis 2 / Pixal3D (csrc/trellis.cu and the LayerNorm prologues of kernels.cu)
     pub fn gpu_quant_rows_b(dtype: i32, prologue: i32, x: P, x_stride: i64, norm_w: P, norm_b: P, eps: f32, mod_scale: P,
         mod_shift: P, q: PM, scales: PM, m: i32, k: i32, rotate: i32, s: PM) -> i32;

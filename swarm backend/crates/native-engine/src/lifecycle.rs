@@ -72,6 +72,7 @@ impl NativeEngine {
             Family::Anima => (self.gen().ensure_anima(&file.path), "anima"),
             Family::Moss => (self.gen().ensure_moss(&file.path), "moss-image"),
             Family::H3 => (self.gen().ensure_h3(&file.path), "minimax-h3"),
+            Family::Ltx => (self.gen().ensure_ltx(&file.path), "ltx-video-2.5"),
             Family::H3Image => (self.gen().ensure_h3(&file.path), "minimax-h3-image"),
             Family::Qwen21 => (self.gen().ensure_qwen21(&file.path), "qwen-image-2.1"),
             Family::QwenImage => (self.gen().ensure_qwen_image(&file.path), "qwen-image"),

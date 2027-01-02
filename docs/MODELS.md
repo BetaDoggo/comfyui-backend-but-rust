@@ -17,6 +17,7 @@ models, stochastic samplers and high CFG magnify the difference.
 | SD 1.x and SDXL | Images | `euler`, `simple`, 20 steps, CFG 7 on the CLI | fp16, bf16, fp32 or fp8 base checkpoints with their CLIP and VAE |
 | MiniMax H3 | Video with audio | `res_multistep`, `simple` | `w6a8`, int8 ConvRot or tela's NVFP4 as they are, and [other ComfyUI formats](#file-formats) |
 | HyperFlow H3 Flash | Video with audio, with reference pictures on `ref2va` | `euler` or `res_multistep`, `hyperflow`, 6 steps | int8 ConvRot, ComfyUI's single file of either task |
+| LTX 2.5, distilled | Video with sound, also from a first picture | `euler_ancestral`, `ltx25`, 8 steps, CFG 1 | NVFP4, int8 ConvRot or bf16 |
 | pi-H3 (2- and 4-step DWD adapters) | Video with audio | `euler`, `piflow` (`piflow_1_5` for 1.5's adapters), the adapter's steps, CFG 1 | the adapter on H3's `w6a8` or NVFP4 checkpoint |
 | MiniMax-H3-Image | Images | `euler`, `simple`, 6 steps | int8 ConvRot or ComfyUI NVFP4 as they are, and [other ComfyUI formats](#file-formats). Use `--h3-image` or [automatic detection](USAGE.md#model-family). `--h3` requires video weights |
 | SenseNova U1.6 | Images in pixel space, and edits | `euler`, `normal`; 8 steps at CFG 1 with its LoRA | [any ComfyUI format](#file-formats), such as `sensenova_u1.6_8b_mot_int8_convrot` |
@@ -75,7 +76,6 @@ means the engine returns an error that SwarmUI shows, and never drops the settin
 | Seamless Tileable | Refused | Refused | Refused | Refused | Refused | Refused | - |
 | Background removal | - | - | - | - | - | - | Yes (BiRefNet) |
 
-HyperFlow H3 Flash, pi-H3, MiniMax-H3-Image, SenseNova U1.6, Ming-Image, Ideogram 4.6, Z-Image, FLUX, Chroma, Qwen-Image, Stable Diffusion 3.5, Idol, SeedVR2, RelayVSR, Steppe, ESRGAN, RTX Video Super Resolution, Nemotron-Labs-Image, Beers-CPT, DreamLite2 and WeGen2 aren't in this matrix; their own sections below say what they
 take. ControlNet, IP-Adapter, style models, GLIGEN, LoRA hooks and embeddings are refused on every family. Anima
 takes both `(word:1.2)` and `<weight>`; Qwen Image 2.1's encoder reads `(word:1.2)` as plain text. SD 1.x and SDXL take
 `(word:1.2)` in a plain prompt and `<weight>` through SwarmUI's text node, which reads parentheses literally, as
@@ -106,7 +106,7 @@ models and the Qwen3 and Mistral text encoders convert each layer every time it'
 `--no-quant` (No Quant in the SwarmUI backend's settings) runs float and fp8 files of Anima and MOSS Image in bf16 instead,
 and SD's UNet in fp16. It refuses blocks that mix float and quantized weights.
 
-Refused: GGUF, PyTorch pickle files (`.ckpt`, `.pt`, `.pth`, `.bin`), and formats ComfyUI has no name for. MiniMax H3's and Ming-Image's own text encoders, HyperFlow H3 Flash and the
+Refused: GGUF, PyTorch pickle files (`.ckpt`, `.pt`, `.pth`, `.bin`), and formats ComfyUI has no name for. MiniMax H3's and Ming-Image's own text encoders, LTX 2.5, HyperFlow H3 Flash and the
 [experimental models](#experimental-models) take only the files their sections name. Refrain takes its BF16 and FP8 files.
 
 ### Shared features
@@ -645,6 +645,31 @@ for 39 frames at 448x320 once loaded, 10.72 s for 56 frames at 576x384, and 129.
 
 Above 16,384 tokens the engine switches to a slower mode that needs less VRAM. `--h3-compact` always uses it and
 `--no-h3-compact` never does.
+
+## LTX 2.5
+
+LTX 2.5's distilled model makes video with 48 kHz sound from a prompt, and from a picture the clip starts with. The files are in
+[DmitryDB/LTX-2.5-ComfyUI-Quants](https://huggingface.co/DmitryDB/LTX-2.5-ComfyUI-Quants); take the video VAE with `conv` in its name.
+
+```bash
+target/release/diffusion --ltx --width 768 --height 512 --frames 97 -p "waves roll onto a rocky coast at sunset, gulls call, no people" -o coast.mp4
+```
+
+* In SwarmUI, set Steps to 8, CFG Scale to 1, the sampler to Euler Ancestral and the scheduler to `ltx25`, the steps the model
+  was distilled on. The CLI does so by itself.
+* SwarmUI downloads the text encoder in int8 by itself (15.4 GB). To use the NVFP4 one, which is smaller, choose
+  `gemma4-12b-with-proj-ltx-2.5-nvfp4` as Gemma Model, under Advanced Model Addons.
+* Sizes are multiples of 32, and clips 8n + 1 frames long: 25, 49, 97. `--fps` is 24 by default.
+* `--first-frame a.png`, or an Init Image in SwarmUI's image to video, is cropped to the clip's shape and kept as its first frame.
+* The transformer and the text encoder run in int8 whatever the file holds, and the video VAE in fp16. Both models stream from
+  their files where VRAM is short, so keep them on a fast drive.
+* The LTX-2.x Community License asks companies with a yearly revenue of 10 million dollars or more to buy a licence.
+
+On an RTX 2060 a 49-frame clip at 512x320 takes 63 s, loading included. A step takes 2.7 s once the files are in memory.
+
+Refused: older LTX models, LoRAs, a last frame, sound to follow, the latent upscaler, the video VAE without `conv`, batches,
+int8 files without ConvRot, regional prompts, prompt weights, `<break>`, prompts over 1024 tokens, masks over part of a
+frame, and Rescale, Renorm, Zero Star and TCFG.
 
 ## MiniMax-H3-Image
 

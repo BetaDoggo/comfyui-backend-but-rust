@@ -112,7 +112,7 @@ Run the scripts on SwarmUI's copy with its `python_embeded/python.exe`, and thos
 
 | Uses | Scripts |
 |---|---|
-| SwarmUI's ComfyUI | `birefnet_ref`, `flux_ref`, `flux2_vae_ref`, `h3_ref`, `h3_image_ref`, `ideogram_ref`, `isnetis_ref`, `krea_image_ref`, `lora_ref`, `ming_ref`, `pih3_ref`, `pixal3d_ref`, `qwen21_cmp`, `qwen21_ref`, `qwenimage_ref`, `relayvsr_ref`, `sd3_ref`, `seedvr_ref`, `sensenova_ref`, `snapref_moss_ref`, `snapref_ref`, `sparse_attn_ref`, `te_q`, `textgen_ref`, `triposplat_ref` |
+| SwarmUI's ComfyUI | `birefnet_ref`, `flux_ref`, `flux2_vae_ref`, `h3_ref`, `h3_image_ref`, `ideogram_ref`, `isnetis_ref`, `krea_image_ref`, `lora_ref`, `ltx_ref`, `ming_ref`, `pih3_ref`, `pixal3d_ref`, `qwen21_cmp`, `qwen21_ref`, `qwenimage_ref`, `relayvsr_ref`, `sd3_ref`, `seedvr_ref`, `sensenova_ref`, `snapref_moss_ref`, `snapref_ref`, `sparse_attn_ref`, `te_q`, `textgen_ref`, `triposplat_ref` |
 | SwarmUI's ComfyUI, or the first argument | `cfg_ref`, `latent_ops_ref`, `partial_ref`, `swarm_prompt_ref` |
 | `ref/ComfyUI` | `anima_ref`, `chk_dtypes`, `chk_te`, `moss_ref`, `ref_dump` (Krea 2), `sampler_ref`, `sd_ref`, `te_hidden`, `te_l0` |
 | Any recent ComfyUI | `swarm backend/tools/snapshot_simple_nodes.py` |

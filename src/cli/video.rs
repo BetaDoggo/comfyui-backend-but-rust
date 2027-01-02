@@ -1,4 +1,4 @@
-//! FFmpeg input and output for H3. These paths also run in the host test suite.
+//! FFmpeg input and output for the video models. These paths also run in the host test suite.
 use anyhow::{bail, Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ impl super::Args {
     pub(crate) fn video_out(&self) -> Result<&Path> {
         let path = self.out.as_deref().unwrap_or(Path::new("output.mp4"));
         match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
-            "" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "webm" => bail!("H3 video needs a video container supporting H.264 and AAC, e.g. --out output.mp4"),
+            "" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "webm" => bail!("video needs a container supporting H.264 and AAC, e.g. --out output.mp4"),
             _ => Ok(path),
         }
     }
@@ -161,9 +161,10 @@ impl<'a> PlanarFrames<'a> {
     }
 }
 
-/// Encode with ffmpeg, which reads the frames from a pipe and the audio from a WAV next to the output.
-pub(crate) fn write_video(out: &Path, frames: &PlanarFrames<'_>, stereo: &[f32]) -> Result<()> {
-    let (w, h) = (frames.width, frames.height);
+/// Encode with ffmpeg, which reads the frames `write` gives as RGB24 from a pipe and the audio from a WAV next to the
+/// output.
+pub(crate) fn write_video(out: &Path, (w, h): (usize, usize), fps: f64, write: impl FnOnce(std::process::ChildStdin) -> std::io::Result<()> + Send,
+    stereo: &[f32], rate: u32) -> Result<()> {
     if stereo.len() % 2 != 0 {
         bail!("incomplete stereo sample");
     }
@@ -176,8 +177,8 @@ pub(crate) fn write_video(out: &Path, frames: &PlanarFrames<'_>, stereo: &[f32])
     b.extend_from_slice(&16u32.to_le_bytes());
     b.extend_from_slice(&1u16.to_le_bytes());
     b.extend_from_slice(&2u16.to_le_bytes());
-    b.extend_from_slice(&32000u32.to_le_bytes());
-    b.extend_from_slice(&(32000u32 * 4).to_le_bytes());
+    b.extend_from_slice(&rate.to_le_bytes());
+    b.extend_from_slice(&(rate * 4).to_le_bytes());
     b.extend_from_slice(&4u16.to_le_bytes());
     b.extend_from_slice(&16u16.to_le_bytes());
     b.extend_from_slice(b"data");
@@ -188,11 +189,11 @@ pub(crate) fn write_video(out: &Path, frames: &PlanarFrames<'_>, stereo: &[f32])
     let wav = Scratch::write(out, "wav", &b)?;
     let mut command = Command::new("ffmpeg");
     command
-        .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-r", "24", "-i", "-", "-i"])
+        .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", &format!("{w}x{h}"), "-r", &fps.to_string(), "-i", "-", "-i"])
         .arg(&wav.0)
         .args(["-c:v", "libx264", "-crf", "17", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-shortest"])
         .arg(out);
-    let result = super::media_process::run(&mut command, Some(|pipe| frames.write_rgb(pipe)), || false)
+    let result = super::media_process::run(&mut command, Some(write), || false)
         .context("running ffmpeg")?;
     if !result.status.success() {
         bail!("ffmpeg failed: {}", String::from_utf8_lossy(&result.stderr).trim());
@@ -262,7 +263,7 @@ mod tests {
         drop(file);
         let pixels = vec![0.4; 64 * 32 * 3 * 12];
         let clip = PlanarFrames::new(&pixels, 12, 64, 32)?;
-        write_video(&original.0, &clip, &vec![0.0; 32000])?;
+        write_video(&original.0, (64, 32), 24.0, |pipe| clip.write_rgb(pipe), &vec![0.0; 32000], 32000)?;
         assert_eq!(std::fs::read(&neighbor.0)?, b"keep");
         assert!(Command::new("ffmpeg").args(["-y", "-v", "error", "-display_rotation", "90", "-i"])
             .arg(&original.0).args(["-c", "copy"]).arg(&rotated.0).status()?.success());

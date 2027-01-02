@@ -20,7 +20,7 @@ pub const SAMPLERS: &[&str] = &[
 
 pub const SCHEDULERS: &[&str] = &[
     "simple", "sgm_uniform", "karras", "exponential", "ddim_uniform", "beta", "normal", "linear_quadratic", "kl_optimal", "turbo",
-    "align_your_steps", "ltxv", "flux2", "ideogram4", "ideogram4turbo", "ideogram46", "hyperflow", "piflow",
+    "align_your_steps", "ltxv", "flux2", "ideogram4", "ideogram4turbo", "ideogram46", "hyperflow", "ltx25", "piflow",
     "piflow_1_5",
 ];
 
@@ -30,6 +30,18 @@ const HYPERFLOW_GRIDS: [&[f32]; 3] = [
     &[1.0, 0.825217, 0.471725, 0.147401, 0.049626, 0.015517, 0.0],
     &[1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0],
 ];
+
+/// The sigmas of LTX 2.5's 8 distilled steps.
+pub const LTX25: [f32; 9] = [1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0];
+
+/// The sigmas LTX 2.5's distilled model was made for: its 8 steps, or the 3 that finish an enlarged clip.
+pub fn ltx25_sigmas(steps: usize) -> Result<V> {
+    match steps {
+        8 => Ok(LTX25.to_vec()),
+        3 => Ok(vec![0.85, 0.725, 0.4219, 0.0]),
+        _ => bail!("the ltx25 scheduler has 8 steps, or 3 for a refiner, not {steps}"),
+    }
+}
 
 /// The grid HyperFlow H3 Flash was distilled on, shifted as its pipeline shifts it (`shift_sigmas`, in float32).
 pub fn hyperflow_sigmas(ms: ModelSampling, steps: usize) -> Result<V> {
@@ -661,6 +673,7 @@ fn make_sigmas(ms: ModelSampling, sampler: &str, scheduler: &str, steps: usize, 
         // the Ideogram 4.6 reference's 12-step schedule
         "ideogram46" => return Ok(ideogram4_sigmas(steps, w, h, 1.25, 2.25, 0.25)),
         "hyperflow" => return hyperflow_sigmas(ms, steps),
+        "ltx25" => return ltx25_sigmas(steps),
         "piflow" | "piflow_1_5" => return piflow_sigmas(ms, scheduler, steps),
         _ => {}
     }

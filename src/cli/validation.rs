@@ -44,6 +44,9 @@ impl Args {
             bail!("--ref-noise takes --batch 1");
         }
         self.check_sampler_flags()?;
+        if self.fps.is_some() && !self.ltx {
+            bail!("--fps is for LTX 2.5 (--ltx)");
+        }
         self.int8_attention()?;
         if self.skip_layers.is_some() && !self.moss {
             bail!("--skip-layers is for MOSS Image (--moss)");
@@ -68,6 +71,8 @@ impl Args {
             self.check_dreamlite2()
         } else if self.wegen2 {
             self.check_wegen2()
+        } else if self.ltx {
+            self.check_ltx()
         } else {
             self.check_image_inputs()?;
             self.check_shift(self.family())?;
@@ -213,6 +218,26 @@ impl Args {
         if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
             bail!("WeGen2 doesn't take {flag}");
         }
+        Ok(())
+    }
+
+    fn check_ltx(&self) -> Result<()> {
+        let unused = [
+            (!self.lora.is_empty(), "--lora"),
+            (!self.image.is_empty() || !self.ref_image.is_empty() || self.init_image.is_some(), "--image / --ref-image / --init-image (give the picture a clip starts from with --first-frame)"),
+            (self.last_frame.is_some(), "--last-frame"),
+            (!self.ref_video.is_empty() || !self.ref_audio.is_empty(), "--ref-video / --ref-audio"),
+            (self.style_image.is_some() || self.snapref.is_some(), "--style-image / --snapref"),
+            (self.shift.is_some() || self.kappa.is_some() || self.guidance.is_some(), "--shift / --kappa / --guidance"),
+            (self.ref_noise.is_some() || self.dump.is_some(), "--ref-noise / --dump"),
+            (self.context_windows.is_some() || self.riflex.is_some() || self.sparse.is_some(), "--context-windows / --riflex / --sparse"),
+            (!self.steer.is_empty() || self.concept.is_some(), "--steer / --concept"),
+            (self.batch > 1, "--batch"),
+        ];
+        if let Some((_, flag)) = unused.iter().find(|(set, _)| *set) {
+            bail!("LTX 2.5 doesn't take {flag}");
+        }
+        diffusion::ltx::Shape::new(self.width, self.height, self.frames.unwrap_or(97), self.fps.unwrap_or(diffusion::ltx::FPS))?;
         Ok(())
     }
 

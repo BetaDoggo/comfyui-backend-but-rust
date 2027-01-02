@@ -268,6 +268,21 @@ pub const BEERS: &str = "Stable-diffusion/Beers-CPT";
 /// WeGen2 in the file tools/wegen2_convert.py writes: the model, its tokenizer and its pixel patchify in one.
 pub const WEGEN2: &str = "diffusion_models/WeGen2-nvfp4.safetensors";
 
+/// LTX 2.5's distilled transformer, its text encoder and its VAEs, where SwarmUI keeps them. The video VAE is the one with
+/// the convolutional decoder.
+pub struct LtxFiles {
+    pub dit: &'static str,
+    pub te: &'static str,
+    pub vae: &'static str,
+    pub audio_vae: &'static str,
+}
+pub const LTX: LtxFiles = LtxFiles {
+    dit: "diffusion_models/ltx-2.5-22b-distilled-transformer-nvfp4.safetensors",
+    te: "text_encoders/gemma4-12b-with-proj-ltx-2.5-nvfp4.safetensors",
+    vae: "VAE/ltx-2.5-video-vae-conv-bf16.safetensors",
+    audio_vae: "VAE/ltx-2.5-audio-vae-bf16.safetensors",
+};
+
 /// DreamLite2's release: Mobile by default, as it is the faster of the two; Base is `dreamlite2_base.safetensors`
 /// beside it, with the same text encoder and autoencoder.
 pub struct DreamLite2Files {

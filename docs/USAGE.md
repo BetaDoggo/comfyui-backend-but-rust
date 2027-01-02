@@ -39,6 +39,7 @@ matching flag. With neither a family nor a checkpoint, the CLI runs Krea 2. Text
 | `--sd3` | [Stable Diffusion 3.5 Medium](MODELS.md#stable-diffusion-35-medium) |
 | `--sd`, `--sdxl` | [SD 1.x and SDXL](MODELS.md#sd-1x-and-sdxl) |
 | `--h3` | [MiniMax H3](MODELS.md#minimax-h3) video |
+| `--ltx` | [LTX 2.5](MODELS.md#ltx-25) video |
 | `--h3-image` | [MiniMax-H3-Image](MODELS.md#minimax-h3-image) |
 | `--nemotron`, `--beers`, `--dreamlite2`, `--wegen2` | The [experimental models](MODELS.md#experimental-models) |
 | `--pixal3d a.png`, `--triposplat a.png` | [Pixal3D](MODELS.md#pixal3d) and [Idol](MODELS.md#triposplat-and-idol): 3D from a picture |
@@ -52,8 +53,8 @@ matching flag. With neither a family nor a checkpoint, the CLI runs Krea 2. Text
 |---|---|
 | `-p`, `--negative` | The prompt and negative prompt |
 | `-o` | The output file, `output.png` or `output.mp4` by default |
-| `--width`, `--height` | The size, 1024x1024 by default. Multiples of 16 for most models, 8 for SD 1.x and SDXL, 32 for the experimental ones but Nemotron |
-| `--steps`, `--cfg`, `--shift` | Default to the family's own. `--shift` is refused where the model fixes its schedule: SD 1.x, SDXL, MiniMax H3 and MiniMax-H3-Image |
+| `--width`, `--height` | The size, 1024x1024 by default. Multiples of 16 for most models, 8 for SD 1.x and SDXL, 32 for LTX 2.5 and the experimental ones but Nemotron |
+| `--steps`, `--cfg`, `--shift` | Default to the family's own. `--shift` is refused where the model fixes its schedule: SD 1.x, SDXL, LTX 2.5, MiniMax H3 and MiniMax-H3-Image |
 | `--sampler`, `--scheduler` | See [Samplers](#samplers) |
 | `--seed` | The same seed gives the same noise as ComfyUI's KSampler |
 | `-n N` | Images per prompt, each with the next seed |
@@ -139,18 +140,19 @@ keys that match nothing in the model are logged and skipped, so a LoRA for anoth
 * Large LoHa and LoKr files bake slowly.
 * LoRA hooks are refused, and so are different LoRAs on the positive and negative prompts.
 * SnapRef files go to `--snapref`, not `--lora`. pi-H3 adapters go to `--lora`, one at a time.
-* MiniMax-H3-Image, HyperFlow H3 Flash, SeedVR2, RelayVSR and the experimental models take no LoRAs. Nor do the text encoders of
+* LTX 2.5, MiniMax-H3-Image, HyperFlow H3 Flash, SeedVR2, RelayVSR and the experimental models take no LoRAs. Nor do the text encoders of
   MiniMax H3, Ming-Image, Qwen-Image and SenseNova U1.6.
 
 ## Samplers
 
 Every ComfyUI sampler and scheduler runs on the image models and MiniMax H3, plus SwarmUI's `turbo`, `align_your_steps`,
-`flux2`, `ideogram4`, `ideogram4turbo` and `ltxv`. `ltxv-image` is refused. Three more schedulers belong to one model each:
+`flux2`, `ideogram4`, `ideogram4turbo` and `ltxv`. `ltxv-image` is refused. These schedulers belong to one model each:
 
 | Scheduler | For |
 |---|---|
 | `ideogram46` | [Ideogram 4.6](MODELS.md#ideogram-46) |
 | `hyperflow` | [HyperFlow H3 Flash](MODELS.md#hyperflow-h3-flash) |
+| `ltx25` | [LTX 2.5](MODELS.md#ltx-25), 8 steps |
 | `piflow`, `piflow_1_5` | [pi-H3](MODELS.md#pi-h3) 1.0 and 1.5 |
 
 ```bash

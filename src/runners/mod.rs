@@ -38,6 +38,9 @@ pub(super) use dreamlite2::run_dreamlite2;
 mod wegen2;
 pub(super) use wegen2::run_wegen2;
 
+mod ltx;
+pub(super) use ltx::run_ltx;
+
 mod text;
 pub(super) use text::run_generate_text;
 pub(super) use text::run_tipo;

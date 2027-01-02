@@ -73,6 +73,11 @@ const MODEL_FILES: &[&str] = &[
     "Stable-Diffusion/Beers-CPT/model-00001-of-00002.safetensors",
     "Stable-Diffusion/Beers-CPT/model-00002-of-00002.safetensors",
     "diffusion_models/WeGen2-nvfp4.safetensors",
+    "text_encoders/qwen3.5_27b_w4a8_int.safetensors",
+    "diffusion_models/ltx-2.5-22b-distilled-transformer-nvfp4.safetensors",
+    "text_encoders/gemma4-12b-with-proj-ltx-2.5-nvfp4.safetensors",
+    "VAE/ltx-2.5-video-vae-conv-bf16.safetensors",
+    "VAE/ltx-2.5-audio-vae-bf16.safetensors",
     "diffusion_models/DreamLite2/dreamlite2_mobile.safetensors",
     "text_encoders/qwen3.5_0.8b.safetensors",
     "VAE/DreamLite2/taef2.safetensors",
@@ -742,6 +747,8 @@ struct Recorded {
     latent_ops: Vec<String>,
     /// The latent shape of every `sample`, in order.
     sample_shapes: Vec<Vec<usize>>,
+    /// The (video) noise mask of every `sample`, in order.
+    noise_masks: Vec<Option<Mask>>,
     /// The text of every plain `encode_text`, in order.
     plain_texts: Vec<String>,
     /// Qwen-Image-Edit's text encodes: whether from the Plus node, and each picture's number, width and height.
@@ -811,9 +818,9 @@ impl Engine for RecordingEngine {
         self.inner.empty_latent(r)
     }
     fn sample(&self, r: &SampleRequest, progress: &mut dyn ProgressSink) -> EngineResult<Latent> {
-        if let LatentSamples::Single(t) = &r.latent.samples {
-            self.seen.lock().unwrap().sample_shapes.push(t.shape.clone());
-        }
+        let (LatentSamples::Single(t) | LatentSamples::AudioVideo { video: t, .. }) = &r.latent.samples;
+        self.seen.lock().unwrap().sample_shapes.push(t.shape.clone());
+        self.seen.lock().unwrap().noise_masks.push(r.latent.noise_mask.clone());
         if let Some(file) = r.model_negative.as_ref().and_then(|m| m.source.as_ref()) {
             self.seen.lock().unwrap().negative_models.push(file.name.clone());
         }
@@ -1205,7 +1212,8 @@ async fn stock_schema_parity() {
     }
     // Documented, intentional deviations.
     // SwarmKSampler also lists the hyperflow scheduler, so SwarmUI offers HyperFlow H3 Flash's grid.
-    let allowed = [("VAEDecodeTiled", "temporal_size"), ("ModelAttentionBackend", "attention"), ("SwarmKSampler", "scheduler")];
+    // LTXVEmptyLatentAudio's frame rate takes whole numbers as any FLOAT here does, without V3's type for both.
+    let allowed = [("VAEDecodeTiled", "temporal_size"), ("LTXVEmptyLatentAudio", "frame_rate"), ("ModelAttentionBackend", "attention"), ("SwarmKSampler", "scheduler")];
     let stock: Value = serde_json::from_str(&std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stock_schemas.json")).unwrap()).unwrap();
     let ours = TestServer::start(0).await.get("object_info").await;
     let mut problems = Vec::new();
@@ -2656,6 +2664,67 @@ async fn wegen2_image_generate_makes_a_batch_and_edits() {
     let load = json!({ "1": { "class_type": "WeGen2ImageLoad", "inputs": { "unet_name": file } } });
     let r = run_like_swarm(&s, load, |_| {}).await;
     assert_eq!(r.status(), "success", "{:#}", r.history);
+}
+
+/// SwarmUI's LTX 2.5 graph: a joint latent from two empty ones, its frame rate on the prompts, and both streams decoded.
+fn ltx_graph() -> Value {
+    json!({
+        "1": { "class_type": "UNETLoader", "inputs": { "unet_name": "ltx-2.5-22b-distilled-transformer-nvfp4.safetensors", "weight_dtype": "default" } },
+        "2": { "class_type": "CLIPLoader", "inputs": { "clip_name": "gemma4-12b-with-proj-ltx-2.5-nvfp4.safetensors", "type": "ltxv", "device": "default" } },
+        "3": { "class_type": "VAELoader", "inputs": { "vae_name": "ltx-2.5-video-vae-conv-bf16.safetensors" } },
+        "4": { "class_type": "SwarmLTXVAudioVAELoader", "inputs": { "vae_name": "ltx-2.5-audio-vae-bf16.safetensors" } },
+        "5": { "class_type": "CLIPTextEncode", "inputs": { "clip": ["2", 0], "text": "waves on a rocky coast" } },
+        "6": { "class_type": "CLIPTextEncode", "inputs": { "clip": ["2", 0], "text": "" } },
+        "7": { "class_type": "LTXVConditioning", "inputs": { "positive": ["5", 0], "negative": ["6", 0], "frame_rate": 24 } },
+        "8": { "class_type": "EmptyLTXVLatentVideo", "inputs": { "width": 128, "height": 64, "length": 17, "batch_size": 1 } },
+        "9": { "class_type": "LTXVEmptyLatentAudio", "inputs": { "frames_number": 17, "frame_rate": 24, "batch_size": 1, "audio_vae": ["4", 0] } },
+        "10": { "class_type": "LTXVConcatAVLatent", "inputs": { "video_latent": ["8", 0], "audio_latent": ["9", 0] } },
+        "11": { "class_type": "SwarmKSampler", "inputs": { "model": ["1", 0], "positive": ["7", 0], "negative": ["7", 1], "latent_image": ["10", 0], "noise_seed": 1, "steps": 8,
+            "cfg": 1.0, "sampler_name": "euler_ancestral", "scheduler": "ltx25", "start_at_step": 0, "end_at_step": 10000, "return_with_leftover_noise": "disable",
+            "add_noise": "enable", "var_seed": 0, "var_seed_strength": 0.0, "sigma_min": -1.0, "sigma_max": -1.0, "rho": 7.0, "previews": "none", "tile_sample": false, "tile_size": 1024 } },
+        "12": { "class_type": "LTXVSeparateAVLatent", "inputs": { "av_latent": ["11", 0] } },
+        "13": { "class_type": "VAEDecodeTiled", "inputs": { "samples": ["12", 0], "vae": ["3", 0], "tile_size": 2048, "overlap": 256, "temporal_size": 64, "temporal_overlap": 16 } },
+        "14": { "class_type": "LTXVAudioVAEDecode", "inputs": { "samples": ["12", 1], "audio_vae": ["4", 0] } },
+        "15": { "class_type": "SaveImage", "inputs": { "images": ["13", 0], "filename_prefix": "tests/ltx" } },
+        "16": { "class_type": "SwarmSaveAudioWS", "inputs": { "audio": ["14", 0], "format": "wav" } }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ltx_video_with_sound() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    let r = run_like_swarm(&s, ltx_graph(), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    assert_eq!(r.history_entry()["outputs"]["15"]["images"].as_array().unwrap().len(), 17, "{:#}", r.history);
+    let seen = engine.seen.lock().unwrap();
+    assert_eq!(seen.sample_shapes, [vec![1, 128, 3, 2, 4]]);
+    assert_eq!(seen.positive[0].frame_rate, Some(24.0));
+}
+
+/// A picture put in as the first frame: cropped to the clip, encoded, and kept by a mask of whole frames.
+#[tokio::test(flavor = "multi_thread")]
+async fn ltx_video_from_a_picture() {
+    let engine = RecordingEngine::new();
+    let s = TestServer::start_engine(engine.clone(), 0, false).await;
+    let mut wf = ltx_graph();
+    wf["20"] = json!({ "class_type": "EmptyImage", "inputs": { "width": 90, "height": 70, "batch_size": 1, "color": 5263440 } });
+    wf["21"] = json!({ "class_type": "LTXVPreprocess", "inputs": { "image": ["20", 0], "img_compression": 0 } });
+    wf["22"] = json!({ "class_type": "LTXVImgToVideoInplace", "inputs": { "vae": ["3", 0], "image": ["21", 0], "latent": ["8", 0], "strength": 0.75, "bypass": false } });
+    wf["10"]["inputs"]["video_latent"] = json!(["22", 0]);
+    let r = run_like_swarm(&s, wf.clone(), |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    {
+        let seen = engine.seen.lock().unwrap();
+        assert_eq!(seen.latent_ops, ["ReplaceFrames"]);
+        let mask = seen.noise_masks.last().unwrap().as_ref().unwrap();
+        assert_eq!((mask.count, mask.data.as_slice()), (3, [0.25, 1.0, 1.0].as_slice()));
+    }
+    // bypassed, the clip starts from noise
+    wf["22"]["inputs"]["bypass"] = json!(true);
+    let r = run_like_swarm(&s, wf, |_| {}).await;
+    assert_eq!(r.status(), "success", "{:#}", r.history);
+    assert!(engine.seen.lock().unwrap().noise_masks.last().unwrap().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

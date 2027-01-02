@@ -315,6 +315,17 @@ impl Engine for MockEngine {
                     empty: false,
                 }
             }
+            EmptyLatentKind::LtxvVideo { width, height, length } => {
+                let t = length.saturating_sub(1) / 8 + 1;
+                let shape = vec![b, 128, t as usize, height as usize / 32, width as usize / 32];
+                let info = PixelInfo { frames: (t - 1) * 8 + 1, ..PixelInfo::image(width, height, req.batch_size) };
+                Latent::single(LatentTensor { format: LatentFormat::LtxvVideo, shape, data }, info)
+            }
+            EmptyLatentKind::LtxvAudio { frames, fps } => {
+                let seconds = frames as f64 / fps;
+                let info = PixelInfo { frames, fps: Some(fps), audio_seconds: Some(seconds), ..PixelInfo::image(0, 0, req.batch_size) };
+                Latent::single(LatentTensor { format: LatentFormat::LtxvAudio, shape: vec![b, 8, (seconds * 25.0).round_ties_even() as usize, 16], data }, info)
+            }
             EmptyLatentKind::RelayVsr { keyframes, latent_height, latent_width, width, height, frames } => {
                 let shape = vec![1, 48, keyframes as usize, latent_height as usize, latent_width as usize];
                 let mut info = PixelInfo::image(width, height, 1);

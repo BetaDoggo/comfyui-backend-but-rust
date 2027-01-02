@@ -114,6 +114,35 @@ fn mask_frames(mask: &Mask, frames: impl Iterator<Item = usize>) -> Mask {
     Mask { count: (data.len() / plane.max(1)) as u32, height: mask.height, width: mask.width, data: Arc::new(data) }
 }
 
+/// LTX 2.5's clip with the latent frames from `index` on replaced by `source`'s, as `LTXVImgToVideoInplace` puts a picture
+/// in. The result keeps the clip's other fields.
+fn replace_ltx_frames(destination: &Latent, source: &Latent, index: usize) -> EngineResult<Latent> {
+    let (LatentSamples::Single(d), LatentSamples::Single(s)) = (&destination.samples, &source.samples) else {
+        return Err(unsupported("replacing frames of audio/video latents (split them first)"));
+    };
+    if d.format != LatentFormat::LtxvVideo || s.format != LatentFormat::LtxvVideo {
+        return Err(unsupported("replacing frames of latents other than LTX 2.5's"));
+    }
+    let (&[1, c, t, h, w], &[1, sc, st, sh, sw]) = (d.shape.as_slice(), s.shape.as_slice()) else {
+        return Err(unsupported("replacing frames of a batch of latents"));
+    };
+    if (sc, sh, sw) != (c, h, w) || index + st > t {
+        return Err(EngineError::InvalidInput(format!("frames of shape {:?} for a clip of {:?}", s.shape, d.shape)));
+    }
+    let new = s.data.downcast_ref::<HostLatent>().ok_or_else(|| unsupported("a latent this engine didn't make"))?;
+    let mut data = match d.data.downcast_ref::<HostLatent>() {
+        Some(x) => x.data.clone(),
+        None if d.data.is_none() => vec![0.0; c * t * h * w],
+        None => return Err(unsupported("a latent this engine didn't make")),
+    };
+    for c in 0..c {
+        data[(c * t + index) * h * w..][..st * h * w].copy_from_slice(&new.data[c * st * h * w..][..st * h * w]);
+    }
+    let mut out = destination.with_samples(LatentSamples::Single(LatentTensor { data: Opaque::new(HostLatent::new(data)), ..d.clone() }));
+    out.empty = false;
+    Ok(out)
+}
+
 /// A SeedVR2 latent's values and shape `[B, C, T, H, W]` (a 4D one is one frame). Its engine and ComfyUI scales agree.
 fn video(l: &Latent) -> EngineResult<(&[f32], [usize; 5])> {
     let LatentSamples::Single(t) = &l.samples else {
@@ -190,6 +219,7 @@ fn checked(e: anyhow::Error) -> EngineError {
 
 pub fn latent_op(op: &LatentOp) -> EngineResult<Latent> {
     match op {
+        LatentOp::ReplaceFrames { destination, source, index } => replace_ltx_frames(destination, source, *index as usize),
         LatentOp::Add { a, b } => {
             let ((x, sa, format), (y, sb, _)) = (values(a)?, values(b)?);
             output(a, format, latent_ops::add(&x, sa, &y, sb).map_err(checked)?, sa)

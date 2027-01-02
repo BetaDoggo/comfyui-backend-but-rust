@@ -6,7 +6,7 @@
 //! A class belongs here only when no model and no setting makes it work, or when it does nothing. When an engine method, patch or conditioning
 //! feature starts working for one family, take its nodes out.
 
-use crate::detect::{CHROMA_ENCODER, FLUX1_ENCODER, FLUX2_ENCODER, FLUX3_ENCODER, IDEOGRAM_ENCODER, KREA_ENCODER, MINIMAX_ENCODER, MOSS_ENCODER, SD3_ENCODER, ZIMAGE_ENCODER};
+use crate::detect::{CHROMA_ENCODER, FLUX1_ENCODER, FLUX2_ENCODER, FLUX3_ENCODER, IDEOGRAM_ENCODER, KREA_ENCODER, LTX_ENCODER, MINIMAX_ENCODER, MOSS_ENCODER, SD3_ENCODER, ZIMAGE_ENCODER};
 
 const CUSTOM_SAMPLING: &str = "custom sampling (SamplerCustomAdvanced) isn't implemented; use KSampler or SwarmKSampler";
 const CONTROLNET: &str = "ControlNet isn't implemented for any model";
@@ -31,7 +31,7 @@ pub(crate) fn option_reason(class: &str, input: &str, option: &str, cc: i32) -> 
     Some(match (class, input, option) {
         ("CLIPLoader" | "DualCLIPLoader", "type", SD3_ENCODER) => return None,
         ("CLIPLoader", "type", "stable_diffusion" | "qwen_image" | KREA_ENCODER | MOSS_ENCODER | MINIMAX_ENCODER | IDEOGRAM_ENCODER | FLUX2_ENCODER | FLUX3_ENCODER
-            | ZIMAGE_ENCODER | CHROMA_ENCODER) => return None,
+            | ZIMAGE_ENCODER | CHROMA_ENCODER | LTX_ENCODER) => return None,
         ("CLIPLoader", "type", _) => "no model that runs here uses this type of text encoder",
         ("DualCLIPLoader", "type", FLUX1_ENCODER) => return None,
         ("DualCLIPLoader", "type", _) => "only FLUX.1 and SD 3 have two text encoder files here",
@@ -105,7 +105,7 @@ mod tests {
     #[test]
     fn options() {
         assert!(option_reason("CLIPLoader", "type", "wan", 120).is_some());
-        for working in ["stable_diffusion", "qwen_image", "krea2", "moss_image", "minimax", "ideogram4", "flux2", "flux3", "lumina2", "chroma", "sd3"] {
+        for working in ["stable_diffusion", "qwen_image", "krea2", "moss_image", "minimax", "ideogram4", "flux2", "flux3", "lumina2", "chroma", "sd3", "ltxv"] {
             assert!(option_reason("CLIPLoader", "type", working, 75).is_none(), "{working}");
         }
         assert!(option_reason("DualCLIPLoader", "type", "flux", 75).is_none() && option_reason("DualCLIPLoader", "type", "sd3", 75).is_none() && option_reason("DualCLIPLoader", "type", "sdxl", 75).is_some());
@@ -132,7 +132,7 @@ mod tests {
         ];
         // MiniMax-H3-Image is left out: its settings start by reading the checkpoint
         let families = [
-            Family::Krea2, Family::Qwen21, Family::QwenImage, Family::Anima, Family::Ming, Family::Ideogram, Family::Moss, Family::H3, Family::SeedVr2, Family::RelayVsr,
+            Family::Krea2, Family::Qwen21, Family::QwenImage, Family::Anima, Family::Ming, Family::Ideogram, Family::Moss, Family::H3, Family::Ltx, Family::SeedVr2, Family::RelayVsr,
             Family::Sd, Family::SenseNova, Family::Flux(FluxArch::ZImage), Family::Flux(FluxArch::Flux1), Family::Flux(FluxArch::Schnell),
             Family::Flux(FluxArch::Chroma), Family::Flux(FluxArch::Klein), Family::Flux(FluxArch::Flux2Dev), Family::Flux(FluxArch::Flux3),
             Family::Flux(FluxArch::Sd3),

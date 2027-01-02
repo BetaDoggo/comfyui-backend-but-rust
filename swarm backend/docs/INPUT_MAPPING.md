@@ -150,6 +150,16 @@ Models come through `UNETLoader`, or `CheckpointLoaderSimple` for any file in `S
 * pi-H3's frames travel with the sampled latent, and `Engine::vae_decode` returns them.
 * MiniMax-H3-Image uses `SwarmEmptyMiniMaxH3ImageLatent` and `SwarmMiniMaxH3ImageCollectReferences`.
 
+### LTX 2.5
+
+* The text encoder is a `CLIPLoader` of type `ltxv`, and the sound has a VAE of its own, from `SwarmLTXVAudioVAELoader`.
+* The latent is `EmptyLTXVLatentVideo` and `LTXVEmptyLatentAudio` joined by `LTXVConcatAVLatent`, and split again for
+  `VAEDecodeTiled` and `LTXVAudioVAEDecode`. The tile size is ignored: the decoder needs no tiles.
+* `LTXVConditioning` carries the frame rate (`CondMeta.frame_rate`), 25 without it.
+* The first picture goes through `LTXVPreprocess` and `LTXVImgToVideoInplace`, which leaves a noise mask of whole frames.
+* A last frame (`LTXVAddGuide`), sound to follow (`LTXVReferenceAudio`) and the refiner's latent upscaler (`LTXVLatentUpsampler`)
+  are refused.
+
 ### SenseNova U1.6
 
 * `SenseNovaSamplingOptions.shift` carries Sigma Shift, 3 when absent.

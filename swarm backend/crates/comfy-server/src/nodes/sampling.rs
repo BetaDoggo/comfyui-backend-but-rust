@@ -27,7 +27,7 @@ pub const SWARM_EXTRA_SCHEDULERS: &[&str] = &["turbo", "align_your_steps", "ltxv
 
 /// Schedulers this server adds to `SwarmKSampler`'s, which SwarmUI then lists: HyperFlow H3 Flash's distilled grid,
 /// ComfyUI-piFlow's pi-Flow schedule as its pi-H3 1.0 and 1.5 workflows set it, and Ideogram 4.6's own schedule.
-pub const ENGINE_SCHEDULERS: &[&str] = &["hyperflow", "piflow", "piflow_1_5", "ideogram46"];
+pub const ENGINE_SCHEDULERS: &[&str] = &["hyperflow", "ltx25", "piflow", "piflow_1_5", "ideogram46"];
 
 fn swarm_schedulers() -> Vec<&'static str> {
     SWARM_EXTRA_SCHEDULERS.iter().chain(SCHEDULERS).chain(ENGINE_SCHEDULERS).copied().collect()
@@ -45,7 +45,7 @@ fn run_sampler(ctx: &mut ExecContext, req: SampleRequest) -> NodeResult {
 }
 
 /// Runs `empty_latent` and marks the result as empty (see `Latent::empty`).
-fn empty_latent(ctx: &mut ExecContext, kind: EmptyLatentKind, batch_size: u32) -> NodeResult {
+pub(super) fn empty_latent(ctx: &mut ExecContext, kind: EmptyLatentKind, batch_size: u32) -> NodeResult {
     let mut latent = ctx.engine.empty_latent(&EmptyLatentRequest { kind, batch_size })?;
     latent.empty = true;
     Ok(NodeOutput::one(Value::Latent(latent)))

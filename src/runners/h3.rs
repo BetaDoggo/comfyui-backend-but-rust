@@ -209,7 +209,7 @@ pub(crate) fn run_h3(args: &Args, jobs: &Jobs, load: pipeline::LoadOptions) -> R
             write_safetensors(&jobs.dump(d, batch), &dump)?;
         }
         drop(dump);
-        write_video(&out, &pixels, &stereo)?;
+        write_video(&out, (w, h), 24.0, |pipe| pixels.write_rgb(pipe), &stereo, 32000)?;
         eprintln!("saved {} ({frames} frames at 24 fps, seed {seed}), {:.1}s in all", out.display(), t_all.elapsed().as_secs_f64());
     }
     Ok(())

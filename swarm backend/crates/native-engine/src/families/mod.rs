@@ -5,6 +5,7 @@ pub(crate) mod flux;
 pub(crate) mod h3;
 pub(crate) mod ideogram;
 pub(crate) mod krea;
+pub(crate) mod ltx;
 pub(crate) mod ming;
 pub(crate) mod moss;
 pub(crate) mod qwen21;

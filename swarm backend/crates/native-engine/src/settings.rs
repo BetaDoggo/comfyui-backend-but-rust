@@ -79,6 +79,7 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
         Family::Flux(arch) => default_sampling(arch.defaults()),
         Family::Moss => default_sampling(&diffusion::families::MOSS),
         Family::H3 => default_sampling(&diffusion::families::H3),
+        Family::Ltx => ModelSampling::Flux { shift: diffusion::ltx::SHIFT },
         // ComfyUI's SeedVR2 sampling_settings
         Family::SeedVr2 => ModelSampling::Flow { shift: 1.0 },
         // WAN22_RelayVSR keeps WAN21_T2V's sampling_settings
@@ -150,16 +151,16 @@ pub(crate) fn model_settings(model: &ModelHandle, family: Family) -> EngineResul
                     b => return Err(unsupported(format!("attention backend {b}"))),
                 }
             }
-            // H3's latent packs two streams, which ComfyUI's patches read as nested tensors. RescaleCFG's other branch,
+            // H3's and LTX 2.5's latents pack two streams, which ComfyUI's patches read as nested tensors. RescaleCFG's other branch,
             // for EPS and v-prediction models, isn't ported.
-            ModelPatch::RescaleCfg { multiplier } if !matches!(family, Family::H3 | Family::Sd) => {
+            ModelPatch::RescaleCfg { multiplier } if !matches!(family, Family::H3 | Family::Ltx | Family::Sd) => {
                 s.tweaks.function = Some(CfgFunction::Rescale { multiplier: *multiplier as f32 })
             }
-            ModelPatch::RenormCfg { cfg_trunc, renorm_cfg } if family != Family::H3 => {
+            ModelPatch::RenormCfg { cfg_trunc, renorm_cfg } if !matches!(family, Family::H3 | Family::Ltx) => {
                 s.tweaks.function = Some(CfgFunction::Renorm { cfg_trunc: *cfg_trunc as f32, renorm_cfg: *renorm_cfg as f32 })
             }
-            ModelPatch::CfgZeroStar if family != Family::H3 => s.tweaks.zero_star = true,
-            ModelPatch::Tcfg if family != Family::H3 => s.tweaks.tangential = true,
+            ModelPatch::CfgZeroStar if !matches!(family, Family::H3 | Family::Ltx) => s.tweaks.zero_star = true,
+            ModelPatch::Tcfg if !matches!(family, Family::H3 | Family::Ltx) => s.tweaks.tangential = true,
             // only read with a noise mask, which H3 refuses
             ModelPatch::DifferentialDiffusion { strength } => s.differential = Some(*strength as f32),
             // Weighted prompts are refused in encode_text; with none this patch has no effect.
